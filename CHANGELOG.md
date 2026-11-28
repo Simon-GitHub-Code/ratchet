@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.20
+
+This patch release holds pull request #476: fixing the `[[door]]` schema mismatch where `none`-declared one-way doors without `paths` caused the guard hook and merge judge to fail closed on every tool call, and validating `guards/manifest.toml` through the guard parser during `just conformance`.
+
+Upgrade from 0.15.19 as the README's Upgrading section says. These changes reach the project:
+
+- **Allow `none`-declared `[[door]]` tables without `paths` and validate manifests in conformance (#476).** `hooks/ratchet_guards/manifest.py` (`_door`) now accepts a `[[door]]` table that omits `paths` when it declares a non-empty `none = "<reason>"` string (matching `check_doors` in `scripts/conformance.py`), defaulting its `patterns` to `()`. `scripts/conformance.py` (`check_manifest`) now also parses `guards/manifest.toml` through `ratchet_guards.manifest.parse()` so any manifest the guard hook cannot load fails `just conformance` before merge instead of failing closed to `ask` after merge.
+
 ## 0.15.19
 
 This patch release holds pull requests #473 and #474: steering formal verification toward fast, native single-binary model checkers with built-in trace conformance, and requiring adopting and safeguarding repositories to verify real code across all modeled actions against the unmodified formal model.
