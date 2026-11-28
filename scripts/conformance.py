@@ -2595,8 +2595,9 @@ def check_manifest(root: Path) -> Iterable[Finding]:
     if not path.is_file():
         yield agent("guards/manifest.toml: missing")
         return
+    text = path.read_text(encoding="utf-8")
     try:
-        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+        manifest = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         yield agent(f"guards/manifest.toml: {error}")
         return
@@ -2624,6 +2625,14 @@ def check_manifest(root: Path) -> Iterable[Finding]:
     for pattern in sorted(GUARDED_PATTERNS - guarded):
         yield agent(f"guards/manifest.toml: '{pattern}' is in no group")
     yield from deep_record_locked(locked)
+    yield from check_manifest_parses(text)
+
+
+def check_manifest_parses(text: str) -> Iterable[Finding]:
+    try:
+        guard_manifest.parse(text)
+    except guard_manifest.ManifestError as error:
+        yield agent(f"guards/manifest.toml: the guard hook cannot load this manifest ({error})")
 
 
 def deep_record_locked(locked: set[str]) -> Iterable[Finding]:

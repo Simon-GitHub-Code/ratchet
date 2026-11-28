@@ -316,6 +316,9 @@ def _door(table: object) -> Door:
         msg = "every [[door]] must be a table"
         raise ManifestError(msg)
     paths = table.get("paths")
+    if paths is None and "none" in table:
+        _text(table, "none", "door")
+        paths = []
     if not isinstance(paths, list):
         msg = "door 'paths' must be a list"
         raise ManifestError(msg)

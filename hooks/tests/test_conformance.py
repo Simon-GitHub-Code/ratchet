@@ -425,6 +425,23 @@ def test_a_missing_kind_of_door_and_a_door_with_no_paths_are_the_owner_s_to_sett
     assert unbound.fix.ask.startswith("Which paths shut the door 'contracts' (Contract artefacts")
 
 
+def test_a_door_with_none_and_no_paths_passes_conformance_while_a_broken_manifest_fails(
+    repo: Path,
+) -> None:
+    bound = 'on = "removal"\npaths = [\n    "bound/**",\n]'
+    replace(
+        MANIFEST,
+        bound,
+        'on = "removal"\nnone = "no public contracts or snapshots exist yet"',
+    )(repo)
+    assert red(repo) == []
+    replace(MANIFEST, 'on = "removal"\n', 'on = "never"\n')(repo)
+    assert (
+        "guards/manifest.toml: the guard hook cannot load this manifest"
+        " (door 'on' must be one of ['change', 'removal', 'rewrite'], not 'never')"
+    ) in red(repo)
+
+
 DEEP_RECORD_LINE = '    ".git/ratchet-deep.jsonl",\n'
 DEEP_RECORD_FINDING = (
     "guards/manifest.toml: '.git/ratchet-deep.jsonl' is not in an edit = \"deny\" group"
