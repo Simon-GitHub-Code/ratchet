@@ -885,12 +885,27 @@ def test_one_way_doors_are_read_beside_the_groups_and_guard_nothing() -> None:
     assert with_plugin_group(manifest, Path("/plugin")).doors == manifest.doors
 
 
+def test_a_door_with_none_needs_no_paths_list() -> None:
+    door = (
+        '[[door]]\nname = "one-way"\nreason = "A migration cannot be taken back."\n'
+        'none = "no database migrations or deployed infrastructure exist yet"\n'
+    )
+    manifest = parse(f"{GOOD}\n{door}")
+    assert len(manifest.doors) == 1
+    assert manifest.doors[0].patterns == ()
+    assert manifest.doors_of("migrations/0001.sql") == []
+
+
 @pytest.mark.parametrize(
     ("door", "message"),
     [
         ('door = "migrations"', "'door' must be an array of tables; write [[door]]"),
         ("door = [1]", "every [[door]] must be a table"),
         ('[[door]]\nname = "d"\nreason = "r"', "door 'paths' must be a list"),
+        (
+            '[[door]]\nname = "d"\nreason = "r"\nnone = " "',
+            "door 'none' must be a non-empty string",
+        ),
         ('[[door]]\nname = "d"\npaths = []', "door 'reason' must be a non-empty string"),
         ('[[door]]\nreason = "r"\npaths = []', "door 'name' must be a non-empty string"),
         (
