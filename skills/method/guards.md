@@ -152,11 +152,12 @@ The owner merges when any of these holds, each under its own heading below: a gu
 
 ### A guard path changed
 
-The listing is `guard-diff`'s. Three changes pass:
+The listing is `guard-diff`'s. Four changes pass:
 
 - an addition to a record
 - `quality/thresholds.toml` when every number moved the tight way and nothing else in it changed, which is what the `ratchet` entry point does after every feature
 - `quality/owed.toml` when entries only go and the plugin pin does not move
+- `quality/mutation-register.toml` when `[[survivor]]` entries only go (stale entries pruned after code changes kill or remove them) and nothing is added or altered
 
 A dependency change does not pass, whether the spec named it or not: the spec is an agent's, so the judge prints the dependency note and the owner merges.
 

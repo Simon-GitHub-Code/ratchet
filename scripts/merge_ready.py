@@ -27,6 +27,7 @@ import flags as registry
 import gatelib
 import lowered
 import markdown_text
+import mutation_survivors
 import owed
 import plugin_pin
 import project_bite
@@ -60,6 +61,7 @@ MARKER = "<!-- ratchet:merge -->"
 SCHEMA = gatelib.SCHEMA
 THRESHOLDS = gatelib.THRESHOLDS.as_posix()
 LEDGER = owed.LEDGER.as_posix()
+REGISTER = mutation_survivors.REGISTER.as_posix()
 BINDING = gatelib.BINDING.as_posix()
 SLUG = gatelib.SLUG
 RECORD = re.compile(rf"^docs/features/({SLUG})/verdict\.json$")
@@ -348,6 +350,22 @@ def dependency_notes(
     }
 
 
+def more_than_pruned(change: Change) -> str | None:
+    before_text, after_text = change.before(REGISTER), change.after(REGISTER)
+    if before_text is None or after_text is None:
+        return "the file is new, gone or not text"
+    after = mutation_survivors.parse_register(after_text)
+    if after.problems:
+        return "the register does not read: " + "; ".join(after.problems)
+    before = mutation_survivors.parse_register(before_text)
+    if before.problems:
+        return "the base register does not read: " + "; ".join(before.problems)
+    added = Counter(after.entries) - Counter(before.entries)
+    if added:
+        return "adds or changes " + ", ".join(sorted(e.identity for e in added))
+    return None
+
+
 def guard_note(change: Change, path: str, group: Group, *, notes: Mapping[str, str]) -> str | None:
     if group.additive:
         return addition(change, path)
@@ -355,6 +373,8 @@ def guard_note(change: Change, path: str, group: Group, *, notes: Mapping[str, s
         return more_than_tightened(change.before(path), change.after(path))
     if path == LEDGER:
         return more_than_shrunk(change)
+    if path == REGISTER:
+        return more_than_pruned(change)
     return notes.get(path, "")
 
 
