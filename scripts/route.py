@@ -103,15 +103,39 @@ class Checkout:
         return self.branch in (self.default_branch, None)
 
 
+def has_origin_remote(root: Path) -> bool:
+    git_dir = root / ".git"
+    if git_dir.is_dir():
+        config = gatelib.read_text(git_dir / "config")
+        if (
+            config is not None
+            and '[remote "origin"]' not in config
+            and "include" not in config.lower()
+        ):
+            return False
+    return gatelib.git(root, "remote", "get-url", "origin") is not None
+
+
 def observe(root: Path) -> Checkout | None:
-    status = gatelib.git(root, "status", "--porcelain", "--untracked-files=all")
+    status = gatelib.git(root, "status", "--porcelain=v2", "--branch", "--untracked-files=all")
     if status is None:
         return None
-    branch = gatelib.git(root, "rev-parse", "--abbrev-ref", "HEAD")
-    branch = None if branch == "HEAD" else branch
+    lines = status.splitlines()
+    headers = {
+        key: value
+        for line in lines
+        if line.startswith("# ")
+        for key, sep, value in (line.removeprefix("# ").partition(" "),)
+        if sep
+    }
+    dirty = any(not line.startswith("# ") for line in lines)
+    head = headers.get("branch.head", "")
+    branch = (
+        None if headers.get("branch.oid") == "(initial)" or head in ("", "(detached)") else head
+    )
     default = gatelib.default_branches(root)[0].removeprefix("origin/")
-    forge = gatelib.git(root, "remote", "get-url", "origin") is not None
-    return Checkout(root, branch or None, default, bool(status.strip()), forge)
+    forge = has_origin_remote(root)
+    return Checkout(root, branch, default, dirty, forge)
 
 
 def review(checkout: Checkout) -> str:
@@ -791,14 +815,11 @@ def checked_out(root: Path) -> set[str]:
 def unowned_branches(checkout: Checkout) -> list[str]:
     root, default = checkout.root, checkout.default_branch
     listed = gatelib.git(root, "branch", "--no-merged", default, "--format=%(refname:short)")
+    candidates = [name for name in (listed or "").split() if name not in (default, checkout.branch)]
+    if not candidates:
+        return []
     held = checked_out(root)
-    names = [
-        name
-        for name in (listed or "").split()
-        if name not in (default, checkout.branch)
-        and name not in held
-        and not owned_by_a_run(root, name)
-    ]
+    names = [name for name in candidates if name not in held and not owned_by_a_run(root, name)]
     return sorted(names, key=lambda name: first_commit_time(root, default, name))
 
 
@@ -863,6 +884,11 @@ def records_waiting(checkout: Checkout) -> Step | None:
 
 
 def decide(root: Path, gh: preflight.Runner | None) -> Step:
+    with gatelib.cached_git(), gatelib.cached_listings():
+        return _decide(root, gh)
+
+
+def _decide(root: Path, gh: preflight.Runner | None) -> Step:
     checkout = observe(root)
     if checkout is None:
         return Step(INIT, f"{root} is not a git repository", TRACKER_SETUP, "init")

@@ -1923,3 +1923,36 @@ def test_tracker_skips_parent_specs_and_caches_repeated_issue_views(tmp_path: Pa
 
     single = FakeGh(issues=issues((32, "Spec", parent_body), (53, "First", child_one)))
     assert route.decide(root, single).command == f"{route.FEATURE} 53"
+
+
+def test_observe_reads_branch_dirty_and_origin_across_unborn_detached_and_worktree_repos(
+    tmp_path: Path,
+) -> None:
+    unborn = tmp_path / "unborn"
+    unborn.mkdir()
+    git(unborn, "init", "-q", "-b", "main")
+    observed = route.observe(unborn)
+    assert observed is not None
+    assert observed.branch is None
+    assert observed.dirty is False
+    assert observed.forge is False
+
+    root = repository(tmp_path / "repo")
+    git(root, "checkout", "-q", "--detach", "HEAD")
+    detached = route.observe(root)
+    assert detached is not None
+    assert detached.branch is None
+    assert detached.forge is False
+
+    git(root, "remote", "add", "origin", "https://example.invalid/repo.git")
+    with_origin = route.observe(root)
+    assert with_origin is not None
+    assert with_origin.forge is True
+
+    worktree = tmp_path / "wt"
+    git(root, "worktree", "add", "-q", "-b", "side", str(worktree), "main")
+    wt_obs = route.observe(worktree)
+    assert wt_obs is not None
+    assert wt_obs.branch == "side"
+    assert wt_obs.forge is True
+    git(root, "worktree", "remove", "--force", str(worktree))

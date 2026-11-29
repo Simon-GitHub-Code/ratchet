@@ -852,3 +852,46 @@ def test_the_chain_reads_git_as_often_for_one_run_off_its_line_as_for_many(
     many = gatelib.chain(tmp_path, shas[-1], shas)
     assert len(calls) - one == one, calls
     assert sum(len(landed.merged) for landed in many) > sum(len(landed.merged) for landed in line)
+
+
+def test_cached_git_and_listings_deduplicate_reads_and_reuse_nested_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = repository(tmp_path / "repo")
+    calls: list[object] = []
+    real = subprocess.run
+
+    def counted(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:  # noqa: ANN401
+        calls.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counted)
+    with gatelib.cached_git(), gatelib.cached_listings():
+        head = gatelib.git(root, "rev-parse", "HEAD")
+        assert head is not None
+        with gatelib.cached_git(), gatelib.cached_listings():
+            assert gatelib.git(root, "rev-parse", "HEAD") == head
+            first = gatelib.tracked_paths(root)
+            assert gatelib.tracked_paths(root) == first
+        assert gatelib.git(root, "rev-parse", "HEAD") == head
+    assert len(calls) == 2
+    assert gatelib.git(root, "rev-parse", "HEAD") == head
+    assert len(calls) == 3
+
+
+def test_has_remote_head_skips_git_only_when_regular_git_dir_lacks_refs_and_packed_refs(
+    tmp_path: Path,
+) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert gatelib.has_remote_head(plain) is True
+    root = repository(tmp_path / "repo")
+    assert gatelib.has_remote_head(root) is False
+    packed = root / ".git/packed-refs"
+    packed.write_text("# pack-refs\n", encoding="utf-8")
+    assert gatelib.has_remote_head(root) is True
+    packed.unlink()
+    ref = root / ".git/refs/remotes/origin/HEAD"
+    ref.parent.mkdir(parents=True)
+    ref.write_text("ref: refs/remotes/origin/main\n", encoding="utf-8")
+    assert gatelib.has_remote_head(root) is True

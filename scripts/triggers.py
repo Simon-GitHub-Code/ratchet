@@ -333,6 +333,12 @@ def reviews_owed(root: Path) -> list[Owed]:
     named = {kind for key in reopening for kind in application_types.code_kinds(key)}
     found = instances(root, None, {name: kinds[name] for name in named if name in kinds})
     events = application_types.life_events(binding)
+    has_life = any(
+        not application_types.code_kinds(key) and key.removeprefix(application_types.LIFE) in events
+        for key in reopening
+    )
+    if not any(found.values()) and not has_life:
+        return []
     reviews = reviews_at(root, None)
     head = gatelib.git(root, "rev-parse", "--verify", "--quiet", "HEAD")
     if head is None:

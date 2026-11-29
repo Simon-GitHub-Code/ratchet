@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -495,12 +496,14 @@ plugin, scratch, *repositories = map(Path, sys.argv[1:])
 sys.path.insert(0, str(plugin / "scripts"))
 import conformance
 templates = plugin / "skills"
+pristine = scratch / "_pristine"
+shutil.copytree(templates / "init/templates", pristine, symlinks=True)
+shutil.copytree(templates / "adopt/templates", pristine, symlinks=True, dirs_exist_ok=True)
+conformance.fill_placeholders(pristine)
 found = {}
 for label, mutate in conformance.mutations():
     target = scratch / re.sub(r"\\W+", "-", label)
-    shutil.copytree(templates / "init/templates", target, symlinks=True)
-    shutil.copytree(templates / "adopt/templates", target, symlinks=True, dirs_exist_ok=True)
-    conformance.fill_placeholders(target)
+    shutil.copytree(pristine, target, symlinks=True)
     mutate(target)
     found[label] = [list(failure.key()) for _, failure in conformance.raised(target)]
 for repository in repositories:
@@ -526,8 +529,10 @@ def keys_from(plugin: Path, place: Path) -> dict[str, list[list[str]]]:
 
 @pytest.mark.shard_slot(1)
 def test_no_owed_key_holds_where_the_plugin_or_the_project_lies(tmp_path: Path) -> None:
-    one = keys_from(tmp_path / "plugin-one", tmp_path / "here")
-    two = keys_from(tmp_path / "elsewhere/plugin-two", tmp_path / "there/deeper")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(keys_from, tmp_path / "plugin-one", tmp_path / "here")
+        f2 = pool.submit(keys_from, tmp_path / "elsewhere/plugin-two", tmp_path / "there/deeper")
+        one, two = f1.result(), f2.result()
     assert one.keys() == two.keys()
     for name, keys in one.items():
         assert keys == two[name], name

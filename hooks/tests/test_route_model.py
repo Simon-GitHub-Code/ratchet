@@ -8,10 +8,10 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import replace as _dc_replace
 from functools import cache
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 from hypothesis import Phase, settings
@@ -26,6 +26,7 @@ from hypothesis.stateful import (
 )
 
 import conformance
+import gatelib
 import hooks_installed
 import markdown_text
 import merge_ready
@@ -69,6 +70,16 @@ STEPS = settings(
     deadline=None,
     phases=(Phase.explicit, Phase.generate),
 )
+
+
+def replace(obj: Any, /, **changes: Any) -> Any:  # noqa: ANN401
+    return obj._replace(**changes) if isinstance(obj, World) else _dc_replace(obj, **changes)
+
+
+def test_the_conjecture_skills_criteria_digest_command_matches_in_process() -> None:
+    assert real.criteria_digest_via_command(real.SPEC, real.STORIES) == real.criteria_digest(
+        real.SPEC, real.STORIES
+    )
 
 
 def test_every_advice_is_followed_by_exactly_one_action() -> None:
@@ -1188,6 +1199,11 @@ def leaving() -> dict[World, list[model.Edge]]:
 
 
 def ask(repo: real.Repo, world: World, path: list[str]) -> None:
+    with gatelib.cached_git(), gatelib.cached_listings():
+        _ask(repo, world, path)
+
+
+def _ask(repo: real.Repo, world: World, path: list[str]) -> None:
     step = real.read(repo)
     assert real.classify(step) is model.real_advice(world), disagreement(world, step, path)
     if real.classify(step) in {Advice.RESOLVE, Advice.BLOCKED}:
@@ -1352,7 +1368,7 @@ def disagreement(world: World, step: route.Step, path: list[str]) -> str:
 
 
 def described(before: World, after: World) -> str:
-    fields = (f for f in World.__dataclass_fields__ if getattr(before, f) != getattr(after, f))
+    fields = (f for f in World._fields if getattr(before, f) != getattr(after, f))
     return ", ".join(f"{f}={getattr(after, f)!s}" for f in fields)
 
 

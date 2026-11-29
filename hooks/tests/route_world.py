@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import functools
+import hashlib
+import io
 import json
 import os
 import re
@@ -20,6 +23,7 @@ import application_types
 import architecture
 import comments
 import conformance
+import criteria_digest as criteria_digest_script
 import documents
 import drain
 import feature_preflight as preflight
@@ -187,6 +191,13 @@ def digest_command() -> str:
 
 @functools.cache
 def criteria_digest(body: str, heading: str) -> str:
+    text = criteria_digest_script.criteria(body.encode("utf-8"), heading.encode("utf-8"))
+    assert text is not None, f"body has no {heading!r} section"
+    blob = f"blob {len(text)}\0".encode() + text
+    return hashlib.sha1(blob, usedforsecurity=False).hexdigest()
+
+
+def criteria_digest_via_command(body: str, heading: str) -> str:
     with tempfile.TemporaryDirectory(prefix="ratchet-criteria-") as scratch:
         path = Path(scratch) / "body.md"
         path.write_text(body, encoding="utf-8")
@@ -697,19 +708,17 @@ TRIGGERS: Final = Path(triggers.__file__)
 def second_instance_judged(repo: Repo, kind: str) -> str:
     tree = repo.root.parent / f"{repo.root.name}.queue"
     git(repo.root, "worktree", "add", "-q", "--detach", str(tree), "main")
+    buf = io.StringIO()
     try:
         write(tree, f"src/{kind}-b.py", "import requests\n")
         snapshot(tree, "feat: a second instance of the kind")
-        ran = subprocess.run(  # noqa: S603 # -- the plugin's own gate, no shell
-            [sys.executable, str(TRIGGERS), "--root", str(tree)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with contextlib.redirect_stdout(buf):
+            code = triggers.main(["triggers.py", "--root", str(tree)])
     finally:
         git(repo.root, "worktree", "remove", "--force", str(tree))
-    assert ran.returncode == 1, f"the triggers gate is red on a second instance:\n{ran.stdout}"
-    return ran.stdout
+    out = buf.getvalue()
+    assert code == 1, f"the triggers gate is red on a second instance:\n{out}"
+    return out
 
 
 @does(ActionName.OWNER_ANSWERS_ON_THE_TICKET)

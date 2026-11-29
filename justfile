@@ -8,7 +8,7 @@ default:
 tier0_gates := "lint types validate parse-workflow parse-adapters"
 tier1_gates := "test test-floor conformance-self-test lowered-smoke bite"
 
-test_shards := "32"
+test_shards := "20"
 shard := env_var_or_default("SHARD", "1")
 shards := env_var_or_default("SHARDS", "1")
 parallel := "python3 scripts/parallel.py --runner '" + just_executable() + "' --report .ratchet/timing.jsonl --wide test test-floor"
@@ -65,11 +65,24 @@ shard-check: sync
     set -euo pipefail
     dir="$(mktemp -d)"
     trap 'rm -rf "$dir"' EXIT
-    collect() { uv run pytest --collect-only -p no:randomly hooks/tests evals/first-hour/tests | grep '::' | sort; }
-    collect > "$dir/all"
+    export DIR="$dir"
+    export TOTAL="{{test_shards}}"
+    collect_one() {
+        local out="$1"
+        uv run pytest --collect-only -p no:randomly hooks/tests evals/first-hour/tests | grep '::' | sort > "$out"
+    }
+    export -f collect_one
+    jobs="$(nproc 2>/dev/null || echo 4)"
+    seq 0 "{{test_shards}}" | xargs -P "$jobs" -I {} bash -euo pipefail -c '
+        n="$1"
+        if [ "$n" = "0" ]; then
+            collect_one "$DIR/all"
+        else
+            SHARD="$n" SHARDS="$TOTAL" collect_one "$DIR/$n"
+        fi
+    ' _ {}
     : > "$dir/union"
     for n in $(seq 1 {{test_shards}}); do
-        SHARD=$n SHARDS={{test_shards}} collect > "$dir/$n"
         echo "shard $n: $(wc -l < "$dir/$n") tests"
         cat "$dir/$n" >> "$dir/union"
     done
