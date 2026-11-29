@@ -256,6 +256,10 @@ EXEMPT_STEPS = (
         "the proven check reads completed pull request runs and their artifacts on a push",
     ),
     (
+        "pull-requests: read",
+        "the proven check reads the pull request associated with a squash-merged commit on a push",
+    ),
+    (
         "already_proven.py",
         "skips default-branch push CI when a pull request run already settled tree and base",
     ),
