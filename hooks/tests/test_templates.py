@@ -1599,8 +1599,10 @@ def test_ci_wires_already_proven_skip_with_least_privilege_actions_read() -> Non
     proven = ci.split("\n  proven:\n", 1)[1].split("\n  tier0:\n", 1)[0]
     assert "if: github.event_name == 'push'" in proven
     assert "actions: read" in proven
+    assert "pull-requests: read" in proven
     rest = ci.split("\n  tier0:\n", 1)[1].split("\n  loop:\n", 1)[0]
     assert "actions:" not in rest
+    assert "pull-requests:" not in rest
     loop_job = ci.split("\n  loop:\n", 1)[1]
     assert "actions: read" in loop_job
     assert "contents: read" in loop_job

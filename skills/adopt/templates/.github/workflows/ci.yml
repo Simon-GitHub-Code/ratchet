@@ -17,6 +17,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -37,7 +38,7 @@ jobs:
           [ -n "$tmp" ] || exit 0
           head="$(git rev-parse --verify -q HEAD^2 2>/dev/null || true)"
           if [ -z "$head" ]; then
-            head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '.[0].head.sha // empty' 2>/dev/null || true)"
+            head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '.[0].head.sha // empty' 2>/dev/null)" || head=""
           fi
           [ -n "$head" ] || exit 0
           gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${head}&event=pull_request&status=completed&per_page=100" > "$tmp/runs.json" || exit 0
