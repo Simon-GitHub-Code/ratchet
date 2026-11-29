@@ -44,7 +44,7 @@ from ratchet_guards import diff as guard_paths
 from ratchet_guards.manifest import Manifest
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 REGISTRY = Path("quality/bites.toml")
 RULE = "bites"
@@ -1023,6 +1023,7 @@ class Shell:
         self.lock = threading.Lock()
         self.live: set[subprocess.Popen[bytes]] = set()
         self.stopped = False
+        self.expected_by_tree: dict[str, tuple[tuple[str, str, str, bytes], ...]] = {}
 
     def run(
         self,
@@ -1249,6 +1250,9 @@ class Copy:
     exclude: bytes
     lane: int = 0
     env: tuple[tuple[str, str], ...] = ()
+    last_green: list[tuple[str, tuple[str, ...], Run]] = field(
+        default_factory=list, repr=False, compare=False
+    )
 
     @property
     def path(self) -> Path:
@@ -1283,6 +1287,7 @@ class Copy:
             contained(self.path, self.head)
 
     def run(self, command: Sequence[str], limit: float, jobs: int) -> Run:
+        self.last_green.clear()
         result = self.shell.run(
             command,
             self.path,
@@ -1293,6 +1298,15 @@ class Copy:
         self.restore()
         return result
 
+    def cached_before(self, row: Row, args: tuple[str, ...], greens: list[float]) -> Run | None:
+        if not self.last_green:
+            return None
+        command, kept_args, run = self.last_green[0]
+        if command != row.command or kept_args != args:
+            return None
+        greens.append(run.seconds)
+        return run
+
     def prove(self, row: Row, bites: Sequence[Bite], *, jobs: int = 0) -> Iterator[Outcome]:
         outcomes: list[Outcome] = []
         greens: list[float] = []
@@ -1300,7 +1314,9 @@ class Copy:
         for bite in bites:
             if self.shell.stopped:
                 return
-            before = self.unfaulted(row, bite.args, outcomes, greens=greens, jobs=jobs)
+            before = self.cached_before(row, bite.args, greens)
+            if before is None:
+                before = self.unfaulted(row, bite.args, outcomes, greens=greens, jobs=jobs)
             if not bite.args and whole_before is None:
                 whole_before = before
             outcomes.append(self.prove_bite(row, bite, before=before, jobs=jobs))
@@ -1413,6 +1429,7 @@ class Copy:
         result = self.run([*shlex.split(row.command), *args], row.limit, jobs)
         if result.code == 0:
             greens.append(result.seconds)
+            self.last_green[:] = [(row.command, args, result)]
         else:
             outcomes[:] = [
                 o.unproven(result) if o.verdict is Verdict.BITES and o.bite.args == args else o
@@ -1510,11 +1527,16 @@ def build_copy(root: Path, tree: Tree, *, registry: Registry, shell: Shell, lane
             message = f"setup `{command}` {how} in the scratch copy\n{tail(result.output)}"
             raise Unprovable(message)
     snapshot(tree)
+    tree_id = git_in(tree, "write-tree", index=tree.path / SNAPSHOT)
+    entries = shell.expected_by_tree.get(tree_id)
+    if entries is None:
+        entries = expected_entries(tree)
+        shell.expected_by_tree[tree_id] = entries
     made = Copy(
         tree,
         shell,
         git_in(tree, "rev-parse", "HEAD"),
-        expected_entries(tree),
+        entries,
         tree.read(INDEX) or b"",
         tree.read(EXCLUDE) or b"",
         lane,
@@ -1666,9 +1688,15 @@ def recorded_slow(root: Path) -> list[str]:
     return [f"{REGISTRY}: {_format_slow(slow, CURE)}" for slow in recorded_slow_bites(root)]
 
 
-def next_task(board: schedule.Board[int], ready: threading.Condition, shell: Shell) -> int | None:
+def next_task(
+    board: schedule.Board[int],
+    ready: threading.Condition,
+    shell: Shell,
+    *,
+    prefer: Callable[[int], bool] | None = None,
+) -> int | None:
     with ready:
-        while (task := board.take()) is None and board.pending and not shell.stopped:
+        while (task := board.take(prefer=prefer)) is None and board.pending and not shell.stopped:
             ready.wait(WAKE)
         return task
 
@@ -1723,10 +1751,17 @@ class LaneConfig:
     stamp: dict[str, object]
     cap: int
     told: int
+    prefer_clean: bool = False
 
 
 def task_alone(task: Task) -> bool:
     return any(bite.alone for bite in task[1])
+
+
+def matches_last_green(copy: Copy, tasks: Sequence[Task], task: int) -> bool:
+    command, args, _ = copy.last_green[0]
+    row, bites = tasks[task]
+    return row.command == command and tuple(b.args for b in bites) == (args,)
 
 
 def run_lane(config: LaneConfig, path: Path, made: Copy | None, *, number: int) -> list[Outcome]:
@@ -1735,10 +1770,15 @@ def run_lane(config: LaneConfig, path: Path, made: Copy | None, *, number: int) 
     )
     try:
         outcomes: list[Outcome] = []
-        while (
-            not config.shell.stopped
-            and (task := next_task(config.board, config.ready, config.shell)) is not None
-        ):
+        while not config.shell.stopped:
+            prefer = (
+                functools.partial(matches_last_green, copy, config.tasks)
+                if config.prefer_clean and hasattr(copy, "last_green") and copy.last_green
+                else None
+            )
+            task = next_task(config.board, config.ready, config.shell, prefer=prefer)
+            if task is None:
+                break
             row, bites = config.tasks[task]
             share = (
                 config.cap
@@ -1804,6 +1844,7 @@ def execute_lanes(plan: Proof, *, limit: float) -> list[Outcome]:
         stamp=stamp,
         cap=cap,
         told=max(1, min(cap, (os.cpu_count() or 1) // plan.lanes)),
+        prefer_clean=plan.lanes > 1,
     )
     with (
         tempfile.TemporaryDirectory(prefix="ratchet-bite-", ignore_cleanup_errors=True) as scratch,

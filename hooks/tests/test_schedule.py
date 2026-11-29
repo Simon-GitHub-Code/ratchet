@@ -429,3 +429,18 @@ def test_budget_flag_is_parsed_as_a_valued_option() -> None:
     )
     assert schedule.recipes(text) == (EMPTY, [], [])
     assert "--budget" in schedule.VALUED
+
+
+def test_board_take_prefers_matching_runnable_task_and_falls_back() -> None:
+    board = schedule.Board(
+        ["a1", "b1", "c1"],
+        schedule.Schedule({schedule.APART: (("a", "b"),)}),
+        lambda task: task[0],
+    )
+    assert board.take() == "a1"
+    assert board.take(prefer=lambda task: task == "b1") == "c1"
+    assert board.done("a1") == ("c",)
+    assert board.done("c1") == ("a",)
+    assert board.take(prefer=lambda task: task == "b1") == "b1"
+    assert board.done("b1") == ()
+    assert board.take(prefer=lambda _task: True) is None
