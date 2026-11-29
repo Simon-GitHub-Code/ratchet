@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.22
+
+This patch release holds pull requests #484, #485, #486, and #487: unblocking private-repo squash-merge `proven` skips, fixing stale timing-cache poisoning in `already_proven.py`, adding optional `tier2_jobs` grouping in `ci_jobs.py` for `deep.yml`, and reducing Ratchet's own PR CI spend.
+
+Upgrade from 0.15.21 as the README's Upgrading section says. These changes reach the project:
+
+- **Support `tier2_jobs` grouping in `ci_jobs.py` (#487).** `scripts/ci_jobs.py` (`--deep` and `--deep --run`) now reads optional `tier2_jobs` alongside `tier2_gates` and `tier2_sharded` so `deep.yml` can collapse short tier-2 gates into a parallel `rest` or named `NAME=a,b` job (fully backwards-compatible when `tier2_jobs` is absent).
+- **Scope cached timing checks to the candidate `run_id` in `already_proven.py` (#485).** `scripts/already_proven.py` now filters cached `.ratchet/timing.jsonl` rows to the candidate PR run's `run` ID so historical red timing rows from earlier runs never poison `proven` skips on `push: main`.
+- **Grant `pull-requests: read` to `proven` in `ci.yml` (#484).** `skills/adopt/templates/.github/workflows/ci.yml` gives the `proven` job `pull-requests: read` so private repositories can look up squash-merged PRs via the GitHub API without 403 failures.
+- **Consolidate Ratchet's own `gates` job and tune `test_shards` to 18 (#486).** Collapses the 7 short `gates` matrix jobs into one parallel `gates` runner, skips unused Python 3.14 `uv sync` on `test-floor` shards, and tunes `test_shards` from 20 to 18.
+
 ## 0.15.21
 
 This patch release holds pull requests #478, #479, #480, #481, and #482: cutting CI runner spend across adopted repositories with zero quality loss by skipping `none:`/`later:` stub gates in `deep.yml`, supporting squash merges in `already_proven.py`, checking sharded recipes in `conformance.py`, speeding up `route.py`/`gatelib.py` git reads, and steering verification toolchains toward fast native verifiers with parity.
