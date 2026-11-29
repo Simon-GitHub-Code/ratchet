@@ -251,7 +251,7 @@ def test_a_library_is_not_asked_for_a_flag(tmp_path: Path, kinds: str) -> None:
         ),
         (
             {"quality/mutation-register.toml": "# Register\n"},
-            "guard: quality/mutation-register.toml (ratchets)",
+            "guard: quality/mutation-register.toml (ratchets): the file is new, gone or not text",
         ),
     ],
 )
@@ -389,6 +389,105 @@ def test_a_drop_whose_pin_text_only_moved_around_is_the_agents(owing: Path) -> N
     same = f"# Binding\n\n{PIN_OLD}- Application types: service\n"
     change(owing, {LEDGER: ONE_OWED, BINDING: same})
     assert judged(owing) == [f"guard: {BINDING} (gate-commands)"]
+
+
+REGISTER = "quality/mutation-register.toml"
+SURVIVOR_ONE = (
+    '[[survivor]]\ntool = "stryker"\nidentity = "src/a.ts:Eq:x<=0@1:1-1:5"\n'
+    'function_hash = "sha256:' + "a" * 64 + '"\n'
+    'reason = "equivalent branch on zero input normalized before compare"\n'
+    "date = 2026-11-20\n"
+)
+SURVIVOR_TWO = (
+    '[[survivor]]\ntool = "stryker"\nidentity = "src/b.ts:Str:x@2:1-2:4"\n'
+    'function_hash = "sha256:' + "b" * 64 + '"\n'
+    'reason = "equivalent string literal guarded by schema parser upstream"\n'
+    "date = 2026-11-21\n"
+)
+REGISTERED = f"{SURVIVOR_ONE}\n{SURVIVOR_TWO}"
+
+
+@pytest.fixture
+def registered_repo(tmp_path: Path) -> Path:
+    repository(tmp_path, BASE | {REGISTER: REGISTERED})
+    branch(tmp_path, "feature/5-prune")
+    return tmp_path
+
+
+@pytest.mark.parametrize("after", [SURVIVOR_TWO, ""])
+def test_a_mutation_register_that_only_prunes_entries_is_the_agents(
+    registered_repo: Path, after: str
+) -> None:
+    change(registered_repo, {REGISTER: after, "src/a.py": "x = 2\n"})
+    assert judged(registered_repo) == []
+
+
+def test_a_mutation_register_that_only_reorders_entries_is_the_agents(
+    registered_repo: Path,
+) -> None:
+    change(registered_repo, {REGISTER: f"{SURVIVOR_TWO}\n{SURVIVOR_ONE}"})
+    assert judged(registered_repo) == []
+
+
+@pytest.mark.parametrize(
+    ("after", "why"),
+    [
+        (None, "the file is new, gone or not text"),
+        (
+            REGISTERED + SURVIVOR_TWO.replace("src/b.ts", "src/c.ts"),
+            "adds or changes src/c.ts:Str:x@2:1-2:4",
+        ),
+        (REGISTERED + SURVIVOR_TWO, "adds or changes src/b.ts:Str:x@2:1-2:4"),
+        (
+            REGISTERED.replace("zero input", "zero value"),
+            "adds or changes src/a.ts:Eq:x<=0@1:1-1:5",
+        ),
+        (
+            REGISTERED.replace("2026-11-20", "2026-11-22"),
+            "adds or changes src/a.ts:Eq:x<=0@1:1-1:5",
+        ),
+        (
+            "[survivor\n",
+            "the register does not read: quality/mutation-register.toml: does not parse",
+        ),
+        (
+            "extra = 1\n" + SURVIVOR_ONE,
+            "the register does not read: quality/mutation-register.toml: unexpected keys: extra",
+        ),
+        (
+            'survivor = "bad"\n',
+            "the register does not read: quality/mutation-register.toml: `survivor` is not a list",
+        ),
+        (
+            'survivor = ["not-a-table"]\n',
+            "the register does not read: quality/mutation-register.toml: survivor 1: not a table",
+        ),
+        (
+            '[[survivor]]\ntool = "stryker"\n',
+            "the register does not read: quality/mutation-register.toml: survivor 1:",
+        ),
+    ],
+)
+def test_a_mutation_register_that_adds_changes_or_breaks_is_the_owners(
+    registered_repo: Path, after: str | None, why: str
+) -> None:
+    change(registered_repo, {REGISTER: after})
+    (reason,) = judged(registered_repo)
+    assert reason.startswith(f"guard: {REGISTER} (ratchets): {why}")
+
+
+def test_a_new_mutation_register_or_broken_base_is_the_owners(tmp_path: Path) -> None:
+    repository(tmp_path, dict(BASE))
+    branch(tmp_path, "feature/6-new-reg")
+    change(tmp_path, {REGISTER: SURVIVOR_ONE})
+    assert judged(tmp_path) == [f"guard: {REGISTER} (ratchets): the file is new, gone or not text"]
+
+    broken = tmp_path / "broken"
+    repository(broken, BASE | {REGISTER: "[broken\n"})
+    branch(broken, "feature/7-broken-base")
+    change(broken, {REGISTER: ""})
+    (reason,) = judged(broken)
+    assert reason.startswith(f"guard: {REGISTER} (ratchets): the base register does not read:")
 
 
 def test_a_dependency_is_the_owners_whoever_named_it(root: Path) -> None:

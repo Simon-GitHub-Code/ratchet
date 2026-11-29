@@ -142,6 +142,43 @@ class Entry:
     function_hash: str
 
 
+@dataclass(frozen=True)
+class RegisterEntry:
+    tool: str
+    identity: str
+    function_hash: str
+    reason: str
+    date: dt.date
+
+
+@dataclass(frozen=True)
+class Register:
+    entries: tuple[RegisterEntry, ...]
+    problems: tuple[str, ...]
+
+
+def parse_register(text: str | None) -> Register:
+    try:
+        data = tomllib.loads(text or "")
+    except tomllib.TOMLDecodeError as error:
+        return Register((), (f"{REGISTER}: does not parse: {error}",))
+    problems: list[str] = []
+    extra = sorted(set(data) - {"survivor"})
+    if extra:
+        problems.append(f"{REGISTER}: unexpected keys: {', '.join(extra)}")
+    survivors = data.get("survivor", [])
+    if not isinstance(survivors, list):
+        return Register((), (*problems, f"{REGISTER}: `survivor` is not a list of tables"))
+    found: list[RegisterEntry] = []
+    for number, table in enumerate(survivors, 1):
+        entry, faults = _register_entry(table)
+        if entry is None:
+            problems.append(f"{REGISTER}: survivor {number}: {'; '.join(faults)}")
+        else:
+            found.append(entry)
+    return Register(tuple(found), tuple(problems))
+
+
 def entries(root: Path) -> tuple[list[Entry], list[str]]:
     path = root / REGISTER
     if not path.is_file():
@@ -150,15 +187,15 @@ def entries(root: Path) -> tuple[list[Entry], list[str]]:
     found, problems = [], []
     survivors = data.get("survivor", [])
     for number, table in enumerate(survivors if isinstance(survivors, list) else [], 1):
-        entry, faults = _entry(table)
+        entry, faults = _register_entry(table)
         if entry is None:
             problems.append(f"{REGISTER}: survivor {number}: {'; '.join(faults)}")
         else:
-            found.append(entry)
+            found.append(Entry(entry.tool, entry.identity, entry.function_hash))
     return found, problems
 
 
-def _entry(table: object) -> tuple[Entry | None, list[str]]:
+def _register_entry(table: object) -> tuple[RegisterEntry | None, list[str]]:
     if not isinstance(table, dict):
         return None, ["not a table"]
     strings = {
@@ -175,11 +212,22 @@ def _entry(table: object) -> tuple[Entry | None, list[str]]:
         faults.append("`function_hash` does not start with `sha256:`")
     if len(strings.get("reason", "x" * MIN_REASON)) < MIN_REASON:
         faults.append(f"`reason` shorter than {MIN_REASON} characters")
-    if not isinstance(table.get("date"), dt.date):
+    date = table.get("date")
+    if isinstance(date, dt.date):
+        if not faults:
+            return (
+                RegisterEntry(
+                    strings["tool"],
+                    strings["identity"],
+                    strings["function_hash"],
+                    strings["reason"],
+                    date,
+                ),
+                [],
+            )
+    else:
         faults.append("`date` missing or not a TOML date")
-    if faults:
-        return None, faults
-    return Entry(strings["tool"], strings["identity"], strings["function_hash"]), []
+    return None, faults
 
 
 def stanza(tool: str, mutant: Mutant) -> str:
@@ -509,7 +557,7 @@ def _stale(entry: Entry, live: list[Mutant]) -> str:
         )
     return (
         f"{entry.identity}: register entry is stale; the mutant is killed, gone, its function"
-        " changed, or the register lists it more than once"
+        f" changed, or the register lists it more than once; delete it from {REGISTER}"
     )
 
 
