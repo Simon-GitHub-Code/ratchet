@@ -237,11 +237,18 @@ def write(root: Path, found: list[Group], totals: dict[str, Tally]) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def unrecorded(root: Path, found: list[Group], files: dict[str, Tally]) -> list[str]:
+def unrecorded(
+    root: Path,
+    found: list[Group],
+    files: dict[str, Tally],
+    *,
+    only: list[str] | None = None,
+) -> list[str]:
     candidates = [
         path
         for path in gatelib.seen(root)
         if not path.endswith(EXCLUDED_FROM_SCAN)
+        and (only is None or gatelib.matches(path, only))
         and (text := gatelib.read_text(root / path)) is not None
         and text.strip()
     ]
@@ -260,13 +267,32 @@ def unrecorded(root: Path, found: list[Group], files: dict[str, Tally]) -> list[
     return faults
 
 
+def _load_files(
+    root: Path, reports: list[Path], only: list[str] | None
+) -> tuple[dict[str, Tally], list[str]]:
+    files: dict[str, Tally] = {}
+    try:
+        for report in reports:
+            measured(report, root, files)
+    except UnreadableError as unreadable:
+        return {}, [str(unreadable)]
+    if only:
+        files = {path: tally for path, tally in files.items() if gatelib.matches(path, only)}
+        if not files:
+            return {}, [f"--only matched no measured file ({', '.join(only)})"]
+    return files, []
+
+
 def problems(
     root: Path,
     reports: list[Path],
     *,
     write_back: bool = False,
     check_unrecorded: bool = False,
+    only: list[str] | None = None,
 ) -> list[str]:
+    if only and write_back:
+        return ["--only cannot be used with --write"]
     missing = [
         f"{r}: missing; run the suite with a Cobertura or LCOV report first"
         for r in reports
@@ -277,12 +303,9 @@ def problems(
     found = groups(gatelib.thresholds(root))
     if not found:
         return [f"{gatelib.THRESHOLDS}: no [<language>.coverage.<group>] table with paths"]
-    files: dict[str, Tally] = {}
-    try:
-        for report in reports:
-            measured(report, root, files)
-    except UnreadableError as unreadable:
-        return [str(unreadable)]
+    files, load_errors = _load_files(root, reports, only)
+    if load_errors:
+        return load_errors
     totals, orphans = tally_groups(found, files)
     if write_back:
         write(root, found, totals)
@@ -302,7 +325,7 @@ def problems(
             print(f"{group.key}: not measured; no file in the report falls in it")
         faults += judge(group, tally, root, patterns=patterns)
     if check_unrecorded:
-        faults += unrecorded(root, found, files)
+        faults += unrecorded(root, found, files, only=only)
     return faults
 
 
@@ -312,6 +335,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--report", action="append", default=None, help="repeatable")
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--check-unrecorded", action="store_true")
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=None,
+        help="repeatable glob restricting measured files (for narrowed bites)",
+    )
     options = parser.parse_args(argv[1:])
     root = Path(options.root).resolve()
     reports = [Path(r) for r in options.report or ["coverage.xml"]]
@@ -323,6 +352,7 @@ def main(argv: list[str]) -> int:
             reports,
             write_back=options.write,
             check_unrecorded=options.check_unrecorded,
+            only=options.only,
         ),
     )
 

@@ -627,6 +627,7 @@ class Bite:
     whole: str = field(default="", compare=False)
     alone: bool = False
     stage: bool = False
+    weight: int | None = None
 
     @property
     def narrowed(self) -> bool:
@@ -730,8 +731,30 @@ def flag_bool(table: dict[str, object], key: str) -> bool:
     return value
 
 
+def flag_weight(table: dict[str, object]) -> int | None:
+    if "weight" not in table:
+        return None
+    value = table["weight"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        message = "'weight' is a positive integer"
+        raise ValueError(message)
+    return value
+
+
 def read_bite(table: dict[str, object]) -> Bite:
-    keys = {"gate", "name", "expect", "args", "stage", "commit", "proof", "whole", "alone", *KINDS}
+    keys = {
+        "gate",
+        "name",
+        "expect",
+        "args",
+        "stage",
+        "commit",
+        "proof",
+        "whole",
+        "alone",
+        "weight",
+        *KINDS,
+    }
     unknown = sorted(set(table) - keys)
     if unknown:
         message = f"unknown key '{unknown[0]}'"
@@ -742,6 +765,7 @@ def read_bite(table: dict[str, object]) -> Bite:
         message = "a bite sets 'stage' or 'commit', not both"
         raise ValueError(message)
     alone = flag_bool(table, "alone")
+    weight = flag_weight(table)
     bite = Bite(
         gate=text(table, "gate"),
         name=text(table, "name"),
@@ -753,6 +777,7 @@ def read_bite(table: dict[str, object]) -> Bite:
         whole=text(table, "whole") if "whole" in table else "",
         alone=alone,
         stage=stage,
+        weight=weight,
     )
     if bite.narrowed and bite.whole:
         message = "a bite narrows its gate with 'args' or says in 'whole' why it cannot, not both"
@@ -2344,6 +2369,8 @@ def parse_shard_count(raw: str) -> int:
 def fault_weight(task: Task) -> int:
     row, bites = task
     bite = bites[0]
+    if bite.weight is not None:
+        return bite.weight
     weight = 1
     if row.tier == DEEP_TIER:
         weight *= TIER2_WEIGHT
@@ -2360,27 +2387,61 @@ def fault_hash(gate: str, name: str) -> bytes:
     return hashlib.sha256(f"{gate}:{name}".encode()).digest()
 
 
+def _shard_units(tasks: Sequence[Task], total: int) -> list[list[int]]:
+    grouped: dict[tuple[str, tuple[str, ...]], list[int]] = {}
+    units: list[list[int]] = []
+    for index, (row, bites) in enumerate(tasks):
+        bite = bites[0]
+        if bite.whole:
+            units.append([index])
+        else:
+            grouped.setdefault((row.gate, bite.args), []).append(index)
+    cap = max(1, len(tasks) // (2 * total))
+    for indices in grouped.values():
+        ordered = sorted(
+            indices,
+            key=lambda idx: (
+                -fault_weight(tasks[idx]),
+                fault_hash(tasks[idx][0].gate, tasks[idx][1][0].name),
+                idx,
+            ),
+        )
+        if len(ordered) >= total:
+            base, extra = divmod(len(ordered), total)
+            pos = 0
+            for part in range(total):
+                size = base + (1 if part < extra else 0)
+                units.append(ordered[pos : pos + size])
+                pos += size
+        else:
+            units.extend(ordered[pos : pos + cap] for pos in range(0, len(ordered), cap))
+    return units
+
+
 def slice_tasks(tasks: Sequence[Task], shard: Shard) -> list[Task]:
     weights = [fault_weight(task) for task in tasks]
+    units = _shard_units(tasks, shard.total)
+    unit_weights = [sum(weights[idx] for idx in unit) for unit in units]
     order = sorted(
-        range(len(tasks)),
-        key=lambda index: (
-            -weights[index],
-            tasks[index][0].gate,
-            fault_hash(tasks[index][0].gate, tasks[index][1][0].name),
-            index,
+        range(len(units)),
+        key=lambda u: (
+            -unit_weights[u],
+            tasks[units[u][0]][0].gate,
+            fault_hash(tasks[units[u][0]][0].gate, tasks[units[u][0]][1][0].name),
+            units[u][0],
         ),
     )
     loads = [0] * shard.total
     counts = [0] * shard.total
     assigned = [0] * len(tasks)
-    for index in order:
+    for u in order:
         bucket = min(
             range(shard.total), key=lambda candidate: (loads[candidate], counts[candidate])
         )
-        assigned[index] = bucket + 1
-        loads[bucket] += weights[index]
-        counts[bucket] += 1
+        for index in units[u]:
+            assigned[index] = bucket + 1
+        loads[bucket] += unit_weights[u]
+        counts[bucket] += len(units[u])
     return [task for index, task in enumerate(tasks) if assigned[index] == shard.index]
 
 
