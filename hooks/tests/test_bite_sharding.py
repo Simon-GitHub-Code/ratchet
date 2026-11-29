@@ -349,7 +349,7 @@ def test_slowest_report_names_top_faults_and_percentage_share(
         + bite_toml("tests", "slowest", path="src/4.txt")
     )
     root = project(tmp_path / "repo", gates, registry)
-    stub_run_seconds(monkeypatch, 0.25, 0.25, 0.0, 0.75, 0.75, 0.0, 1.5, 1.5, 0.0, 2.5, 2.5, 0.0)
+    stub_run_seconds(monkeypatch, 0.25, 0.25, 0.0, 1.5, 0.0, 1.5, 1.5, 0.0, 5.0, 0.0)
     assert run_bite(root) == 0
     out = capsys.readouterr().out
     assert (

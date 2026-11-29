@@ -326,8 +326,14 @@ class Board(Generic[Task]):
         name = self.gate(task)
         return all(self.schedule.beside(name, self.gate(other)) for other in self.running)
 
-    def take(self) -> Task | None:
-        for task in self.pending:
+    def take(self, *, prefer: Callable[[Task], bool] | None = None) -> Task | None:
+        candidates = (
+            [task for task in self.pending if prefer(task)]
+            + [task for task in self.pending if not prefer(task)]
+            if prefer is not None
+            else self.pending
+        )
+        for task in candidates:
             if self._can_run(task):
                 name = self.gate(task)
                 self.pending.remove(task)

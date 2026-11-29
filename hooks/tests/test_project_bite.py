@@ -4876,6 +4876,71 @@ def test_single_lane_preserves_input_order_despite_recorded_timings(
     assert out.index("bite: alpha: first: bites") < out.index("bite: beta: second: bites")
 
 
+def test_consecutive_same_gate_faults_reuse_previous_clean_run_and_recheck_after(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    counter = tmp_path / "runs.log"
+    gate = f'echo x >> "{counter}"; if grep -rl planted src; then echo "L001"; exit 1; fi'
+    registry = bite("lint", "one", 'write = { path = "src/a.txt", content = "planted\\n" }') + bite(
+        "lint", "two", 'write = { path = "src/b.txt", content = "planted\\n" }'
+    )
+    root = project(tmp_path / "repo", {"lint": gate}, registry)
+    assert project_bite.main(["project_bite.py", "--root", str(root), "--jobs", "1"]) == 0
+    out = shown(capsys)
+    assert "bite: lint: one: bites" in out
+    assert "bite: lint: two: bites" in out
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == 5
+
+    multi = tmp_path / "multi"
+    multi_reg = (
+        bite("alpha", "one", 'write = { path = "src/a1.txt", content = "planted\\n" }')
+        + bite("alpha", "two", 'write = { path = "src/a2.txt", content = "planted\\n" }')
+        + bite("beta", "one", 'write = { path = "src/b1.txt", content = "planted\\n" }')
+        + bite("beta", "two", 'write = { path = "src/b2.txt", content = "planted\\n" }')
+    )
+    multi_root = project(multi, {"alpha": LINT, "beta": LINT}, multi_reg)
+    assert project_bite.main(["project_bite.py", "--root", str(multi_root), "--jobs", "2"]) == 0
+    assert shown(capsys).count(": bites\n") == 4
+
+
+def test_make_copy_reuses_matching_expected_entries_and_recomputes_on_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = project(tmp_path / "repo", {"lint": LINT}, bite("lint", "a planted word"))
+    shell = project_bite.Shell()
+    first = project_bite.make_copy(
+        root, tmp_path / "copy-0", registry=project_bite.Registry(), shell=shell
+    )
+    try:
+        calls = 0
+        real_expected = project_bite.expected_entries
+
+        def spy_expected(tree: project_bite.Tree) -> tuple[tuple[str, str, str, bytes], ...]:
+            nonlocal calls
+            calls += 1
+            return real_expected(tree)
+
+        monkeypatch.setattr(project_bite, "expected_entries", spy_expected)
+        reused = project_bite.make_copy(
+            root, tmp_path / "copy-1", registry=project_bite.Registry(), shell=shell
+        )
+        try:
+            assert calls == 0
+            assert reused.expected == first.expected
+        finally:
+            reused.close()
+        stale = project_bite.make_copy(
+            root, tmp_path / "copy-2", registry=project_bite.Registry(), shell=project_bite.Shell()
+        )
+        try:
+            assert calls == 1
+            assert stale.expected == first.expected
+        finally:
+            stale.close()
+    finally:
+        first.close()
+
+
 def test_restore_batches_multiple_deleted_files_and_symlinks_into_one_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
