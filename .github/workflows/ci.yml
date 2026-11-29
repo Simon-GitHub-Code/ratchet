@@ -119,6 +119,7 @@ jobs:
           echo "lane=$lane" >> "$GITHUB_OUTPUT"
           echo "tests=$tests" >> "$GITHUB_OUTPUT"
   gates:
+    if: ${{ !cancelled() && needs.lane.result == 'success' }}
     needs: lane
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -158,6 +159,7 @@ jobs:
   # Why: `test` runs under coverage and `test-floor` on Python 3.11; each shard job runs its slice
   # (`conftest.py` reads SHARD and SHARDS). A `test` shard keeps its coverage data for `coverage`.
   sharded:
+    if: ${{ !cancelled() && needs.lane.result == 'success' }}
     needs: lane
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -202,6 +204,7 @@ jobs:
   # combines the shards' coverage data and holds it to `fail_under = 100`; its red lists the lines
   # no shard ran.
   coverage:
+    if: ${{ !cancelled() && needs.sharded.result == 'success' && needs.lane.result == 'success' }}
     needs: [sharded, lane]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -238,6 +241,7 @@ jobs:
           TESTS: ${{ needs.lane.outputs.tests }}
   # Why: a test that falls in no shard, or in two, makes a green run a lie about the suite.
   shard-partition:
+    if: ${{ !cancelled() && needs.lane.result == 'success' }}
     needs: lane
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -255,6 +259,7 @@ jobs:
       - run: just shard-check
         if: needs.lane.outputs.lane == 'full'
   validate:
+    if: ${{ !cancelled() && needs.lane.result == 'success' }}
     needs: lane
     runs-on: ubuntu-latest
     timeout-minutes: 10
