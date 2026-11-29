@@ -82,11 +82,48 @@ def interpreter(*, inline: bool = False) -> list[str]:
     return argv
 
 
+git_cache: contextvars.ContextVar[
+    dict[tuple[Path, tuple[str, ...], str | None], str | None] | None
+] = contextvars.ContextVar("git_cache", default=None)
+
+
+@contextlib.contextmanager
+def cached_git() -> Iterator[None]:
+    if git_cache.get() is not None:
+        yield
+        return
+    token = git_cache.set({})
+    try:
+        yield
+    finally:
+        git_cache.reset(token)
+
+
+@contextlib.contextmanager
+def cached_listings() -> Iterator[None]:
+    if listings.get() is not None:
+        yield
+        return
+    token = listings.set({})
+    try:
+        yield
+    finally:
+        listings.reset(token)
+
+
 def git(root: Path, *args: str, errors: str | None = None) -> str | None:
+    cache = git_cache.get()
+    if cache is not None:
+        key = (root, args, errors)
+        if key in cache:
+            return cache[key]
     result = subprocess.run(
         ["git", "-C", str(root), *args], capture_output=True, text=True, errors=errors, check=False
     )
-    return result.stdout.strip() if result.returncode == 0 else None
+    out = result.stdout.strip() if result.returncode == 0 else None
+    if cache is not None:
+        cache[(root, args, errors)] = out
+    return out
 
 
 def chain(root: Path, tip: str, commits: Iterable[str] = ()) -> tuple[unproven.Landed, ...]:
@@ -119,9 +156,20 @@ def chain(root: Path, tip: str, commits: Iterable[str] = ()) -> tuple[unproven.L
     )
 
 
+def has_remote_head(root: Path) -> bool:
+    git_dir = root / ".git"
+    if not git_dir.is_dir():
+        return True
+    return (git_dir / "refs/remotes/origin/HEAD").exists() or (git_dir / "packed-refs").exists()
+
+
 def default_branches(root: Path) -> list[str]:
     candidates: list[str] = []
-    remote_head = git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    remote_head = (
+        git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+        if has_remote_head(root)
+        else None
+    )
     if remote_head:
         candidates.append(remote_head)
     binding = root / BINDING

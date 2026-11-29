@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, NamedTuple
 
@@ -209,8 +209,7 @@ OPEN: Final = LABELLED | {Ticket.TRIAGE}
 CLOSED: Final = frozenset({Ticket.NONE, Ticket.RESOLVED})
 
 
-@dataclass(frozen=True)
-class World:
+class World(NamedTuple):
     setup: Setup = Setup.BARE
     hooks: bool = False
     head: Head = Head.MAIN
@@ -232,6 +231,9 @@ class World:
     defect: Defect = Defect.NONE
     comments: bool = False
     pages: bool = False
+
+
+replace = World._replace
 
 
 def adopted(world: World) -> bool:
@@ -1441,7 +1443,7 @@ def only_the_redraft_clears_it() -> str:
 
 
 def the_edit_moves_nothing_else() -> str:
-    others = ", ".join(name for name in World.__dataclass_fields__ if name != "tickets")
+    others = ", ".join(name for name in World._fields if name != "tickets")
     return (
         f"[][{ActionName.OWNER_EDITS_CRITERIA} => (UNCHANGED <<{others}>> /\\\n"
         f"  {EACH_TICKET} : tickets'[slot] = tickets[slot]"
@@ -1738,6 +1740,7 @@ def export() -> model_tla.Export:
         "Route",
         graph(),
         RULES,
+        fields=World._fields,
         derived={
             "advice": advice,
             "real_advice": real_advice,

@@ -11,19 +11,99 @@ concurrency:
 # Why: a ceiling in quality/thresholds.toml is the wall clock of one job. Each shard job of
 # `test` and `test-floor` is held to its gate's ceiling, not the sum of its shards.
 jobs:
+  # Why: a squash- or merge-commit push to `main` whose tree and base parent match a full-lane
+  # pull request run of this workflow completed green within the last hour needs no second run.
+  # Any doubt, rerun, or pages-lane PR fails closed and runs the full workflow.
+  proven:
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { fetch-depth: 2 }
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          skip=false
+          tmp="$(mktemp -d)"
+          trap 'echo "skip=$skip" >> "$GITHUB_OUTPUT"; [ -n "${tmp:-}" ] && rm -rf "$tmp"' EXIT
+          [ -n "$tmp" ] || exit 0
+          [ "${GITHUB_RUN_ATTEMPT:-}" = "1" ] || exit 0
+          base="$(git rev-parse --verify -q HEAD^1 2>/dev/null)" || exit 0
+          tree="$(git rev-parse --verify -q HEAD^{tree} 2>/dev/null)" || exit 0
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=pull_request&status=completed&per_page=20" > "$tmp/runs.json" || exit 0
+          ids="$(python3 - "$tmp/runs.json" <<'PY'
+          import datetime as dt, json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          now = dt.datetime.now(dt.UTC)
+          out = []
+          for run in data.get("workflow_runs", []):
+              if run.get("conclusion") != "success":
+                  continue
+              stamp = run.get("updated_at") or run.get("run_started_at") or ""
+              try:
+                  ts = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+              except ValueError:
+                  continue
+              age = (now - ts).total_seconds()
+              if -60 <= age <= 3600 and isinstance(run.get("id"), int):
+                  out.append(str(run["id"]))
+              if len(out) >= 5:
+                  break
+          print("\n".join(out))
+          PY
+          )"
+          for run_id in $ids; do
+            dir="$tmp/run-$run_id"
+            mkdir -p "$dir"
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name proven --dir "$dir" 2>/dev/null || continue
+            if python3 - "$dir/proven.json" "$base" "$tree" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          ok = (
+              data.get("schema") == 1
+              and data.get("lane") == "full"
+              and data.get("base") == sys.argv[2]
+              and data.get("tree") == sys.argv[3]
+          )
+          raise SystemExit(0 if ok else 1)
+          PY
+            then
+              echo "proven: skip: PR run $run_id already proved tree ${tree:0:12} on base ${base:0:12}"
+              skip=true
+              break
+            fi
+          done
   # Why: a pull request of records and pages alone runs only the tests that read the pages it
   # changes (`scripts/lane.py` holds the mapping), under the same job names, so a required check
   # still reports. The classifier is read from the base, so a change to it cannot pick its own
   # lane; a base without it, or any doubt, is the full lane.
   lane:
+    if: ${{ !cancelled() && (needs.proven.result == 'skipped' || needs.proven.outputs.skip != 'true') }}
+    needs: proven
     runs-on: ubuntu-latest
     timeout-minutes: 2
     outputs:
       lane: ${{ steps.lane.outputs.lane }}
       tests: ${{ steps.lane.outputs.tests }}
+      shards: ${{ steps.shards.outputs.list }}
+      count: ${{ steps.shards.outputs.count }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { fetch-depth: 0 }
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - id: shards
+        run: |
+          count="$(just --evaluate test_shards)"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "list=[$(seq -s, 1 "$count")]" >> "$GITHUB_OUTPUT"
       - id: lane
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
@@ -75,38 +155,20 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'
         with: { name: "timing-${{ matrix.gate }}", path: .ratchet/timing.jsonl }
-  # Why: the long gates run as one job per shard, and the count is `test_shards` in the justfile,
-  # the one number. A gate's ceiling is the wall clock of one job, so the budget wrapper holds each shard
-  # job to the ceiling of its gate: sharding is how the suite fits it, never how a ceiling rises.
-  shape:
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    outputs:
-      shards: ${{ steps.shards.outputs.list }}
-      count: ${{ steps.shards.outputs.count }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with: { sparse-checkout: justfile, sparse-checkout-cone-mode: false }
-      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-      - id: shards
-        run: |
-          count="$(just --evaluate test_shards)"
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-          echo "list=[$(seq -s, 1 "$count")]" >> "$GITHUB_OUTPUT"
   # Why: `test` runs under coverage and `test-floor` on Python 3.11; each shard job runs its slice
   # (`conftest.py` reads SHARD and SHARDS). A `test` shard keeps its coverage data for `coverage`.
   sharded:
-    needs: [shape, lane]
+    needs: lane
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         gate: [test, test-floor]
-        shard: ${{ fromJSON(needs.shape.outputs.shards) }}
+        shard: ${{ fromJSON(needs.lane.outputs.shards) }}
     env:
       SHARD: ${{ matrix.shard }}
-      SHARDS: ${{ needs.shape.outputs.count }}
+      SHARDS: ${{ needs.lane.outputs.count }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { fetch-depth: 0 }
@@ -145,6 +207,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { fetch-depth: 2 }
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with: { enable-cache: true, cache-dependency-glob: uv.lock }
@@ -154,6 +217,21 @@ jobs:
       - run: uv sync --frozen
       - run: just coverage-combine
         if: needs.lane.outputs.lane == 'full'
+      - if: github.event_name == 'pull_request' && needs.lane.outputs.lane == 'full'
+        run: |
+          mkdir -p .ratchet
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          base = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^1"], text=True).strip()
+          tree = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^{tree}"], text=True).strip()
+          pathlib.Path(".ratchet/proven.json").write_text(
+              json.dumps({"schema": 1, "lane": "full", "base": base, "tree": tree}) + "\n",
+              encoding="utf-8",
+          )
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'pull_request' && needs.lane.outputs.lane == 'full'
+        with: { name: proven, path: .ratchet/proven.json }
       - run: uv run --frozen pytest -n auto $TESTS
         if: needs.lane.outputs.lane == 'pages' && needs.lane.outputs.tests != ''
         env:
