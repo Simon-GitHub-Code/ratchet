@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.21
+
+This patch release holds pull requests #478, #479, #480, #481, and #482: cutting CI runner spend across adopted repositories with zero quality loss by skipping `none:`/`later:` stub gates in `deep.yml`, supporting squash merges in `already_proven.py`, checking sharded recipes in `conformance.py`, speeding up `route.py`/`gatelib.py` git reads, and steering verification toolchains toward fast native verifiers with parity.
+
+Upgrade from 0.15.20 as the README's Upgrading section says. These changes reach the project:
+
+- **Support squash merges in `already_proven.py` and `ci.yml` (#482).** `scripts/already_proven.py` (`--head`) and `skills/adopt/templates/.github/workflows/ci.yml` (`proven`) now verify 1-parent squash merges alongside 2-parent merge commits against the PR run's recorded `base`, `head`, `tree`, full-lane status, and timing records, eliminating redundant `push: main` CI re-runs on squash-merged repositories.
+- **Skip waiting `none:`/`later:` gates in `deep.yml` via `ci_jobs.py --deep` (#481).** `scripts/ci_jobs.py --deep` filters unbound `none:`/`later:` gates out of `tier2` and `tier2_long` in `deep.yml`, `scripts/justfile_text.py` (`echoed`) recognizes optional-parameter and `; exit 0` literal echo stubs, `skills/adopt/templates/.github/workflows/deep.yml` guards empty `tier2` matrices, and `scripts/conformance.py` auto-upgrades legacy `deep.yml` shape steps.
+- **Cut redundant `git` calls in `route.py`/`gatelib.py`/`triggers.py` and optimize plugin CI (#480).** Per-call read-only `gatelib.cached_git()`/`cached_listings()`, combined `git status --porcelain=v2 --branch`, early short-circuits in `unowned_branches()` and `reviews_owed()`, parallel `shard-check`, 20-shard plugin CI, and fail-closed `proven` skipping on `main`.
+- **Verify sharded recipes read shard variables and encode CI speed rules (#479).** `scripts/conformance.py` (`sharded_recipe_findings`) flags recipes listed in `tier1_sharded`/`tier2_sharded` that ignore `shard`/`SHARD` (preventing N× duplicate CI runs), and `skills/method/tiers.md` + `skills/adopt/SKILL.md` document lean mutation test runners, worker concurrency, matrix `if:` download gating, warm-cache benchmarking, and nested-config CLI excludes.
+- **Steer verification toolchains toward fast native verifiers with strict parity (#478).** `skills/adopt/SKILL.md` and `skills/method/tiers.md` direct adopting and upgrading projects to benchmark fast native verifiers against baseline strict parity before adopting them.
+
 ## 0.15.20
 
 This patch release holds pull request #476: fixing the `[[door]]` schema mismatch where `none`-declared one-way doors without `paths` caused the guard hook and merge judge to fail closed on every tool call, and validating `guards/manifest.toml` through the guard parser during `just conformance`.
