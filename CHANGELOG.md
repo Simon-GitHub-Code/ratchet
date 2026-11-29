@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.23
+
+This patch release holds pull request #489: allowing strictly-tightening deletions of stale `[[survivor]]` entries in `quality/mutation-register.toml` to pass the merge judge without an owner hold or gate dispute, mirroring the existing ratchet-tightening rules for `quality/thresholds.toml` and `quality/owed.toml`.
+
+Upgrade from 0.15.22 as the README's Upgrading section says. These changes reach the project:
+
+- **Allow strictly pruning stale `quality/mutation-register.toml` entries (#489).** `scripts/mutation_survivors.py` adds `parse_register()` and points stale-entry diagnostics directly to deleting the stale entry, `scripts/merge_ready.py` (`more_than_pruned`) passes `quality/mutation-register.toml` changes that only delete existing `[[survivor]]` entries while still routing any additions, field edits, extra keys, or malformed TOML to the owner, and `skills/method/guards.md` documents the fourth guard-path tightening pass.
+
 ## 0.15.22
 
 This patch release holds pull requests #484, #485, #486, and #487: unblocking private-repo squash-merge `proven` skips, fixing stale timing-cache poisoning in `already_proven.py`, adding optional `tier2_jobs` grouping in `ci_jobs.py` for `deep.yml`, and reducing Ratchet's own PR CI spend.
