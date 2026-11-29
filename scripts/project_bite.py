@@ -1792,7 +1792,7 @@ def execute_lanes(plan: Proof, *, limit: float) -> list[Outcome]:
         registry=plan.registry,
         tasks=limited,
         board=schedule.Board(
-            task_order(plan.root, limited),
+            task_order(plan.root, limited) if plan.lanes > 1 else range(len(limited)),
             kept,
             lambda task: limited[task][0].gate,
             alone=lambda task: task_alone(limited[task]),

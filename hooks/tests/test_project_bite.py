@@ -4856,6 +4856,26 @@ def test_execute_lanes_schedules_slowest_recorded_and_heaviest_faults_first(tmp_
     assert project_bite.task_order(root, tasks) == [2, 0, 1, 3]
 
 
+def test_single_lane_preserves_input_order_despite_recorded_timings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = project(
+        tmp_path / "repo",
+        {"alpha": LINT, "beta": LINT},
+        bite("alpha", "first") + bite("beta", "second"),
+    )
+    timing = root / ".ratchet/timing.jsonl"
+    timing.parent.mkdir(parents=True, exist_ok=True)
+    timing.write_text(
+        '{"kind":"fault","gate":"alpha","bite":"first","seconds":0.1,"narrowed":true}\n'
+        '{"kind":"fault","gate":"beta","bite":"second","seconds":10.0,"narrowed":true}\n',
+        encoding="utf-8",
+    )
+    assert project_bite.main(["project_bite.py", "--root", str(root), "--jobs", "1"]) == 0
+    out = capsys.readouterr().out
+    assert out.index("bite: alpha: first: bites") < out.index("bite: beta: second: bites")
+
+
 def test_restore_batches_multiple_deleted_files_and_symlinks_into_one_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
