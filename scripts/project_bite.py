@@ -760,15 +760,16 @@ def read_bite(table: dict[str, object]) -> Bite:
     return bite
 
 
-def read_registry(source: str) -> tuple[Registry, list[str]]:
+@functools.lru_cache(maxsize=64)
+def _read_registry(source: str) -> tuple[Registry, tuple[str, ...]]:
     try:
         data: dict[str, object] = tomllib.loads(source)
     except tomllib.TOMLDecodeError as error:
-        return Registry(), [str(error)]
+        return Registry(), (str(error),)
     problems = [f"unknown key '{key}'" for key in sorted(set(data) - {"setup", "include", "bite"})]
     tables = data.get("bite", [])
     if not isinstance(tables, list) or not all(isinstance(table, dict) for table in tables):
-        return Registry(), [*problems, "'bite' is written as [[bite]] tables"]
+        return Registry(), (*problems, "'bite' is written as [[bite]] tables")
     bites: list[Bite] = []
     for index, table in enumerate(tables):
         try:
@@ -778,10 +779,15 @@ def read_registry(source: str) -> tuple[Registry, list[str]]:
     try:
         registry = Registry(strings(data, "setup"), strings(data, "include"), tuple(bites))
     except ValueError as error:
-        return Registry(bites=tuple(bites)), [*problems, str(error)]
+        return Registry(bites=tuple(bites)), (*problems, str(error))
     if not all(inside(path) for path in registry.include):
         problems.append("'include' names paths inside the repository")
-    return registry, problems
+    return registry, tuple(problems)
+
+
+def read_registry(source: str) -> tuple[Registry, list[str]]:
+    registry, problems = _read_registry(source)
+    return registry, list(problems)
 
 
 def misplaced(root: Path, rows: Sequence[Row], bites: Sequence[Bite]) -> Iterator[str]:

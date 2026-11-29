@@ -11,7 +11,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import zlib
 from collections.abc import Callable
@@ -37,6 +36,7 @@ import plugin_pin
 import queue_notes
 import route
 import triggers
+import upgrade
 from tests.repos import (
     branch,
     commit,
@@ -802,14 +802,18 @@ def plugin_at(version: str) -> Path:
 
 def run_upgrade(repo: Repo) -> str:
     plugin = plugin_at(repo.version())
-    ran = subprocess.run(  # noqa: S603 # -- the plugin's own upgrade, no shell
-        [sys.executable, str(plugin / "scripts/upgrade.py"), "--root", str(repo.root), "--apply"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert ran.returncode == 0, f"upgrade.py exited {ran.returncode}:\n{ran.stdout}"
-    return ran.stdout
+    previous = plugin_pin.PLUGIN
+    plugin_pin.PLUGIN = plugin
+    try:
+        result = upgrade.plan(repo.root, plugin)
+        assert isinstance(result, upgrade.Plan), f"upgrade.py refused/stuck: {result}"
+        assert not result.red, (
+            f"upgrade.py reported red:\n{upgrade.render(repo.root, result, applied=False)}"
+        )
+        upgrade.apply(repo.root, result.changes)
+        return upgrade.render(repo.root, result, applied=True)
+    finally:
+        plugin_pin.PLUGIN = previous
 
 
 def landed(repo: Repo, name: str, subject: str) -> None:

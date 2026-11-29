@@ -129,6 +129,24 @@ def _recipe_lines(lines: Sequence[str]) -> list[str]:
     return joined
 
 
+def _missing_in_body(body: str) -> tuple[str, ...]:
+    missing_for_recipe: list[str] = []
+    for raw_line in _recipe_lines(body.splitlines()):
+        line = raw_line.lstrip("@- ")
+        for segment in _split_shell_commands(line):
+            try:
+                tokens = shlex.split(segment)
+            except ValueError:
+                continue
+            head = _command_head(tokens)
+            if head is None or Path(head[0]).name != "timeout":
+                continue
+            for flag in _missing_timeout_flags(head[1]):
+                if flag not in missing_for_recipe:
+                    missing_for_recipe.append(flag)
+    return tuple(missing_for_recipe)
+
+
 def unsafe_justfile_timeouts(justfile: str) -> list[tuple[str, tuple[str, ...]]]:
     findings: list[tuple[str, tuple[str, ...]]] = []
     lines = justfile.split("\n")
@@ -136,22 +154,11 @@ def unsafe_justfile_timeouts(justfile: str) -> list[tuple[str, tuple[str, ...]]]
         if block.parsed is None:
             continue
         body = justfile_text.code_of("\n".join(lines[block.head + 1 : block.end]))
-        missing_for_recipe: list[str] = []
-        for raw_line in _recipe_lines(body.splitlines()):
-            line = raw_line.lstrip("@- ")
-            for segment in _split_shell_commands(line):
-                try:
-                    tokens = shlex.split(segment)
-                except ValueError:
-                    continue
-                head = _command_head(tokens)
-                if head is None or Path(head[0]).name != "timeout":
-                    continue
-                for flag in _missing_timeout_flags(head[1]):
-                    if flag not in missing_for_recipe:
-                        missing_for_recipe.append(flag)
-        if missing_for_recipe:
-            findings.append((block.name, tuple(missing_for_recipe)))
+        if "timeout" not in body:
+            continue
+        missing = _missing_in_body(body)
+        if missing:
+            findings.append((block.name, missing))
     return findings
 
 

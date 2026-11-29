@@ -1809,6 +1809,8 @@ def producer_recipe(justfile: str, name: str, recipe: str) -> Iterable[Finding]:
 
 
 def unignored_paths(root: Path, shared: report.Report) -> Iterable[Finding]:
+    if not (root / ".git").exists():
+        return
     for path in shared.paths:
         ignored = subprocess.run(
             ["git", "-C", str(root), "check-ignore", "-q", "--", path],
@@ -2676,7 +2678,7 @@ def deep_record_locked(locked: set[str]) -> Iterable[Finding]:
 
 
 def check_default_branch(root: Path) -> Iterable[Finding]:
-    if committed.anchored_on_reflog(root):
+    if (root / ".git").exists() and committed.anchored_on_reflog(root):
         yield owner(
             "guards/manifest.toml: the default branch is found only through the main work tree's"
             " history of branch switches, which git forgets after about three months",
@@ -5048,12 +5050,18 @@ def rule_of(check: Check) -> str:
 def raised(
     root: Path, bites: project_bite.RegistryCheck | None = None
 ) -> list[tuple[Check, Finding]]:
-    told = project_bite.registry_check(root) if bites is None else bites
-    found = [
-        (check, replace(failure, rule=rule_of(check)))
-        for check in CHECKS
-        for failure in (bite_findings(told) if check is check_bites else check(root))
-    ]
+    listed = gatelib.listings.set(
+        {root: []} if not (root / ".git").exists() else dict(gatelib.listings.get() or {})
+    )
+    try:
+        told = project_bite.registry_check(root) if bites is None else bites
+        found = [
+            (check, replace(failure, rule=rule_of(check)))
+            for check in CHECKS
+            for failure in (bite_findings(told) if check is check_bites else check(root))
+        ]
+    finally:
+        gatelib.listings.reset(listed)
     if any(isinstance(failure.fix, Auto) for _, failure in found):
         message = "a check offers an Edit: only the trial makes a finding auto"
         raise TypeError(message)
@@ -6264,10 +6272,11 @@ def self_test(templates: Path, init_templates: Path) -> int:
                 print(f"  {line}")
             return 1
         print("self-test: pristine templates pass")
+
         broken = 0
         for label, mutate in mutations():
             copy = Path(scratch) / re.sub(r"\W+", "-", label)
-            build(copy)
+            shutil.copytree(pristine, copy, symlinks=True)
             mutate(copy)
             bites = bool(failures(copy))
             print(f"self-test: {label}: {'bites' if bites else 'DOES NOT BITE'}")

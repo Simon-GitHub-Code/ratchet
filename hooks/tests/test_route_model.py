@@ -1,3 +1,5 @@
+import contextlib
+import io
 import itertools
 import json
 import os
@@ -1941,6 +1943,13 @@ def routed(repo: real.Repo) -> dict[str, object]:
     return json.loads(ran.stdout)
 
 
+def routed_in_process(repo: real.Repo) -> dict[str, object]:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert route.main(["route.py", "--root", str(repo.root), "--offline", "--json"]) == 0
+    return json.loads(out.getvalue())
+
+
 def with_an_expired_switch(repo: real.Repo, root: Path) -> real.Repo:
     copy = repo.copy(root)
     (copy.root / "flags.toml").write_text(EXPIRED, encoding="utf-8")
@@ -1955,7 +1964,7 @@ def test_a_switch_past_its_removal_date_outranks_no_step(tmp_path: Path) -> None
             if model.settled(world):
                 asked += 1
                 expired = with_an_expired_switch(repo, tmp_path / f"expired-{asked}")
-                without, beside = routed(repo), routed(expired)
+                without, beside = routed_in_process(repo), routed_in_process(expired)
                 assert {k: v for k, v in beside.items() if k != "also"} == {
                     k: v for k, v in without.items() if k != "also"
                 }

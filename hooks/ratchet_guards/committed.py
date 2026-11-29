@@ -64,7 +64,10 @@ def default_branch(checkout: Path, git: Git = run_git) -> str | None:
 
 
 def anchored_on_reflog(checkout: Path, git: Git = run_git) -> bool:
-    return _fixed(checkout, git) is None and default_branch(checkout, git) is not None
+    return (
+        _fixed(checkout, git) is None
+        and _first_existing(checkout, _main_worktree_branches(checkout, git), git) is not None
+    )
 
 
 def committed_manifest(checkout: Path, git: Git = run_git) -> Committed | None:

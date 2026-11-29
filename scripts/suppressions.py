@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,7 @@ class Spec:
     excludes: tuple[str, ...] = ()
 
 
+@functools.lru_cache(maxsize=256)
 def valid(pattern: str) -> bool:
     with tempfile.TemporaryDirectory(prefix="ratchet-pattern-") as scratch:
         (Path(scratch) / "empty").touch()
