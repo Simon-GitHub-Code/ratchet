@@ -470,31 +470,63 @@ def stale(root: Path) -> list[tuple[str, str]]:
     return [pair for pair in dict.fromkeys(pairs) if changed_after(root, *pair)]
 
 
-def landed_after(root: Path, ref: str, mark: str) -> int:
-    line = (gatelib.git(root, "rev-list", "--first-parent", ref) or "").split()
-    after = set((gatelib.git(root, "rev-list", "--ancestry-path", f"{mark}..{ref}") or "").split())
-    return sum(commit in after for commit in line) - (mark not in line)
+def _first_parent_chain(head: str, parents: Mapping[str, tuple[str, ...]]) -> list[str]:
+    line: list[str] = []
+    cur: str | None = head
+    while cur is not None:
+        line.append(cur)
+        ps = parents.get(cur, ())
+        cur = ps[0] if ps else None
+    return line
+
+
+def _ancestry_after(mark: str, parents: Mapping[str, tuple[str, ...]], line: Sequence[str]) -> int:
+    children: dict[str, list[str]] = {}
+    for sha, ps in parents.items():
+        for p in ps:
+            children.setdefault(p, []).append(sha)
+    descendants: set[str] = set()
+    stack = list(children.get(mark, ()))
+    while stack:
+        node = stack.pop()
+        if node not in descendants:
+            descendants.add(node)
+            stack.extend(children.get(node, ()))
+    return sum(commit in descendants for commit in line) - (mark not in line)
 
 
 def count_after(root: Path, ref: str, commit: str) -> int | None:
-    span = f"{commit}..{ref}" if commit else ref
-    counted = gatelib.git(root, "rev-list", "--first-parent", "--count", span)
+    counted = gatelib.git(root, "rev-list", "--first-parent", "--count", f"{commit}..{ref}")
     return int(counted) if counted else None
 
 
 def landed_since_pass(root: Path, ref: str) -> int | None:
+    logged = (gatelib.git(root, "log", "--format=%H%x09%P%x09%s", ref) or "").splitlines()
+    if not logged:
+        return None
+    parents: dict[str, tuple[str, ...]] = {}
+    mark: str | None = None
+    first = ""
+    for row in logged:
+        sha, ps_text, subject = ([*row.split("\t", 2), "", ""])[:3]
+        if not first:
+            first = sha
+        parents[sha] = tuple(ps_text.split())
+        if mark is None and DOCS_PRUNE.match(subject):
+            mark = sha
+    line = _first_parent_chain(first, parents)
     counts = []
-    logged = (gatelib.git(root, "log", "--format=%H %s", ref) or "").splitlines()
-    marks = (line.split(" ", 1) for line in logged)
-    mark = next((pair[0] for pair in marks if DOCS_PRUNE.match(pair[-1])), None)
     if mark:
-        counts.append(landed_after(root, ref, mark))
+        counts.append(_ancestry_after(mark, parents, line))
     recorded = (gatelib.read_text(root / PASSED) or "").strip()
-    if recorded and (since := count_after(root, ref, recorded)) is not None:
-        counts.append(since)
+    if recorded:
+        if recorded in line:
+            counts.append(line.index(recorded))
+        elif (since := count_after(root, ref, recorded)) is not None:
+            counts.append(since)
     if counts:
         return min(counts)
-    return count_after(root, ref, "")
+    return len(line)
 
 
 @dataclass(frozen=True)

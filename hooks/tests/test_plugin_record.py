@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -229,8 +230,11 @@ def test_a_recipe_that_needs_the_plugin_says_none_is_recorded_in_one_line(
     assert {"commit-msg", "settings", "conformance", "hooks-install", "plugin-pin"} <= {
         name for name, _ in recipes
     }
-    for name, arguments in recipes:
-        done = just(root, name, *arguments, plugin=plugin)
+    with ThreadPoolExecutor(max_workers=min(8, len(recipes))) as pool:
+        results = list(
+            pool.map(lambda item: (item[0], just(root, item[0], *item[1], plugin=plugin)), recipes)
+        )
+    for name, done in results:
         assert (done.returncode, done.stdout, done.stderr) == (1, NONE_RECORDED, ""), name
 
 

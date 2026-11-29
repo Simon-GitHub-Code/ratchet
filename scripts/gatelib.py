@@ -156,11 +156,15 @@ def chain(root: Path, tip: str, commits: Iterable[str] = ()) -> tuple[unproven.L
     )
 
 
-def has_remote_head(root: Path) -> bool:
+def has_refs(root: Path, *paths: str) -> bool:
     git_dir = root / ".git"
     if not git_dir.is_dir():
         return True
-    return (git_dir / "refs/remotes/origin/HEAD").exists() or (git_dir / "packed-refs").exists()
+    return (git_dir / "packed-refs").exists() or any((git_dir / p).exists() for p in paths)
+
+
+def has_remote_head(root: Path) -> bool:
+    return has_refs(root, "refs/remotes/origin/HEAD")
 
 
 def default_branches(root: Path) -> list[str]:

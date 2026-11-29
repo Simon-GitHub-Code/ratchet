@@ -207,7 +207,8 @@ def committed_while_marked(*, gate: bool) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "part", [pytest.param(n, marks=pytest.mark.shard_slot(4 * n)) for n in range(len(RULE_PARTS))]
+    "part",
+    [pytest.param(n, marks=pytest.mark.shard_slot(slot)) for n, slot in enumerate((0, 7, 13))],
 )
 def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_path(
     part: int,
@@ -230,7 +231,7 @@ def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_pa
 
 @pytest.mark.parametrize(
     "part",
-    [pytest.param(n, marks=pytest.mark.shard_slot(slot)) for n, slot in enumerate((2, 6, 8))],
+    [pytest.param(n, marks=pytest.mark.shard_slot(slot)) for n, slot in enumerate((2, 6, 15))],
 )
 def test_with_the_guards_gate_each_rule_but_10_holds_and_no_role_commits(part: int) -> None:
     found = search(gate=True, rules=RULE_PARTS[part], with_cuts=not part)

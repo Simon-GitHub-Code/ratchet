@@ -4,6 +4,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 from pathlib import Path
 from unittest.mock import patch
@@ -453,8 +454,10 @@ def test_the_guard_is_never_looser_than_the_released_guard_and_stricter_only_in_
     released: Path,
 ) -> None:
     commands = _compared()
-    before = _judge(released, [(c, SPENT + 4 * len(c)) for c in commands])
-    after = _judge(HEAD, [(command, 0) for command in commands])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_before = pool.submit(_judge, released, [(c, SPENT + 4 * len(c)) for c in commands])
+        f_after = pool.submit(_judge, HEAD, [(command, 0) for command in commands])
+        before, after = f_before.result(), f_after.result()
     looser, newly = [], []
     for command, old, new in zip(commands, before, after, strict=True):
         assert new is not None
