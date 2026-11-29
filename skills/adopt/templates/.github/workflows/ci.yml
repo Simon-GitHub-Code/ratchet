@@ -35,13 +35,18 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'echo "skip=$skip" >> "$GITHUB_OUTPUT"; [ -n "${tmp:-}" ] && rm -rf "$tmp"' EXIT
           [ -n "$tmp" ] || exit 0
-          head="$(git rev-parse --verify -q HEAD^2 2>/dev/null)" || exit 0
+          head="$(git rev-parse --verify -q HEAD^2 2>/dev/null || true)"
+          if [ -z "$head" ]; then
+            head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '.[0].head.sha // empty' 2>/dev/null || true)"
+          fi
+          [ -n "$head" ] || exit 0
           gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${head}&event=pull_request&status=completed&per_page=100" > "$tmp/runs.json" || exit 0
           python3 "$RATCHET_PLUGIN/scripts/already_proven.py" select \
             --root . \
             --repository "$GITHUB_REPOSITORY" \
             --base-branch "$GITHUB_REF_NAME" \
             --attempt "$GITHUB_RUN_ATTEMPT" \
+            --head "$head" \
             --runs "$tmp/runs.json" \
             --output "$tmp/select.out" || exit 0
           run_id="$(sed -n 's/^run_id=//p' "$tmp/select.out" | head -n 1)"
@@ -54,6 +59,7 @@ jobs:
             --root . \
             --repository "$GITHUB_REPOSITORY" \
             --attempt "$GITHUB_RUN_ATTEMPT" \
+            --head "$head" \
             --run "$tmp/run.json" \
             --proven "$tmp/proven/proven.json" \
             --timings "$tmp/timings" \

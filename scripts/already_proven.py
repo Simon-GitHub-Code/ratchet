@@ -78,11 +78,20 @@ def valid_max_age(max_age: float) -> bool:
     return math.isfinite(max_age) and max_age >= 0
 
 
-def merge_head(root: Path) -> MergeHead | str:
+def squash_head(root: Path, base: str, pr_head: str) -> MergeHead | str:
+    if not COMMIT.fullmatch(pr_head):
+        return "invalid --head commit"
+    tree = gatelib.git(root, "rev-parse", "--verify", "HEAD^{tree}")
+    return MergeHead(base, pr_head, tree, tree) if tree else "HEAD tree could not be read from git"
+
+
+def merge_head(root: Path, pr_head: str | None = None) -> MergeHead | str:
     parents_raw = gatelib.git(root, "show", "-s", "--format=%P", "HEAD")
     if parents_raw is None:
         return "HEAD could not be read from git"
     parents = parents_raw.split()
+    if len(parents) == 1 and COMMIT.fullmatch(parents[0]) and pr_head is not None:
+        return squash_head(root, parents[0], pr_head)
     if len(parents) != PARENTS_COUNT or not all(COMMIT.fullmatch(sha) for sha in parents):
         return "HEAD does not have exactly 2 parents"
     tree = gatelib.git(root, "rev-parse", "--verify", "HEAD^{tree}")
@@ -100,7 +109,7 @@ def preflight(options: argparse.Namespace) -> tuple[MergeHead, datetime] | str:
         return "invalid --now timestamp"
     if not valid_max_age(options.max_age):
         return "invalid --max-age"
-    head = merge_head(Path(options.root))
+    head = merge_head(Path(options.root), pr_head=getattr(options, "head", None))
     if isinstance(head, str):
         return head
     if head.tree != head.head_tree:
@@ -531,6 +540,7 @@ def build_parser() -> argparse.ArgumentParser:
     sel.add_argument("--max-age", type=float, default=DEFAULT_MAX_AGE)
     sel.add_argument("--now")
     sel.add_argument("--runs")
+    sel.add_argument("--head")
     sel.add_argument("--output", type=Path)
     jdg = sub.add_parser("judge")
     jdg.add_argument("--root", default=".")
@@ -539,6 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
     jdg.add_argument("--run", required=True)
     jdg.add_argument("--proven", required=True)
     jdg.add_argument("--timings", required=True)
+    jdg.add_argument("--head")
     jdg.add_argument("--max-age", type=float, default=DEFAULT_MAX_AGE)
     jdg.add_argument("--now")
     jdg.add_argument("--output", type=Path)

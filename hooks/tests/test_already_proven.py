@@ -752,3 +752,103 @@ def test_cli_entrypoint_executes_record_cleanly(tmp_path: Path) -> None:
     assert (
         cast("dict[str, str]", json.loads(out.read_text(encoding="utf-8")))["tree"] == shas["tree"]
     )
+
+
+def test_squash_merge_skips_when_head_base_and_tree_match_and_fails_closed_otherwise(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    repository(root)
+    setup_ci_project(root)
+    base_sha = git(root, "rev-parse", "HEAD")
+    git(root, "switch", "-q", "-c", "feat")
+    write(root, "app.py", "x = 1\n")
+    pr_head = commit(root, "feat(app): add app")
+    git(root, "switch", "-q", "main")
+    git(root, "merge", "--squash", "feat")
+    git(root, "commit", "-q", "-m", "feat(app): squash merge")
+    tree_sha = git(root, "rev-parse", "HEAD^{tree}")
+
+    runs_file = tmp_path / "runs.json"
+    run_obj = make_run(pr_head)
+    runs_file.write_text(json.dumps({"workflow_runs": [run_obj]}), encoding="utf-8")
+    sel_out = tmp_path / "select.out"
+    assert (
+        already_proven.main(
+            [
+                "select",
+                "--root",
+                str(root),
+                "--repository",
+                REPO,
+                "--base-branch",
+                "main",
+                "--attempt",
+                "1",
+                "--head",
+                pr_head,
+                "--now",
+                NOW_ISO,
+                "--runs",
+                str(runs_file),
+                "--output",
+                str(sel_out),
+            ]
+        )
+        == 0
+    )
+    assert read_outputs(sel_out)["run_id"] == "101"
+
+    run_file = tmp_path / "run.json"
+    run_file.write_text(json.dumps(run_obj), encoding="utf-8")
+    proven_file = tmp_path / "proven.json"
+    proven_file.write_text(
+        json.dumps({"schema": 1, "base": base_sha, "head": pr_head, "tree": tree_sha}),
+        encoding="utf-8",
+    )
+    timings_dir = tmp_path / "timings"
+    populate_timings(timings_dir)
+    out_file = tmp_path / "judge.out"
+    assert (
+        already_proven.main(
+            [
+                "judge",
+                "--root",
+                str(root),
+                "--repository",
+                REPO,
+                "--attempt",
+                "1",
+                "--head",
+                pr_head,
+                "--now",
+                NOW_ISO,
+                "--run",
+                str(run_file),
+                "--proven",
+                str(proven_file),
+                "--timings",
+                str(timings_dir),
+                "--output",
+                str(out_file),
+            ]
+        )
+        == 0
+    )
+    assert read_outputs(out_file)["skip"] == "true"
+    assert "already_proven: skip:" in capsys.readouterr().out
+
+    assert already_proven.merge_head(root, pr_head="not-a-sha") == "invalid --head commit"
+    assert already_proven.merge_head(root) == "HEAD does not have exactly 2 parents"
+
+    real_git = gatelib.git
+
+    def missing_tree(where: Path, *args: str) -> str | None:
+        if args == ("rev-parse", "--verify", "HEAD^{tree}"):
+            return None
+        return real_git(where, *args)
+
+    monkeypatch.setattr(gatelib, "git", missing_tree)
+    assert (
+        already_proven.merge_head(root, pr_head=pr_head) == "HEAD tree could not be read from git"
+    )
