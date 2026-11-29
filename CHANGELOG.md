@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.24
+
+This patch release holds pull requests #491 and #492: speeding up `just bite` / `just bite-one` across every adopted repository and encoding the fleet-proven verification-speed defaults into `tiers.md`, `adopt`, and `safeguard`.
+
+Upgrade from 0.15.23 as the README's Upgrading section says. These changes reach the project:
+
+- **Faster bite proof scheduling, restore, and cache copies (#491).** `scripts/project_bite.py` schedules faults longest-processing-time first (LPT) using recorded gate timings so slow faults start early instead of straggling at the tail, and batches multi-file git restores through a single `git cat-file --batch` pipe instead of spawning `git show` per file. `scripts/build_cache.py` copies cached build directories with `cp -a --reflink=auto` (copy-on-write where supported, with a clean Python fallback).
+- **Verification-speed patterns encoded in method and skills (#492).** `skills/method/tiers.md`, `skills/adopt/SKILL.md`, and `skills/safeguard/SKILL.md` now encode parity-verified in-process mutation runners, shared `suite` + `safeguards` reports, work-stealing/LPT scheduling, benchmark-free stability runs, tmpfs template databases and content-hashed test container reuse, bundled service entry points + existing-environment reuse in `test-counts`, and native compiled parsers with `$TMPDIR` green-only pass caches.
+
 ## 0.15.23
 
 This patch release holds pull request #489: allowing strictly-tightening deletions of stale `[[survivor]]` entries in `quality/mutation-register.toml` to pass the merge judge without an owner hold or gate dispute, mirroring the existing ratchet-tightening rules for `quality/thresholds.toml` and `quality/owed.toml`.
