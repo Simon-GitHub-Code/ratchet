@@ -122,9 +122,11 @@ def observe(root: Path) -> Checkout | None:
         return None
     lines = status.splitlines()
     headers = {
-        parts[1]: parts[2]
+        key: value
         for line in lines
-        if line.startswith("# ") and len(parts := line.split(" ", 2)) == 3
+        if line.startswith("# ")
+        for key, sep, value in (line.removeprefix("# ").partition(" "),)
+        if sep
     }
     dirty = any(not line.startswith("# ") for line in lines)
     head = headers.get("branch.head", "")
