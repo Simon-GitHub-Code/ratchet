@@ -1094,7 +1094,7 @@ def carry_included(root: Path, copy: Path, path: str) -> None:
         message = f"include '{path}' leaves the repository through a symbolic link"
         raise Unprovable(message)
     if (root / path).is_dir():
-        shutil.copytree(root / path, copy / path, symlinks=True, dirs_exist_ok=True)
+        build_cache.copy_directory(root / path, copy / path)
     carry(root / path, copy / path)
 
 
@@ -1267,14 +1267,19 @@ class Copy:
             for path in git_in(self.tree, *listed, index=snapshot_index).split("\0"):
                 if path:
                     self.tree.clear(path)
-            for path, mode, blob, digest in self.expected:
-                if not self.tree.matches(path, mode, digest):
-                    args = (
-                        ("--filters", f"--path={path}", blob)
-                        if mode in FILE_MODES
-                        else ("blob", blob)
-                    )
-                    self.tree.put(path, mode, git_bytes(self.tree, "cat-file", *args))
+            missing = [
+                (path, mode, blob)
+                for path, mode, blob, digest in self.expected
+                if not self.tree.matches(path, mode, digest)
+            ]
+            if missing:
+                files = [item for item in missing if item[1] in FILE_MODES]
+                links = [item for item in missing if item[1] not in FILE_MODES]
+                restored = batched_contents(self.tree, files, filters=True) | batched_contents(
+                    self.tree, links, filters=False
+                )
+                for path, mode, _ in missing:
+                    self.tree.put(path, mode, restored[path])
             contained(self.path, self.head)
 
     def run(self, command: Sequence[str], limit: float, jobs: int) -> Run:
@@ -1420,7 +1425,7 @@ def git_path(root: Path, name: str) -> Path:
     return Path(git_in(root, "rev-parse", "--path-format=absolute", "--git-path", name))
 
 
-def batched_digests(
+def batched_contents(
     tree: Tree, items: Sequence[tuple[str, str, str]], *, filters: bool
 ) -> dict[str, bytes]:
     if not items:
@@ -1430,15 +1435,24 @@ def batched_digests(
     )
     args = ("cat-file", "--batch", "--filters", "-Z") if filters else ("cat-file", "--batch", "-Z")
     out = git_bytes(tree, *args, stdin=stdin)
-    digests: dict[str, bytes] = {}
+    contents: dict[str, bytes] = {}
     pos = 0
     for path, _, _ in items:
         nul = out.index(b"\0", pos)
         size = int(out[pos:nul].decode().rsplit(" ", 1)[1])
         start = nul + 1
-        digests[path] = hashlib.sha256(out[start : start + size]).digest()
+        contents[path] = out[start : start + size]
         pos = start + size + 1
-    return digests
+    return contents
+
+
+def batched_digests(
+    tree: Tree, items: Sequence[tuple[str, str, str]], *, filters: bool
+) -> dict[str, bytes]:
+    return {
+        path: hashlib.sha256(content).digest()
+        for path, content in batched_contents(tree, items, filters=filters).items()
+    }
 
 
 def expected_entries(tree: Tree) -> tuple[tuple[str, str, str, bytes], ...]:
@@ -1753,6 +1767,18 @@ def run_lane(config: LaneConfig, path: Path, made: Copy | None, *, number: int) 
             copy.close()
 
 
+def task_order(root: Path, tasks: Sequence[Task]) -> list[int]:
+    faults = runrecord.facts(root / runrecord.TIMING).faults
+
+    def key(index: int) -> tuple[float, int, int]:
+        row, bites = tasks[index]
+        recorded = sum(faults.get((row.gate, bite.name), (0.0, False))[0] for bite in bites)
+        weight = fault_weight((row, bites)) if bites else 0
+        return (-recorded, -weight, index)
+
+    return sorted(range(len(tasks)), key=key)
+
+
 def execute_lanes(plan: Proof, *, limit: float) -> list[Outcome]:
     limited = [(replace(row, limit=limit), bites) for row, bites in plan.tasks]
     kept = schedule_of(plan.root, [row.gate for row, _ in limited])
@@ -1766,7 +1792,7 @@ def execute_lanes(plan: Proof, *, limit: float) -> list[Outcome]:
         registry=plan.registry,
         tasks=limited,
         board=schedule.Board(
-            range(len(limited)),
+            task_order(plan.root, limited),
             kept,
             lambda task: limited[task][0].gate,
             alone=lambda task: task_alone(limited[task]),

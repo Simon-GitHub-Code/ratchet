@@ -4825,3 +4825,67 @@ def test_bite_copy_passes_shared_build_env_to_setup_and_gate_commands(
     assert prove(root) == 0
     assert "bite: build: a planted word: bites" in shown(capsys)
     assert (root / ".shared-cache" / "ready").is_file()
+
+
+def test_execute_lanes_schedules_slowest_recorded_and_heaviest_faults_first(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    timing = root / ".ratchet/timing.jsonl"
+    timing.parent.mkdir(parents=True)
+    timing.write_text(
+        '{"kind":"fault","gate":"fast","bite":"quick","seconds":0.4,"narrowed":true}\n'
+        '{"kind":"fault","gate":"slow","bite":"heavy","seconds":12.5,"narrowed":true}\n',
+        encoding="utf-8",
+    )
+    fault = project_bite.Write("src/a.txt", "x")
+    tasks = [
+        (
+            project_bite.Row("q1", "t", "1", "just fast"),
+            [project_bite.Bite("fast", "quick", "E", fault, args=("a",))],
+        ),
+        (
+            project_bite.Row("q2", "t", "1", "just whole"),
+            [project_bite.Bite("whole", "unrecorded", "E", fault, whole="needs tree")],
+        ),
+        (
+            project_bite.Row("q3", "t", "1", "just slow"),
+            [project_bite.Bite("slow", "heavy", "E", fault, args=("b",))],
+        ),
+        (project_bite.Row("q4", "t", "1", "just empty"), []),
+    ]
+    assert project_bite.task_order(root, tasks) == [2, 0, 1, 3]
+
+
+def test_restore_batches_multiple_deleted_files_and_symlinks_into_one_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    write(repo, "src/one.txt", "one\n")
+    write(repo, "src/two.txt", "two\n")
+    root = project(repo, {"lint": LINT}, bite("lint", "a planted word"))
+    (root / "src/link.txt").symlink_to("one.txt")
+    commit(root, "chore: add link")
+    scratch = tmp_path / "copy"
+    copy = project_bite.make_copy(
+        root, scratch, registry=project_bite.Registry(), shell=project_bite.Shell()
+    )
+    try:
+        (scratch / "src/one.txt").unlink()
+        (scratch / "src/two.txt").unlink()
+        (scratch / "src/link.txt").unlink()
+        calls: list[tuple[str, ...]] = []
+        real_git_bytes = project_bite.git_bytes
+
+        def spy_git_bytes(target: Path | project_bite.Tree, *args: str, **kwargs: object) -> bytes:
+            calls.append(args)
+            return real_git_bytes(target, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(project_bite, "git_bytes", spy_git_bytes)
+        copy.restore()
+        batch_calls = [args for args in calls if args[:2] == ("cat-file", "--batch")]
+        assert len(batch_calls) == 2
+        assert (scratch / "src/one.txt").read_text(encoding="utf-8") == "one\n"
+        assert (scratch / "src/two.txt").read_text(encoding="utf-8") == "two\n"
+        assert (scratch / "src/link.txt").readlink() == Path("one.txt")
+    finally:
+        copy.close()
