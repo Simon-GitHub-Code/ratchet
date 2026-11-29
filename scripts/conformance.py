@@ -4092,6 +4092,82 @@ def check_tier_lists(root: Path, justfile: str) -> Iterable[Finding]:
     ci = read(root / WORKFLOWS / "ci.yml")
     if found is not None and ci is not None:
         yield from job_list_findings(found, ci_jobs.facts(root), justfile=justfile, workflow=ci)
+    yield from sharded_recipe_findings(root, justfile)
+
+
+SHARDED_LISTS = ("tier1_sharded", "tier2_sharded")
+SHARD_REF = re.compile(r"\b(?:shards?|SHARDS?)\b")
+STUB_PREFIXES = ("later:", "none:")
+
+
+def shared_report_producers(binding: str) -> dict[str, str]:
+    reports, _ = report.parse(binding)
+    return {
+        reader.removeprefix("just ").strip(): shared.producer.removeprefix("just ").strip()
+        for shared in (reports or ())
+        for reader in shared.readers
+    }
+
+
+def is_stub_sharded_recipe(justfile: str, recipe: str) -> bool:
+    body = [
+        line.strip()
+        for line in justfile_text.definition(justfile, recipe)
+        if line.startswith((" ", "\t")) and not line.lstrip().startswith("#") and line.strip()
+    ]
+    if not body or any(justfile_text.BINDS in line for line in body):
+        return True
+    return (
+        len(body) == 1
+        and body[0].lstrip("@").startswith("echo ")
+        and any(prefix in body[0] for prefix in STUB_PREFIXES)
+    )
+
+
+def recipe_consumes_shard(justfile: str, recipe: str) -> bool:
+    lines = justfile.split("\n")
+    defined = {
+        block.name: (block, block.parsed) for block in justfile_text.blocks(lines) if block.parsed
+    }
+    waiting, visited = [recipe], set()
+    while waiting:
+        name = waiting.pop()
+        if name in visited or name not in defined:
+            continue
+        visited.add(name)
+        block, head = defined[name]
+        body = justfile_text.code_of("\n".join(lines[block.head + 1 : block.end]))
+        if SHARD_REF.search(body) is not None:
+            return True
+        waiting += [*head.before, *head.after, *justfile_text.JUST_CALL.findall(body)]
+    return False
+
+
+def sharded_recipe_findings(root: Path, justfile: str) -> Iterable[Finding]:
+    producers = shared_report_producers(read(root / BINDING_PATH) or "")
+    for name in SHARDED_LISTS:
+        for gate in justfile_text.ordered(justfile, name) or ():
+            if (name, gate) in SHARDED_BITE_RECIPES:
+                continue
+            if not justfile_text.defines_recipe(justfile, gate):
+                continue
+            if is_stub_sharded_recipe(justfile, gate):
+                continue
+            producer = producers.get(gate)
+            if recipe_consumes_shard(justfile, gate) or (
+                producer is not None and recipe_consumes_shard(justfile, producer)
+            ):
+                continue
+            yield agent(
+                f"justfile: `{name}` lists `{gate}`, whose recipe never reads `shard` or"
+                " `SHARD` (CI runs the full unsharded gate once per shard)",
+                then=(
+                    (
+                        f"wire `{{{{shard}}}}` and `{{{{shards}}}}` (or `SHARD`/`SHARDS`) into"
+                        f" `{gate}`, or remove `{gate}` from `{name}` until its tool shards"
+                    ),
+                ),
+            )
 
 
 def readable(justfile: str) -> bool:
