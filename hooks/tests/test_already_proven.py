@@ -852,3 +852,36 @@ def test_squash_merge_skips_when_head_base_and_tree_match_and_fails_closed_other
     assert (
         already_proven.merge_head(root, pr_head=pr_head) == "HEAD tree could not be read from git"
     )
+
+
+def test_judge_scopes_cached_timings_to_candidate_run_id(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env_ok = prepare_judge_inputs(tmp_path / "stale_red")
+    write_jsonl(
+        env_ok.timings_dir / "timing-bite" / "timing.jsonl",
+        [
+            {"key": "bite", "seconds": 999.0, "status": "red", "exit": 1, "run": "99"},
+            {"key": "bite", "seconds": 5.0, "status": "green", "exit": 0, "run": "101"},
+        ],
+    )
+    assert run_judge(env_ok) == 0
+    assert read_outputs(env_ok.out_file)["skip"] == "true"
+    assert "already_proven: skip:" in capsys.readouterr().out
+
+    env_stale_only = prepare_judge_inputs(tmp_path / "stale_only")
+    write_jsonl(
+        env_stale_only.timings_dir / "timing-bite" / "timing.jsonl",
+        [{"key": "bite", "seconds": 5.0, "status": "green", "exit": 0, "run": "99"}],
+    )
+    assert_judge_refuses(env_stale_only, capsys)
+
+    env_cur_red = prepare_judge_inputs(tmp_path / "current_red")
+    write_jsonl(
+        env_cur_red.timings_dir / "timing-bite" / "timing.jsonl",
+        [
+            {"key": "bite", "seconds": 5.0, "status": "green", "exit": 0, "run": "99"},
+            {"key": "bite", "seconds": 5.0, "status": "red", "exit": 0, "run": "101"},
+        ],
+    )
+    assert_judge_refuses(env_cur_red, capsys)

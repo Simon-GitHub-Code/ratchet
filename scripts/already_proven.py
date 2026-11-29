@@ -424,8 +424,17 @@ def validate_file_records(
     return ""
 
 
+def select_run_records(
+    records: list[dict[str, object]], run_id: str, name: str
+) -> list[dict[str, object]] | str:
+    if not any("run" in record for record in records):
+        return records
+    matched = [record for record in records if record.get("run") == run_id]
+    return matched or f"no timing record for run {run_id} in {name}"
+
+
 def validate_timings_dir(
-    timings_dir: Path, thresholds: str, tier0_gates: set[str]
+    timings_dir: Path, thresholds: str, tier0_gates: set[str], *, run_id: str
 ) -> dict[str, int] | str:
     if not timings_dir.is_dir():
         return "timings directory missing"
@@ -437,8 +446,11 @@ def validate_timings_dir(
         records = parse_jsonl_file(path)
         if isinstance(records, str):
             return records
+        selected = select_run_records(records, run_id, path.name)
+        if isinstance(selected, str):
+            return selected
         if err := validate_file_records(
-            records, thresholds=thresholds, tier0_gates=tier0_gates, counts=counts
+            selected, thresholds=thresholds, tier0_gates=tier0_gates, counts=counts
         ):
             return err
     return counts
@@ -476,7 +488,7 @@ def verify_run_and_proven(options: argparse.Namespace, head: MergeHead, now: dat
     return cast("int", run_obj["id"])
 
 
-def verify_timings_match(root: Path, timings_dir: Path) -> str:
+def verify_timings_match(root: Path, timings_dir: Path, *, run_id: str) -> str:
     planned = expected_tier1_jobs(root)
     if isinstance(planned, str):
         return planned
@@ -489,7 +501,9 @@ def verify_timings_match(root: Path, timings_dir: Path) -> str:
         if (root / "justfile").is_file()
         else ()
     )
-    counts = validate_timings_dir(timings_dir, thresholds, tier0_gates | planned_groups)
+    counts = validate_timings_dir(
+        timings_dir, thresholds, tier0_gates | planned_groups, run_id=run_id
+    )
     if isinstance(counts, str):
         return counts
     if counts.get("tier0", 0) < 1:
@@ -506,7 +520,7 @@ def judge_skip(options: argparse.Namespace) -> tuple[bool, str]:
     run_id = verify_run_and_proven(options, head, now)
     if isinstance(run_id, str):
         return False, run_id
-    if err := verify_timings_match(Path(options.root), Path(options.timings)):
+    if err := verify_timings_match(Path(options.root), Path(options.timings), run_id=str(run_id)):
         return False, err
     return (
         True,
