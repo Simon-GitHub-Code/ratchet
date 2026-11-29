@@ -1644,3 +1644,170 @@ def test_deep_workflow_template_guards_empty_tier2_and_upgrades_legacy_shape(
     assert isinstance(found.fix, conformance.Auto)
     assert found.fix.want(legacy) == deep
     assert conformance.with_deep_ci_jobs()("name: custom\n") == "name: custom\n"
+
+
+def test_shape_tier2_groups_gates_when_tier2_jobs_is_defined(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "docs/process").mkdir(parents=True)
+    (tmp_path / BINDING).write_text(
+        "# Binding\n\n## Speed\n\n- Shards: 4\n\n## Gates\n\n"
+        "| Question | Tool | Tier | Threshold source | Entry point |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| mutation | `mutmut` | 2 | | `just mutation` |\n"
+        "| e2e | `pytest` | 2 | | `just e2e` |\n"
+        "| fuzz | `hypothesis` | 2 | | `just fuzz` |\n"
+        "| perf | `pytest-benchmark` | 2 | | `just perf` |\n"
+        "| dast | later: life:deployed | 2 | | `just dast` |\n"
+        "| bite-all | `bite` | 2 | | `just bite-all` |\n",
+        encoding="utf-8",
+    )
+    (tmp_path / JUSTFILE).write_text(
+        'tier2_gates := "mutation e2e fuzz perf dast bite-all"\n'
+        'tier2_sharded := "mutation bite-all"\n'
+        'tier2_jobs := "mutation bite-all rest"\n'
+        "mutation:\n    mutmut run\n"
+        "e2e:\n    pytest\n"
+        "fuzz:\n    pytest\n"
+        "perf:\n    pytest\n"
+        'dast:\n    @echo "later: life:deployed"\n'
+        "bite-all:\n    bite\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    assert (
+        ci_jobs.main(["ci_jobs.py", "--root", str(tmp_path), "--deep", "--output", str(out)]) == 0
+    )
+    stdout = capsys.readouterr().out
+    assert "`dast`" in stdout
+    outputs = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+    assert outputs["count"] == "4"
+    assert json.loads(outputs["tier2"]) == ["rest"]
+    assert json.loads(outputs["tier2_long"]) == ["mutation", "bite-all"]
+
+    (tmp_path / BINDING).write_text("# Binding\n\n## Speed\n\n## Gates\n", encoding="utf-8")
+    assert ci_jobs.shape_tier2(tmp_path, tmp_path / "no-shards") == 1
+    assert "no '- Shards: N' line" in capsys.readouterr().out
+
+    (tmp_path / JUSTFILE).write_text(
+        'tier2_gates := "mutation"\ntier2_jobs := "mutation"\n',
+        encoding="utf-8",
+    )
+    assert ci_jobs.shape_tier2(tmp_path, tmp_path / "missing-sharded") == 1
+    assert "no `tier2_sharded`" in capsys.readouterr().out
+
+
+def test_run_deep_executes_grouped_and_single_tier2_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "docs/process").mkdir(parents=True)
+    (tmp_path / BINDING).write_text(
+        "# Binding\n\n## Speed\n\n- Shards: 2\n\n## Gates\n\n"
+        "| Question | Tool | Tier | Threshold source | Entry point |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| mutation | `mutmut` | 2 | | `just mutation` |\n"
+        "| e2e | `pytest` | 2 | | `just e2e` |\n"
+        "| fuzz | `hypothesis` | 2 | | `just fuzz` |\n"
+        "| dast | later: life:deployed | 2 | | `just dast` |\n",
+        encoding="utf-8",
+    )
+    (tmp_path / JUSTFILE).write_text(
+        'tier2_gates := "mutation e2e fuzz dast"\n'
+        'tier2_sharded := "mutation"\n'
+        'tier2_jobs := "mutation rest"\n'
+        "mutation:\n    mutmut run\n"
+        "e2e:\n    pytest\n"
+        "fuzz:\n    pytest\n"
+        'dast:\n    @echo "later: life:deployed"\n',
+        encoding="utf-8",
+    )
+    recorder = tmp_path / "record.py"
+    recorder.write_text(RECORDER, encoding="utf-8")
+    recorded = tmp_path / "recorded.txt"
+    monkeypatch.setenv("RECORDED", str(recorded))
+    runner = f"{shlex.quote(sys.executable)} {shlex.quote(str(recorder))}"
+
+    assert (
+        ci_jobs.main(
+            [
+                "ci_jobs.py",
+                "--root",
+                str(tmp_path),
+                "--deep",
+                "--run",
+                "rest",
+                "--runner",
+                runner,
+                "--report",
+                ".ratchet/timing.jsonl",
+            ]
+        )
+        == 0
+    )
+    ran = recorded.read_text(encoding="utf-8").splitlines()
+    assert sorted(ran) == ["e2e", "fuzz"]
+
+    recorded.unlink()
+    assert (
+        ci_jobs.main(
+            [
+                "ci_jobs.py",
+                "--root",
+                str(tmp_path),
+                "--deep",
+                "--run",
+                "mutation",
+                "--runner",
+                runner,
+            ]
+        )
+        == 0
+    )
+    assert recorded.read_text(encoding="utf-8").splitlines() == ["mutation"]
+
+    assert (
+        ci_jobs.main(
+            [
+                "ci_jobs.py",
+                "--root",
+                str(tmp_path),
+                "--deep",
+                "--run",
+                "unknown",
+                "--runner",
+                runner,
+            ]
+        )
+        == 2
+    )
+    assert "`tier2_jobs` names no job `unknown`" in capsys.readouterr().out
+
+    (tmp_path / JUSTFILE).write_text(
+        'tier2_gates := "mutation e2e"\ntier2_sharded := "mutation"\n',
+        encoding="utf-8",
+    )
+    recorded.unlink()
+    assert (
+        ci_jobs.main(
+            ["ci_jobs.py", "--root", str(tmp_path), "--deep", "--run", "e2e", "--runner", runner]
+        )
+        == 0
+    )
+    assert recorded.read_text(encoding="utf-8").splitlines() == ["e2e"]
+
+    assert (
+        ci_jobs.main(
+            [
+                "ci_jobs.py",
+                "--root",
+                str(tmp_path),
+                "--deep",
+                "--run",
+                "missing",
+                "--runner",
+                runner,
+            ]
+        )
+        == 2
+    )
+    assert "`tier2_gates` names no gate `missing`" in capsys.readouterr().out

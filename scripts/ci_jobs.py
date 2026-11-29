@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 GATES, SHARDED, JOBS = "tier1_gates", "tier1_sharded", "tier1_jobs"
-TIER2_GATES, TIER2_SHARDED = "tier2_gates", "tier2_sharded"
+TIER2_GATES, TIER2_SHARDED, TIER2_JOBS = "tier2_gates", "tier2_sharded", "tier2_jobs"
 REST = "rest"
 OWN_JOBS = "Own jobs"
 SPEED = "## Speed"
@@ -128,23 +128,35 @@ class Plan:
     idle: dict[str, str] = field(default_factory=dict)
 
 
-def lists(justfile: str) -> Lists | Own | None:
-    names = (GATES, SHARDED, JOBS)
+def lists_for(
+    justfile: str, *, gates_var: str, sharded_var: str, jobs_var: str
+) -> Lists | Own | None:
+    names = (gates_var, sharded_var, jobs_var)
     if not all(justfile_text.defines_variable(justfile, name) for name in names):
         return None
     gates, sharded, words = (justfile_text.ordered(justfile, name) for name in names)
     if gates is None or sharded is None:
-        return Own(f"`{GATES if gates is None else SHARDED}` is not a value read exactly")
-    if words is None or not justfile_text.plain(justfile, JOBS):
-        return Own(f"`{JOBS}` is not one plain string")
+        return Own(f"`{gates_var if gates is None else sharded_var}` is not a value read exactly")
+    if words is None or not justfile_text.plain(justfile, jobs_var):
+        return Own(f"`{jobs_var}` is not one plain string")
     for word in words:
         group = GROUP.fullmatch(word)
         if word not in (REST, *gates) and not (group and set(group[2].split(",")) <= set(gates)):
             return Own(
-                f"`{JOBS}` holds `{word}`, which is no gate of `{GATES}`, `{REST}` or"
+                f"`{jobs_var}` holds `{word}`, which is no gate of `{gates_var}`, `{REST}` or"
                 " `NAME=gate,gate`"
             )
     return Lists(gates, frozenset(sharded), words)
+
+
+def lists(justfile: str) -> Lists | Own | None:
+    return lists_for(justfile, gates_var=GATES, sharded_var=SHARDED, jobs_var=JOBS)
+
+
+def lists_tier2(justfile: str) -> Lists | Own | None:
+    return lists_for(
+        justfile, gates_var=TIER2_GATES, sharded_var=TIER2_SHARDED, jobs_var=TIER2_JOBS
+    )
 
 
 def routed(workflow: str, justfile: str) -> bool:
@@ -358,14 +370,22 @@ def say(text: str) -> None:
     print(text, flush=True)
 
 
-def shape(root: Path, output: Path) -> int:
-    justfile = schedule.justfile(root)
-    found = lists(justfile)
-    binding = gatelib.read_text(root / gatelib.BINDING) or ""
+def emit_shape(output: Path, *, count: int, tier: str, short: list[str], long: list[str]) -> int:
+    lines = {
+        "count": str(count),
+        "list": json.dumps(list(range(1, count + 1)), separators=(",", ":")),
+        tier: json.dumps(short, separators=(",", ":")),
+        f"{tier}_long": json.dumps(long, separators=(",", ":")),
+    }
+    with output.open("a", encoding="utf-8") as handle:
+        handle.writelines(f"{key}={value}\n" for key, value in lines.items())
+    return 0
+
+
+def shape_planned(
+    justfile: str, binding: str, output: Path, *, found: Lists | Own, tier: str
+) -> int:
     count = shard_count(binding)
-    if found is None:
-        say(f"justfile: no `{GATES}`, `{SHARDED}` and `{JOBS}` to read the jobs from")
-        return 1
     if isinstance(found, Own):
         say(f"justfile: {found.reason}, so no jobs are read from it")
         return 1
@@ -381,22 +401,27 @@ def shape(root: Path, output: Path) -> int:
     if plan.idle:
         say(idle_line(plan.idle))
     long = [job.name for job in plan.jobs if job.alone and job.name in found.sharded]
-    lines = {
-        "count": str(count),
-        "list": json.dumps(list(range(1, count + 1)), separators=(",", ":")),
-        "tier1": json.dumps(
-            [j.name for j in plan.jobs if j.name not in long], separators=(",", ":")
-        ),
-        "tier1_long": json.dumps(long, separators=(",", ":")),
-    }
-    with output.open("a", encoding="utf-8") as handle:
-        handle.writelines(f"{key}={value}\n" for key, value in lines.items())
-    return 0
+    short = [job.name for job in plan.jobs if job.name not in long]
+    return emit_shape(output, count=count, tier=tier, short=short, long=long)
+
+
+def shape(root: Path, output: Path) -> int:
+    justfile = schedule.justfile(root)
+    found = lists(justfile)
+    if found is None:
+        say(f"justfile: no `{GATES}`, `{SHARDED}` and `{JOBS}` to read the jobs from")
+        return 1
+    binding = gatelib.read_text(root / gatelib.BINDING) or ""
+    return shape_planned(justfile, binding, output, found=found, tier="tier1")
 
 
 def shape_tier2(root: Path, output: Path) -> int:
     justfile = schedule.justfile(root)
     binding = gatelib.read_text(root / gatelib.BINDING) or ""
+    if justfile_text.defines_variable(justfile, TIER2_JOBS):
+        found = lists_tier2(justfile)
+        if found is not None:
+            return shape_planned(justfile, binding, output, found=found, tier="tier2")
     gates = justfile_text.ordered(justfile, TIER2_GATES)
     sharded = justfile_text.ordered(justfile, TIER2_SHARDED)
     if gates is None or sharded is None:
@@ -414,15 +439,7 @@ def shape_tier2(root: Path, output: Path) -> int:
     long = [gate for gate in sharded if gate not in idle]
     long_set = set(long)
     short = [gate for gate in gates if gate not in idle and gate not in long_set]
-    lines = {
-        "count": str(count),
-        "list": json.dumps(list(range(1, count + 1)), separators=(",", ":")),
-        "tier2": json.dumps(short, separators=(",", ":")),
-        "tier2_long": json.dumps(long, separators=(",", ":")),
-    }
-    with output.open("a", encoding="utf-8") as handle:
-        handle.writelines(f"{key}={value}\n" for key, value in lines.items())
-    return 0
+    return emit_shape(output, count=count, tier="tier2", short=short, long=long)
 
 
 def write_group_log(path: Path | None, job: str, gates: tuple[str, ...]) -> None:
@@ -432,16 +449,28 @@ def write_group_log(path: Path | None, job: str, gates: tuple[str, ...]) -> None
         handle.write(json.dumps({"kind": budget.GROUP, "job": job, "gates": list(gates)}) + "\n")
 
 
+def select_job(justfile: str, name: str, *, deep: bool) -> Job | str:
+    found = lists_tier2(justfile) if deep else lists(justfile)
+    if isinstance(found, Own):
+        return f"justfile: {found.reason}, so no job `{name}` is read from it"
+    if found is not None:
+        job = next((one for one in resolved(found) if one.name == name), None)
+        label = TIER2_JOBS if deep else JOBS
+        return job if job is not None else f"justfile: `{label}` names no job `{name}`"
+    if deep:
+        gates = justfile_text.ordered(justfile, TIER2_GATES) or ()
+        if name in gates:
+            return Job(name, (name,))
+        return f"justfile: `{TIER2_GATES}` names no gate `{name}`"
+    return f"justfile: `{JOBS}` names no job `{name}`"
+
+
 def run(root: Path, name: str, options: argparse.Namespace) -> int:
     group_path = os.environ.pop(budget.GROUP_ENV, None)
     justfile = schedule.justfile(root)
-    found = lists(justfile)
-    if isinstance(found, Own):
-        say(f"justfile: {found.reason}, so no job `{name}` is read from it")
-        return 2
-    job = next((job for job in resolved(found) if job.name == name), None) if found else None
-    if job is None:
-        say(f"justfile: `{JOBS}` names no job `{name}`")
+    job = select_job(justfile, name, deep=options.deep)
+    if isinstance(job, str):
+        say(job)
         return 2
     plan = planned((job,), waiting(gatelib.read_text(root / gatelib.BINDING) or "", justfile))
     if plan.idle:
@@ -450,11 +479,12 @@ def run(root: Path, name: str, options: argparse.Namespace) -> int:
         return 0
     gates = plan.jobs[0].gates
     if job.alone:
-        lane = pages_lane.classify(root, [name])
-        _, skipped = pages_lane.filter_gates([name], lane)
-        if skipped:
-            say(pages_lane.summary(lane, skipped))
-            return 0
+        if not options.deep:
+            lane = pages_lane.classify(root, [name])
+            _, skipped = pages_lane.filter_gates([name], lane)
+            if skipped:
+                say(pages_lane.summary(lane, skipped))
+                return 0
         command = [*shlex.split(options.runner), name]
         return subprocess.run(command, cwd=root, check=False).returncode
     group_log = Path(group_path) if group_path else None
