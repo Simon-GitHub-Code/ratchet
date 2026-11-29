@@ -26,22 +26,12 @@ jobs:
         with: { sparse-checkout: "justfile\ndocs/process/binding.md\nquality/", sparse-checkout-cone-mode: false }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
-      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - id: shards
         run: |
-          count="$(sed -n 's/^- Shards: *\([1-9][0-9]*\) *$/\1/p' docs/process/binding.md)"
-          if [ -z "$count" ]; then echo "docs/process/binding.md: no '- Shards: N' line"; exit 1; fi
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-          echo "list=[$(seq -s, 1 "$count")]" >> "$GITHUB_OUTPUT"
-          json() { out=""; for item in $1; do out="$out,\"$item\""; done; echo "[${out#,}]"; }
-          long="$(just --evaluate tier2_sharded)"; short=""
-          for gate in $(just --evaluate tier2_gates); do
-            case " $long " in *" $gate "*) ;; *) short="$short $gate" ;; esac
-          done
-          echo "tier2=$(json "$short")" >> "$GITHUB_OUTPUT"
-          echo "tier2_long=$(json "$long")" >> "$GITHUB_OUTPUT"
+          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --tier tier2 --output "$GITHUB_OUTPUT"
       - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --shard-check "${{ steps.shards.outputs.count }}"
   tier2:
+    if: needs.shape.outputs.tier2 != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     needs: shape

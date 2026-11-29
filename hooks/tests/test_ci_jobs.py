@@ -1555,3 +1555,94 @@ def test_the_upgrade_leaves_a_job_list_of_the_project_s_own_recipes_and_offers_o
     assert isinstance(offered.fix, conformance.Agent)
     assert NEW_STEP in offered.fix.start
     assert conformance.run(root) == 0
+
+
+def test_shape_tier2_skips_waiting_gates_including_optional_params_and_exit_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "docs/process").mkdir(parents=True)
+    (tmp_path / BINDING).write_text(
+        "# Binding\n\n## Speed\n\n- Shards: 4\n\n## Gates\n\n"
+        "| Question | Tool | Tier | Threshold source | Entry point |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| mutation | `stryker` | 2 | | `just mutation` |\n"
+        "| e2e | later: life:deployed | 2 | | `just e2e` |\n"
+        "| symbolic | none: no tool | 2 | | `just symbolic` |\n"
+        "| dast | later: life:deployed | 2 | | `just dast` |\n"
+        "| perf | later: life:depended-on | 2 | | `just perf` |\n"
+        "| fuzz | later: code:untrusted-input | 2 | | `just fuzz` |\n"
+        "| bite-all | `bite` | 2 | | `just bite-all` |\n",
+        encoding="utf-8",
+    )
+    (tmp_path / JUSTFILE).write_text(
+        'tier2_gates := "mutation e2e symbolic dast perf fuzz bite-all"\n'
+        'tier2_sharded := "mutation e2e bite-all"\n'
+        "mutation:\n    stryker run\n"
+        'e2e *files:\n    @echo "later: life:deployed"\n'
+        'symbolic each="30" cap="600":\n    @echo "none: no tool"\n'
+        'dast:\n    @echo "later: life:deployed"; exit 0\n'
+        'perf target:\n    @echo "later: life:depended-on"\n'
+        'fuzz each="30":\n    @echo "later: {{each}}"\n'
+        "bite-all:\n    bite\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    code = ci_jobs.main(
+        ["ci_jobs.py", "--root", str(tmp_path), "--tier", "tier2", "--output", str(out)]
+    )
+    assert code == 0
+    stdout = capsys.readouterr().out
+    assert "ci_jobs: no runner" in stdout
+    assert "`e2e`" in stdout
+    assert "`symbolic`" in stdout
+    assert "`dast`" in stdout
+    outputs = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+    assert outputs["count"] == "4"
+    assert outputs["list"] == "[1,2,3,4]"
+    assert json.loads(outputs["tier2"]) == ["perf", "fuzz"]
+    assert json.loads(outputs["tier2_long"]) == ["mutation", "bite-all"]
+
+
+def test_shape_tier2_refuses_missing_lists_and_missing_shard_count(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "docs/process").mkdir(parents=True)
+    (tmp_path / BINDING).write_text("# Binding\n", encoding="utf-8")
+    out = tmp_path / "out"
+    (tmp_path / JUSTFILE).write_text('tier2_sharded := ""\n', encoding="utf-8")
+    assert ci_jobs.shape_tier2(tmp_path, out) == 1
+    assert "no `tier2_gates`" in capsys.readouterr().out
+    (tmp_path / JUSTFILE).write_text('tier2_gates := "mutation"\n', encoding="utf-8")
+    assert ci_jobs.shape_tier2(tmp_path, out) == 1
+    assert "no `tier2_sharded`" in capsys.readouterr().out
+    (tmp_path / JUSTFILE).write_text(
+        'tier2_gates := "mutation"\ntier2_sharded := ""\n', encoding="utf-8"
+    )
+    assert ci_jobs.shape_tier2(tmp_path, out) == 1
+    assert "no '- Shards: N' line" in capsys.readouterr().out
+
+
+def test_deep_workflow_template_guards_empty_tier2_and_upgrades_legacy_shape(
+    repo: Path, tmp_path: Path
+) -> None:
+    deep = read(repo, ".github/workflows/deep.yml")
+    assert 'ci_jobs.py" --tier tier2 --output' in deep
+    assert "if: needs.shape.outputs.tier2 != '[]'" in deep
+    assert conformance.run(repo) == 0
+
+    out = tmp_path / "all-active"
+    assert ci_jobs.shape_tier2(repo, out) == 0
+
+    legacy = deep.replace(
+        conformance.NEW_DEEP_SHARDS_STEP, conformance.LEGACY_DEEP_SHARDS_STEP, 1
+    ).replace(
+        "  tier2:\n    if: needs.shape.outputs.tier2 != '[]'\n    runs-on:",
+        "  tier2:\n    runs-on:",
+        1,
+    )
+    assert legacy != deep
+    (repo / ".github/workflows/deep.yml").write_text(legacy, encoding="utf-8")
+    [found] = [f for f in conformance.findings(repo) if f.path == ".github/workflows/deep.yml"]
+    assert isinstance(found.fix, conformance.Auto)
+    assert found.fix.want(legacy) == deep
+    assert conformance.with_deep_ci_jobs()("name: custom\n") == "name: custom\n"

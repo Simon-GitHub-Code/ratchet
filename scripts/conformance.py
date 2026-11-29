@@ -119,6 +119,32 @@ DEEP_ARGUMENT = '--deep "$answer"'
 DEEP_FINISH_MARKER = "cancel-in-progress: false"
 DEEP_SPEAKS_MARKER = 'forge_runs.py" speaks'
 DEEP_SHARD_CHECK_MARKER = "--shard-check"
+DEEP_CI_JOBS_MARKER = "ci_jobs.py"
+LEGACY_DEEP_SHARDS_STEP = (
+    "      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4\n"
+    "      - id: shards\n"
+    "        run: |\n"
+    "          count=\"$(sed -n 's/^- Shards: *\\([1-9][0-9]*\\) *$/\\1/p'"
+    ' docs/process/binding.md)"\n'
+    '          if [ -z "$count" ]; then echo "docs/process/binding.md:'
+    " no '- Shards: N' line\"; exit 1; fi\n"
+    '          echo "count=$count" >> "$GITHUB_OUTPUT"\n'
+    '          echo "list=[$(seq -s, 1 "$count")]" >> "$GITHUB_OUTPUT"\n'
+    '          json() { out=""; for item in $1; do out="$out,\\"$item\\""; done;'
+    ' echo "[${out#,}]"; }\n'
+    '          long="$(just --evaluate tier2_sharded)"; short=""\n'
+    "          for gate in $(just --evaluate tier2_gates); do\n"
+    '            case " $long " in *" $gate "*) ;; *) short="$short $gate" ;; esac\n'
+    "          done\n"
+    '          echo "tier2=$(json "$short")" >> "$GITHUB_OUTPUT"\n'
+    '          echo "tier2_long=$(json "$long")" >> "$GITHUB_OUTPUT"\n'
+)
+NEW_DEEP_SHARDS_STEP = (
+    "      - id: shards\n"
+    "        run: |\n"
+    '          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py"'
+    ' --tier tier2 --output "$GITHUB_OUTPUT"\n'
+)
 DEEP_SLICE_REQUIREMENTS = (
     ("needs.shape.outputs.tier2_long", "runs the gates of `tier2_sharded`"),
     ("needs.shape.outputs.shards", "runs every slice `1..N`"),
@@ -184,7 +210,7 @@ REQUIRED_CI_JOBS = CORE_CI_JOBS - {"proven"}
 TIER_STEP_SHAPE = {
     "ci.yml": (JOB_LIST_SHAPE,),
     "deep.yml": (
-        ("just --evaluate", "turns the justfile's tier lists into the jobs a tier runs"),
+        (DEEP_CI_JOBS_MARKER, "turns the justfile's tier lists into the jobs tier 2 runs"),
         (DEEP_SHARD_CHECK_MARKER, "proves every fault of quality/bites.toml lands in one slice"),
         (DEEP_FINISH_MARKER, "lets a deep run that started finish instead of cancelling it"),
         (
@@ -2856,6 +2882,25 @@ def with_deep_finish() -> gatelib.Want:
     return want
 
 
+def with_deep_tier2_guard(body: str) -> str:
+    old = "\n  tier2:\n    runs-on:"
+    new = "\n  tier2:\n    if: needs.shape.outputs.tier2 != '[]'\n    runs-on:"
+    return body.replace(old, new, 1) if body.count(old) == 1 else body
+
+
+def with_deep_ci_jobs() -> gatelib.Want:
+    def want(current: str | None) -> str:
+        text = current or ""
+        eol = "\r\n" if "\r\n" in text else "\n"
+        body = text.replace("\r\n", "\n")
+        if body.count(LEGACY_DEEP_SHARDS_STEP) != 1:
+            return text
+        updated = body.replace(LEGACY_DEEP_SHARDS_STEP, NEW_DEEP_SHARDS_STEP, 1)
+        return with_deep_tier2_guard(updated).replace("\n", eol)
+
+    return want
+
+
 @functools.cache
 def with_deep_shard_check(name: str) -> gatelib.Want:
     template = template_file(f".github/workflows/{name}")
@@ -2873,10 +2918,11 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
         if not (
             line.startswith(checkout_prefix)
             and index + 1 < len(stripped)
-            and stripped[index + 1].lstrip().startswith("- uses:")
+            and stripped[index + 1].lstrip().startswith("- ")
         )
     ]
     old_shape = "\n".join(kept) + "\n"
+    legacy_shape = old_shape.replace(NEW_DEEP_SHARDS_STEP, LEGACY_DEEP_SHARDS_STEP, 1)
 
     def want(current: str | None) -> str:
         text = current or ""
@@ -2886,11 +2932,13 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
         if len(refs) != 1:
             return text
         ref = next(iter(refs))
-        before = old_shape.replace(PLUGIN_CHECKOUT_PLACEHOLDER, ref)
         after = new_shape.replace(PLUGIN_CHECKOUT_PLACEHOLDER, ref)
-        if body.count(before) != 1:
-            return text
-        return body.replace(before, after, 1).replace("\n", eol)
+        for candidate in (old_shape, legacy_shape):
+            before = candidate.replace(PLUGIN_CHECKOUT_PLACEHOLDER, ref)
+            if body.count(before) == 1:
+                updated = body.replace(before, after, 1)
+                return with_deep_tier2_guard(updated).replace("\n", eol)
+        return text
 
     return want
 
@@ -3108,8 +3156,9 @@ def tier_step_findings(root: Path, path: Path, content: str) -> Iterable[Finding
                 " as the template does"
             )
             yield Finding(name, problem, Edit(does, with_deep_speaks(path.name), Agent()))
-        elif marker != JOB_LIST_SHAPE[0]:
-            yield agent(f"{name}: {problem}")
+        elif path.name == "deep.yml":
+            does = "shape tier 2 through `ci_jobs.py --tier tier2`, as the template does"
+            yield Finding(name, problem, Edit(does, with_deep_ci_jobs(), Agent()))
         elif ci_jobs.JOBS not in content:
             justfile = read_justfile(root) or ""
             yield regroup_finding(name, problem, content=content, justfile=justfile)

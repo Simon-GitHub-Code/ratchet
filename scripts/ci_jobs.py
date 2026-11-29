@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 GATES, SHARDED, JOBS = "tier1_gates", "tier1_sharded", "tier1_jobs"
+TIER2_GATES, TIER2_SHARDED = "tier2_gates", "tier2_sharded"
 REST = "rest"
 OWN_JOBS = "Own jobs"
 SPEED = "## Speed"
@@ -393,6 +394,37 @@ def shape(root: Path, output: Path) -> int:
     return 0
 
 
+def shape_tier2(root: Path, output: Path) -> int:
+    justfile = schedule.justfile(root)
+    binding = gatelib.read_text(root / gatelib.BINDING) or ""
+    gates = justfile_text.ordered(justfile, TIER2_GATES)
+    sharded = justfile_text.ordered(justfile, TIER2_SHARDED)
+    if gates is None or sharded is None:
+        missing = TIER2_GATES if gates is None else TIER2_SHARDED
+        say(f"justfile: no `{missing}` to read the tier 2 jobs from")
+        return 1
+    count = shard_count(binding)
+    if count is None:
+        say(f"{gatelib.BINDING}: no '- Shards: N' line")
+        return 1
+    idle = waiting(binding, justfile)
+    shown = {gate: idle[gate] for gate in (*gates, *sharded) if gate in idle}
+    if shown:
+        say(idle_line(shown))
+    long = [gate for gate in sharded if gate not in idle]
+    long_set = set(long)
+    short = [gate for gate in gates if gate not in idle and gate not in long_set]
+    lines = {
+        "count": str(count),
+        "list": json.dumps(list(range(1, count + 1)), separators=(",", ":")),
+        "tier2": json.dumps(short, separators=(",", ":")),
+        "tier2_long": json.dumps(long, separators=(",", ":")),
+    }
+    with output.open("a", encoding="utf-8") as handle:
+        handle.writelines(f"{key}={value}\n" for key, value in lines.items())
+    return 0
+
+
 def write_group_log(path: Path | None, job: str, gates: tuple[str, ...]) -> None:
     if path is None:
         return
@@ -494,11 +526,14 @@ def main(argv: list[str]) -> int:
     action.add_argument("--output", type=Path)
     action.add_argument("--run", metavar="NAME")
     parser.add_argument("--runner", default="just")
+    parser.add_argument("--tier", choices=("tier1", "tier2"), default="tier1")
     parser.add_argument("--jobs", type=int)
     parser.add_argument("--report")
     options = parser.parse_args(argv[1:])
     options.root = options.root.resolve()
     if options.output is not None:
+        if options.tier == "tier2":
+            return shape_tier2(options.root, options.output)
         return shape(options.root, options.output)
     return run(options.root, options.run, options)
 
