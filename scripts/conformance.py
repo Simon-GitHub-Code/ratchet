@@ -142,8 +142,7 @@ LEGACY_DEEP_SHARDS_STEP = (
 NEW_DEEP_SHARDS_STEP = (
     "      - id: shards\n"
     "        run: |\n"
-    '          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py"'
-    ' --tier tier2 --output "$GITHUB_OUTPUT"\n'
+    '          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --deep --output "$GITHUB_OUTPUT"\n'
 )
 DEEP_SLICE_REQUIREMENTS = (
     ("needs.shape.outputs.tier2_long", "runs the gates of `tier2_sharded`"),
@@ -3157,7 +3156,7 @@ def tier_step_findings(root: Path, path: Path, content: str) -> Iterable[Finding
             )
             yield Finding(name, problem, Edit(does, with_deep_speaks(path.name), Agent()))
         elif path.name == "deep.yml":
-            does = "shape tier 2 through `ci_jobs.py --tier tier2`, as the template does"
+            does = "shape tier 2 through `ci_jobs.py --deep`, as the template does"
             yield Finding(name, problem, Edit(does, with_deep_ci_jobs(), Agent()))
         elif ci_jobs.JOBS not in content:
             justfile = read_justfile(root) or ""

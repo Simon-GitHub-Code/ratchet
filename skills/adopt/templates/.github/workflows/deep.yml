@@ -28,7 +28,7 @@ jobs:
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
       - id: shards
         run: |
-          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --tier tier2 --output "$GITHUB_OUTPUT"
+          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --deep --output "$GITHUB_OUTPUT"
       - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --shard-check "${{ steps.shards.outputs.count }}"
   tier2:
     if: needs.shape.outputs.tier2 != '[]'

@@ -526,13 +526,13 @@ def main(argv: list[str]) -> int:
     action.add_argument("--output", type=Path)
     action.add_argument("--run", metavar="NAME")
     parser.add_argument("--runner", default="just")
-    parser.add_argument("--tier", choices=("tier1", "tier2"), default="tier1")
+    parser.add_argument("--deep", action="store_true")
     parser.add_argument("--jobs", type=int)
     parser.add_argument("--report")
     options = parser.parse_args(argv[1:])
     options.root = options.root.resolve()
     if options.output is not None:
-        if options.tier == "tier2":
+        if options.deep:
             return shape_tier2(options.root, options.output)
         return shape(options.root, options.output)
     return run(options.root, options.run, options)

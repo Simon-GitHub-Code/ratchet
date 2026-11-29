@@ -1587,9 +1587,7 @@ def test_shape_tier2_skips_waiting_gates_including_optional_params_and_exit_zero
         encoding="utf-8",
     )
     out = tmp_path / "out"
-    code = ci_jobs.main(
-        ["ci_jobs.py", "--root", str(tmp_path), "--tier", "tier2", "--output", str(out)]
-    )
+    code = ci_jobs.main(["ci_jobs.py", "--root", str(tmp_path), "--deep", "--output", str(out)])
     assert code == 0
     stdout = capsys.readouterr().out
     assert "ci_jobs: no runner" in stdout
@@ -1626,7 +1624,7 @@ def test_deep_workflow_template_guards_empty_tier2_and_upgrades_legacy_shape(
     repo: Path, tmp_path: Path
 ) -> None:
     deep = read(repo, ".github/workflows/deep.yml")
-    assert 'ci_jobs.py" --tier tier2 --output' in deep
+    assert 'ci_jobs.py" --deep --output' in deep
     assert "if: needs.shape.outputs.tier2 != '[]'" in deep
     assert conformance.run(repo) == 0
 
