@@ -2625,3 +2625,76 @@ def test_conformance_rejects_bare_timeout_in_justfile_and_accepts_safe_forms(rep
         encoding="utf-8",
     )
     assert red(repo) == []
+
+
+def test_conformance_rejects_unsharded_recipe_in_tier_sharded_lists(repo: Path) -> None:
+    justfile = repo / JUSTFILE
+    base = justfile.read_text(encoding="utf-8")
+    mutated = (
+        base.replace('tier2_sharded := "', 'tier2_sharded := "unsharded-demo ', 1)
+        + "\nunsharded-demo:\n    true\n"
+    )
+    justfile.write_text(mutated, encoding="utf-8")
+    found = red(repo)
+    assert any(
+        "`tier2_sharded` lists `unsharded-demo`, whose recipe never reads `shard` or `SHARD`"
+        in line
+        for line in found
+    ), found
+
+    justfile.write_text(
+        mutated.replace(
+            "unsharded-demo:\n    true",
+            "unsharded-demo:\n    echo {{shard}}/{{shards}}",
+        ),
+        encoding="utf-8",
+    )
+    assert red(repo) == []
+
+
+def test_sharded_recipe_findings_branches(tmp_path: Path) -> None:
+    binding = tmp_path / BINDING
+    binding.parent.mkdir(parents=True)
+    binding.write_text(
+        "## Shared reports\n\n"
+        "| Report | Producer | Paths | Readers | Judged by |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| suite | `just suite-report` | `out.json` | `just test`, `just cov` | `just test` |\n"
+        "| unsharded | `just plain-prod` | `p.json` | `just bad-reader`, `just r2`"
+        " | `just bad-reader` |\n",
+        encoding="utf-8",
+    )
+    jf = (
+        'tier1_sharded := "bite missing empty-stub bind-stub'
+        ' later-stub none-stub direct-env test"\n'
+        'tier2_sharded := "bite-all bad-reader plain-unsharded"\n'
+        "bite:\n"
+        "    true\n"
+        "bite-all:\n"
+        "    true\n"
+        "empty-stub:\n"
+        "    # comment only\n"
+        "bind-stub:\n"
+        "    echo bind: replace me\n"
+        "later-stub:\n"
+        '    @echo "later: life:deployed"\n'
+        "none-stub:\n"
+        '    @echo "none: not applicable"\n'
+        "direct-env:\n"
+        "    echo $SHARD\n"
+        "suite-report:\n"
+        "    run --shard={{shard}}/{{shards}}\n"
+        "test:\n"
+        "    python3 scripts/report.py suite --reader test\n"
+        "plain-prod:\n"
+        "    just missing-helper\n"
+        "    just plain-prod\n"
+        "bad-reader:\n"
+        "    python3 scripts/report.py unsharded --reader bad-reader\n"
+        "plain-unsharded:\n"
+        "    run-all\n"
+    )
+    findings = [f.problem for f in conformance.sharded_recipe_findings(tmp_path, jf)]
+    assert len(findings) == 2, findings
+    assert any("`bad-reader`" in m for m in findings)
+    assert any("`plain-unsharded`" in m for m in findings)
