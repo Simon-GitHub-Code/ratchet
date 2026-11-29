@@ -1575,7 +1575,9 @@ runs_q = (
     f"repos/owner/repo/actions/workflows/ci.yml/runs"
     f"?head_sha={os.environ['HEAD_SHA']}&event=pull_request&status=completed&per_page=100"
 )
-if args[:2] == ["api", runs_q]:
+if args[:2] == ["api", f"repos/owner/repo/commits/{os.environ.get('GITHUB_SHA', '')}/pulls"]:
+    print(os.environ.get("PULL_HEAD_SHA", ""))
+elif args[:2] == ["api", runs_q]:
     print(os.environ["RUNS_JSON"])
 elif args[:2] == ["api", "repos/owner/repo/actions/runs/101"]:
     print(os.environ["RUN_JSON"])
@@ -1694,6 +1696,75 @@ def test_the_proven_check_step_decides_skip_safely_end_to_end(tmp_path: Path) ->
     assert run_step()["skip"] == "true"
     assert run_step(attempt="2")["skip"] == "false"
     assert run_step(gh_mode="fail")["skip"] == "false"
+
+
+def test_the_proven_check_step_skips_clean_squash_merges_end_to_end(tmp_path: Path) -> None:
+    step = PROVEN_STEP.search(WORKFLOWS["ci.yml"])
+    bash = shutil.which("bash")
+    assert step
+    assert bash
+    squash = tmp_path / "squash"
+    repos.repository(squash)
+    sq_base = repos.git(squash, "rev-parse", "HEAD")
+    repos.git(squash, "switch", "-q", "-c", "feat")
+    repos.write(squash, "app.txt", "ok\n")
+    sq_head = repos.commit(squash, "feat(app): change")
+    repos.git(squash, "switch", "-q", "main")
+    repos.git(squash, "merge", "--squash", "feat")
+    sq_sha = repos.commit(squash, "feat(app): squash merge")
+    sq_tree = repos.git(squash, "rev-parse", "HEAD^{tree}")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(FAKE_PROVEN_GH.replace("__PYTHON__", sys.executable), encoding="utf-8")
+    gh.chmod(0o755)
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sq_run = {
+        "id": 101,
+        "repository": {"full_name": "owner/repo"},
+        "path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": sq_head,
+        "created_at": now,
+        "pull_requests": [{"number": 1, "base": {"ref": "main"}}],
+    }
+    timings = {
+        "timing-tier0": json.dumps({"key": "tier0", "seconds": 1.0, "status": "green", "exit": 0})
+        + "\n"
+    }
+    sq_proven = {"schema": 1, "base": sq_base, "head": sq_head, "tree": sq_tree}
+    sq_out = tmp_path / "output-squash"
+    sq_out.write_text("", encoding="utf-8")
+    done = subprocess.run(  # noqa: S603 # -- fixed argv; script is the template's own
+        [bash, "-e", "-c", textwrap.dedent(step.group(1))],
+        cwd=squash,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(sq_out),
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_REF_NAME": "main",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": sq_sha,
+            "RATCHET_PLUGIN": str(PLUGIN_ROOT),
+            "HEAD_SHA": sq_head,
+            "PULL_HEAD_SHA": sq_head,
+            "GH_MODE": "ok",
+            "RUNS_JSON": json.dumps({"workflow_runs": [sq_run]}),
+            "RUN_JSON": json.dumps(sq_run),
+            "PROVEN_JSON": json.dumps(sq_proven),
+            "TIMINGS_JSON": json.dumps(timings),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert dict(line.split("=", 1) for line in sq_out.read_text(encoding="utf-8").splitlines()) == {
+        "skip": "true"
+    }
 
 
 def setup_real_merge_repo(tmp_path: Path, *, bound: int | None) -> tuple[Path, list[str]]:
