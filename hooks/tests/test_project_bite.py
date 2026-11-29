@@ -4889,10 +4889,8 @@ def test_consecutive_same_gate_faults_reuse_previous_clean_run_and_recheck_after
     out = shown(capsys)
     assert "bite: lint: one: bites" in out
     assert "bite: lint: two: bites" in out
-    # 2 faults on the same (gate, args): before1 + fault1 + after1(=before2) + fault2 + after2 = 5
     assert len(counter.read_text(encoding="utf-8").splitlines()) == 5
 
-    # Multi-lane run exercises prefer_clean clustering across distinct gates too
     multi = tmp_path / "multi"
     multi_reg = (
         bite("alpha", "one", 'write = { path = "src/a1.txt", content = "planted\\n" }')
