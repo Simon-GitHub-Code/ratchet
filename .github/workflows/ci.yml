@@ -123,10 +123,6 @@ jobs:
     needs: lane
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        gate: [lint, types, parse-workflow, parse-adapters, conformance-self-test, lowered-smoke, bite]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { fetch-depth: 0 }
@@ -145,17 +141,17 @@ jobs:
             .mypy_cache
             .ruff_cache
             .hypothesis
-          key: tools-${{ runner.os }}-${{ matrix.gate }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: tools-${{ runner.os }}-gates-${{ hashFiles('uv.lock', 'pyproject.toml') }}
           restore-keys: |
-            tools-${{ runner.os }}-${{ matrix.gate }}-
+            tools-${{ runner.os }}-gates-
         if: needs.lane.outputs.lane == 'full'
       - run: uv sync --frozen
         if: needs.lane.outputs.lane == 'full'
-      - run: python3 scripts/budget.py "${{ matrix.gate }}" --over report --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"
+      - run: python3 scripts/budget.py gates --over report --report .ratchet/timing.jsonl -- python3 scripts/parallel.py --runner just --report .ratchet/timing.jsonl -- lint types parse-workflow parse-adapters conformance-self-test lowered-smoke bite
         if: needs.lane.outputs.lane == 'full'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'
-        with: { name: "timing-${{ matrix.gate }}", path: .ratchet/timing.jsonl }
+        with: { name: timing-gates, path: .ratchet/timing.jsonl }
   # Why: `test` runs under coverage and `test-floor` on Python 3.11; each shard job runs its slice
   # (`conftest.py` reads SHARD and SHARDS). A `test` shard keeps its coverage data for `coverage`.
   sharded:
@@ -191,7 +187,7 @@ jobs:
             tools-${{ runner.os }}-${{ matrix.gate }}-
         if: needs.lane.outputs.lane == 'full'
       - run: uv sync --frozen
-        if: needs.lane.outputs.lane == 'full'
+        if: needs.lane.outputs.lane == 'full' && matrix.gate == 'test'
       - run: python3 scripts/budget.py "${{ matrix.gate }}" --over report --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"
         if: needs.lane.outputs.lane == 'full'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

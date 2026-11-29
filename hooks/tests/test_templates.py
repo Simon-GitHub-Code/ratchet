@@ -625,7 +625,7 @@ def test_ci_reports_tier0_and_tier1_ceilings_on_every_event_and_caches_timing_lo
 def test_the_plugins_own_ci_reports_a_ceiling_on_every_event_as_the_template_does() -> None:
     own = (PLUGIN_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "  OVER:" not in own
-    assert own.count('budget.py "${{ matrix.gate }}" --over report --report') == 2
+    assert own.count("--over report --report") == 2
     assert own.count("budget.py") == 2
 
 
