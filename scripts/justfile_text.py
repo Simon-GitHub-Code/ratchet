@@ -413,7 +413,7 @@ TERM = re.compile(
     r"""[ \t]*(?:"(?P<double>[^"\\]*)"|'(?P<single>[^']*)'|(?P<name>[A-Za-z_][\w-]*))[ \t]*"""
 )
 END = re.compile(r"(?:#.*)?")
-ECHO = re.compile(r'@echo "([^"\\]*)"')
+ECHO = re.compile(r'@?echo "([^"\\]*)"(?:\s*;\s*exit 0)?')
 
 
 @functools.lru_cache(maxsize=256)
@@ -461,15 +461,25 @@ def ordered(justfile: str, name: str) -> tuple[str, ...] | None:
     return None if value is None else tuple(dict.fromkeys(value.split()))
 
 
+def optional_params(line: str, name: str, colon: int) -> bool:
+    return all(w.startswith("*") or "=" in w for w in words(line[len(name) : colon]))
+
+
 def echoed(justfile: str, recipe: str) -> str | None:
     lines = justfile.split("\n")
     block = next((b for b in blocks(lines) if b.name == recipe), None)
     head = block.parsed if block else None
-    if block is None or head is None or head.params or head.before or head.after:
+    if (
+        block is None
+        or head is None
+        or head.before
+        or head.after
+        or (head.params and not optional_params(lines[block.head], recipe, head.colon))
+    ):
         return None
     body = [line.strip() for line in uncommented(lines[block.head + 1 : block.end]) if line.strip()]
     said = ECHO.fullmatch(body[0]) if len(body) == 1 else None
-    return said[1] if said else None
+    return said[1] if said and "{{" not in said[1] else None
 
 
 def plain(justfile: str, name: str) -> bool:
