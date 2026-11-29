@@ -152,12 +152,13 @@ RULE_PARTS = tuple(tuple(sorted(model.RULES))[part::3] for part in range(3))
 
 
 @functools.cache
-def search(*, gate: bool, rules: tuple[str, ...]) -> Search:
+def search(*, gate: bool, rules: tuple[str, ...], with_cuts: bool = True) -> Search:
     _, edges = main_graph(gate=gate)
-    checked = {name: model.RULES[name] for name in rules}
+    remaining = [(name, model.RULES[name]) for name in rules]
     came: dict[model.State, tuple[model.State, str] | None] = {model.INITIAL: None}
     breaks: dict[str, list[str]] = {}
     cuts: dict[tuple[str, bool], list[str]] = {}
+    kill_of_action = model.KILL_OF_ACTION
 
     def path_to(said: str, at: tuple[model.State, str] | None) -> list[str]:
         path = [said]
@@ -167,17 +168,21 @@ def search(*, gate: bool, rules: tuple[str, ...]) -> Search:
         return path[::-1]
 
     for before, said, after in edges:
-        for name, rule_holds in checked.items():
-            if name not in breaks and not rule_holds(before, said, after):
-                breaks[name] = path_to(said, came[before])
-        kill, _, last = said.rpartition(" ")
-        command, ticket = model.KILLED.get(kill), model.BY_VALUE.get(last)
-        if command is not None and ticket is not None:
-            cut = (kill, after.of(ticket).merged)
-            if cut not in cuts and after not in {before, command(before, ticket)}:
-                cuts[cut] = path_to(said, came[before])
+        if remaining:
+            for name, rule_holds in list(remaining):
+                if not rule_holds(before, said, after):
+                    breaks[name] = path_to(said, came[before])
+                    remaining = [(n, fn) for n, fn in remaining if n != name]
+        if with_cuts:
+            hit = kill_of_action.get(said)
+            if hit is not None:
+                kill, command, ticket = hit
+                cut = (kill, after.of(ticket).merged)
+                if cut not in cuts and after not in {before, command(before, ticket)}:
+                    cuts[cut] = path_to(said, came[before])
         came.setdefault(after, (before, said))
-    return Search(breaks, frozenset(said for _, said, _ in edges), cuts)
+    taken = frozenset(said for _, said, _ in edges) if with_cuts else frozenset()
+    return Search(breaks, taken, cuts)
 
 
 def landed_unchecked(*, gate: bool) -> list[str]:
@@ -207,7 +212,7 @@ def committed_while_marked(*, gate: bool) -> list[str]:
 def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_path(
     part: int,
 ) -> None:
-    found = search(gate=False, rules=RULE_PARTS[part])
+    found = search(gate=False, rules=RULE_PARTS[part], with_cuts=not part)
     for name in RULE_PARTS[part]:
         path = found.breaks.get(name)
         assert path == COUNTEREXAMPLES[name], f"{name}: shortest break is\n" + "\n".join(path or [])
@@ -228,7 +233,7 @@ def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_pa
     [pytest.param(n, marks=pytest.mark.shard_slot(slot)) for n, slot in enumerate((2, 6, 8))],
 )
 def test_with_the_guards_gate_each_rule_but_10_holds_and_no_role_commits(part: int) -> None:
-    found = search(gate=True, rules=RULE_PARTS[part])
+    found = search(gate=True, rules=RULE_PARTS[part], with_cuts=not part)
     for name in RULE_PARTS[part]:
         path = found.breaks.get(name)
         pinned = COUNTEREXAMPLES[name] if name == NO_TREE else None

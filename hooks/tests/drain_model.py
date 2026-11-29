@@ -114,21 +114,48 @@ def tip_matters(ticket: Ticket) -> bool:
 
 
 def normal(ticket: Ticket) -> Ticket:
-    current = ticket.current or not tip_matters(ticket)
-    reviewed = ticket.reviewed and ticket.branch is Branch.JUDGED and not ticket.merged
-    published = ticket.published and not ticket.merged
+    branch = ticket.branch
+    merged = ticket.merged
+    tree = ticket.tree
+    ahead = branch in AHEAD and not merged
+    matters = (
+        branch is not Branch.NONE
+        and not merged
+        and (branch is not Branch.BARE or tree is not Tree.NONE)
+    )
+    current = ticket.current or not matters
+    judged = branch is Branch.JUDGED and not merged
+    reviewed = ticket.reviewed and judged
+    published = ticket.published and not merged
     note = ticket.note
-    retried = ticket.branch is Branch.JUDGED and not ticket.merged
-    if note is not None and note.discarding and ticket.tree is Tree.NONE and not retried:
+    if note is not None and note.discarding and tree is Tree.NONE and not judged:
         note = note._replace(discarding=False)
-    live = ticket.branch is not Branch.NONE and not ticket.merged
-    read = ticket.ahead or ticket.tree is not Tree.NONE
-    since = ticket.since and live and read and not (note is not None and note.passed)
-    facts = (current, reviewed, published, since, note)
-    if facts == (ticket.current, ticket.reviewed, ticket.published, ticket.since, ticket.note):
+    live = branch is not Branch.NONE and not merged
+    since = (
+        ticket.since
+        and live
+        and (ahead or tree is not Tree.NONE)
+        and not (note is not None and note.passed)
+    )
+    if (
+        current == ticket.current
+        and reviewed == ticket.reviewed
+        and published == ticket.published
+        and since == ticket.since
+        and note is ticket.note
+    ):
         return ticket
-    return ticket._replace(
-        current=current, reviewed=reviewed, published=published, since=since, note=note
+    return Ticket(
+        tree,
+        branch,
+        current,
+        reviewed,
+        merged,
+        note,
+        ticket.text,
+        ticket.stashes,
+        published,
+        since,
     )
 
 
@@ -149,11 +176,19 @@ class State:
         return self.tickets[INDEX[name]]
 
     def with_ticket(self, name: Name, ticket: Ticket) -> State:
-        tickets = list(self.tickets)
-        tickets[INDEX[name]] = normal(ticket)
-        first = tickets[INDEX[Name.A]]
+        index = INDEX[name]
+        normalized = normal(ticket)
+        tickets = self.tickets
+        if normalized == tickets[index]:
+            first = tickets[0]
+            flag = Flag.UNASKED if first.ahead or first.merged else self.flag
+            if flag is self.flag:
+                return self
+            return State(tickets, self.worked, self.scratch, self.half, flag, self.split)
+        updated = (*tickets[:index], normalized, *tickets[index + 1 :])
+        first = updated[0]
         flag = Flag.UNASKED if first.ahead or first.merged else self.flag
-        return State(tuple(tickets), self.worked, self.scratch, self.half, flag, self.split)
+        return State(updated, self.worked, self.scratch, self.half, flag, self.split)
 
     def __hash__(self) -> int:
         cached = self.__dict__.get("hashed")
@@ -708,7 +743,9 @@ def _close(state: State, name: Name) -> State:
 
 def cleaned(state: State, *, everything: bool) -> State:
     state = recovered(state)
-    for name, ticket in state.each():
+    updated: list[Ticket] = []
+    changed = False
+    for ticket in state.tickets:
         settled = recorded(ticket) if unrecorded(ticket) else ticket
         swept = ticket.tree is not Tree.NONE and (ticket.merged or everything)
         if swept or everything:
@@ -719,8 +756,15 @@ def cleaned(state: State, *, everything: bool) -> State:
         unfinished = ticket.tree is Tree.REBASING or not settled.ahead
         if everything and note is not None and note.rebasing and unfinished:
             settled = settled._replace(note=note._replace(rebasing=False))
-        state = state.with_ticket(name, settled)
-    return state
+        settled = normal(settled)
+        if settled != ticket:
+            changed = True
+        updated.append(settled)
+    first = updated[0]
+    flag = Flag.UNASKED if first.ahead or first.merged else state.flag
+    if not changed and flag is state.flag:
+        return state
+    return State(tuple(updated), state.worked, state.scratch, state.half, flag, state.split)
 
 
 def _report(state: State) -> State:
@@ -791,36 +835,40 @@ def recovering(act: Callable[[State, Name], State | None]) -> Callable[[State, N
     return run
 
 
+RAW_ON_TICKET: dict[Kind, tuple[Callable[[State, Name], State | None], bool]] = {
+    Kind.OPEN: (_open, True),
+    Kind.WORK: (_work, False),
+    Kind.COMMIT: (_commit, False),
+    Kind.RECORD: (_record, False),
+    Kind.PUBLISH: (_publish, False),
+    Kind.CHECK: (_check, True),
+    Kind.CHECK_NOT_FINAL: (functools.partial(_check, final=False), True),
+    Kind.CHECK_UNREADABLE: (_check_unreadable, True),
+    Kind.CHECK_HALTED: (_check_halted, True),
+    Kind.CHECK_HALTED_NOT_FINAL: (functools.partial(_check_halted, final=False), True),
+    Kind.CLOSE: (_close, True),
+    Kind.SPLIT: (_split, True),
+    Kind.UPDATE: (_update, True),
+    Kind.UPDATE_UNREADABLE: (_update_unreadable, True),
+    Kind.EDIT: (_edit, False),
+    Kind.LINE: (_line, False),
+    Kind.RESOLVE: (_resolve, False),
+    Kind.LAND: (_land, True),
+    Kind.LOCK: (_lock, False),
+    Kind.UNLOCK: (_unlock, False),
+    Kind.KILL_MID_REBASE: (_kill_mid_rebase, True),
+    Kind.KILL_AFTER_REBASE: (_kill_after_rebase, True),
+    Kind.KILL_BEFORE_DISCARD: (_kill_before_discard, True),
+    Kind.KILL_AFTER_STASH: (_kill_after_stash, True),
+    Kind.KILL_LAND_BEFORE_NOTE: (_kill_land_before_note, True),
+    Kind.KILL_LAND_BEFORE_DISCARD: (_kill_land_before_discard, True),
+    Kind.KILL_LAND_AFTER_DISCARD: (_kill_land_after_discard, True),
+    Kind.KILL_BEFORE_FAST_FORWARD: (_kill_before_fast_forward, True),
+    Kind.KILL_MID_FAST_FORWARD: (_kill_mid_fast_forward, True),
+}
 ON_TICKET: dict[Kind, Callable[[State, Name], State | None]] = {
-    Kind.OPEN: recovering(_open),
-    Kind.WORK: _work,
-    Kind.COMMIT: _commit,
-    Kind.RECORD: _record,
-    Kind.PUBLISH: _publish,
-    Kind.CHECK: recovering(_check),
-    Kind.CHECK_NOT_FINAL: recovering(functools.partial(_check, final=False)),
-    Kind.CHECK_UNREADABLE: recovering(_check_unreadable),
-    Kind.CHECK_HALTED: recovering(_check_halted),
-    Kind.CHECK_HALTED_NOT_FINAL: recovering(functools.partial(_check_halted, final=False)),
-    Kind.CLOSE: recovering(_close),
-    Kind.SPLIT: recovering(_split),
-    Kind.UPDATE: recovering(_update),
-    Kind.UPDATE_UNREADABLE: recovering(_update_unreadable),
-    Kind.EDIT: _edit,
-    Kind.LINE: _line,
-    Kind.RESOLVE: _resolve,
-    Kind.LAND: recovering(_land),
-    Kind.LOCK: _lock,
-    Kind.UNLOCK: _unlock,
-    Kind.KILL_MID_REBASE: recovering(_kill_mid_rebase),
-    Kind.KILL_AFTER_REBASE: recovering(_kill_after_rebase),
-    Kind.KILL_BEFORE_DISCARD: recovering(_kill_before_discard),
-    Kind.KILL_AFTER_STASH: recovering(_kill_after_stash),
-    Kind.KILL_LAND_BEFORE_NOTE: recovering(_kill_land_before_note),
-    Kind.KILL_LAND_BEFORE_DISCARD: recovering(_kill_land_before_discard),
-    Kind.KILL_LAND_AFTER_DISCARD: recovering(_kill_land_after_discard),
-    Kind.KILL_BEFORE_FAST_FORWARD: recovering(_kill_before_fast_forward),
-    Kind.KILL_MID_FAST_FORWARD: recovering(_kill_mid_fast_forward),
+    kind: recovering(fn) if needs_recovery else fn
+    for kind, (fn, needs_recovery) in RAW_ON_TICKET.items()
 }
 WHOLE: dict[Kind, Callable[[State], State | None]] = {
     Kind.CLEAN: lambda state: cleaned(state, everything=False),
@@ -865,11 +913,28 @@ PLAYS: dict[Kind, tuple[Name, ...]] = {
 
 
 KILLED = {kind.value: ON_TICKET[command] for kind, command in KILLS.items()}
+KILL_OF_ACTION: dict[str, tuple[str, Callable[[State, Name], State | None], Name]] = {
+    f"{said} {name.value}": (said, command, name)
+    for said, command in KILLED.items()
+    for name in NAMES
+}
+KILL_ACTIONS = frozenset(KILL_OF_ACTION)
 ON_A_TICKET = [
     (Action(kind, name), act, name)
     for kind, act in ON_TICKET.items()
     for name in PLAYS.get(kind, NAMES)
 ]
+_RAW_TICKET_MOVES = [
+    (Action(kind, name), fn, name, needs_recovery, name in PARTED)
+    for kind, (fn, needs_recovery) in RAW_ON_TICKET.items()
+    for name in PLAYS.get(kind, NAMES)
+]
+_WHOLE_MOVES = tuple(item for item in _RAW_TICKET_MOVES if not item[4])
+_SPLIT_MOVES = tuple(
+    item
+    for item in _RAW_TICKET_MOVES
+    if not (item[2] in PARTS and item[0].kind is not Kind.RESOLVE)
+)
 ON_THE_QUEUE = [(Action(kind), act) for kind, act in WHOLE.items()]
 
 
@@ -879,12 +944,12 @@ def on_a_split(state: State, kind: Kind) -> bool:
 
 def moves(state: State) -> list[Move]:
     found: list[Move] = []
-    for action, act, name in ON_A_TICKET:
-        if not state.filed(name) or (name in PARTS and on_a_split(state, action.kind)):
+    base = recovered(state)
+    candidates = _WHOLE_MOVES if state.split is Split.WHOLE else _SPLIT_MOVES
+    for action, fn, name, needs_recovery, is_parted in candidates:
+        if is_parted and not guarded(state, action):
             continue
-        if name in PARTED and not guarded(state, action):
-            continue
-        after = act(state, name)
+        after = fn(base if needs_recovery else state, name)
         if after is not None:
             found.append((action, after))
     found += [(action, after) for action, act in ON_THE_QUEUE if (after := act(state)) is not None]
@@ -958,8 +1023,10 @@ def merge_said(ticket: Ticket) -> tuple[bool, bool]:
 
 def reported_once(before: State, action: str, after: State) -> bool:
     """A ticket's merge is recorded when it lands, or left by a kill where the drain records it, is never closed as another outcome, and is printed by exactly one report."""  # noqa: E501
-    killed = action.rpartition(" ")[0] in KILLED
+    killed = action in KILL_ACTIONS
     for was, now in zip(before.tickets, after.tickets, strict=True):
+        if was is now and not now.merged:
+            continue
         said, unprinted = merge_said(was)
         says, unprinting = merge_said(now)
         left = killed and unrecorded(now)
@@ -1074,6 +1141,7 @@ def behind(ticket: Ticket) -> bool:
     return ticket.ahead and (not ticket.current or marked)
 
 
+@functools.cache
 def next_drain(state: State, name: Name) -> State:
     swept = cleaned(state, everything=True)
     return _update(swept, name) if behind(swept.of(name)) else swept
@@ -1081,14 +1149,15 @@ def next_drain(state: State, name: Name) -> State:
 
 def recovers(before: State, action: str, after: State) -> bool:
     """A command killed part-way and run again ends where it would have ended, and the next drain's ``clean --all``, with the ``update`` its plan then asks for, ends where it would have after the whole command or none of it."""  # noqa: E501
-    said, _, last = action.rpartition(" ")
-    command, name = KILLED.get(said), BY_VALUE.get(last)
-    if command is None or name is None:
+    hit = KILL_OF_ACTION.get(action)
+    if hit is None:
         return True
+    _, command, name = hit
     whole = command(before, name)
     if whole is None or command(after, name) != whole:
         return False
-    return next_drain(after, name) in {next_drain(whole, name), next_drain(before, name)}
+    drained = next_drain(after, name)
+    return drained == next_drain(whole, name) or drained == next_drain(before, name)
 
 
 def refused_unopened(before: State, _: str, after: State) -> bool:

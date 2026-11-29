@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
@@ -29,19 +30,27 @@ def strip_comment(line: str) -> str:
     return text
 
 
+@functools.lru_cache(maxsize=64)
+def _parsed(text: str) -> tuple[tuple[str, ...], dict[str, tuple[int, ...]]]:
+    lines = tuple(text.split("\n"))
+    by_heading: dict[str, list[int]] = {}
+    for index, line in enumerate(lines):
+        if line.startswith("#"):
+            by_heading.setdefault(strip_comment(line), []).append(index)
+    return lines, {heading: tuple(indices) for heading, indices in by_heading.items()}
+
+
 def _headings_at(lines: Sequence[str], heading: str) -> list[int]:
     return [i for i, line in enumerate(lines) if strip_comment(line) == heading]
 
 
 def has_section(text: str, heading: str) -> bool:
-    return bool(_headings_at(text.split("\n"), heading))
+    return heading in _parsed(text)[1]
 
 
 def section(text: str, heading: str) -> str:
-    lines = text.split("\n")
-    bodies = [
-        "\n".join(lines[at + 1 : _section_end(lines, at)]) for at in _headings_at(lines, heading)
-    ]
+    lines, index = _parsed(text)
+    bodies = ["\n".join(lines[at + 1 : _section_end(lines, at)]) for at in index.get(heading, ())]
     return "".join(f"\n{body}" for body in bodies)
 
 
@@ -146,8 +155,8 @@ def _table_at(lines: Sequence[str], first: int, end: int) -> Table | None:
 
 
 def table(text: str, heading: str) -> Table | None:
-    lines = text.split("\n")
-    for at in _headings_at(lines, heading):
+    lines, index = _parsed(text)
+    for at in index.get(heading, ()):
         end = _section_end(lines, at)
         first = next((i for i in range(at + 1, end) if lines[i].startswith("|")), None)
         if first is not None:
@@ -156,9 +165,9 @@ def table(text: str, heading: str) -> Table | None:
 
 
 def tables(text: str, heading: str) -> list[Table]:
-    lines = text.split("\n")
+    lines, index = _parsed(text)
     found: list[Table] = []
-    for at in _headings_at(lines, heading):
+    for at in index.get(heading, ()):
         end = _section_end(lines, at)
         line = at + 1
         while line < end:
