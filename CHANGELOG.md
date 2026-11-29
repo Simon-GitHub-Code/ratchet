@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.25
+
+This patch release holds pull requests #495 and #496: cutting `just bite` / `just bite-all` clean gate runs by up to one third via consecutive clean-run reuse and cross-lane snapshot digest caching, and accelerating `just conformance` and `scripts/upgrade.py` across every adopted repository.
+
+Upgrade from 0.15.24 as the README's Upgrading section says. These changes reach the project:
+
+- **Bite clean-run deduplication and snapshot digest sharing (#495).** `scripts/project_bite.py` reuses a lane's verified green `after` run as the next fault's `before` run whenever two consecutive faults on that lane share the exact `(command, args)` (`3k → 2k + 1` runs, preserving `NOT PROVEN` and `RED BEFORE THE FAULT` invariants), clusters same-`(command, args)` faults onto the same lane in multi-lane runs (`scripts/schedule.py`), and shares `expected_entries()` snapshot digests across lanes by `git write-tree` hash.
+- **Faster conformance, upgrade, and plugin scripts (#496).** `scripts/conformance.py`, `scripts/markdown_text.py`, `scripts/timed.py`, `scripts/project_bite.py`, `scripts/suppressions.py`, and `hooks/ratchet_guards/committed.py` cache heading positions, TOML bite registry parsing, suppression regex validation, and per-run `git ls-files` listings, skip `timeout` shell tokenization on recipes that never mention `timeout`, and eliminate redundant git subprocesses — cutting `conformance.py --self-test` 5.1× (`104.2s → 20.3s`) and speeding up every `just conformance` and `scripts/upgrade.py` run.
+
 ## 0.15.24
 
 This patch release holds pull requests #491, #492, and #494: speeding up `just bite` / `just bite-one` across every adopted repository, keeping single-lane bite ordering deterministic, and encoding the fleet-proven verification-speed defaults into `tiers.md`, `adopt`, and `safeguard`.
