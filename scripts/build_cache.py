@@ -270,10 +270,22 @@ def _safe_cache_rel(source: Path, dest: Path, rel: str) -> tuple[Path, Path]:
     return source / pure, dest / pure
 
 
+def copy_directory(source: Path, dest: Path) -> None:
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        done = subprocess.run(
+            ["cp", "-a", "--reflink=auto", str(source), str(dest)],
+            capture_output=True,
+            check=False,
+        )
+        if done.returncode == 0:
+            return
+    shutil.copytree(source, dest, dirs_exist_ok=True, symlinks=True)
+
+
 def _copy_cache_entry(src_path: Path, dst_path: Path) -> bool:
     if src_path.is_dir():
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src_path, dst_path, dirs_exist_ok=True, symlinks=True)
+        copy_directory(src_path, dst_path)
         return True
     if src_path.is_file():
         dst_path.parent.mkdir(parents=True, exist_ok=True)

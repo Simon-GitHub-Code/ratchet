@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -530,3 +531,29 @@ def test_cli_seed_and_probe(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
         == 0
     )
     assert "build_cache: none" in capsys.readouterr().out
+
+
+def test_copy_directory_uses_fast_copy_and_falls_back_when_cp_fails_or_dest_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "src"
+    (source / "nested").mkdir(parents=True)
+    (source / "nested/file.txt").write_text("hello\n", encoding="utf-8")
+
+    fresh = tmp_path / "fresh"
+    build_cache.copy_directory(source, fresh)
+    assert (fresh / "nested/file.txt").read_text(encoding="utf-8") == "hello\n"
+
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    build_cache.copy_directory(source, existing)
+    assert (existing / "nested/file.txt").read_text(encoding="utf-8") == "hello\n"
+
+    fallback = tmp_path / "fallback"
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 1),
+    )
+    build_cache.copy_directory(source, fallback)
+    assert (fallback / "nested/file.txt").read_text(encoding="utf-8") == "hello\n"
