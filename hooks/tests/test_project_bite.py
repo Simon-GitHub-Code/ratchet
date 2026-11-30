@@ -5090,3 +5090,92 @@ def test_changed_gates_reports_targeted_pr_gates_and_empty_when_untargeted(tmp_p
 
     write(root, str(project_bite.REGISTRY), "not valid toml = [\n")
     assert project_bite.changed_gates(root) == frozenset()
+
+
+def test_arg_paths_extracts_exact_repo_paths_and_ignores_flags_and_outside() -> None:
+    found = project_bite.arg_paths(
+        [
+            "--only",
+            "src/refusal.txt",
+            "--include=./src/other.txt",
+            "--empty=",
+            "tests/one.t::case_name",
+            "src/kernel.txt:10-20",
+            ".",
+            "./",
+            "../outside.txt",
+            "/abs/path.txt",
+            "src",
+        ]
+    )
+    assert found == {
+        "src/refusal.txt",
+        "src/other.txt",
+        "tests/one.t",
+        "src/kernel.txt",
+        "src",
+    }
+
+
+def test_editing_a_file_named_in_bite_args_triggers_only_that_bite(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    narrow = (
+        bite("tests", "narrowed", 'write = { path = "src/planted.txt", content = "planted\\n" }')
+        + 'args = ["--only", "src/code.txt", "tests/one.t::case_one", "--opt=src/other.txt"]\n'
+    )
+    sibling = (
+        bite("tests", "dir-arg", 'write = { path = "src/sibling.txt", content = "planted\\n" }')
+        + 'args = ["src"]\n'
+    )
+    same = (
+        bite("lint", "both", 'replace = [{ path = "src/other.txt", old = "ok", new = "planted" }]')
+        + 'args = ["src/other.txt"]\n'
+    )
+    root = targeted(tmp_path, registry=narrow + sibling + same + bite("slow", WORD))
+    write(root, "src/other.txt", "ok\n")
+    write(root, "src/unrelated.txt", "clean\n")
+    git(root, "add", "src/other.txt", "src/unrelated.txt")
+    git(root, "commit", "-q", "-m", "add extra files")
+    git(root, "branch", "-f", "main", "HEAD")
+
+    # Editing a file inside directory arg "src" does NOT trigger "dir-arg".
+    write(root, "src/unrelated.txt", "edited\n")
+    assert project_bite.gate_paths_changed(root, "main") == []
+    assert project_bite.changed_gates(root) == frozenset()
+
+    # Editing an exact file named in args triggers ONLY that bite.
+    write(root, "src/code.txt", "edited helper\n")
+    assert [t.path for t in project_bite.gate_paths_changed(root, "main") or []] == ["src/code.txt"]
+    assert project_bite.changed_gates(root) == frozenset({"tests"})
+    causes = project_bite.could_affect(root, "main", project_bite.gate_paths_changed(root, "main"))
+    assert causes == [
+        project_bite.Cause(
+            "tests",
+            "src/code.txt is named in the args of bite `narrowed`",
+            bite="narrowed",
+        )
+    ]
+    assert prove(root, "--changed") == 0
+    out = shown(capsys)
+    assert "bite: tests: src/code.txt is named in the args of bite `narrowed`" in out
+    assert "bite: tests: narrowed: bites" in out
+    assert "dir-arg" not in out
+
+    # Selector suffix (tests/one.t::case_one) also matches edits to tests/one.t.
+    git(root, "checkout", "--", "src/code.txt")
+    write(root, "tests/one.t", "edited test\n")
+    assert project_bite.changed_gates(root) == frozenset({"tests"})
+
+    # When both fault and args name the same file, only the fault cause is emitted for that bite.
+    git(root, "checkout", "--", "tests/one.t")
+    write(root, "src/other.txt", "changed\n")
+    causes = project_bite.could_affect(root, "main", project_bite.gate_paths_changed(root, "main"))
+    assert causes == [
+        project_bite.Cause("lint", "src/other.txt is changed by bite `both`", bite="both"),
+        project_bite.Cause(
+            "tests",
+            "src/other.txt is named in the args of bite `narrowed`",
+            bite="narrowed",
+        ),
+    ]

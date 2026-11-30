@@ -2054,6 +2054,7 @@ class Target(NamedTuple):
     pattern: bool
     name: str
     removed_only: bool = False
+    from_args: bool = False
 
 
 Targets = dict[Target, set[tuple[str, str]]]
@@ -2156,6 +2157,23 @@ def committed_bytes(root: Path, base: str, path: str) -> bytes | None:
     return result.stdout if result.returncode == 0 else None
 
 
+def arg_paths(args: Sequence[str]) -> set[str]:
+    paths: set[str] = set()
+    for raw in args:
+        token = raw.strip()
+        if token.startswith("-"):
+            if "=" not in token:
+                continue
+            token = token.partition("=")[2]
+        head = token.partition(":")[0]
+        if not inside(head):
+            continue
+        norm = str(PurePosixPath(head))
+        if norm != ".":
+            paths.add(norm)
+    return paths
+
+
 def fault_targets(root: Path, base: str) -> Targets:
     targets: Targets = {}
     for registry in registries(root, base):
@@ -2176,14 +2194,24 @@ def fault_targets(root: Path, base: str) -> Targets:
             for name in names:
                 key = Target(glob or name == "**", name, removed_only=removed_only)
                 targets.setdefault(key, set()).add((bite.gate, bite.name))
+            for name in arg_paths(bite.args):
+                key = Target(pattern=False, name=name, from_args=True)
+                targets.setdefault(key, set()).add((bite.gate, bite.name))
     return targets
 
 
-def targeted_by(targets: Targets, path: str, *, removed: bool = True) -> set[tuple[str, str]]:
+def targeted_by(
+    targets: Targets,
+    path: str,
+    *,
+    removed: bool = True,
+    from_args: bool | None = None,
+) -> set[tuple[str, str]]:
     return {
         who
         for target, bites in targets.items()
-        if (not target.removed_only or removed)
+        if (from_args is None or target.from_args is from_args)
+        and (not target.removed_only or removed)
         and (gatelib.matches(path, [target.name]) if target.pattern else target.name == path)
         for who in bites
     }
@@ -2313,9 +2341,15 @@ def could_affect(root: Path, base: str | None, touched: Sequence[Touched] | None
             causes.append(Cause(None, why))
         elif group != "fault":
             causes += unnamed_causes(root, path, group)
+        fault_hits = targeted_by(targets, path, removed=path in deleted, from_args=False)
+        arg_hits = targeted_by(targets, path, removed=path in deleted, from_args=True) - fault_hits
         causes += [
             Cause(gate, f"{path} is changed by bite `{name}`", bite=name)
-            for gate, name in sorted(targeted_by(targets, path, removed=path in deleted))
+            for gate, name in sorted(fault_hits)
+        ]
+        causes += [
+            Cause(gate, f"{path} is named in the args of bite `{name}`", bite=name)
+            for gate, name in sorted(arg_hits)
         ]
     return causes
 
