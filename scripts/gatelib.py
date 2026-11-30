@@ -423,15 +423,19 @@ def copy_seen(root: Path, target: Path) -> dict[str, str]:
 
 
 def share_history(root: Path, target: Path, head: str) -> None:
-    common = git_checked(
-        root, "rev-parse", "--path-format=absolute", "--git-common-dir", ok=(0, 128)
-    ).strip()
-    if not common:
+    info = git_checked(
+        root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--show-object-format",
+        "--show-ref-format",
+        ok=(0, 128),
+    ).splitlines()
+    if not info:
         git_checked(target, "init", "-q")
         return
-    held = Path(common)
-    formats = git_checked(root, "rev-parse", "--show-object-format").strip()
-    reftable = git_checked(root, "rev-parse", "--show-ref-format").strip() == "reftable"
+    held, formats, reftable = Path(info[0]), info[1], info[2] == "reftable"
     storage = {"GIT_DEFAULT_REF_FORMAT": "reftable" if reftable else "files"}
     git_bytes(target, "init", "-q", f"--object-format={formats}", variables=storage)
     mine = target / ".git"

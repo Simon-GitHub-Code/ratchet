@@ -312,6 +312,11 @@ def test_the_model_check_refuses_a_command_planted_on_a_line_of_its_own(tmp_path
     }
 
 
+@functools.cache
+def _answered(state: model.State, action: model.Action) -> model.State:
+    return model.answered(state, action)
+
+
 def told(actions: list[model.Action]) -> tuple[tuple[str, int], ...]:
     rounds, state = [], model.INITIAL
     for action in actions:
@@ -320,7 +325,7 @@ def told(actions: list[model.Action]) -> tuple[tuple[str, int], ...]:
             continue
         if action.role is model.Role.FIX:
             rounds.append((action.label, model.fix_rounds(state)))
-        state = model.answered(state, action)
+        state = _answered(state, action)
     return tuple(rounds)
 
 

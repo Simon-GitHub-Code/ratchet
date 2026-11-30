@@ -148,11 +148,11 @@ def main_graph(*, gate: bool) -> tuple[frozenset[model.State], list[model.Edge]]
     return model.graph(model.guarded) if gate else model.graph()
 
 
-RULE_PARTS = tuple(tuple(sorted(model.RULES))[part::3] for part in range(3))
+ALL_RULES = tuple(sorted(model.RULES))
 
 
 @functools.cache
-def search(*, gate: bool, rules: tuple[str, ...], with_cuts: bool = True) -> Search:
+def search(*, gate: bool, rules: tuple[str, ...] = ALL_RULES) -> Search:
     _, edges = main_graph(gate=gate)
     remaining = [(name, model.RULES[name]) for name in rules]
     came: dict[model.State, tuple[model.State, str] | None] = {model.INITIAL: None}
@@ -169,19 +169,19 @@ def search(*, gate: bool, rules: tuple[str, ...], with_cuts: bool = True) -> Sea
 
     for before, said, after in edges:
         if remaining:
-            for name, rule_holds in list(remaining):
-                if not rule_holds(before, said, after):
+            broken = [n for n, hold in remaining if not hold(before, said, after)]
+            if broken:
+                for name in broken:
                     breaks[name] = path_to(said, came[before])
-                    remaining = [(n, fn) for n, fn in remaining if n != name]
-        if with_cuts:
-            hit = kill_of_action.get(said)
-            if hit is not None:
-                kill, command, ticket = hit
-                cut = (kill, after.of(ticket).merged)
-                if cut not in cuts and after not in {before, command(before, ticket)}:
-                    cuts[cut] = path_to(said, came[before])
+                remaining = [(n, fn) for n, fn in remaining if n not in broken]
+        hit = kill_of_action.get(said)
+        if hit is not None:
+            kill, command, ticket = hit
+            cut = (kill, after.of(ticket).merged)
+            if cut not in cuts and after not in {before, command(before, ticket)}:
+                cuts[cut] = path_to(said, came[before])
         came.setdefault(after, (before, said))
-    taken = frozenset(said for _, said, _ in edges) if with_cuts else frozenset()
+    taken = frozenset(said for _, said, _ in edges)
     return Search(breaks, taken, cuts)
 
 
@@ -206,19 +206,12 @@ def committed_while_marked(*, gate: bool) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize(
-    "part",
-    [pytest.param(n, marks=pytest.mark.shard_slot(slot)) for n, slot in enumerate((0, 7, 13))],
-)
-def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_path(
-    part: int,
-) -> None:
-    found = search(gate=False, rules=RULE_PARTS[part], with_cuts=not part)
-    for name in RULE_PARTS[part]:
+@pytest.mark.shard_slot(0)
+def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_path() -> None:
+    found = search(gate=False)
+    for name in ALL_RULES:
         path = found.breaks.get(name)
         assert path == COUNTEREXAMPLES[name], f"{name}: shortest break is\n" + "\n".join(path or [])
-    if part:
-        return
     assert list(found.cuts.values()) == KILL_CUTS, "the kills' cuts are\n" + "\n".join(
         map(str, found.cuts.values())
     )
@@ -229,18 +222,13 @@ def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_pa
     assert committed_while_marked(gate=False), "without the gate, a commit follows a cut-off update"
 
 
-@pytest.mark.parametrize(
-    "part",
-    [pytest.param(n, marks=pytest.mark.shard_slot(slot)) for n, slot in enumerate((2, 6, 15))],
-)
-def test_with_the_guards_gate_each_rule_but_10_holds_and_no_role_commits(part: int) -> None:
-    found = search(gate=True, rules=RULE_PARTS[part], with_cuts=not part)
-    for name in RULE_PARTS[part]:
+@pytest.mark.shard_slot(1)
+def test_with_the_guards_gate_each_rule_but_10_holds_and_no_role_commits() -> None:
+    found = search(gate=True)
+    for name in ALL_RULES:
         path = found.breaks.get(name)
         pinned = COUNTEREXAMPLES[name] if name == NO_TREE else None
         assert path == pinned, f"{name}: shortest break is\n" + "\n".join(path or [])
-    if part:
-        return
     assert list(found.cuts.values()) == KILL_CUTS, "the kills' cuts are the same"
     for kind in Kind:
         taken = any(name.startswith(kind.value) for name in found.taken)

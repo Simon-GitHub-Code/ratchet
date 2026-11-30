@@ -1730,6 +1730,21 @@ def judge(
         return _judge(root, base_ref, head_ref, asked=asked, notes=notes)
 
 
+PREFETCH_FILES = (MANIFEST_PATH, BINDING, THRESHOLDS, LEDGER, REGISTER, registry.REGISTRY)
+
+
+def _prefetch(change: Change) -> None:
+    wanted = (*PREFETCH_FILES, *change.paths)
+    for ref in dict.fromkeys((change.fork, change.head)):
+        files = tree_files(change.root, ref)
+        gatelib.show_many(change.root, ref, (path for path in wanted if path in files))
+    if change.base != change.fork:
+        files = tree_files(change.root, change.base)
+        gatelib.show_many(
+            change.root, change.base, (path for path in PREFETCH_FILES if path in files)
+        )
+
+
 def _judge(
     root: Path,
     base_ref: str,
@@ -1742,6 +1757,7 @@ def _judge(
     change = read(root, base_ref, head_ref)
     if isinstance(change, Reason):
         return [change]
+    _prefetch(change)
     manifest = manifest_of(change)
     if isinstance(manifest, Reason):
         brought = adoption(change)

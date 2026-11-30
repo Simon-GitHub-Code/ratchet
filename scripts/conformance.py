@@ -549,26 +549,28 @@ def owner(
     return Finding(path, problem, Owner(ask, assumed, evidence, then))
 
 
-@contextlib.contextmanager
-def made(tree: Path, name: str, want: gatelib.Want) -> Iterator[bool]:
+def _prepare_edit(
+    tree: Path, name: str, want: gatelib.Want
+) -> tuple[Path, bytes | None, bytes] | None:
     home, target = tree.resolve(), (tree / name).resolve()
     if not target.is_relative_to(home) or under_guards(str(target.relative_to(home))):
-        yield False
-        return
+        return None
     data = target.read_bytes() if target.is_file() else None
     try:
         after = gatelib.edited(want, data)
     except UnicodeDecodeError:
-        after = None
-    if after is None:
-        yield False
-        return
+        return None
+    return None if after is None else (target, data, after)
+
+
+@contextlib.contextmanager
+def _written(target: Path, data: bytes | None, after: bytes) -> Iterator[None]:
     created = [parent for parent in target.parents if not parent.exists()]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(after)
     listed = gatelib.listings.set(None) if data is None else None
     try:
-        yield True
+        yield
     finally:
         if listed is not None:
             gatelib.listings.reset(listed)
@@ -578,6 +580,16 @@ def made(tree: Path, name: str, want: gatelib.Want) -> Iterator[bool]:
             shutil.rmtree(created[-1])
         else:
             target.unlink()
+
+
+@contextlib.contextmanager
+def made(tree: Path, name: str, want: gatelib.Want) -> Iterator[bool]:
+    prepared = _prepare_edit(tree, name, want)
+    if prepared is None:
+        yield False
+        return
+    with _written(*prepared):
+        yield True
 
 
 Raised = dict[tuple[Check, str, bytes], set[tuple[str, str]]]
@@ -595,12 +607,14 @@ def tried(
         return finding
     raised_after = {} if raised_after is None else raised_after
     cleared = False
-    with made(tree, finding.path, fix.want) as changed:
-        if changed:
-            key = (check, finding.path, (tree / finding.path).read_bytes())
-            if key not in raised_after:
+    prepared = _prepare_edit(tree, finding.path, fix.want)
+    if prepared is not None:
+        target, data, after = prepared
+        key = (check, finding.path, after)
+        if key not in raised_after:
+            with _written(target, data, after), gatelib.cached_git():
                 raised_after[key] = {(again.path, again.problem) for again in check(tree)}
-            cleared = (finding.path, finding.problem) not in raised_after[key]
+        cleared = (finding.path, finding.problem) not in raised_after[key]
     then = fix.otherwise.then if isinstance(fix.otherwise, Agent) else ()
     return replace(finding, fix=Auto(fix.does, fix.want, then) if cleared else fix.otherwise)
 
@@ -3697,6 +3711,7 @@ def check_plugin_fallback(root: Path) -> Iterable[Finding]:
     )
 
 
+@functools.cache
 def bare_template_lines(template: str) -> dict[str, str]:
     bare = {}
     for line in template.split("\n"):
@@ -5088,12 +5103,13 @@ def raised(
         {root: []} if not (root / ".git").exists() else dict(gatelib.listings.get() or {})
     )
     try:
-        told = project_bite.registry_check(root) if bites is None else bites
-        found = [
-            (check, replace(failure, rule=rule_of(check)))
-            for check in CHECKS
-            for failure in (bite_findings(told) if check is check_bites else check(root))
-        ]
+        with gatelib.cached_git():
+            told = project_bite.registry_check(root) if bites is None else bites
+            found = [
+                (check, replace(failure, rule=rule_of(check)))
+                for check in CHECKS
+                for failure in (bite_findings(told) if check is check_bites else check(root))
+            ]
     finally:
         gatelib.listings.reset(listed)
     if any(isinstance(failure.fix, Auto) for _, failure in found):

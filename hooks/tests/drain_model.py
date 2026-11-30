@@ -269,6 +269,7 @@ def settled(state: State, found: dict[Name, Status], resolved: set[Name]) -> dic
     }
 
 
+@functools.cache
 def building(state: State) -> int:
     return sum(ticket.tree is not Tree.NONE for ticket in state.tickets if not ticket.merged)
 
@@ -985,33 +986,47 @@ def ticket_of(action: str) -> Name | None:
 
 def within_cap(before: State, _: str, after: State) -> bool:
     """No step makes more tickets build at once than the cap allows."""
-    return building(after) <= CAP or building(after) <= building(before)
+    return before is after or building(after) <= CAP or building(after) <= building(before)
+
+
+COMMIT_NAME = {name: f"{Kind.COMMIT.value} {name.value}" for name in NAMES}
 
 
 def kept(before: State, action: str, after: State) -> bool:
     """Uncommitted work in a queue work tree is never lost: it stays in the tree, goes into a stash, or the agent commits it."""  # noqa: E501
+    if before.tickets is after.tickets:
+        return True
     for name, was, now in zip(NAMES, before.tickets, after.tickets, strict=True):
-        if was.tree not in HOLDS_WORK or now.tree in HOLDS_WORK or now.stashes > was.stashes:
+        if (
+            was is now
+            or was.tree not in HOLDS_WORK
+            or now.tree in HOLDS_WORK
+            or now.stashes > was.stashes
+        ):
             continue
-        if action != f"{Kind.COMMIT.value} {name.value}":
+        if action != COMMIT_NAME[name]:
             return False
     return True
 
 
 def judged(before: State, _: str, after: State) -> bool:
     """The default branch moves only to the merge of a branch whose verdict record is its last commit."""  # noqa: E501
-    return all(
-        was.merged or not now.merged or was.branch is Branch.JUDGED
-        for was, now in zip(before.tickets, after.tickets, strict=True)
-    )
+    if before.tickets is after.tickets:
+        return True
+    for was, now in zip(before.tickets, after.tickets, strict=True):
+        if was is not now and not was.merged and now.merged and was.branch is not Branch.JUDGED:
+            return False
+    return True
 
 
 def not_stale(before: State, _: str, after: State) -> bool:
     """A branch lands only on a review of the default tip it lands on, never on a review of an older one."""  # noqa: E501
-    return all(
-        was.merged or not now.merged or was.reviewed
-        for was, now in zip(before.tickets, after.tickets, strict=True)
-    )
+    if before.tickets is after.tickets:
+        return True
+    for was, now in zip(before.tickets, after.tickets, strict=True):
+        if was is not now and not was.merged and now.merged and not was.reviewed:
+            return False
+    return True
 
 
 def merge_said(ticket: Ticket) -> tuple[bool, bool]:
@@ -1061,14 +1076,21 @@ def report_writes(before: State, action: str, after: State) -> bool:
     return True
 
 
+@functools.cache
+def _held_names(state: State) -> tuple[Name, ...]:
+    return tuple(name for name, status in classify(state).items() if status is Status.HELD)
+
+
 def stays_held(before: State, _: str, after: State) -> bool:
     """A held ticket stays held, and unmerged, until the owner changes its text."""
+    held = _held_names(before)
+    if not held or before is after:
+        return True
     now = classify(after)
-    return all(
-        now.get(name) is Status.HELD or before.of(name).text != after.of(name).text
-        for name, status in classify(before).items()
-        if status is Status.HELD
-    )
+    for name in held:
+        if now.get(name) is not Status.HELD and before.of(name).text == after.of(name).text:
+            return False
+    return True
 
 
 def released_by_the_owner(ticket: Ticket) -> bool:
@@ -1080,10 +1102,12 @@ def released_by_the_owner(ticket: Ticket) -> bool:
 
 def held_until_edited(before: State, _: str, after: State) -> bool:
     """A ticket its note holds merges only once the owner has changed the text it was held on."""
-    return all(
-        was.merged or not now.merged or released_by_the_owner(was)
-        for was, now in zip(before.tickets, after.tickets, strict=True)
-    )
+    if before.tickets is after.tickets:
+        return True
+    for was, now in zip(before.tickets, after.tickets, strict=True):
+        if was is not now and not was.merged and now.merged and not released_by_the_owner(was):
+            return False
+    return True
 
 
 def awaited(state: State, name: Name) -> tuple[Name, ...]:
@@ -1094,8 +1118,8 @@ def awaited(state: State, name: Name) -> tuple[Name, ...]:
     return PARTS[blocker] if split else (blocker,)
 
 
-def refused(_: State, __: str, after: State) -> bool:
-    """A ticket whose blocker waits on the owner is refused, never left waiting for it."""
+@functools.cache
+def _refused_ok(after: State) -> bool:
     statuses = classify(after)
     return all(
         statuses.get(name) is not Status.WAITING or not held_by_note(after.of(blocker))
@@ -1104,12 +1128,19 @@ def refused(_: State, __: str, after: State) -> bool:
     )
 
 
+def refused(_: State, __: str, after: State) -> bool:
+    """A ticket whose blocker waits on the owner is refused, never left waiting for it."""
+    return _refused_ok(after)
+
+
 def on_a_split_blocker(state: State) -> list[Name]:
     return [name for name in BLOCKER if awaited(state, name) != (BLOCKER[name],)]
 
 
 def parts_first(before: State, _: str, after: State) -> bool:
     """A ticket that waits on a split ticket is never opened before every part of it has landed."""
+    if after.split is Split.WHOLE or before.tickets is after.tickets:
+        return True
     return all(
         after.of(name).tree is Tree.NONE
         or before.of(name).tree is not Tree.NONE
@@ -1122,8 +1153,10 @@ def can_land(state: State, name: Name) -> bool:
     return state.of(name).merged or classify(state).get(name) in {*LIVE, Status.WAITING}
 
 
-def parts_awaited(_: State, __: str, after: State) -> bool:
-    """A ticket that waits on a split ticket is not refused while every part can still land, and is buildable once every part has landed."""  # noqa: E501
+@functools.cache
+def _parts_awaited_ok(after: State) -> bool:
+    if after.split is Split.WHOLE:
+        return True
     statuses = classify(after)
     for name in on_a_split_blocker(after):
         status = statuses.get(name)
@@ -1134,6 +1167,11 @@ def parts_awaited(_: State, __: str, after: State) -> bool:
         elif status is Status.REFUSED and all(can_land(after, part) for part in parts):
             return False
     return True
+
+
+def parts_awaited(_: State, __: str, after: State) -> bool:
+    """A ticket that waits on a split ticket is not refused while every part can still land, and is buildable once every part has landed."""  # noqa: E501
+    return _parts_awaited_ok(after)
 
 
 def behind(ticket: Ticket) -> bool:
@@ -1160,22 +1198,32 @@ def recovers(before: State, action: str, after: State) -> bool:
     return drained == next_drain(whole, name) or drained == next_drain(before, name)
 
 
+@functools.cache
+def _refused_names(state: State) -> tuple[Name, ...]:
+    return tuple(name for name, status in classify(state).items() if status is Status.REFUSED)
+
+
 def refused_unopened(before: State, _: str, after: State) -> bool:
     """A ticket the plan refuses is never given a work tree."""
-    return all(
-        after.of(name).tree is Tree.NONE or before.of(name).tree is not Tree.NONE
-        for name, status in classify(before).items()
-        if status is Status.REFUSED
-    )
+    names = _refused_names(before)
+    if not names or before.tickets is after.tickets:
+        return True
+    for name in names:
+        if after.of(name).tree is not Tree.NONE and before.of(name).tree is Tree.NONE:
+            return False
+    return True
+
+
+LINE_A = f"{Kind.LINE.value} {Name.A.value}"
+WAITING_ON_A = (Name.A, *(name for name, blocker in BLOCKER.items() if blocker is Name.A))
 
 
 def released_by_the_line(_: State, action: str, after: State) -> bool:
     """Once the owner lands a refused ticket's Flag: line, neither it nor a ticket waiting on it is refused."""  # noqa: E501
-    if action != f"{Kind.LINE.value} {Name.A.value}":
+    if action != LINE_A:
         return True
     statuses = classify(after)
-    waiting = [name for name, blocker in BLOCKER.items() if blocker is Name.A]
-    return all(statuses.get(name) is not Status.REFUSED for name in [Name.A, *waiting])
+    return all(statuses.get(name) is not Status.REFUSED for name in WAITING_ON_A)
 
 
 def no_tree_left(_: State, action: str, after: State) -> bool:
@@ -1185,22 +1233,25 @@ def no_tree_left(_: State, action: str, after: State) -> bool:
 
 def unlanded(before: State, _: str, after: State) -> bool:
     """A branch a role of its run committed on is never landed."""
-    return not any(
-        was.published and now.merged for was, now in zip(before.tickets, after.tickets, strict=True)
-    )
+    if before.tickets is after.tickets:
+        return True
+    for was, now in zip(before.tickets, after.tickets, strict=True):
+        if was.published and now.merged:
+            return False
+    return True
 
 
 AGENT_COMMITS = frozenset({Kind.COMMIT, Kind.RECORD})
 COMMITS = frozenset({*AGENT_COMMITS, Kind.PUBLISH})
+AGENT_COMMIT_OWNER = {
+    f"{kind.value} {name.value}": name for kind in AGENT_COMMITS for name in NAMES
+}
 
 
 def untouched(before: State, action: str, _: State) -> bool:
     """A branch a role of its run committed on is never committed on after the run."""
-    return not any(
-        before.of(name).published
-        and action in {f"{kind.value} {name.value}" for kind in AGENT_COMMITS}
-        for name in NAMES
-    )
+    name = AGENT_COMMIT_OWNER.get(action)
+    return name is None or not before.of(name).published
 
 
 def guarded(state: State, action: Action) -> bool:

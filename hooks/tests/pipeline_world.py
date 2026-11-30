@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -243,6 +245,24 @@ const CHECKED = new Set([
   'type', 'properties', 'required', 'items', 'enum', 'pattern', 'minItems', 'anyOf',
   'additionalProperties', 'description',
 ])
+const PATTERNS = new Map()
+function pattern(src) {
+  let re = PATTERNS.get(src)
+  if (!re) {
+    re = new RegExp(src)
+    PATTERNS.set(src, re)
+  }
+  return re
+}
+const rawCatalogue = Object.fromEntries(
+  Object.entries(catalogue).map(([k, v]) => [k, JSON.stringify(v)]))
+const hasTokens = Object.fromEntries(
+  Object.entries(rawCatalogue).map(([k, s]) => [k, /@previous|@title|@now|@moved/.test(s)]))
+const schemaIds = new WeakMap()
+let nextSchemaId = 1
+const checkedSchemas = new Set()
+const ROUND_RE = /-(\\d+)$/
+const MOVED_RE = /"id": "(C\\d+-\\d+)"/
 function is(type, value) {
   if (type === 'null') return value === null
   if (type === 'integer') return Number.isInteger(value)
@@ -267,7 +287,7 @@ function refused(schema, value, at) {
   if (schema.enum && !schema.enum.includes(value)) {
     found.push(`${at}: ${shown} is not one of ${schema.enum.join(', ')}`)
   }
-  if (schema.pattern && typeof value === 'string' && !new RegExp(schema.pattern).test(value)) {
+  if (schema.pattern && typeof value === 'string' && !pattern(schema.pattern).test(value)) {
     found.push(`${at}: ${shown} does not match ${schema.pattern}`)
   }
   if (Array.isArray(value)) {
@@ -336,16 +356,30 @@ async function main() {
       const name = run.answers[options.label]
       const answer = catalogue[name]
       if (answer == null) return null
-      const round = Number((options.label.match(/-(\\d+)$/) || [0, 0])[1])
-      const moved = (prompt.match(/"id": "(C\\d+-\\d+)"/) || [])[1]
-      const text = JSON.stringify(answer)
-        .replace(/"@previous"/g, JSON.stringify(`C${round - 1}-1`))
-        .replace(/@title/g, lastTitle)
-        .replace(/@now/g, `round ${round}`)
-        .replace(/"@moved"/g, JSON.stringify(moved || 'no id in the prompt'))
-      const found = options.schema ? refused(options.schema, JSON.parse(text), name) : []
-      if (found.length) broken[`${options.label} ${name}`] = found
+      let text = rawCatalogue[name]
+      if (hasTokens[name]) {
+        const round = Number((options.label.match(ROUND_RE) || [0, 0])[1])
+        const moved = (prompt.match(MOVED_RE) || [])[1]
+        text = text
+          .replace(/"@previous"/g, JSON.stringify(`C${round - 1}-1`))
+          .replace(/@title/g, lastTitle)
+          .replace(/@now/g, `round ${round}`)
+          .replace(/"@moved"/g, JSON.stringify(moved || 'no id in the prompt'))
+      }
       const parsed = JSON.parse(text)
+      if (options.schema) {
+        let sid = schemaIds.get(options.schema)
+        if (!sid) {
+          sid = nextSchemaId++
+          schemaIds.set(options.schema, sid)
+        }
+        const key = `${sid}\\0${name}\\0${text}`
+        if (!checkedSchemas.has(key)) {
+          checkedSchemas.add(key)
+          const found = refused(options.schema, parsed, name)
+          if (found.length) broken[`${options.label} ${name}`] = found
+        }
+      }
       const first = (parsed.findings || [])[0]
       if (options.label.startsWith('critique') && first) lastTitle = first.title
       return parsed
@@ -399,6 +433,19 @@ def scripted(actions: list[Action], *, local: bool = False) -> dict[str, object]
     return {"args": args, "answers": {action.label: key(action.answer) for action in answers}}
 
 
+def _run_chunk(
+    node: str, pipeline: Path, *, catalogue: dict[str, object], chunk: list[dict[str, object]]
+) -> dict[str, Any]:
+    ran = subprocess.run(  # noqa: S603 # -- a fixed argv, no shell
+        [node, "-e", HARNESS, str(pipeline)],
+        input=json.dumps({"catalogue": catalogue, "runs": chunk}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(ran.stdout)
+
+
 def play(
     runs: list[list[Action]], local: list[list[Action]] | None = None, pipeline: Path = PIPELINE
 ) -> Batch:
@@ -407,16 +454,25 @@ def play(
     catalogue = {key(answer): concrete for answer, concrete in CONCRETE.items()}
     node = shutil.which("node")
     assert node, "node runs the workflow script"
-    ran = subprocess.run(  # noqa: S603 # -- a fixed argv, no shell
-        [node, "-e", HARNESS, str(pipeline)],
-        input=json.dumps({"catalogue": catalogue, "runs": batch}),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    out = json.loads(ran.stdout)
-    refused = [f"{call}: {line}" for call, lines in out["broken"].items() for line in lines]
+    workers = min(os.cpu_count() or 1, 8) if len(batch) >= 2000 else 1
+    if workers == 1:
+        outs = [_run_chunk(node, pipeline, catalogue=catalogue, chunk=batch)]
+    else:
+        chunks = [batch[i::workers] for i in range(workers)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parts = list(
+                pool.map(lambda c: _run_chunk(node, pipeline, catalogue=catalogue, chunk=c), chunks)
+            )
+        ordered: list[dict[str, Any]] = [{} for _ in batch]
+        for offset, part in enumerate(parts):
+            for idx, item in enumerate(part["played"]):
+                ordered[offset + idx * workers] = item
+        outs = parts
+    refused = [
+        f"{call}: {line}" for out in outs for call, lines in out["broken"].items() for line in lines
+    ]
     assert not refused, "answers the workflow's schema refuses:\n" + "\n".join(refused)
+    raw_played = outs[0]["played"] if workers == 1 else ordered
     played = [
         Played(
             tuple((label, phase) for label, phase in raw["calls"]),
@@ -424,13 +480,20 @@ def play(
             raw,
             tuple((label, rounds) for label, rounds in raw["told"]),
         )
-        for raw in out["played"]
+        for raw in raw_played
     ]
+    shown: dict[str, set[str]] = {}
+    shapes_by_keys: dict[str, dict[str, Any]] = {}
+    for out in outs:
+        for role, prompts in out["shown"].items():
+            shown.setdefault(role, set()).update(prompts)
+        for shape in out["shapes"]:
+            shapes_by_keys.setdefault(",".join(sorted(shape)), shape)
     effects = {
         Role(role): frozenset().union(*map(_role_commands, prompts))
-        for role, prompts in out["shown"].items()
+        for role, prompts in shown.items()
     }
-    return Batch(played, effects, out["shapes"])
+    return Batch(played, effects, list(shapes_by_keys.values()))
 
 
 FORCED = {
