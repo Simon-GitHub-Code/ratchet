@@ -72,10 +72,10 @@ Write a ticket's `## Conjecture`, `## Size` and `## Operability` from what the o
    - Write the estimate as two lines: `- Product lines: <N>` and `- Product files: <M>`.
    - **A ticket:** the block goes on the ticket itself, even when its siblings share a parent spec, since the preflight reads `## Size` only from the ticket's own body.
    - **A spec that has not been split:** write no `## Size`. Make the estimate all the same, for the ceiling case below.
-   - The ceilings are `product_lines` and `product_files` of `[ceilings.change]` in `quality/thresholds.toml`.
-   - Be honest and not hopeful: the spec stage estimates the whole change again and stops it when it is larger.
-   - **The estimate passes a ceiling:** write it as it is, and the ticket with it. The feature run splits a ticket whose `## Size` passes a ceiling before it builds, by size and without a question, as ADR 0046 says.
-   - **A spec that has not been split, whose estimate passes a ceiling:** `/mattpocock-skills:to-tickets` slices a spec by what a person can use and not by its size, so name in the reply the argument that asks it for slices under both ceilings, with both numbers in it.
+   - The hard stop/split ceilings are `product_lines_hard` and `product_files_hard` of `[ceilings.change]` in `quality/thresholds.toml` when declared (falling back to `product_lines` and `product_files` only when the `_hard` keys are absent). `product_lines` and `product_files` alone are the **autonomous auto-merge ceilings** (ADR 0104): a coherent change between the autonomous and hard ceilings passes `change-size` with a warning and routes to `merge: owner` (`size`). Do not treat `product_lines` as a hard cap or split coherent work solely to stay under it.
+   - Be honest and not hopeful: the spec stage estimates the whole change again and stops it when it passes the hard ceiling.
+   - **The estimate passes a hard ceiling:** write it as it is, and the ticket with it. The feature run splits a ticket whose `## Size` passes a hard ceiling before it builds, by size and without a question, as ADR 0046 and ADR 0104 say.
+   - **A spec that has not been split, whose estimate passes a hard ceiling:** `/mattpocock-skills:to-tickets` slices a spec by what a person can use and not by its size, so name in the reply the argument that asks it for slices under both hard ceilings, with both numbers in it.
 
    **The `## Operability` block.** Write one line per concern the binding's application types are asked. Take each line from the ticket and the binding's Feature flags, Telemetry and Limits sections, or write `none` and why.
    - `- Flag:` the flag the behaviour ships behind. It takes one of three forms:

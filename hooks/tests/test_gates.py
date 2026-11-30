@@ -914,6 +914,7 @@ def test_change_size_two_tier_warns_between_autonomous_and_hard_ceilings_and_blo
     assert "change-size: warning: product files: 2 changed, over autonomous ceiling 1" in out
     assert "change-size: warning: product lines: 7 added, over autonomous ceiling 4" in out
     assert "requires owner merge" in out
+    assert "do not split or trim while within hard ceiling" in out
 
     write(root, "src/c.py", "".join(f"c{n} = {n}\n" for n in range(5)))
     write(root, "src/d.py", "d = 1\n")

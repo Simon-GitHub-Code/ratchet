@@ -407,7 +407,7 @@ const ESTIMATE_FIELD = {
       recordLines: { type: 'integer', description: 'Lines of non-Markdown records the change is likely to add that count as product; 0 when none (Markdown docs and declared generated files are not counted)' },
       proposedSplit: {
         type: 'array',
-        description: 'When the product lines (implementation and records, plus those already measured) would pass the product ceiling, or your tests plus the critic\'s the test ceiling: two or more tickets that each fit, with the acceptance criteria each carries; empty when the change fits',
+        description: 'When the product lines (implementation and records, plus those already measured) would pass the hard product ceiling (`hardCeiling` when printed apart from `ceiling`, otherwise `ceiling`), or your tests plus the critic\'s the test ceiling: two or more tickets that each fit, with the acceptance criteria each carries; empty when the change fits (do not split a coherent change that sits between the autonomous `ceiling` and `hardCeiling`, as it finishes for owner merge)',
         items: {
           type: 'object',
           properties: {
@@ -1231,10 +1231,13 @@ ${flagRule().spec}
    ticket is split. Write the tests the criteria need, never fewer to fit.
 6. Estimate the whole change against the two ceilings and return it as \`changeEstimate\`. The
    product side is the implementation plus any ADRs and glossary entries (\`implementationLines\`,
-   \`recordLines\`): it is held to the product ceiling, as is the product code already measured.
+   \`recordLines\`): it is held to the hard product ceiling (\`hardCeiling\` when printed apart from
+   the autonomous \`ceiling\`, otherwise \`ceiling\`), as is the product code already measured.
+   Changes between the autonomous \`ceiling\` and \`hardCeiling\` finish normally and route to owner
+   merge, so never split or trim coherent work solely to stay under the autonomous ceiling.
    The test side is the tests already measured (spec, fixtures), ${criticEstimate(CRITIC)}
    held to the test ceiling. Be honest and not hopeful: the fix agent cannot cut a change down by
-   revising code. When either side passes its ceiling, put the split in \`proposedSplit\`: two or
+   revising code. When either side passes its stop ceiling, put the split in \`proposedSplit\`: two or
    more tickets, each of which fits both, each with the acceptance criteria it carries and, in
    \`promises\`, the ticket's own \`- [ ]\` lines it carries, copied verbatim, every such line in
    exactly one part. The run then stops, and the orchestrator files the parts as tickets itself.
