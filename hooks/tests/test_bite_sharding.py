@@ -527,3 +527,38 @@ def test_two_binding_rows_sharing_one_entry_point_prove_each_bite_once(
     assert run_bite(root) == 0
     proved = proved_faults(capsys.readouterr().out)
     assert proved == [("formal", "first"), ("formal", "second")]
+
+
+def test_explicit_bite_weight_overrides_heuristic_and_validates_positive_int() -> None:
+    good = (
+        '[[bite]]\ngate = "lint"\nname = "heavy"\n'
+        'write = { path = "src/a.txt", content = "x\\n" }\n'
+        'expect = "L001"\nargs = ["src/a.txt"]\nweight = 20\n'
+    )
+    registry, problems = project_bite.read_registry(good)
+    assert problems == []
+    assert registry.bites[0].weight == 20
+    row = project_bite.Row("lint", "tool", "0", "just lint")
+    assert project_bite.fault_weight((row, [registry.bites[0]])) == 20
+
+    for bad_value in ("0", "-3", "true", '"5"'):
+        bad = good.replace("weight = 20", f"weight = {bad_value}")
+        _, errs = project_bite.read_registry(bad)
+        assert any("'weight' is a positive integer" in err for err in errs), bad_value
+
+
+def test_slice_tasks_clusters_shared_gate_args_and_splits_oversized_groups() -> None:
+    shared_a = [make_task(f"authz/a-{i}", tier="1") for i in range(3)]
+    shared_b = [make_task(f"formal/f-{i}", tier="2") for i in range(5)]
+    singles = [make_task(f"lint/l-{i}", tier="0", args=(f"src/l{i}.txt",)) for i in range(16)]
+    tasks = [*shared_a, *shared_b, *singles]
+
+    assert project_bite.check_shards(tasks, 4) == 0
+    slices = [project_bite.slice_tasks(tasks, project_bite.Shard(i, 4)) for i in range(1, 5)]
+    authz_counts = [sum(1 for row, _ in part if row.gate == "authz") for part in slices]
+    assert sorted(authz_counts) == [0, 0, 0, 3]
+    formal_counts = [sum(1 for row, _ in part if row.gate == "formal") for part in slices]
+    assert sum(formal_counts) == 5
+    assert max(formal_counts) == 2
+    loads = [sum(project_bite.fault_weight(task) for task in part) for part in slices]
+    assert max(loads) - min(loads) <= 1

@@ -396,3 +396,59 @@ def test_check_unrecorded_catches_zero_da_lines_and_missing_files_in_lcov(tmp_pa
     assert coverage_groups.problems(root, [info], check_unrecorded=True) == [expected]
     info.write_text("TN:\nSF:src/app/b.py\nDA:1,1\nDA:2,0\nend_of_record\n", encoding="utf-8")
     assert coverage_groups.problems(root, [info], check_unrecorded=True) == [expected]
+
+
+def test_only_restricts_judgement_and_unrecorded_checks_and_fails_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    thresholds = THRESHOLDS.replace("line = 50.0", "line = 50.0\nbranch = 100.0")
+    root = project(tmp_path, thresholds=thresholds)
+    write(root, "src/core/other.py", "u = 1\n")
+    write(root, "src/core/planted.py", "p = 2\n")
+    xml = (
+        f"<coverage><sources><source>{root}</source></sources><packages><package><classes>"
+        '<class filename="src/core/a.py"><lines><line number="1" hits="1"/></lines></class>'
+        '<class filename="src/core/other.py"><lines><line number="1" hits="0"/></lines></class>'
+        '<class filename="src/app/b.py"><lines><line number="1" hits="0"/></lines></class>'
+        "</classes></package></packages></coverage>"
+    )
+    (root / "coverage.xml").write_text(xml, encoding="utf-8")
+
+    argv = ["x", "--root", str(root), "--only", "src/core/a.py"]
+    assert coverage_groups.main(argv) == 0
+    assert "python.coverage.core: 100.0% lines, 100.0% branches" in capsys.readouterr().out
+
+    assert (
+        coverage_groups.main(
+            ["x", "--root", str(root), "--only", "src/core/a.py", "--only", "src/core/other.py"]
+        )
+        == 1
+    )
+    assert "needs 100%" in capsys.readouterr().out
+
+    assert (
+        coverage_groups.main(
+            [
+                "x",
+                "--root",
+                str(root),
+                "--check-unrecorded",
+                "--only",
+                "src/core/a.py",
+                "--only",
+                "src/core/planted.py",
+            ]
+        )
+        == 1
+    )
+    out = capsys.readouterr().out
+    assert "src/core/planted.py in python.coverage.core has no recorded executable lines" in out
+    assert "src/core/other.py" not in out
+
+    assert coverage_groups.main(["x", "--root", str(root), "--only", "src/core/nope.py"]) == 1
+    assert "--only matched no measured file" in capsys.readouterr().out
+
+    assert (
+        coverage_groups.main(["x", "--root", str(root), "--only", "src/core/a.py", "--write"]) == 1
+    )
+    assert "--only cannot be used with --write" in capsys.readouterr().out
