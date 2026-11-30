@@ -422,7 +422,10 @@ Chain = tuple[Rule, ...]
 
 
 def advice(world: World, chain: Chain = CHAIN) -> Advice:
-    return next(rule.advice for rule in chain if rule.holds(world))
+    for rule in chain:
+        if rule.holds(world):
+            return rule.advice
+    raise StopIteration
 
 
 def swapped(rule: Rule, *by: Rule) -> Chain:

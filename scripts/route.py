@@ -820,11 +820,17 @@ def checked_out(root: Path) -> set[str]:
 
 def unowned_branches(checkout: Checkout) -> list[str]:
     root, default = checkout.root, checkout.default_branch
+    if not gatelib.has_other_local_branches(root, default, checkout.branch):
+        return []
     listed = gatelib.git(root, "branch", "--no-merged", default, "--format=%(refname:short)")
     candidates = [name for name in (listed or "").split() if name not in (default, checkout.branch)]
     if not candidates:
         return []
-    held = checked_out(root)
+    held = (
+        set()
+        if (root / ".git").is_dir() and not (root / ".git/worktrees").is_dir()
+        else checked_out(root)
+    )
     names = [name for name in candidates if name not in held and not owned_by_a_run(root, name)]
     return sorted(names, key=lambda name: first_commit_time(root, default, name))
 
