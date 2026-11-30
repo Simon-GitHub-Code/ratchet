@@ -381,3 +381,31 @@ def test_a_non_matching_plugin_does_not_overwrite_a_pinned_record(tmp_path: Path
     session.record_plugin(root, other_copy)
     assert not recorded(root).is_symlink()
     assert recorded(root).read_text(encoding="utf-8") == f"{other_copy}\n"
+
+
+def test_session_announces_two_tier_change_size_ceilings_when_hard_ceiling_exceeds_autonomous(
+    tmp_path: Path,
+) -> None:
+    root = checkout(tmp_path, stanza=True, binding=True)
+    thresholds = root / "quality/thresholds.toml"
+    thresholds.parent.mkdir(parents=True)
+    thresholds.write_text(
+        "[ceilings.change]\nproduct_files = 25\nproduct_lines = 1000\n",
+        encoding="utf-8",
+    )
+    assert session.change_size_note(root) == ""
+    assert "Change size (ADR 0104)" not in (session.message(root, plugin(tmp_path)) or "")
+
+    thresholds.write_text(
+        "[ceilings.change]\n"
+        "product_files = 25\n"
+        "product_files_hard = 60\n"
+        "product_lines = 1000\n"
+        "product_lines_hard = 2500\n",
+        encoding="utf-8",
+    )
+    text = session.message(root, plugin(tmp_path)) or ""
+    assert "Change size (ADR 0104):" in text
+    assert "1000 autonomous / 2500 hard added hand-written product lines" in text
+    assert "25 autonomous / 60 hard product files" in text
+    assert "Do not split, trim, or refuse coherent work" in text

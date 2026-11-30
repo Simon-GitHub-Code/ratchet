@@ -443,7 +443,10 @@ def _judge(root: Path, base: str, *, size: Size, limits: Ceilings) -> int:
     if reasons := over(size, limits):
         return gatelib.report("change-size", reasons, base)
     for warning in over_autonomous(size, limits):
-        print(f"change-size: warning: {warning}; requires owner merge")
+        print(
+            f"change-size: warning: {warning}; passes green, requires owner merge"
+            " (do not split or trim while within hard ceiling)"
+        )
     return gatelib.report("change-size", [], base)
 
 

@@ -9,6 +9,7 @@ from ratchet_guards import events
 from ratchet_guards.hook import PLUGIN_ROOT, common_directory, repository_root
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import change_size
 import plugin_pin
 
 BINDING = Path("docs/process/binding.md")
@@ -110,6 +111,27 @@ def unpinned(root: Path, plugin_root: Path) -> str:
     return NOT_PINNED.format(plugin=plugin_root)
 
 
+def change_size_note(root: Path) -> str:
+    limits = change_size.ceilings(root)
+    pairs = (
+        (limits.product_lines, limits.product_lines_hard, "added hand-written product lines"),
+        (limits.product_files, limits.product_files_hard, "product files"),
+    )
+    parts = [
+        f"{soft} autonomous / {hard} hard {label}"
+        for soft, hard, label in pairs
+        if soft is not None and hard is not None and hard > soft
+    ]
+    if not parts:
+        return ""
+    return (
+        f"Change size (ADR 0104): {', '.join(parts)}. "
+        "Do not split, trim, or refuse coherent work to stay under the autonomous ceiling; "
+        "changes between autonomous and hard pass change-size with a warning and route to "
+        "owner merge."
+    )
+
+
 def message(cwd: Path, plugin_root: Path = PLUGIN_ROOT, run: Runner = run_route) -> str | None:
     root = repository_root(cwd)
     if not (root / ".git").exists():
@@ -119,7 +141,12 @@ def message(cwd: Path, plugin_root: Path = PLUGIN_ROOT, run: Runner = run_route)
     elif not (root / BINDING).is_file():
         parts = [NO_BINDING.format(root=root)]
     else:
-        parts = [ADOPTED.format(root=root), unpinned(root, plugin_root), stance(plugin_root)]
+        parts = [
+            ADOPTED.format(root=root),
+            unpinned(root, plugin_root),
+            change_size_note(root),
+            stance(plugin_root),
+        ]
     parts.append(next_step(root, plugin_root, run))
     return "\n\n".join(part for part in parts if part)
 
