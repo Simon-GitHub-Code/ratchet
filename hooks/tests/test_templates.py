@@ -150,9 +150,14 @@ def test_the_long_gates_run_one_job_per_shard_the_binding_counts(
     workflow: str, tmp_path: Path
 ) -> None:
     text = WORKFLOWS[workflow]
-    assert "shard: ${{ fromJSON(needs.shape.outputs.shards) }}" in text
-    assert "SHARD: ${{ matrix.shard }}" in text
-    assert "SHARDS: ${{ needs.shape.outputs.count }}" in text
+    if workflow == "ci.yml":
+        assert "include: ${{ fromJSON(needs.shape.outputs.tier1_long_matrix) }}" in text
+        assert "SHARD: ${{ matrix.shard }}" in text
+        assert "SHARDS: ${{ matrix.shards }}" in text
+    else:
+        assert "shard: ${{ fromJSON(needs.shape.outputs.shards) }}" in text
+        assert "SHARD: ${{ matrix.shard }}" in text
+        assert "SHARDS: ${{ needs.shape.outputs.count }}" in text
     needs_just()
     code, outputs, _ = shards(BINDING, tmp_path, workflow)
     assert (code, outputs["count"], outputs["list"]) == (0, "1", "[1]")
