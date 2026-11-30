@@ -494,7 +494,7 @@ import json, re, shutil, sys
 from pathlib import Path
 plugin, scratch, *repositories = map(Path, sys.argv[1:])
 sys.path.insert(0, str(plugin / "scripts"))
-import conformance
+import conformance, gatelib
 templates = plugin / "skills"
 pristine = scratch / "_pristine"
 shutil.copytree(templates / "init/templates", pristine, symlinks=True)
@@ -505,9 +505,11 @@ for label, mutate in conformance.mutations():
     target = scratch / re.sub(r"\\W+", "-", label)
     shutil.copytree(pristine, target, symlinks=True)
     mutate(target)
-    found[label] = [list(failure.key()) for _, failure in conformance.raised(target)]
+    with gatelib.cached_git(), gatelib.cached_listings():
+        found[label] = [list(failure.key()) for _, failure in conformance.raised(target)]
 for repository in repositories:
-    found[repository.name] = [list(f.key()) for _, f in conformance.raised(repository)]
+    with gatelib.cached_git(), gatelib.cached_listings():
+        found[repository.name] = [list(f.key()) for _, f in conformance.raised(repository)]
 print(json.dumps(found))
 """
 PLUGIN_PARTS = (".claude-plugin", "scripts", "skills", "hooks/ratchet_guards")

@@ -1956,3 +1956,11 @@ def test_observe_reads_branch_dirty_and_origin_across_unborn_detached_and_worktr
     assert wt_obs.branch == "side"
     assert wt_obs.forge is True
     git(root, "worktree", "remove", "--force", str(worktree))
+
+
+def test_merged_features_returns_empty_when_packed_refs_has_no_feature_branches(
+    tmp_path: Path,
+) -> None:
+    root = repository(tmp_path / "repo")
+    (root / ".git/packed-refs").write_text("# pack-refs with: peeled fully-peeled sorted \n")
+    assert route.merged_features(root, "main") == []

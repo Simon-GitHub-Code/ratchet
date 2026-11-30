@@ -64,6 +64,8 @@ def behind(root: Path, default: str, formal: Formal) -> Behind | None:
 
 
 def started(root: Path) -> bool:
+    if not gatelib.has_refs(root, f"refs/heads/{NAMESPACE}", f"refs/remotes/origin/{NAMESPACE}"):
+        return False
     refs = gatelib.git(
         root,
         "for-each-ref",
@@ -75,6 +77,8 @@ def started(root: Path) -> bool:
 
 
 def waiting(root: Path, default: str) -> str | None:
+    if not gatelib.has_refs(root, f"refs/heads/{NAMESPACE}"):
+        return None
     listed = gatelib.git(
         root,
         "branch",

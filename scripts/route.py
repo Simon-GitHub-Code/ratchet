@@ -319,15 +319,19 @@ def blocking(tickets: list[preflight.Ticket], root: Path, gh: preflight.Runner) 
 
 
 def merged_features(root: Path, default_branch: str) -> list[str]:
+    if not gatelib.has_refs(root, "refs/heads/feature"):
+        return []
+    heads = gatelib.git(
+        root, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/feature/"
+    )
+    if not heads:
+        return []
     merges = (
         gatelib.git(root, "rev-list", "--merges", "--first-parent", "--parents", default_branch)
         or ""
     )
     merged = {parent for line in merges.splitlines() for parent in line.split()[2:]}
-    heads = gatelib.git(
-        root, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/feature/"
-    )
-    pairs = [line.split(" ", 1) for line in (heads or "").splitlines()]
+    pairs = [line.split(" ", 1) for line in heads.splitlines()]
     return [name for name, tip in pairs if tip in merged]
 
 
@@ -351,6 +355,8 @@ def finished(root: Path, tickets: list[preflight.Ticket], merged: list[str]) -> 
 def blocked_runs(
     root: Path, default_branch: str, tickets: list[preflight.Ticket] | None = None
 ) -> dict[str, str]:
+    if not gatelib.has_refs(root, "refs/stash"):
+        return {}
     by_branch = {own_branch(ticket): ticket for ticket in tickets or []}
     listing = gatelib.git(root, "stash", "list", "--format=%gd%x09%gs") or ""
     found: dict[str, str] = {}

@@ -265,7 +265,7 @@ def settled(
     root: Path, commit: str, reviews: Sequence[Review], *, key: str, kind: Kind | None
 ) -> bool:
     counting = [review for review in reviews if not review.problems and key in review.keys]
-    if kind is None:
+    if not counting or kind is None:
         return bool(counting)
     arrival = first_held(root, commit, kind)
     if arrival is None:

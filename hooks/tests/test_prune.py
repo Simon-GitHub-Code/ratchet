@@ -400,3 +400,22 @@ def test_a_prune_change_without_the_record_is_the_owners(tmp_path: Path) -> None
     write(tmp_path, "README.md", "# A\n")
     commit(tmp_path, "docs(prune): the readme")
     assert [reason.code for reason in merge_ready.judge(tmp_path, "main", "HEAD")] == ["record"]
+
+
+def test_landed_since_pass_handles_diamond_merges_and_side_branch_recorded_commit(
+    tmp_path: Path,
+) -> None:
+    repository(tmp_path, BASE)
+    git(tmp_path, "switch", "-q", "-c", "side-a")
+    write(tmp_path, "a.txt", "1\n")
+    commit(tmp_path, "docs(prune): prune on side-a")
+    mark = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "switch", "-q", "-c", "side-b")
+    write(tmp_path, "b.txt", "2\n")
+    commit(tmp_path, "feat: branch b")
+    git(tmp_path, "switch", "-q", "main")
+    git(tmp_path, "merge", "-q", "--no-ff", "--no-edit", "side-a")
+    git(tmp_path, "merge", "-q", "--no-ff", "--no-edit", "side-b")
+    assert documents.landed_since_pass(tmp_path, "main") == 1
+    write(tmp_path, str(documents.PASSED), f"{mark}\n")
+    assert documents.landed_since_pass(tmp_path, "main") == 1

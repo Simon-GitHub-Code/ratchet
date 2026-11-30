@@ -33,6 +33,8 @@ EXCLUDED_FILES = frozenset(
 def raw_tree_id(copy: Path, scratch: Path) -> str:
     work = scratch / "oracle"
     shutil.copytree(repos.skeleton(), work / ".git", symlinks=True)
+    regular: list[tuple[str, str, Path]] = []
+    entries: list[str] = []
     for directory, names, files in os.walk(copy):
         linked = [name for name in names if (Path(directory) / name).is_symlink()]
         names[:] = [name for name in names if name not in EXCLUDED_DIRS]
@@ -42,12 +44,30 @@ def raw_tree_id(copy: Path, scratch: Path) -> str:
             if relative in EXCLUDED_FILES:
                 continue
             if path.is_symlink():
-                mode, sha = "120000", hash_object(work, "--stdin", feed=str(path.readlink()))
+                sha = hash_object(work, "--stdin", feed=str(path.readlink()))
+                entries.append(f"120000 {sha}\t{relative}\n")
             else:
                 executable = path.stat().st_mode & stat.S_IXUSR
                 mode = "100755" if executable else "100644"
-                sha = hash_object(work, "--no-filters", str(path))
-            repos.git(work, "update-index", "--add", "--cacheinfo", f"{mode},{sha},{relative}")
+                regular.append((mode, relative, path))
+    if regular:
+        done = subprocess.run(  # noqa: S603 # -- a fixed argv, git from PATH
+            ["git", "-C", str(work), "hash-object", "-w", "--no-filters", "--stdin-paths"],  # noqa: S607
+            input="\n".join(str(path) for _, _, path in regular) + "\n",
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for (mode, relative, _), sha in zip(regular, done.stdout.splitlines(), strict=True):
+            entries.append(f"{mode} {sha}\t{relative}\n")
+    if entries:
+        subprocess.run(  # noqa: S603 # -- a fixed argv, git from PATH
+            ["git", "-C", str(work), "update-index", "--index-info"],  # noqa: S607
+            input="".join(entries),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
     return repos.git(work, "write-tree")
 
 
