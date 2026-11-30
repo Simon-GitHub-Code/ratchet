@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.27
+
+This patch release holds pull request #501: making ADR 0104's two-tier change-size ceilings unmistakable to agents at session start, in gate warnings, and across every planning and pipeline skill so coherent work is not unnecessarily split or trimmed to stay under the autonomous ceiling.
+
+Upgrade from 0.15.26 as the README's Upgrading section says. These changes reach the project:
+
+- **Announce autonomous vs hard change-size ceilings at session start and across skills (#501).** `hooks/ratchet_guards/session.py` injects a one-line `Change size (ADR 0104)` notice into `SessionStart` whenever a repository declares `product_lines_hard > product_lines` or `product_files_hard > product_files` in `quality/thresholds.toml`. `scripts/change_size.py` clarifies the warning band message (`passes green, requires owner merge (do not split or trim while within hard ceiling)`), and `skills/conjecture/SKILL.md`, `skills/feature/SKILL.md`, `skills/method/SKILL.md`, and `workflows/pipeline.js` explicitly distinguish the autonomous auto-merge ceiling from the hard stop/split ceiling.
+
 ## 0.15.26
 
 This patch release holds pull requests #498 and #499: clustering same-`(gate, args)` bite faults onto the same CI shard so clean-run deduplication fires across sharded runs, adding repeatable `coverage_groups.py --only <glob>` filtering for narrowed coverage bites, and cutting git subprocess overhead in `route.py`, `triggers.py`, and `documents.py`.
