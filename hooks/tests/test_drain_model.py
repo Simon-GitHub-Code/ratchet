@@ -206,7 +206,7 @@ def committed_while_marked(*, gate: bool) -> list[str]:
     ]
 
 
-@pytest.mark.shard_slot(17)
+@pytest.mark.shard_slot(0)
 def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_path() -> None:
     found = search(gate=False)
     for name in ALL_RULES:
