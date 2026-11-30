@@ -421,3 +421,12 @@ def test_the_route_names_the_review_a_declared_event_owes(
     assert step.command == route.ARCHITECTURE
     assert step.why.startswith("the declared life event `deployed` reopens the architecture:")
     assert step.why.endswith(f"Or carry on with {route.SPEC}: a declared event is never red")
+
+
+def test_a_preexisting_review_does_not_settle_an_uncommitted_kind_arrival(tmp_path: Path) -> None:
+    root = repository(
+        tmp_path,
+        {BINDING: binding(REVIEW_ROW), "docs/adr/0002-review.md": record("code:stored-format")},
+    )
+    write(root, "src/store.py", STORE)
+    assert [review.trigger for review in triggers.reviews_owed(root)] == ["code:stored-format"]
