@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.29
+
+This patch release holds pull requests #509 and #510: cutting git subprocess overhead across `documents.py`, `gatelib.py`, and `route.py`, adding a generic `--touches` path check to `lane.py`, and speeding up Ratchet's own CI lanes and test suite.
+
+Upgrade from 0.15.28 as the README's Upgrading section says. These changes reach the project:
+
+- **Faster `documents.py`, `gatelib.py`, and `route.py` (#510).** `scripts/documents.py` checks `_prunable_citations(root)` before spawning `git log` in `due()` and short-circuits on the first stale pair. `scripts/gatelib.py` shares non-`None` `RAW` cache entries between `git()` and `git_strict()` and adds `ignore_prefixes` filtering to `has_other_local_branches()`. `scripts/route.py` filters feature branches via `ignore_prefixes` and skips `first_commit_time()` (`git log`) when at most one unowned branch is present.
+- **Generic `--touches` check in `lane.py` and faster release/floor CI lanes (#509, #510).** `scripts/lane.py` adds `--touches <base> <paths...>` so workflows can detect when a PR modifies runtime or CI floor files without hardcoding stack-specific paths inside Ratchet, while Ratchet's own CI gates Python 3.11 runtime shards to floor-touching PRs/nightly/non-proven `main`, fast-lanes release metadata PRs, speeds up model/repo tests, and shrinks `test_shards` from 16 to 12.
+
 ## 0.15.28
 
 This patch release holds pull requests #503, #504, #505, #506, and #507: preventing `Remove` collection-empty bites from false-triggering on normal edits, skipping `bite` in `parallel.py` when a targeted gate fails, dynamically sizing `tier1-long` CI shards from the change, preserving warm lanes and speeding up scratch restore in `project_bite.py`, and cutting git subprocess overhead across `merge_ready.py`, `route.py`, `conformance.py`, and `upgrade.py`.
