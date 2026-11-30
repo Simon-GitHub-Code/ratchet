@@ -22,7 +22,26 @@ PAGES: dict[str, tuple[str, ...]] = {
     "docs/model/safeguard.md": (PROSE, TESTS.format("safeguard_model")),
     "README.md": (PROSE,),
     "CHANGELOG.md": (TESTS.format("release"),),
+    ".claude-plugin/plugin.json": (
+        TESTS.format("plugin"),
+        TESTS.format("release"),
+        TESTS.format("release_edges"),
+    ),
+    ".claude-plugin/marketplace.json": (
+        TESTS.format("conformance_companions"),
+        TESTS.format("release"),
+    ),
 }
+FLOOR_PATHS = frozenset(
+    {
+        "pyproject.toml",
+        ".python-version",
+        "uv.lock",
+        "justfile",
+        "conftest.py",
+        ".github/workflows/ci.yml",
+    }
+)
 FULL_LANE = "full"
 PAGES_LANE = "pages"
 
@@ -72,8 +91,17 @@ def lane_for(base: str) -> str:
     return FULL_LANE if tests is None else " ".join([PAGES_LANE, *tests])
 
 
+def needs_floor(base: str) -> bool:
+    paths = changed(base) if base else None
+    return paths is None or any(path in FLOOR_PATHS for path in paths)
+
+
 def main(argv: list[str]) -> int:
-    print(lane_for(argv[1] if len(argv) > 1 else ""))
+    args = argv[1:]
+    if args[:1] == ["--floor"]:
+        print("true" if needs_floor(args[1] if len(args) > 1 else "") else "false")
+        return 0
+    print(lane_for(args[0] if args else ""))
     return 0
 
 
