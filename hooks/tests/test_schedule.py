@@ -444,3 +444,10 @@ def test_board_take_prefers_matching_runnable_task_and_falls_back() -> None:
     assert board.take(prefer=lambda task: task == "b1") == "b1"
     assert board.done("b1") == ()
     assert board.take(prefer=lambda _task: True) is None
+
+
+def test_board_take_avoids_matching_tasks_until_only_avoided_remain() -> None:
+    board = schedule.Board(["a1", "a2", "b1"], schedule.Schedule(), lambda task: task[0])
+    assert board.take() == "a1"
+    assert board.take(avoid=lambda task: task[0] == "a") == "b1"
+    assert board.take(avoid=lambda task: task[0] == "a") == "a2"
