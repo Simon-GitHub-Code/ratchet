@@ -2374,3 +2374,118 @@ def test_parallel_strips_repository_git_vars_while_preserving_index_file(
     assert f"index={wt_index}" in out
     assert f"other={elsewhere.resolve()}" in out
     assert "staged=staged.txt" in out
+
+
+def test_bite_waits_for_targeted_gates_and_skips_when_one_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = repos.repository(tmp_path / "repo")
+    (repo / "docs/process").mkdir(parents=True, exist_ok=True)
+    (repo / "docs/process/binding.md").write_text(
+        "# Binding\n\n## Gates\n\n"
+        "| Question | Tool | Tier | Floor | Entry point |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| lint | ruff | 0 | ok | `just lint` |\n"
+        "| coverage | cov | 1 | 100% | `just coverage` |\n",
+        encoding="utf-8",
+    )
+    (repo / "quality").mkdir(parents=True, exist_ok=True)
+    (repo / "quality/bites.toml").write_text(
+        '[[bite]]\ngate = "coverage"\nname = "drop"\nexpect = "under"\n'
+        'write = { path = "src/app.py", content = "bad\\n" }\n',
+        encoding="utf-8",
+    )
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src/app.py").write_text("ok = 1\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "seed")
+    git(repo, "checkout", "-q", "-b", "feat/check")
+    (repo / "src/app.py").write_text("ok = 2\n", encoding="utf-8")
+
+    log = tmp_path / "pass.log"
+    green_script = (
+        "import pathlib, sys, time\n"
+        "log, name = pathlib.Path(sys.argv[1]), sys.argv[2]\n"
+        "with log.open('a') as h: h.write(f'+{name}\\n')\n"
+        "if name == 'coverage': time.sleep(0.05)\n"
+        "with log.open('a') as h: h.write(f'-{name}\\n')\n"
+    )
+    pass_runner = shlex.join([sys.executable, "-c", green_script, str(log)])
+    assert (
+        run(
+            "--root",
+            str(repo),
+            "--runner",
+            pass_runner,
+            "--jobs",
+            "3",
+            "--",
+            "bite",
+            "coverage",
+            "lint",
+        )
+        == 0
+    )
+    events = log.read_text(encoding="utf-8").splitlines()
+    assert events.index("-coverage") < events.index("+bite")
+    capsys.readouterr()
+
+    fail_log = tmp_path / "fail.log"
+    red_script = (
+        "import pathlib, sys\n"
+        "log, name = pathlib.Path(sys.argv[1]), sys.argv[2]\n"
+        "with log.open('a') as h: h.write(f'{name}\\n')\n"
+        "raise SystemExit(1 if name == 'coverage' else 0)\n"
+    )
+    fail_runner = shlex.join([sys.executable, "-c", red_script, str(fail_log)])
+    assert (
+        run(
+            "--root",
+            str(repo),
+            "--runner",
+            fail_runner,
+            "--jobs",
+            "3",
+            "--",
+            "bite",
+            "coverage",
+            "lint",
+        )
+        == 1
+    )
+    out = capsys.readouterr().out
+    ran = fail_log.read_text(encoding="utf-8").splitlines()
+    assert "bite" not in ran
+    assert "lint" in ran
+    assert "bite: skipped (dependency coverage failed)\n" in out
+
+    assert (
+        run(
+            "--root",
+            str(repo),
+            "--runner",
+            pass_runner,
+            "--first",
+            "bite",
+            "--",
+            "bite",
+            "coverage",
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    diamond = {"coverage": {"a", "b"}, "a": {"c"}, "b": {"c"}}
+    assert parallel.bite_deps(repo, ["bite", "coverage"], existing=diamond, first=frozenset()) == {
+        "bite": {"coverage"}
+    }
+    assert (
+        parallel.bite_deps(
+            repo, ["bite", "coverage"], existing={"coverage": {"bite"}}, first=frozenset()
+        )
+        == {}
+    )
+    assert parallel.bite_deps(repo, ["bite"], existing={}, first=frozenset()) == {}
+    assert parallel.bite_deps(repo, ["lint", "coverage"], existing={}, first=frozenset()) == {}
+    monkeypatch.setattr(parallel.project_bite, "changed_gates", lambda _: frozenset({"other"}))
+    assert parallel.bite_deps(repo, ["bite", "coverage"], existing={}, first=frozenset()) == {}

@@ -5044,3 +5044,49 @@ def test_multi_lane_avoids_stealing_an_active_gates_faults_and_reuses_clean_runs
     assert project_bite.runs_on_other_lane(board, tasks, 2) is False
     assert project_bite.runs_on_other_lane(board, tasks, 3) is False
     assert board.take(avoid=functools.partial(project_bite.runs_on_other_lane, board, tasks)) == 2
+
+
+def test_editing_or_adding_a_file_under_a_remove_glob_does_not_trigger_changed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    emptied = bite("tests", "empty", 'remove = ["tests/*.t"]', expect="no test")
+    root = targeted(tmp_path, registry=bite("lint", WORD) + emptied + bite("slow", WORD))
+    write(root, "tests/one.t", "edited\n")
+    write(root, "tests/two.t", "added\n")
+    targets = project_bite.fault_targets(root, "main")
+    assert project_bite.targeted_by(targets, "tests/one.t", removed=False) == set()
+    assert project_bite.targeted_by(targets, "tests/one.t", removed=True) == {("tests", "empty")}
+    assert project_bite.gate_paths_changed(root, "main") == []
+    assert project_bite.changed_gates(root) == frozenset()
+    assert prove(root, "--changed") == 0
+    assert "touches no path that defines a gate; nothing to prove" in shown(capsys)
+    assert (
+        project_bite.could_affect(root, "main", [project_bite.Touched("tests/one.t", "fault")])
+        == []
+    )
+
+    (root / "tests/one.t").unlink()
+    assert project_bite.deleted_paths(root, "main") == {"tests/one.t"}
+    assert [t.path for t in project_bite.gate_paths_changed(root, "main") or []] == ["tests/one.t"]
+    assert project_bite.changed_gates(root) == frozenset({"tests"})
+
+
+def test_changed_gates_reports_targeted_pr_gates_and_empty_when_untargeted(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert project_bite.changed_gates(plain) == frozenset()
+
+    adopted = repos.repository(tmp_path / "adopted")
+    git(adopted, "checkout", "-q", "-b", "adopt")
+    write(adopted, BINDING, "| lint | a tool | 0 | ok | `just lint` |\n")
+    assert project_bite.changed_gates(adopted) == frozenset()
+
+    swap = 'replace = [{ path = "src/code.txt", old = "clean", new = "planted" }]'
+    root = targeted(tmp_path, registry=bite("lint", WORD, swap) + bite("tests", WORD))
+    assert project_bite.changed_gates(root) == frozenset()
+
+    write(root, "src/code.txt", "changed target\n")
+    assert project_bite.changed_gates(root) == frozenset({"lint"})
+
+    write(root, str(project_bite.REGISTRY), "not valid toml = [\n")
+    assert project_bite.changed_gates(root) == frozenset()

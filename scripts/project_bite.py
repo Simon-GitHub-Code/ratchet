@@ -2050,7 +2050,13 @@ class Cause(NamedTuple):
     forced: Forced | None = None
 
 
-Targets = dict[tuple[bool, str], set[tuple[str, str]]]
+class Target(NamedTuple):
+    pattern: bool
+    name: str
+    removed_only: bool = False
+
+
+Targets = dict[Target, set[tuple[str, str]]]
 SUITES_GATE = "tests-changed"
 IGNORE_NAMES = (".gitignore", ".gitattributes")
 JUSTFILE_NAMES = ("justfile", ".justfile", "Justfile")
@@ -2064,6 +2070,11 @@ def defining_group(names: set[str]) -> str:
     return wide[0] if wide else "tool-config" if "tool-config" in names else ""
 
 
+def deleted_paths(root: Path, base: str) -> set[str]:
+    out = gatelib.git(root, "diff", "--name-only", "--diff-filter=D", "--no-renames", "-z", base)
+    return {path for path in (out or "").split("\0") if path}
+
+
 def gate_paths_changed(root: Path, base: str | None) -> list[Touched] | None:
     if base is None:
         return None
@@ -2071,6 +2082,7 @@ def gate_paths_changed(root: Path, base: str | None) -> list[Touched] | None:
     paths = guard_paths.changed_paths(git, base)
     manifests = guard_paths.manifests(git, base, root)
     targets = fault_targets(root, base)
+    deleted = deleted_paths(root, base)
     touched = []
     for path in paths:
         names = {
@@ -2085,7 +2097,7 @@ def gate_paths_changed(root: Path, base: str | None) -> list[Touched] | None:
             touched.append(Touched(path, defining_group(names)))
         elif PurePosixPath(path).name in IGNORE_NAMES:
             touched.append(Touched(path, "ignore-rules"))
-        elif targeted_by(targets, path):
+        elif targeted_by(targets, path, removed=path in deleted):
             touched.append(Touched(path, "fault"))
     return touched
 
@@ -2149,27 +2161,30 @@ def fault_targets(root: Path, base: str) -> Targets:
     for registry in registries(root, base):
         for bite in registry.bites if registry else ():
             fault = bite.fault
+            removed_only = False
             if isinstance(fault, Write):
                 names, glob = {fault.path}, False
             elif isinstance(fault, Replace):
                 names, glob = {swap.path for swap in fault.swaps}, False
             elif isinstance(fault, Remove):
-                names, glob = set(fault.patterns), True
+                names, glob, removed_only = set(fault.patterns), True, True
             else:
                 head = (root / fault.path).read_bytes() if (root / fault.path).is_file() else None
                 names = patch_paths(root, committed_bytes(root, base, fault.path))
                 names |= patch_paths(root, head)
                 glob = False
             for name in names:
-                targets.setdefault((glob or name == "**", name), set()).add((bite.gate, bite.name))
+                key = Target(glob or name == "**", name, removed_only=removed_only)
+                targets.setdefault(key, set()).add((bite.gate, bite.name))
     return targets
 
 
-def targeted_by(targets: Targets, path: str) -> set[tuple[str, str]]:
+def targeted_by(targets: Targets, path: str, *, removed: bool = True) -> set[tuple[str, str]]:
     return {
         who
-        for (pattern, name), bites in targets.items()
-        if (gatelib.matches(path, [name]) if pattern else name == path)
+        for target, bites in targets.items()
+        if (not target.removed_only or removed)
+        and (gatelib.matches(path, [target.name]) if target.pattern else target.name == path)
         for who in bites
     }
 
@@ -2281,6 +2296,7 @@ def could_affect(root: Path, base: str | None, touched: Sequence[Touched] | None
         return [Cause(None, "there is no merge base to compare with")]
     causes: list[Cause] = []
     targets = fault_targets(root, base)
+    deleted = deleted_paths(root, base)
     for path, group in touched:
         if path == str(REGISTRY):
             causes += registry_causes(root, base)
@@ -2299,7 +2315,7 @@ def could_affect(root: Path, base: str | None, touched: Sequence[Touched] | None
             causes += unnamed_causes(root, path, group)
         causes += [
             Cause(gate, f"{path} is changed by bite `{name}`", bite=name)
-            for gate, name in sorted(targeted_by(targets, path))
+            for gate, name in sorted(targeted_by(targets, path, removed=path in deleted))
         ]
     return causes
 
@@ -2358,6 +2374,22 @@ def deferred(rows: Sequence[Row], causes: Sequence[Cause], planted: dict[str, bo
             f" does not prove, and {plant}"
         )
     return lines
+
+
+def changed_gates(root: Path) -> frozenset[str]:
+    base = gatelib.base_commit(root)
+    if base is None or gatelib.adoption(root, base):
+        return frozenset()
+    touched = gate_paths_changed(root, base)
+    if not touched:
+        return frozenset()
+    rows, registry, problems, _ = inspect(root)
+    if problems:
+        return frozenset()
+    causes = could_affect(root, base, touched)
+    chosen = targeted(rows, causes)
+    tasks = fault_tasks([(row, chosen_bites(row, registry.bites, causes)) for row in chosen], ())
+    return frozenset(row.gate for row, _ in tasks)
 
 
 def changed_tasks(
