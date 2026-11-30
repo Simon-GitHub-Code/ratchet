@@ -1222,8 +1222,20 @@ def graph(start: World = World(), variant: Variant = PAGES) -> Graph:  # noqa: B
     todo = deque([start])
     while todo:
         source = todo.popleft()
-        for name, act in ACTIONS.items():
-            for target in act.successors(source, variant):
+        allowed = allowed_steps(source, variant)
+        names = ACTIONS if allowed is None else (n for n in ACTIONS if n in allowed)
+        behind = source.upkeep in BEHIND
+        for name in names:
+            if behind and name in variant.refused_behind:
+                continue
+            for after in ACTIONS[name].outcomes(source):
+                target = lined(
+                    kept(
+                        variant.deleter(
+                            source, variant.release(source, answered(name, source, after))
+                        )
+                    )
+                )
                 edges.append(Edge(source, name, target))
                 if target not in seen:
                     seen[target] = None

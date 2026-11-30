@@ -43,6 +43,7 @@ from tests.repos import (
     git,
     install_hooks,
     repository,
+    share_objects,
     skeleton,
     snapshot,
     write,
@@ -229,13 +230,6 @@ def add_criterion(path: Path, heading: str, criterion: str) -> None:
     text = path.read_text(encoding="utf-8")
     held = markdown_text.section(text, heading).strip("\n")
     path.write_text(with_body(text, heading, f"{held}\n{criterion}"), encoding="utf-8")
-
-
-def share_objects(source: str, target: str) -> None:
-    if f"{os.sep}.git{os.sep}objects{os.sep}" in source:
-        os.link(source, target)
-    else:
-        shutil.copy2(source, target)
 
 
 @dataclass

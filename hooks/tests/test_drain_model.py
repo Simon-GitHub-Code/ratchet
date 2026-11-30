@@ -168,19 +168,19 @@ def search(*, gate: bool, rules: tuple[str, ...] = ALL_RULES) -> Search:
         return path[::-1]
 
     for before, said, after in edges:
-        if remaining:
-            broken = [n for n, hold in remaining if not hold(before, said, after)]
-            if broken:
-                for name in broken:
-                    breaks[name] = path_to(said, came[before])
-                remaining = [(n, fn) for n, fn in remaining if n not in broken]
+        if remaining and not all(hold(before, said, after) for _, hold in remaining):
+            broken = {n for n, hold in remaining if not hold(before, said, after)}
+            for name in broken:
+                breaks[name] = path_to(said, came[before])
+            remaining = [(n, fn) for n, fn in remaining if n not in broken]
         hit = kill_of_action.get(said)
         if hit is not None:
             kill, command, ticket = hit
             cut = (kill, after.of(ticket).merged)
             if cut not in cuts and after not in {before, command(before, ticket)}:
                 cuts[cut] = path_to(said, came[before])
-        came.setdefault(after, (before, said))
+        if after not in came:
+            came[after] = (before, said)
     taken = frozenset(said for _, said, _ in edges)
     return Search(breaks, taken, cuts)
 
@@ -1607,14 +1607,17 @@ LEASED = pytest.mark.shard_slot(22)
 
 
 @LEASED
-def test_two_real_drains_agree_with_the_lease_model_on_every_decision(tmp_path: Path) -> None:
-    for at, walk in enumerate(lease_tour()):
-        play = LeasePlay(tmp_path / str(at))
-        try:
-            for said in walk:
-                play.named(said)
-        finally:
-            play.world.close()
+@pytest.mark.parametrize("at", range(len(lease_tour())))
+def test_two_real_drains_agree_with_the_lease_model_on_every_decision(
+    tmp_path: Path, at: int
+) -> None:
+    walk = lease_tour()[at]
+    play = LeasePlay(tmp_path / str(at))
+    try:
+        for said in walk:
+            play.named(said)
+    finally:
+        play.world.close()
 
 
 def test_the_runs_that_broke_on_a_land_killed_alone_now_meet_a_merge_that_is_seen() -> None:
