@@ -5139,12 +5139,10 @@ def test_editing_a_file_named_in_bite_args_triggers_only_that_bite(
     git(root, "commit", "-q", "-m", "add extra files")
     git(root, "branch", "-f", "main", "HEAD")
 
-    # Editing a file inside directory arg "src" does NOT trigger "dir-arg".
     write(root, "src/unrelated.txt", "edited\n")
     assert project_bite.gate_paths_changed(root, "main") == []
     assert project_bite.changed_gates(root) == frozenset()
 
-    # Editing an exact file named in args triggers ONLY that bite.
     write(root, "src/code.txt", "edited helper\n")
     assert [t.path for t in project_bite.gate_paths_changed(root, "main") or []] == ["src/code.txt"]
     assert project_bite.changed_gates(root) == frozenset({"tests"})
@@ -5162,12 +5160,10 @@ def test_editing_a_file_named_in_bite_args_triggers_only_that_bite(
     assert "bite: tests: narrowed: bites" in out
     assert "dir-arg" not in out
 
-    # Selector suffix (tests/one.t::case_one) also matches edits to tests/one.t.
     git(root, "checkout", "--", "src/code.txt")
     write(root, "tests/one.t", "edited test\n")
     assert project_bite.changed_gates(root) == frozenset({"tests"})
 
-    # When both fault and args name the same file, only the fault cause is emitted for that bite.
     git(root, "checkout", "--", "tests/one.t")
     write(root, "src/other.txt", "changed\n")
     causes = project_bite.could_affect(root, "main", project_bite.gate_paths_changed(root, "main"))
