@@ -441,15 +441,51 @@ def check_acyclic(gates: Sequence[str], edges: Mapping[str, AbstractSet[str]]) -
             visit(gate)
 
 
+def _reaches(edges: Mapping[str, AbstractSet[str]], start: str, goal: str) -> bool:
+    seen: set[str] = set()
+    stack = [start]
+    while stack:
+        node = stack.pop()
+        if node == goal:
+            return True
+        if node not in seen:
+            seen.add(node)
+            stack.extend(edges.get(node, ()))
+    return False
+
+
+def bite_deps(
+    root: Path,
+    gates: Sequence[str],
+    *,
+    existing: Mapping[str, AbstractSet[str]],
+    first: AbstractSet[str],
+) -> dict[str, set[str]]:
+    proof = match_gate(budget.PROOF, gates)
+    if proof is None or len(gates) <= 1 or proof in first:
+        return {}
+    needed = {
+        gate
+        for name in project_bite.changed_gates(root)
+        if (gate := match_gate(name, gates)) is not None
+        and gate != proof
+        and not _reaches(existing, gate, proof)
+    }
+    return {proof: needed} if needed else {}
+
+
 def resolve_deps(
     gates: Sequence[str],
     raw_after: Sequence[str],
     spec: build_cache.BuildSpec | None,
     *,
     first: frozenset[str] = frozenset(),
+    root: Path,
 ) -> dict[str, frozenset[str]]:
     edges = build_spec_deps(spec, gates)
     for gate, deps in parse_after(raw_after, frozenset(gates)).items():
+        edges.setdefault(gate, set()).update(deps)
+    for gate, deps in bite_deps(root, gates, existing=edges, first=first).items():
         edges.setdefault(gate, set()).update(deps)
     check_acyclic(gates, edges)
     resolved = {gate: frozenset(deps) for gate, deps in edges.items()}
@@ -1349,7 +1385,7 @@ def main(argv: list[str], *, group_log: Path | None = None) -> int:
         runner = shlex.split(options.runner)
         units = plan(gates, options.serial, frozenset(options.alone), seconds=seconds)
         first = frozenset(name for name in gates if name in options.first)
-        deps = resolve_deps(gates, options.after, spec, first=first)
+        deps = resolve_deps(gates, options.after, spec, first=first, root=options.root)
     except ValueError as error:
         parser.error(str(error))
     options.alone = [name for name in gates if name in kept.alone]
