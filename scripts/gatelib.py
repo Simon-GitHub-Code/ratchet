@@ -4,6 +4,7 @@ import contextlib
 import contextvars
 import errno
 import fnmatch
+import io
 import ipaddress
 import itertools
 import json
@@ -124,6 +125,69 @@ def git(root: Path, *args: str, errors: str | None = None) -> str | None:
     if cache is not None:
         cache[(root, args, errors)] = out
     return out
+
+
+RAW = "_raw"
+
+
+def git_strict(root: Path, *args: str, env: dict[str, str] | None = None) -> str | None:
+    cache = git_cache.get() if env is None else None
+    if cache is not None and (key := (root, args, RAW)) in cache:
+        return cache[key]
+    done = subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, check=False, env=env
+    )
+    out: str | None = None
+    if done.returncode == 0:
+        with contextlib.suppress(UnicodeDecodeError):
+            out = done.stdout.decode()
+    if cache is not None:
+        cache[(root, args, RAW)] = out
+    return out
+
+
+def show_many(root: Path, ref: str, paths: Iterable[str]) -> dict[str, str | None]:
+    cache = git_cache.get()
+    result: dict[str, str | None] = {}
+    pending: list[str] = []
+    for path in dict.fromkeys(paths):
+        key = (root, ("show", f"{ref}:{path}"), RAW)
+        if cache is not None and key in cache:
+            result[path] = cache[key]
+        else:
+            pending.append(path)
+    if not pending:
+        return result
+    proc = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "--batch"],
+        input="".join(f"{ref}:{p}\n" for p in pending).encode(),
+        capture_output=True,
+        check=False,
+    )
+    stream = io.BytesIO(proc.stdout)
+    for path in pending:
+        header = stream.readline().decode(errors="replace").strip().split()
+        text: str | None = None
+        match header:
+            case [_, "blob", size]:
+                raw = stream.read(int(size))
+                stream.read(1)
+                with contextlib.suppress(UnicodeDecodeError):
+                    text = raw.decode()
+        result[path] = text
+        if cache is not None:
+            cache[(root, ("show", f"{ref}:{path}"), RAW)] = text
+    return result
+
+
+def has_other_local_branches(root: Path, *known: str | None) -> bool:
+    git_dir = root / ".git"
+    if not git_dir.is_dir() or (git_dir / "packed-refs").exists():
+        return True
+    heads = git_dir / "refs/heads"
+    return heads.is_dir() and any(
+        p.relative_to(heads).as_posix() not in known for p in heads.rglob("*") if p.is_file()
+    )
 
 
 def chain(root: Path, tip: str, commits: Iterable[str] = ()) -> tuple[unproven.Landed, ...]:

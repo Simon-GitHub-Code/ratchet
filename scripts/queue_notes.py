@@ -46,6 +46,8 @@ def edited(note: dict[str, object], ticket: preflight.Ticket) -> bool:
 
 def tip(root: Path) -> str | None:
     for ref in gatelib.default_branches(root):
+        if ref.startswith("origin/") and not gatelib.has_refs(root, f"refs/remotes/{ref}"):
+            continue
         found = gatelib.git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
         if found:
             return found

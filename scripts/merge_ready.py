@@ -8,7 +8,6 @@ import functools
 import json
 import posixpath
 import re
-import subprocess
 import sys
 import tempfile
 import tomllib
@@ -116,6 +115,15 @@ class Reason:
         return f"{self.code}: {self.text}"
 
 
+def tree_files(root: Path, ref: str) -> frozenset[str]:
+    listed = git(root, "ls-tree", "-r", "--name-only", "-z", ref) or ""
+    return frozenset(p for p in listed.split("\0") if p)
+
+
+def show_at(root: Path, ref: str, path: str) -> str | None:
+    return git(root, "show", f"{ref}:{path}") if path in tree_files(root, ref) else None
+
+
 @dataclass(frozen=True)
 class Change:
     root: Path
@@ -125,19 +133,19 @@ class Change:
     paths: tuple[str, ...]
 
     def before(self, path: str) -> str | None:
-        return git(self.root, "show", f"{self.fork}:{path}")
+        return show_at(self.root, self.fork, path)
 
     def tip(self, path: str) -> str | None:
-        return git(self.root, "show", f"{self.base}:{path}")
+        return show_at(self.root, self.base, path)
 
     def after(self, path: str) -> str | None:
-        return git(self.root, "show", f"{self.head}:{path}")
+        return show_at(self.root, self.head, path)
 
     def held(self, path: str) -> bool:
-        return git(self.root, "cat-file", "-e", f"{self.fork}:{path}") is not None
+        return path in tree_files(self.root, self.fork)
 
     def kept(self, path: str) -> bool:
-        return git(self.root, "cat-file", "-e", f"{self.head}:{path}") is not None
+        return path in tree_files(self.root, self.head)
 
     def moved(self, path: str) -> str | None:
         listed = git(self.root, "diff", "-M", "--name-status", "-z", self.fork, self.head) or ""
@@ -162,18 +170,12 @@ class Uncommitted(Change):
 
 
 def git(root: Path, *args: str, env: dict[str, str] | None = None) -> str | None:
-    done = subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, check=False, env=env
-    )
-    if done.returncode != 0:
-        return None
-    try:
-        return done.stdout.decode()
-    except UnicodeDecodeError:
-        return None
+    return gatelib.git_strict(root, *args, env=env)
 
 
 def commit(root: Path, ref: str) -> str | None:
+    if ref.startswith("origin/") and not gatelib.has_refs(root, f"refs/remotes/{ref}"):
+        return None
     found = git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     return found.strip() if found else None
 
@@ -205,7 +207,7 @@ def manifest_of(change: Change) -> Manifest | Reason:
 
 
 def manifest_at(root: Path, ref: str) -> Manifest | Reason:
-    text = git(root, "show", f"{ref}:{MANIFEST_PATH}")
+    text = show_at(root, ref, MANIFEST_PATH)
     if text is None:
         return Reason(
             "manifest",
@@ -220,13 +222,13 @@ def manifest_at(root: Path, ref: str) -> Manifest | Reason:
 
 def adoption(change: Change) -> Manifest | None:
     binding = gatelib.BINDING.as_posix()
-    held = [
-        git(change.root, "cat-file", "-e", f"{side}:{path}")
-        for side in (change.base, change.fork)
+    held = any(
+        path in tree_files(change.root, side)
+        for side in dict.fromkeys((change.base, change.fork))
         for path in (MANIFEST_PATH, binding)
-    ]
+    )
     text = change.after(MANIFEST_PATH)
-    if any(found is not None for found in held) or text is None or not change.kept(binding):
+    if held or text is None or not change.kept(binding):
         return None
     try:
         return parse(text)
@@ -707,8 +709,7 @@ def dispute_reasons(change: Change) -> list[Reason]:
         for path in change.paths
         if DISPUTE.match(path)
     ]
-    listed = git(change.root, "ls-tree", "-r", "--name-only", "-z", change.head, "--", DISPUTES)
-    for path in sorted(p for p in (listed or "").split("\0") if DISPUTE.match(p)):
+    for path in sorted(p for p in tree_files(change.root, change.head) if DISPUTE.match(p)):
         if path in change.paths:
             continue
         text = change.after(path) or ""
@@ -742,16 +743,18 @@ def carries(text: str, labels: tuple[str, ...]) -> bool:
 
 
 @functools.cache
+@functools.cache
 def labelled(change: Change) -> frozenset[str]:
     labels = spellings(change)
     found = set()
-    for ref in (change.fork, change.base):
-        listed = git(
-            change.root, "ls-tree", "-r", "--name-only", "-z", ref, "--", TRACKER_DIRECTORY
-        )
-        for path in (listed or "").split("\0"):
-            ticket = matches(path, TRACKER) and matches(path.casefold(), TICKETS)
-            text = git(change.root, "show", f"{ref}:{path}") if ticket else None
+    for ref in dict.fromkeys((change.fork, change.base)):
+        tickets = [
+            path
+            for path in tree_files(change.root, ref)
+            if matches(path, TRACKER) and matches(path.casefold(), TICKETS)
+        ]
+        texts = gatelib.show_many(change.root, ref, tickets)
+        for path, text in texts.items():
             if text is not None and carries(text, labels):
                 found.add(path)
     return frozenset(found)
@@ -759,23 +762,28 @@ def labelled(change: Change) -> frozenset[str]:
 
 @contextlib.contextmanager
 def tracker_names(change: Change, ref: str) -> Iterator[Path]:
-    listed = git(change.root, "ls-tree", "-r", "--name-only", "-z", ref, "--", TRACKER_DIRECTORY)
+    prefix = f"{TRACKER_DIRECTORY}/"
     with tempfile.TemporaryDirectory() as scratch:
-        for path in filter(None, (listed or "").split("\0")):
-            target = Path(scratch, path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.touch()
+        for path in tree_files(change.root, ref):
+            if path.startswith(prefix):
+                target = Path(scratch, path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
         yield Path(scratch)
 
 
 @functools.cache
 def build_inputs(change: Change) -> tuple[dict[str, str], dict[str, str]]:
+    tickets = sorted(labelled(change))
+    if not tickets:
+        return {}, {}
     whole: dict[str, str] = {}
     status: dict[str, str] = {}
-    for ref in (change.fork, change.base, change.head):
+    for ref in dict.fromkeys((change.fork, change.base, change.head)):
+        texts = gatelib.show_many(change.root, ref, tickets)
         with tracker_names(change, ref) as names:
-            for ticket in sorted(labelled(change)):
-                text = git(change.root, "show", f"{ref}:{ticket}")
+            for ticket in tickets:
+                text = texts[ticket]
                 read, waited = preflight.reads(preflight.local_ticket(ticket, text or ""), names)
                 for path in read:
                     whole.setdefault(path, ticket)
@@ -1214,8 +1222,8 @@ def record_kind(manifest: Manifest, path: str) -> RecordKind | None:
 @functools.cache
 def spelled(change: Change) -> dict[str, frozenset[str]]:
     found: dict[str, set[str]] = {}
-    for ref in (change.head, change.base):
-        for path in (git(change.root, "ls-tree", "-r", "--name-only", "-z", ref) or "").split("\0"):
+    for ref in dict.fromkeys((change.head, change.base)):
+        for path in tree_files(change.root, ref):
             found.setdefault(path.casefold(), set()).add(path)
     return {key: frozenset(paths) for key, paths in found.items()}
 
@@ -1639,8 +1647,9 @@ def removed_lines(change: Change, path: str) -> bool:
 def has_tickets(change: Change, unit: str) -> bool:
     folder = f"{unit}/{documents.TICKETS}/"
     return any(
-        git(change.root, "ls-tree", "--name-only", "-z", ref, "--", folder)
-        for ref in (change.fork, change.head)
+        path.startswith(folder)
+        for ref in dict.fromkeys((change.fork, change.head))
+        for path in tree_files(change.root, ref)
     )
 
 
@@ -1710,6 +1719,18 @@ def expect_reasons(change: Change) -> list[Reason]:
 
 
 def judge(
+    root: Path,
+    base_ref: str,
+    head_ref: str,
+    *,
+    asked: Asked | None = None,
+    notes: list[str] | None = None,
+) -> list[Reason]:
+    with gatelib.cached_git(), gatelib.cached_listings():
+        return _judge(root, base_ref, head_ref, asked=asked, notes=notes)
+
+
+def _judge(
     root: Path,
     base_ref: str,
     head_ref: str,

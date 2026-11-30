@@ -895,3 +895,59 @@ def test_has_remote_head_skips_git_only_when_regular_git_dir_lacks_refs_and_pack
     ref.parent.mkdir(parents=True)
     ref.write_text("ref: refs/remotes/origin/main\n", encoding="utf-8")
     assert gatelib.has_remote_head(root) is True
+
+
+def test_git_strict_and_show_many_batch_and_cache_strict_utf8_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = repository(tmp_path / "repo", {"a.txt": "alpha\n", "b.txt": "beta\n"})
+    (root / "bad.bin").write_bytes(b"\xff\xfe\x00")
+    git(root, "add", "bad.bin")
+    git(root, "commit", "-q", "-m", "feat(core): add binary")
+    head = git(root, "rev-parse", "HEAD")
+
+    uncached = gatelib.show_many(root, head, ["a.txt", "bad.bin", "missing.txt", "a.txt"])
+    assert uncached == {"a.txt": "alpha\n", "bad.bin": None, "missing.txt": None}
+    assert gatelib.show_many(root, head, []) == {}
+
+    calls: list[object] = []
+    real = subprocess.run
+
+    def counted(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:  # noqa: ANN401
+        calls.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counted)
+    with gatelib.cached_git():
+        batched = gatelib.show_many(root, head, ["a.txt", "b.txt", "bad.bin", "missing.txt"])
+        assert batched == {
+            "a.txt": "alpha\n",
+            "b.txt": "beta\n",
+            "bad.bin": None,
+            "missing.txt": None,
+        }
+        assert len(calls) == 1
+        assert gatelib.show_many(root, head, ["a.txt", "b.txt"]) == {
+            "a.txt": "alpha\n",
+            "b.txt": "beta\n",
+        }
+        assert gatelib.git_strict(root, "show", f"{head}:a.txt") == "alpha\n"
+        assert gatelib.git_strict(root, "show", f"{head}:bad.bin") is None
+        assert len(calls) == 1
+        assert gatelib.git_strict(root, "rev-parse", "HEAD", env=dict(os.environ)) == f"{head}\n"
+        assert len(calls) == 2
+
+
+def test_has_other_local_branches_checks_loose_heads_and_falls_back_on_packed_refs(
+    tmp_path: Path,
+) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert gatelib.has_other_local_branches(plain, "main") is True
+    root = repository(tmp_path / "repo")
+    assert gatelib.has_other_local_branches(root, "main") is False
+    branch(root, "feat/extra")
+    assert gatelib.has_other_local_branches(root, "main") is True
+    assert gatelib.has_other_local_branches(root, "main", "feat/extra") is False
+    (root / ".git/packed-refs").write_text("# pack-refs\n", encoding="utf-8")
+    assert gatelib.has_other_local_branches(root, "main", "feat/extra") is True
