@@ -4,6 +4,10 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 TESTS = "hooks/tests/test_{}.py"
 PROSE = TESTS.format("skills")
@@ -32,16 +36,6 @@ PAGES: dict[str, tuple[str, ...]] = {
         TESTS.format("release"),
     ),
 }
-FLOOR_PATHS = frozenset(
-    {
-        "pyproject.toml",
-        ".python-version",
-        "uv.lock",
-        "justfile",
-        "conftest.py",
-        ".github/workflows/ci.yml",
-    }
-)
 FULL_LANE = "full"
 PAGES_LANE = "pages"
 
@@ -91,15 +85,17 @@ def lane_for(base: str) -> str:
     return FULL_LANE if tests is None else " ".join([PAGES_LANE, *tests])
 
 
-def needs_floor(base: str) -> bool:
-    paths = changed(base) if base else None
-    return paths is None or any(path in FLOOR_PATHS for path in paths)
+def touches(base: str, paths: Sequence[str]) -> bool:
+    found = changed(base) if base else None
+    wanted = frozenset(paths)
+    return found is None or any(path in wanted for path in found)
 
 
 def main(argv: list[str]) -> int:
     args = argv[1:]
-    if args[:1] == ["--floor"]:
-        print("true" if needs_floor(args[1] if len(args) > 1 else "") else "false")
+    if args[:1] == ["--touches"]:
+        base = args[1] if len(args) > 1 else ""
+        print("true" if touches(base, args[2:]) else "false")
         return 0
     print(lane_for(args[0] if args else ""))
     return 0

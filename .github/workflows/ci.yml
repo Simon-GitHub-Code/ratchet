@@ -135,7 +135,7 @@ jobs:
           count="$(just --evaluate test_shards)"
           floor=true
           if [ "$EVENT" = "pull_request" ] && [ -n "$BASE" ] && [ -f "$RUNNER_TEMP/lane.py" ]; then
-            said="$(python3 "$RUNNER_TEMP/lane.py" --floor "$BASE" || echo true)"
+            said="$(python3 "$RUNNER_TEMP/lane.py" --touches "$BASE" pyproject.toml .python-version uv.lock justfile conftest.py .github/workflows/ci.yml || echo true)"
             if [ "$said" = "false" ]; then
               floor=false
             fi

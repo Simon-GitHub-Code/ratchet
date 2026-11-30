@@ -299,18 +299,19 @@ def test_release_metadata_takes_the_light_lane_and_floor_only_runs_when_needed(
     branch(ordinary)
     change(ordinary, {"src/app.py": "y = 2\n"})
     monkeypatch.chdir(ordinary)
-    assert lane.needs_floor("main") is False
-    assert lane.main(["lane.py", "--floor", "main"]) == 0
-    assert lane.main(["lane.py", "--floor"]) == 0
+    watched = ("justfile", "conftest.py", ".github/workflows/ci.yml")
+    assert lane.touches("main", watched) is False
+    assert lane.main(["lane.py", "--touches", "main", *watched]) == 0
+    assert lane.main(["lane.py", "--touches"]) == 0
     assert capsys.readouterr().out == "false\ntrue\n"
 
-    for path in sorted(lane.FLOOR_PATHS):
+    for path in watched:
         repo = tmp_path / f"floor-{path.replace('/', '-')}"
         repository(repo, dict(BASE))
         branch(repo)
         change(repo, {path: "changed\n"})
         monkeypatch.chdir(repo)
-        assert lane.needs_floor("main") is True
+        assert lane.touches("main", watched) is True
 
 
 def test_ci_matrix_shrinks_pages_lane_and_gates_test_floor_safely(tmp_path: Path) -> None:
