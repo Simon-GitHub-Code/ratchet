@@ -398,10 +398,19 @@ def plan(root: Path, plugin: Path) -> Plan | Refused | Stuck:
             touched = pass_over(sandbox, [pinned_to(plugin)], done)
             first = converge(sandbox, done)
             base = owed.next_base(root)
-            touched |= first.touched | pass_over(
-                sandbox, owing(root, sandbox, first.left, plugin=plugin, base=base), done
+            owed_touched = pass_over(
+                sandbox,
+                owing(
+                    root,
+                    sandbox,
+                    first.left,
+                    plugin=plugin,
+                    base=BaseCheck(base, matches_base(root, base, foreign)),
+                ),
+                done,
             )
-            converged = converge(sandbox, done)
+            touched |= first.touched | owed_touched
+            converged = converge(sandbox, done) if owed_touched else first
         except StuckError as error:
             return Stuck(error.autos)
         except NotTextError as error:
@@ -448,17 +457,45 @@ def plan(root: Path, plugin: Path) -> Plan | Refused | Stuck:
     )
 
 
+@dataclass(frozen=True)
+class BaseCheck:
+    commit: str | None
+    matches: bool = False
+
+
+def matches_base(root: Path, base: str | None, foreign: dict[str, str]) -> bool:
+    if base is None or foreign:
+        return False
+    if gatelib.git(root, "rev-parse", "--verify", "-q", "HEAD") != base:
+        return False
+    if gatelib.git(root, "status", "--porcelain=v1", "--untracked-files=normal") != "":
+        return False
+    home = root.resolve()
+    return all(
+        gatelib.git(root, "ls-files", "--error-unmatch", "--", str(path.relative_to(root)))
+        is not None
+        for path in conformance.justfile_paths(root)
+        if path.resolve().is_relative_to(home)
+    )
+
+
 def owing(
-    root: Path, sandbox: Path, left: list[Finding], *, plugin: Path, base: str | None
+    root: Path,
+    sandbox: Path,
+    left: list[Finding],
+    *,
+    plugin: Path,
+    base: BaseCheck,
 ) -> list[Finding]:
-    before = gatelib.show(root, base, str(gatelib.BINDING)) if base else None
+    commit = base.commit
+    before = gatelib.show(root, commit, str(gatelib.BINDING)) if commit else None
     after = gatelib.read_text(sandbox / gatelib.BINDING)
     pin = owed.moved(before, after, floor=plugin_pin.version_of(plugin))
     if pin is None:
         return []
-    held = owed.parse(gatelib.show(root, base, str(owed.LEDGER)) if base else None).entries
+    held = owed.parse(gatelib.show(root, commit, str(owed.LEDGER)) if commit else None).entries
     brought, edits = owed.brought(
-        held, owed.read(sandbox).entries, gatelib.renamed(root, base) if base else {}
+        held, owed.read(sandbox).entries, gatelib.renamed(root, commit) if commit else {}
     )
     mine = sorted(entry for entry in brought.elements() if entry.rule not in owed.GATE_RULES)
     undated = [
@@ -467,7 +504,11 @@ def owing(
         if entry.since != was.since and entry.rule not in owed.GATE_RULES
     ]
     red, _ = conformance.owed_split(sandbox, left)
-    allowed = red_at_base(root, base, plugin)
+    allowed = (
+        Counter(key for key in (finding.key() for finding in red) if not owed.never(key))
+        if base.matches
+        else red_at_base(root, commit, plugin)
+    )
     added = []
     for key in [*(finding.key() for finding in red), *(entry.key for entry in mine)]:
         if allowed[key] > 0 and not owed.never(key):
@@ -483,14 +524,14 @@ def owing(
         count = len(dropped)
         does.append(
             f"drop {count} {'entry' if count == 1 else 'entries'} this change brought, which one"
-            f" upgrade from the gate's base {str(base)[:12]} would not write: "
+            f" upgrade from the gate's base {str(commit)[:12]} would not write: "
             + "; ".join(f"'{problem}' for {path} ({rule})" for rule, path, problem in dropped)
         )
     if undated:
         count = len(undated)
         does.append(
             f"set back the since of {count} {'entry' if count == 1 else 'entries'} the gate's base"
-            f" {str(base)[:12]} holds, to the since it holds there: "
+            f" {str(commit)[:12]} holds, to the since it holds there: "
             + "; ".join(
                 f"'{e.problem}' for {e.path} ({e.rule}) from '{e.since}' to '{since}'"
                 for e, since in undated

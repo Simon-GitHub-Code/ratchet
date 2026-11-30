@@ -45,6 +45,13 @@ def skeleton() -> Path:
     git(directory, "config", "user.name", "t")
     git(directory, "config", "commit.gpgsign", "false")
     git(directory, "config", "maintenance.auto", "false")
+    git(directory, "config", "gc.auto", "0")
+    git(directory, "config", "core.fsync", "none")
+    for sample in (directory / ".git/hooks").glob("*.sample"):
+        sample.unlink()
+    for extra in (directory / ".git/description", directory / ".git/info/exclude"):
+        if extra.is_file():
+            extra.unlink()
     return directory / ".git"
 
 

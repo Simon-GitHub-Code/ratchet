@@ -1,3 +1,4 @@
+import atexit
 import contextlib
 import io
 import itertools
@@ -1254,6 +1255,48 @@ def without(repo: real.Repo, *steps: str) -> route.Step:
         return real.read(repo)
 
 
+PREFIX_CACHE: dict[World, real.Repo] = {}
+PREFIX_MIN_SIZE = 120
+
+
+@cache
+def prefix_dir() -> Path:
+    place = Path(tempfile.mkdtemp(prefix="route-prefixes-"))
+    atexit.register(shutil.rmtree, place, ignore_errors=True)
+    return place
+
+
+def cached_repo(world: World) -> real.Repo:
+    cached = PREFIX_CACHE.get(world)
+    if cached is not None:
+        return cached
+    tree = spanning()
+    place = tree.place[world]
+    if world not in tree.parent:
+        made = real.Repo.start(prefix_dir() / f"root-{place}")
+    else:
+        edge = tree.parent[world]
+        made = cached_repo(edge.source).copy(prefix_dir() / f"s{place}")
+        real.apply(made, edge.action, real.Change(edge.source, world))
+    PREFIX_CACHE[world] = made
+    return made
+
+
+def sweep_start(span: range) -> World:
+    tree = spanning()
+    world = World()
+    while tree.place[world] not in span:
+        below = [
+            child
+            for child in tree.children[world]
+            if tree.place[child] < span.stop and tree.place[child] + tree.size[child] > span.start
+        ]
+        if len(below) != 1 or tree.size[below[0]] < PREFIX_MIN_SIZE:
+            break
+        world = below[0]
+    return world
+
+
 def sweep(repo: real.Repo, world: World, span: range, *, scratch: Path) -> int:
     tree = spanning()
     path = tree.trail(world)
@@ -1334,10 +1377,11 @@ def hooks_checked_once(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 def test_the_route_names_what_the_model_says_after_every_step(tmp_path: Path, chunk: int) -> None:
     span = spans()[chunk]
-    repo = real.Repo.start(tmp_path)
+    start = sweep_start(span)
+    repo = cached_repo(start).copy(tmp_path / "repo")
     if 0 in span:
         ask(repo, World(), [])
-    taken = sweep(repo, World(), span, scratch=tmp_path / "copies")
+    taken = sweep(repo, start, span, scratch=tmp_path / "copies")
     tree = spanning()
     assert taken == sum(len(leaving()[tree.order[place]]) for place in span)
 

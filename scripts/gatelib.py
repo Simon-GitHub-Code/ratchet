@@ -146,26 +146,26 @@ def git_strict(root: Path, *args: str, env: dict[str, str] | None = None) -> str
     return out
 
 
-def show_many(root: Path, ref: str, paths: Iterable[str]) -> dict[str, str | None]:
+def show_specs(root: Path, specs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], str | None]:
     cache = git_cache.get()
-    result: dict[str, str | None] = {}
-    pending: list[str] = []
-    for path in dict.fromkeys(paths):
+    result: dict[tuple[str, str], str | None] = {}
+    pending: list[tuple[str, str]] = []
+    for ref, path in dict.fromkeys(specs):
         key = (root, ("show", f"{ref}:{path}"), RAW)
         if cache is not None and key in cache:
-            result[path] = cache[key]
+            result[ref, path] = cache[key]
         else:
-            pending.append(path)
+            pending.append((ref, path))
     if not pending:
         return result
     proc = subprocess.run(
         ["git", "-C", str(root), "cat-file", "--batch"],
-        input="".join(f"{ref}:{p}\n" for p in pending).encode(),
+        input="".join(f"{ref}:{path}\n" for ref, path in pending).encode(),
         capture_output=True,
         check=False,
     )
     stream = io.BytesIO(proc.stdout)
-    for path in pending:
+    for ref, path in pending:
         header = stream.readline().decode(errors="replace").strip().split()
         text: str | None = None
         match header:
@@ -174,10 +174,15 @@ def show_many(root: Path, ref: str, paths: Iterable[str]) -> dict[str, str | Non
                 stream.read(1)
                 with contextlib.suppress(UnicodeDecodeError):
                     text = raw.decode()
-        result[path] = text
+        result[ref, path] = text
         if cache is not None:
             cache[(root, ("show", f"{ref}:{path}"), RAW)] = text
     return result
+
+
+def show_many(root: Path, ref: str, paths: Iterable[str]) -> dict[str, str | None]:
+    loaded = show_specs(root, ((ref, path) for path in paths))
+    return {path: text for (_, path), text in loaded.items()}
 
 
 def has_other_local_branches(root: Path, *known: str | None) -> bool:
@@ -423,15 +428,19 @@ def copy_seen(root: Path, target: Path) -> dict[str, str]:
 
 
 def share_history(root: Path, target: Path, head: str) -> None:
-    common = git_checked(
-        root, "rev-parse", "--path-format=absolute", "--git-common-dir", ok=(0, 128)
-    ).strip()
-    if not common:
+    info = git_checked(
+        root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--show-object-format",
+        "--show-ref-format",
+        ok=(0, 128),
+    ).splitlines()
+    if not info:
         git_checked(target, "init", "-q")
         return
-    held = Path(common)
-    formats = git_checked(root, "rev-parse", "--show-object-format").strip()
-    reftable = git_checked(root, "rev-parse", "--show-ref-format").strip() == "reftable"
+    held, formats, reftable = Path(info[0]), info[1], info[2] == "reftable"
     storage = {"GIT_DEFAULT_REF_FORMAT": "reftable" if reftable else "files"}
     git_bytes(target, "init", "-q", f"--object-format={formats}", variables=storage)
     mine = target / ".git"
