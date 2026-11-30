@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.26
+
+This patch release holds pull requests #498 and #499: clustering same-`(gate, args)` bite faults onto the same CI shard so clean-run deduplication fires across sharded runs, adding repeatable `coverage_groups.py --only <glob>` filtering for narrowed coverage bites, and cutting git subprocess overhead in `route.py`, `triggers.py`, and `documents.py`.
+
+Upgrade from 0.15.25 as the README's Upgrading section says. These changes reach the project:
+
+- **Cohesive bite shard clustering, `[[bite]].weight`, and `coverage_groups.py --only` (#498).** `scripts/project_bite.py` clusters non-`whole` faults sharing `(gate, args)` onto the same shard in `slice_tasks()` so `#495`'s consecutive clean-run reuse eliminates redundant clean runs in sharded CI, and supports an optional positive integer `weight` on `[[bite]]` in `quality/bites.toml`. `scripts/coverage_groups.py` adds a repeatable `--only <glob>` flag (failing closed when zero measured files match, refused alongside `--write`, and scoping `--check-unrecorded`) so narrowed `coverage` bites can check only the planted file's group without re-running the full test suite.
+- **Fewer git subprocesses in routing, triggers, and documents (#499).** `scripts/gatelib.py`, `scripts/route.py`, `scripts/formal_model.py`, `scripts/triggers.py`, and `scripts/documents.py` add a `has_refs()` fast-path to skip empty ref namespaces, short-circuit `settled()` when `counting` is empty, and batch `landed_since_pass()` into a single `git log` call — cutting git forks across routing checks and rebalancing Ratchet's own CI test shards.
+
 ## 0.15.25
 
 This patch release holds pull requests #495 and #496: cutting `just bite` / `just bite-all` clean gate runs by up to one third via consecutive clean-run reuse and cross-lane snapshot digest caching, and accelerating `just conformance` and `scripts/upgrade.py` across every adopted repository.
