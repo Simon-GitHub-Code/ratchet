@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.28
+
+This patch release holds pull requests #503, #504, #505, #506, and #507: preventing `Remove` collection-empty bites from false-triggering on normal edits, skipping `bite` in `parallel.py` when a targeted gate fails, dynamically sizing `tier1-long` CI shards from the change, preserving warm lanes and speeding up scratch restore in `project_bite.py`, and cutting git subprocess overhead across `merge_ready.py`, `route.py`, `conformance.py`, and `upgrade.py`.
+
+Upgrade from 0.15.27 as the README's Upgrading section says. These changes reach the project:
+
+- **Stop `Remove` bites false-triggering on edits and skip `bite` on failed targets (#507).** `scripts/project_bite.py` tags `Remove` fault globs as `removed_only=True` and matches them only against deleted paths (`git diff --name-only --diff-filter=D --no-renames -z <base>`) in `gate_paths_changed()` and `could_affect()`, so editing or adding files under broad collection-empty globs no longer triggers unrelated bites or inflates CI `bite_shards` while deletions and `plants()` empty-glob checks remain intact. `scripts/parallel.py` adds cycle-safe `bite_deps()` backed by `project_bite.changed_gates()` so `bite` waits for the gates it will prove in the same run and is skipped immediately (`bite: skipped (dependency <gate> failed)`) if any targeted gate fails.
+- **Dynamic `tier1-long` CI shard sizing (#505).** `scripts/ci_jobs.py` emits a `tier1_long_matrix` output that shrinks `pages_lane`-skipped gates and untargeted or lightly targeted `bite` runs down to the shards they actually need (as low as 1 shard on normal PRs). `skills/adopt/templates/.github/workflows/ci.yml` and `scripts/conformance.py` (`regroup_hunks()`) wire `tier1-long` to `matrix.include` and per-entry `matrix.shards`.
+- **Warm-lane anti-steal and faster scratch restore in `project_bite.py` (#504).** `scripts/schedule.py` and `scripts/project_bite.py` avoid stealing another active lane's `(command, args)` faults so consecutive clean-run reuse survives multi-lane scheduling, and `Copy.restore()` skips `git reset` and `ls-tree` when the scratch tree matches its clean snapshot (with fast-path containment when no symlinks exist).
+- **Faster git reads and conformance/upgrade runs (#503, #506).** `scripts/gatelib.py`, `scripts/merge_ready.py`, `scripts/route.py`, `scripts/conformance.py`, and `scripts/upgrade.py` cache per-run git refs and file listings, share parsed binding/registry work, and cut redundant git subprocesses across `merge_ready`, `conformance`, and `upgrade.plan()`.
+
 ## 0.15.27
 
 This patch release holds pull request #501: making ADR 0104's two-tier change-size ceilings unmistakable to agents at session start, in gate warnings, and across every planning and pipeline skill so coherent work is not unnecessarily split or trimmed to stay under the autonomous ceiling.
