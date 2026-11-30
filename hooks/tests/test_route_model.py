@@ -1,9 +1,11 @@
 import atexit
 import contextlib
+import fcntl
 import io
 import itertools
 import json
 import os
+import pickle
 import shlex
 import shutil
 import subprocess
@@ -1256,11 +1258,22 @@ def without(repo: real.Repo, *steps: str) -> route.Step:
 
 
 PREFIX_CACHE: dict[World, real.Repo] = {}
-PREFIX_MIN_SIZE = 200
+PREFIX_MIN_SIZE = 30
+PREFIX_SHARED: list[Path] = []
+
+
+@pytest.fixture(scope="session", autouse=True)
+def shared_prefixes(tmp_path_factory: pytest.TempPathFactory) -> None:
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        place = tmp_path_factory.getbasetemp().parent / "route-prefixes"
+        place.mkdir(exist_ok=True)
+        PREFIX_SHARED[:] = [place]
 
 
 @cache
 def prefix_dir() -> Path:
+    if PREFIX_SHARED:
+        return PREFIX_SHARED[0]
     place = Path(tempfile.mkdtemp(prefix="route-prefixes-"))
     atexit.register(shutil.rmtree, place, ignore_errors=True)
     return place
@@ -1271,15 +1284,34 @@ def cached_repo(world: World) -> real.Repo:
     if cached is not None:
         return cached
     tree = spanning()
+    place = tree.place[world]
+    base = prefix_dir()
+    meta = base / f"s{place}.pickle"
+    if PREFIX_SHARED:
+        with (base / f"s{place}.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if meta.exists():
+                loaded: real.Repo = pickle.loads(meta.read_bytes())  # noqa: S301
+                PREFIX_CACHE[world] = loaded
+                return loaded
+            made = _build_cached(world, tree, base=base, place=place)
+            part = meta.with_suffix(".part")
+            part.write_bytes(pickle.dumps(made, protocol=pickle.HIGHEST_PROTOCOL))
+            part.replace(meta)
+            PREFIX_CACHE[world] = made
+            return made
+    made = _build_cached(world, tree, base=base, place=place)
+    PREFIX_CACHE[world] = made
+    return made
+
+
+def _build_cached(world: World, tree: Spanning, *, base: Path, place: int) -> real.Repo:
     if world not in tree.parent:
-        made = real.Repo.start(prefix_dir() / str(tree.place[world]))
-        PREFIX_CACHE[world] = made
-        return made
+        return real.Repo.start(base / f"root-{place}")
     edge = tree.parent[world]
     parent = cached_repo(edge.source)
-    made = parent.copy(prefix_dir() / f"s{tree.place[world]}")
+    made = parent.copy(base / f"s{place}")
     real.apply(made, edge.action, real.Change(edge.source, world))
-    PREFIX_CACHE[world] = made
     return made
 
 
@@ -1372,7 +1404,9 @@ def hooks_checked_once(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     "chunk",
     [
-        pytest.param(n, marks=pytest.mark.shard_slot(SWEEP_SLOTS[n % len(SWEEP_SLOTS)]))
+        pytest.param(
+            n, marks=pytest.mark.shard_slot(SWEEP_SLOTS[n * len(SWEEP_SLOTS) // SWEEP_CHUNKS])
+        )
         for n in range(SWEEP_CHUNKS)
     ],
 )

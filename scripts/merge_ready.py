@@ -1735,14 +1735,17 @@ PREFETCH_FILES = (MANIFEST_PATH, BINDING, THRESHOLDS, LEDGER, REGISTER, registry
 
 def _prefetch(change: Change) -> None:
     wanted = (*PREFETCH_FILES, *change.paths)
-    for ref in dict.fromkeys((change.fork, change.head)):
-        files = tree_files(change.root, ref)
-        gatelib.show_many(change.root, ref, (path for path in wanted if path in files))
+    specs = [
+        (ref, path)
+        for ref in dict.fromkeys((change.fork, change.head))
+        for files in (tree_files(change.root, ref),)
+        for path in wanted
+        if path in files
+    ]
     if change.base != change.fork:
-        files = tree_files(change.root, change.base)
-        gatelib.show_many(
-            change.root, change.base, (path for path in PREFETCH_FILES if path in files)
-        )
+        base_files = tree_files(change.root, change.base)
+        specs.extend((change.base, path) for path in PREFETCH_FILES if path in base_files)
+    gatelib.show_specs(change.root, specs)
 
 
 def _judge(

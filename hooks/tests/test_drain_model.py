@@ -206,7 +206,7 @@ def committed_while_marked(*, gate: bool) -> list[str]:
     ]
 
 
-@pytest.mark.shard_slot(0)
+@pytest.mark.shard_slot(17)
 def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_path() -> None:
     found = search(gate=False)
     for name in ALL_RULES:
@@ -222,7 +222,7 @@ def test_each_rule_holds_on_every_step_of_the_model_or_breaks_on_its_recorded_pa
     assert committed_while_marked(gate=False), "without the gate, a commit follows a cut-off update"
 
 
-@pytest.mark.shard_slot(1)
+@pytest.mark.shard_slot(22)
 def test_with_the_guards_gate_each_rule_but_10_holds_and_no_role_commits() -> None:
     found = search(gate=True)
     for name in ALL_RULES:
