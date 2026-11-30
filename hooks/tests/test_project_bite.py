@@ -1,3 +1,4 @@
+import functools
 import io
 import json
 import os
@@ -4974,3 +4975,72 @@ def test_restore_batches_multiple_deleted_files_and_symlinks_into_one_pass(
         assert (scratch / "src/link.txt").readlink() == Path("one.txt")
     finally:
         copy.close()
+
+
+def test_restore_skips_reset_and_contained_without_links_and_closes_nested_dir_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    write(repo, "src/nested/deep.txt", "ok\n")
+    root = project(repo, {"lint": LINT}, bite("lint", "a planted word"))
+    scratch = tmp_path / "copy"
+    copy = project_bite.make_copy(
+        root, scratch, registry=project_bite.Registry(), shell=project_bite.Shell()
+    )
+    try:
+        calls: list[tuple[str, ...]] = []
+        real_git_in = project_bite.git_in
+
+        def spy_git_in(target: Path | project_bite.Tree, *args: str, **kwargs: object) -> str:
+            calls.append(args)
+            return real_git_in(target, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(project_bite, "git_in", spy_git_in)
+        copy.restore()
+        assert not any(args[:1] == ("reset",) for args in calls)
+        assert not any(args[:1] == ("ls-tree",) for args in calls)
+        shutil.rmtree(scratch / "src/nested")
+        (scratch / "src/nested").write_text("file instead of dir\n", encoding="utf-8")
+        with pytest.raises(project_bite.Unprovable, match="is a file standing where a directory"):
+            copy.tree.missing_expected(copy.expected)
+    finally:
+        copy.close()
+
+
+def test_multi_lane_avoids_stealing_an_active_gates_faults_and_reuses_clean_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    counter = tmp_path / "runs.log"
+    gate = f'echo x >> "{counter}"; if grep -rl planted src; then echo "L001"; exit 1; fi'
+    registry = (
+        bite("alpha", "one", 'write = { path = "src/a1.txt", content = "planted\\n" }')
+        + bite("alpha", "two", 'write = { path = "src/a2.txt", content = "planted\\n" }')
+        + bite("beta", "one", 'write = { path = "src/b1.txt", content = "planted\\n" }')
+        + bite("beta", "two", 'write = { path = "src/b2.txt", content = "planted\\n" }')
+    )
+    root = project(tmp_path / "repo", {"alpha": gate, "beta": gate}, registry)
+    assert project_bite.main(["project_bite.py", "--root", str(root), "--jobs", "2"]) == 0
+    assert shown(capsys).count(": bites\n") == 4
+    assert len(counter.read_text(encoding="utf-8").splitlines()) <= 12
+    fault = project_bite.Write("src/x.txt", "x")
+    tasks = [
+        (
+            project_bite.Row("q", "t", "1", "just alpha"),
+            [project_bite.Bite("alpha", "one", "E", fault)],
+        ),
+        (
+            project_bite.Row("q", "t", "1", "just alpha"),
+            [project_bite.Bite("alpha", "two", "E", fault)],
+        ),
+        (
+            project_bite.Row("q", "t", "1", "just beta"),
+            [project_bite.Bite("beta", "one", "E", fault)],
+        ),
+        (project_bite.Row("q", "t", "1", "just empty"), []),
+    ]
+    board = schedule.Board(range(len(tasks)), schedule.Schedule(), lambda i: tasks[i][0].gate)
+    assert board.take() == 0
+    assert project_bite.runs_on_other_lane(board, tasks, 1) is True
+    assert project_bite.runs_on_other_lane(board, tasks, 2) is False
+    assert project_bite.runs_on_other_lane(board, tasks, 3) is False
+    assert board.take(avoid=functools.partial(project_bite.runs_on_other_lane, board, tasks)) == 2

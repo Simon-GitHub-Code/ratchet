@@ -442,19 +442,24 @@ class Tree:
         finally:
             PINNED.reset(token)
 
+    def open_root(self) -> int:
+        if not DESCRIPTORS:
+            raise Unprovable(UNSUPPORTED)
+        here = os.open(self.path, DIRECTORY)
+        found = os.fstat(here)
+        if (found.st_dev, found.st_ino) != self.made:
+            os.close(here)
+            message = f"{self.path} is no longer the directory the scratch copy was made in"
+            raise Unprovable(message)
+        return here
+
     @contextmanager
     def at(
         self, path: str, *, make: bool = False, restoring: bool = False
     ) -> Iterator[tuple[int, str]]:
-        if not DESCRIPTORS:
-            raise Unprovable(UNSUPPORTED)
         *way, name = PurePosixPath(path).parts
-        here = os.open(self.path, DIRECTORY)
+        here = self.open_root()
         try:
-            found = os.fstat(here)
-            if (found.st_dev, found.st_ino) != self.made:
-                message = f"{self.path} is no longer the directory the scratch copy was made in"
-                raise Unprovable(message)
             for depth, part in enumerate(way, 1):
                 if make:
                     with contextlib.suppress(FileExistsError):
@@ -472,14 +477,61 @@ class Tree:
         finally:
             os.close(here)
 
-    def matches(self, path: str, mode: str, digest: bytes) -> bool:
+    @staticmethod
+    def _open_dir(root: int, way: tuple[str, ...], sample: str) -> int | None:
+        here = root
         try:
-            with self.at(path, restoring=True) as (here, name):
-                if mode == "120000":
-                    return link_matches(here, name, digest)
-                return file_matches(here, name, mode=mode, digest=digest)
-        except FileNotFoundError:
-            return False
+            for depth, part in enumerate(way, 1):
+                try:
+                    below = os.open(part, DIRECTORY, dir_fd=here)
+                except FileNotFoundError:
+                    if here != root:
+                        os.close(here)
+                    return None
+                except OSError as error:
+                    where = "/".join(way[:depth])
+                    raise refusal(
+                        error, sample, at=(here, part), where=where, restoring=True
+                    ) from error
+                if here != root:
+                    os.close(here)
+                here = below
+        except BaseException:
+            if here != root:
+                os.close(here)
+            raise
+        return here
+
+    def missing_expected(
+        self, expected: Sequence[tuple[str, str, str, bytes]]
+    ) -> list[tuple[str, str, str]]:
+        grouped: dict[tuple[str, ...], list[tuple[str, str, str, str, bytes]]] = {}
+        for path, mode, blob, digest in expected:
+            *way, name = PurePosixPath(path).parts
+            grouped.setdefault(tuple(way), []).append((path, name, mode, blob, digest))
+        missing: list[tuple[str, str, str]] = []
+        root = self.open_root()
+        try:
+            for parts, items in grouped.items():
+                here = self._open_dir(root, parts, items[0][0])
+                if here is None:
+                    missing.extend((p, m, b) for p, _, m, b, _ in items)
+                    continue
+                try:
+                    for path, name, mode, blob, digest in items:
+                        ok = (
+                            link_matches(here, name, digest)
+                            if mode == "120000"
+                            else file_matches(here, name, mode=mode, digest=digest)
+                        )
+                        if not ok:
+                            missing.append((path, mode, blob))
+                finally:
+                    if here != root:
+                        os.close(here)
+        finally:
+            os.close(root)
+        return missing
 
     def read(self, path: str) -> bytes | None:
         with self.at(path) as (here, name):
@@ -576,18 +628,12 @@ def file_matches(here: int, name: str, *, mode: str, digest: bytes) -> bool:
         opened = os.open(name, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW, dir_fd=here)
     except OSError:
         return False
-    try:
-        info = os.fstat(opened)
-        if not stat.S_ISREG(info.st_mode) or bool(info.st_mode & stat.S_IXUSR) != (
-            mode == "100755"
-        ):
-            return False
-        measured = hashlib.sha256()
-        while chunk := os.read(opened, 65536):
-            measured.update(chunk)
-        return measured.digest() == digest
-    finally:
+    info = os.fstat(opened)
+    if not stat.S_ISREG(info.st_mode) or bool(info.st_mode & stat.S_IXUSR) != (mode == "100755"):
         os.close(opened)
+        return False
+    with os.fdopen(opened, "rb") as file:
+        return hashlib.file_digest(file, "sha256").digest() == digest
 
 
 def entry(here: int, name: str) -> os.stat_result | None:
@@ -1295,18 +1341,15 @@ class Copy:
     def restore(self) -> None:
         with self.tree.use():
             snapshot_index = self.path / SNAPSHOT
-            git_in(self.tree, "reset", "-q", "--soft", self.head)
+            if self.tree.read(".git/HEAD") != f"{self.head}\n".encode():
+                git_in(self.tree, "reset", "-q", "--soft", self.head)
             self.tree.write(INDEX, self.staged)
             self.tree.write(EXCLUDE, self.exclude)
             listed = ("ls-files", "-z", "--others", "--directory", "--exclude-standard")
             for path in git_in(self.tree, *listed, index=snapshot_index).split("\0"):
                 if path:
                     self.tree.clear(path)
-            missing = [
-                (path, mode, blob)
-                for path, mode, blob, digest in self.expected
-                if not self.tree.matches(path, mode, digest)
-            ]
+            missing = self.tree.missing_expected(self.expected)
             if missing:
                 files = [item for item in missing if item[1] in FILE_MODES]
                 links = [item for item in missing if item[1] not in FILE_MODES]
@@ -1315,7 +1358,8 @@ class Copy:
                 )
                 for path, mode, _ in missing:
                     self.tree.put(path, mode, restored[path])
-            contained(self.path, self.head)
+            if any(mode == "120000" for _, mode, _, _ in self.expected):
+                contained(self.path, self.head)
 
     def run(self, command: Sequence[str], limit: float, jobs: int) -> Run:
         self.last_green.clear()
@@ -1559,10 +1603,12 @@ def build_copy(root: Path, tree: Tree, *, registry: Registry, shell: Shell, lane
             raise Unprovable(message)
     snapshot(tree)
     tree_id = git_in(tree, "write-tree", index=tree.path / SNAPSHOT)
-    entries = shell.expected_by_tree.get(tree_id)
+    with shell.lock:
+        entries = shell.expected_by_tree.get(tree_id)
     if entries is None:
         entries = expected_entries(tree)
-        shell.expected_by_tree[tree_id] = entries
+        with shell.lock:
+            shell.expected_by_tree[tree_id] = entries
     made = Copy(
         tree,
         shell,
@@ -1725,9 +1771,14 @@ def next_task(
     shell: Shell,
     *,
     prefer: Callable[[int], bool] | None = None,
+    avoid: Callable[[int], bool] | None = None,
 ) -> int | None:
     with ready:
-        while (task := board.take(prefer=prefer)) is None and board.pending and not shell.stopped:
+        while (
+            (task := board.take(prefer=prefer, avoid=avoid)) is None
+            and board.pending
+            and not shell.stopped
+        ):
             ready.wait(WAKE)
         return task
 
@@ -1789,10 +1840,24 @@ def task_alone(task: Task) -> bool:
     return any(bite.alone for bite in task[1])
 
 
+def task_key(tasks: Sequence[Task], task: int) -> tuple[str, tuple[str, ...]]:
+    row, bites = tasks[task]
+    return row.command, bites[0].args if len(bites) == 1 else ()
+
+
 def matches_last_green(copy: Copy, tasks: Sequence[Task], task: int) -> bool:
     command, args, _ = copy.last_green[0]
     row, bites = tasks[task]
     return row.command == command and tuple(b.args for b in bites) == (args,)
+
+
+def runs_on_other_lane(board: schedule.Board[int], tasks: Sequence[Task], task: int) -> bool:
+    if len(tasks[task][1]) != 1:
+        return False
+    want = task_key(tasks, task)
+    return any(
+        len(tasks[other][1]) == 1 and task_key(tasks, other) == want for other in board.running
+    )
 
 
 def run_lane(config: LaneConfig, path: Path, made: Copy | None, *, number: int) -> list[Outcome]:
@@ -1807,7 +1872,12 @@ def run_lane(config: LaneConfig, path: Path, made: Copy | None, *, number: int) 
                 if config.prefer_clean and hasattr(copy, "last_green") and copy.last_green
                 else None
             )
-            task = next_task(config.board, config.ready, config.shell, prefer=prefer)
+            avoid = (
+                functools.partial(runs_on_other_lane, config.board, config.tasks)
+                if config.prefer_clean
+                else None
+            )
+            task = next_task(config.board, config.ready, config.shell, prefer=prefer, avoid=avoid)
             if task is None:
                 break
             row, bites = config.tasks[task]
