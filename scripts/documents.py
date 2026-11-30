@@ -459,15 +459,22 @@ def changed_after(root: Path, page: str, path: str) -> bool:
     return int(later or 0) > 0
 
 
-def stale(root: Path) -> list[tuple[str, str]]:
+def _prunable_citations(root: Path) -> list[tuple[str, str]]:
+    pages = prunable_pages(root, kinds_of(root))
+    if not pages:
+        return []
     tree = set(gatelib.tracked_paths(root))
     pairs = (
         (page, cite.path)
-        for page in prunable_pages(root, kinds_of(root))
+        for page in pages
         for cite in citations(gatelib.read_text(root / page) or "", page)
         if cite.path in tree
     )
-    return [pair for pair in dict.fromkeys(pairs) if changed_after(root, *pair)]
+    return list(dict.fromkeys(pairs))
+
+
+def stale(root: Path) -> list[tuple[str, str]]:
+    return [pair for pair in _prunable_citations(root) if changed_after(root, *pair)]
 
 
 def _first_parent_chain(head: str, parents: Mapping[str, tuple[str, ...]]) -> list[str]:
@@ -537,12 +544,15 @@ class Due:
 
 
 def due(root: Path, ref: str) -> Due | None:
+    pairs = _prunable_citations(root)
+    if not pairs:
+        return None
     merges = landed_since_pass(root, ref)
     after = prune_after(gatelib.read_text(root / gatelib.BINDING))
     if merges is None or merges < after:
         return None
-    found = stale(root)
-    return Due(merges, *found[0]) if found else None
+    found = next((pair for pair in pairs if changed_after(root, *pair)), None)
+    return Due(merges, *found) if found else None
 
 
 def passed(root: Path) -> str | None:

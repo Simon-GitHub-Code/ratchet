@@ -419,3 +419,24 @@ def test_landed_since_pass_handles_diamond_merges_and_side_branch_recorded_commi
     assert documents.landed_since_pass(tmp_path, "main") == 1
     write(tmp_path, str(documents.PASSED), f"{mark}\n")
     assert documents.landed_since_pass(tmp_path, "main") == 1
+
+
+def test_due_skips_git_log_when_no_prunable_pages_or_citations_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    never_only = (
+        "# Binding\n\n## Documents\n\n"
+        "| Kind | Paths | Prune |\n| --- | --- | --- |\n"
+        "| adr | `docs/adr/**` | `never` |\n"
+    )
+    root = repository(tmp_path / "never", {"docs/process/binding.md": never_only})
+    monkeypatch.setattr(
+        documents,
+        "landed_since_pass",
+        lambda *_args: pytest.fail("landed_since_pass should not run without prunable pages"),
+    )
+    assert documents.prunable_pages(root, documents.kinds_of(root)) == []
+    assert documents.due(root, "main") is None
+
+    empty_cut = repository(tmp_path / "cut", BASE)
+    assert documents.due(empty_cut, "main") is None

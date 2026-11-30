@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import functools
 from collections import deque
 from collections.abc import Callable
@@ -159,8 +158,7 @@ def normal(ticket: Ticket) -> Ticket:
     )
 
 
-@dataclass(frozen=True)
-class State:
+class State(NamedTuple):
     tickets: tuple[Ticket, ...]
     worked: bool = False
     scratch: bool = False
@@ -189,14 +187,6 @@ class State:
         first = updated[0]
         flag = Flag.UNASKED if first.ahead or first.merged else self.flag
         return State(updated, self.worked, self.scratch, self.half, flag, self.split)
-
-    def __hash__(self) -> int:
-        cached = self.__dict__.get("hashed")
-        if cached is None:
-            facts = (self.tickets, self.worked, self.scratch, self.half, self.flag, self.split)
-            cached = hash(facts)
-            object.__setattr__(self, "hashed", cached)
-        return cached
 
     def each(self) -> Iterator[tuple[Name, Ticket]]:
         return zip(NAMES, self.tickets, strict=True)
@@ -422,7 +412,7 @@ def _work(state: State, name: Name) -> State | None:
     if state.worked or ticket.merged or ticket.tree is not Tree.CLEAN:
         return None
     dirtied = state.with_ticket(name, ticket._replace(tree=Tree.DIRTY))
-    return dataclasses.replace(dirtied, worked=True)
+    return dirtied._replace(worked=True)
 
 
 def _commit(state: State, name: Name) -> State | None:
@@ -666,7 +656,7 @@ class Landing(NamedTuple):
 def recovered(state: State) -> State:
     if not state.scratch and state.half is None:
         return state
-    return dataclasses.replace(state, scratch=False, half=None)
+    return state._replace(scratch=False, half=None)
 
 
 @functools.cache
@@ -725,12 +715,12 @@ def _kill_before_fast_forward(state: State, name: Name) -> State | None:
     run = landing(state, name)
     if run is None or run.judged == recovered(state):
         return None
-    return dataclasses.replace(recovered(state), scratch=True)
+    return recovered(state)._replace(scratch=True)
 
 
 def _kill_mid_fast_forward(state: State, name: Name) -> State | None:
     started = _kill_before_fast_forward(state, name)
-    return None if started is None else dataclasses.replace(started, half=name)
+    return None if started is None else started._replace(half=name)
 
 
 def _close(state: State, name: Name) -> State:
@@ -788,7 +778,7 @@ def _edit(state: State, name: Name) -> State | None:
 def _line(state: State, name: Name) -> State | None:
     if state.flag is not Flag.MISSING or (edited := _edit(state, name)) is None:
         return None
-    return dataclasses.replace(edited, flag=Flag.LANDED)
+    return edited._replace(flag=Flag.LANDED)
 
 
 def _upgrade(state: State) -> State | None:
@@ -796,7 +786,7 @@ def _upgrade(state: State) -> State | None:
     unasked = state.flag is Flag.UNASKED and state.split is Split.WHOLE
     if not unasked or first.ahead or first.merged or state.half is not None:
         return None
-    return dataclasses.replace(moved(state), flag=Flag.MISSING)
+    return moved(state)._replace(flag=Flag.MISSING)
 
 
 def _split(state: State, name: Name) -> State | None:
@@ -806,13 +796,13 @@ def _split(state: State, name: Name) -> State | None:
     if ticket.branch is not Branch.BARE or ticket.merged:
         return None
     parted = moved(state.with_ticket(name, closed(ticket, Outcome.SPLIT)))
-    return dataclasses.replace(parted, split=Split.SPLIT)
+    return parted._replace(split=Split.SPLIT)
 
 
 def _resolve(state: State, name: Name) -> State | None:
     if state.split is not Split.SPLIT or (edited := _edit(state, name)) is None:
         return None
-    return dataclasses.replace(edited, split=Split.CLOSED)
+    return edited._replace(split=Split.CLOSED)
 
 
 def _lock(state: State, name: Name) -> State | None:

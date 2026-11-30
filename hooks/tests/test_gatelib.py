@@ -933,9 +933,14 @@ def test_git_strict_and_show_many_batch_and_cache_strict_utf8_reads(
         }
         assert gatelib.git_strict(root, "show", f"{head}:a.txt") == "alpha\n"
         assert gatelib.git_strict(root, "show", f"{head}:bad.bin") is None
+        assert gatelib.git(root, "show", f"{head}:a.txt") == "alpha"
         assert len(calls) == 1
+        assert gatelib.git_strict(root, "rev-parse", "HEAD") == f"{head}\n"
+        assert gatelib.git(root, "rev-parse", "HEAD") == head
+        assert gatelib.git_strict(root, "rev-parse", "--verify", "no-such-ref") is None
+        assert len(calls) == 3
         assert gatelib.git_strict(root, "rev-parse", "HEAD", env=dict(os.environ)) == f"{head}\n"
-        assert len(calls) == 2
+        assert len(calls) == 4
 
 
 def test_has_other_local_branches_checks_loose_heads_and_falls_back_on_packed_refs(
@@ -948,6 +953,7 @@ def test_has_other_local_branches_checks_loose_heads_and_falls_back_on_packed_re
     assert gatelib.has_other_local_branches(root, "main") is False
     branch(root, "feat/extra")
     assert gatelib.has_other_local_branches(root, "main") is True
+    assert gatelib.has_other_local_branches(root, "main", ignore_prefixes=("feat/",)) is False
     assert gatelib.has_other_local_branches(root, "main", "feat/extra") is False
     (root / ".git/packed-refs").write_text("# pack-refs\n", encoding="utf-8")
     assert gatelib.has_other_local_branches(root, "main", "feat/extra") is True

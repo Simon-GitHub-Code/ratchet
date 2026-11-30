@@ -118,6 +118,10 @@ def git(root: Path, *args: str, errors: str | None = None) -> str | None:
         key = (root, args, errors)
         if key in cache:
             return cache[key]
+        if errors is None and (raw := cache.get((root, args, RAW))) is not None:
+            stripped = raw.strip()
+            cache[key] = stripped
+            return stripped
     result = subprocess.run(
         ["git", "-C", str(root), *args], capture_output=True, text=True, errors=errors, check=False
     )
@@ -143,6 +147,8 @@ def git_strict(root: Path, *args: str, env: dict[str, str] | None = None) -> str
             out = done.stdout.decode()
     if cache is not None:
         cache[(root, args, RAW)] = out
+        if out is not None:
+            cache.setdefault((root, args, None), out.strip())
     return out
 
 
@@ -185,13 +191,18 @@ def show_many(root: Path, ref: str, paths: Iterable[str]) -> dict[str, str | Non
     return {path: text for (_, path), text in loaded.items()}
 
 
-def has_other_local_branches(root: Path, *known: str | None) -> bool:
+def has_other_local_branches(
+    root: Path, *known: str | None, ignore_prefixes: str | tuple[str, ...] = ()
+) -> bool:
     git_dir = root / ".git"
     if not git_dir.is_dir() or (git_dir / "packed-refs").exists():
         return True
     heads = git_dir / "refs/heads"
     return heads.is_dir() and any(
-        p.relative_to(heads).as_posix() not in known for p in heads.rglob("*") if p.is_file()
+        (name := p.relative_to(heads).as_posix()) not in known
+        and not name.startswith(ignore_prefixes)
+        for p in heads.rglob("*")
+        if p.is_file()
     )
 
 

@@ -27,7 +27,7 @@ import owed
 import queue_notes
 import triggers
 from tests import servers
-from tests.repos import commit, git, hook_script, repository, write
+from tests.repos import commit, git, hook_script, repository, share_objects, write
 from tests.test_merge_ready import FUZZ, GATES, GLOSSARY, MANIFEST
 
 Out = pytest.CaptureFixture[str]
@@ -2457,7 +2457,7 @@ def test_no_split_run_loses_a_commit_or_moves_the_owners_work(
     greens: list[bool],
 ) -> None:
     root = Path(tempfile.mkdtemp(dir=tmp_path)) / "repo"
-    shutil.copytree(whole(), root, symlinks=True)
+    shutil.copytree(whole(), root, symlinks=True, copy_function=share_objects)
     run(root, "open", ALPHA)
     plan = str(plan_file(root.parent, HALVES))
     if not killed:
@@ -2697,7 +2697,7 @@ def owners_project() -> Path:
 
 def owners_copy(tmp_path: Path, state: str) -> Path:
     root = Path(tempfile.mkdtemp(dir=tmp_path)) / "repo"
-    shutil.copytree(owners_project(), root, symlinks=True)
+    shutil.copytree(owners_project(), root, symlinks=True, copy_function=share_objects)
     run(root, "open", ALPHA)
     owners_state(root, OWNER_STATES[state])
     return root

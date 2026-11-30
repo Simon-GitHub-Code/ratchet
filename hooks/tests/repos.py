@@ -1,5 +1,6 @@
 import atexit
 import functools
+import os
 import shutil
 import subprocess
 import tempfile
@@ -92,6 +93,13 @@ def answering(name: str) -> str:
 def install_hooks(root: Path) -> None:
     for name in ("pre-commit", "commit-msg"):
         hook_script(root / ".git/hooks", name, answering(name))
+
+
+def share_objects(source: str, target: str) -> None:
+    if f"{os.sep}.git{os.sep}objects{os.sep}" in source:
+        os.link(source, target)
+    else:
+        shutil.copy2(source, target)
 
 
 CHAIN = (
