@@ -3238,6 +3238,37 @@ def regroup_hunks() -> tuple[Hunk, ...]:
         for i in range(lines.index("  tier1-long:"), loop_at)
         if "timing-${{ matrix.gate }}" in lines[i]
     )
+    shape_old_out = (
+        "      tier1_long: ${{ steps.shards.outputs.tier1_long }}",
+        "    steps:",
+        "      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5",
+        (
+            '        with: { sparse-checkout: "justfile\\ndocs/process/binding.md",'
+            " sparse-checkout-cone-mode: false }"
+        ),
+    )
+    shape_new_out = (
+        "      tier1_long: ${{ steps.shards.outputs.tier1_long }}",
+        "      tier1_long_matrix: ${{ steps.shards.outputs.tier1_long_matrix }}",
+        "    steps:",
+        "      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5",
+        (
+            '        with: { fetch-depth: 0, sparse-checkout: "justfile\\ndocs/process/binding.md'
+            '\\nquality/bites.toml\\nquality/bites\\nguards/manifest.toml",'
+            " sparse-checkout-cone-mode: false }"
+        ),
+    )
+    long_old_matrix = (
+        "      matrix:",
+        "        gate: ${{ fromJSON(needs.shape.outputs.tier1_long) }}",
+        "        shard: ${{ fromJSON(needs.shape.outputs.shards) }}",
+    )
+    long_new_matrix = (
+        "      matrix:",
+        "        include: ${{ fromJSON(needs.shape.outputs.tier1_long_matrix) }}",
+    )
+    long_old_shards = ("          SHARDS: ${{ needs.shape.outputs.count }}",)
+    long_new_shards = ("          SHARDS: ${{ matrix.shards }}",)
     return (
         ("the shape job's steps", OLD_SHAPE_STEP, tuple(lines[at - 2 : end])),
         ("the `tier1:` line", ("  tier1:",), ("  tier1:", guard)),
@@ -3281,6 +3312,9 @@ def regroup_hunks() -> tuple[Hunk, ...]:
             (*lines[upload_at - 2 : upload_at + 1], ""),
             tuple(lines[upload_at - 2 :]),
         ),
+        ("the `shape` dynamic matrix output", shape_old_out, shape_new_out),
+        ("the `tier1-long` dynamic matrix", long_old_matrix, long_new_matrix),
+        ("the `tier1-long` shard count env", long_old_shards, long_new_shards),
     )
 
 

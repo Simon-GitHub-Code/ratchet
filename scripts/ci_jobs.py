@@ -47,7 +47,7 @@ import runrecord
 import schedule
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
 GATES, SHARDED, JOBS = "tier1_gates", "tier1_sharded", "tier1_jobs"
 TIER2_GATES, TIER2_SHARDED, TIER2_JOBS = "tier2_gates", "tier2_sharded", "tier2_jobs"
@@ -63,6 +63,7 @@ WAITS = (application_types.NONE, application_types.LATER)
 SCRIPT = "ci_jobs.py"
 ROUTE = 'just ci-job "${{ matrix.gate }}"'
 RECIPE = "ci-job"
+BITES_PER_SHARD = 4
 FAST_FIRST = frozenset(
     {
         "change-size",
@@ -370,21 +371,73 @@ def say(text: str) -> None:
     print(text, flush=True)
 
 
-def emit_shape(output: Path, *, count: int, tier: str, short: list[str], long: list[str]) -> int:
+def bite_shards(root: Path, *, max_shards: int, base: str) -> int:
+    if gatelib.adoption(root, base):
+        return 1
+    touched = project_bite.gate_paths_changed(root, base)
+    if touched == []:
+        return 1
+    rows, registry, problems, _ = project_bite.inspect(root)
+    if problems:
+        return max_shards
+    causes = project_bite.could_affect(root, base, touched)
+    chosen = project_bite.targeted(rows, causes)
+    if not chosen:
+        return 1
+    tasks = project_bite.fault_tasks(
+        [(row, project_bite.chosen_bites(row, registry.bites, causes)) for row in chosen], ()
+    )
+    if not tasks:
+        return 1
+    units = sum(BITES_PER_SHARD if bites[0].whole else 1 for _, bites in tasks)
+    return min(max_shards, (units + BITES_PER_SHARD - 1) // BITES_PER_SHARD)
+
+
+def long_matrix(root: Path, long: Sequence[str], *, count: int) -> list[dict[str, object]]:
+    if not long:
+        return []
+    base = gatelib.base_commit(root)
+    skipped = (
+        set(pages_lane.filter_gates(list(long), pages_lane.classify(root, list(long)))[1])
+        if base is not None
+        else set()
+    )
+    entries: list[dict[str, object]] = []
+    for gate in long:
+        if count <= 1 or gate in skipped:
+            shards = 1
+        elif base is not None and gate == budget.PROOF:
+            shards = bite_shards(root, max_shards=count, base=base)
+        else:
+            shards = count
+        entries.extend({"gate": gate, "shard": s, "shards": shards} for s in range(1, shards + 1))
+    return entries
+
+
+@dataclass(frozen=True)
+class Shape:
+    count: int
+    tier: str
+    short: list[str]
+    long: list[str]
+    matrix: list[dict[str, object]] | None = None
+
+
+def emit_shape(output: Path, shaped: Shape) -> int:
     lines = {
-        "count": str(count),
-        "list": json.dumps(list(range(1, count + 1)), separators=(",", ":")),
-        tier: json.dumps(short, separators=(",", ":")),
-        f"{tier}_long": json.dumps(long, separators=(",", ":")),
+        "count": str(shaped.count),
+        "list": json.dumps(list(range(1, shaped.count + 1)), separators=(",", ":")),
+        shaped.tier: json.dumps(shaped.short, separators=(",", ":")),
+        f"{shaped.tier}_long": json.dumps(shaped.long, separators=(",", ":")),
     }
+    if shaped.matrix is not None:
+        lines[f"{shaped.tier}_long_matrix"] = json.dumps(shaped.matrix, separators=(",", ":"))
     with output.open("a", encoding="utf-8") as handle:
         handle.writelines(f"{key}={value}\n" for key, value in lines.items())
     return 0
 
 
-def shape_planned(
-    justfile: str, binding: str, output: Path, *, found: Lists | Own, tier: str
-) -> int:
+def shape_planned(root: Path, output: Path, *, found: Lists | Own, tier: str, binding: str) -> int:
     count = shard_count(binding)
     if isinstance(found, Own):
         say(f"justfile: {found.reason}, so no jobs are read from it")
@@ -397,12 +450,14 @@ def shape_planned(
         say(f"justfile: {one.text}")
     if broken:
         return 1
+    justfile = schedule.justfile(root)
     plan = planned(resolved(found), waiting(binding, justfile))
     if plan.idle:
         say(idle_line(plan.idle))
     long = [job.name for job in plan.jobs if job.alone and job.name in found.sharded]
     short = [job.name for job in plan.jobs if job.name not in long]
-    return emit_shape(output, count=count, tier=tier, short=short, long=long)
+    matrix = long_matrix(root, long, count=count) if tier == "tier1" else None
+    return emit_shape(output, Shape(count, tier, short, long, matrix))
 
 
 def shape(root: Path, output: Path) -> int:
@@ -412,7 +467,7 @@ def shape(root: Path, output: Path) -> int:
         say(f"justfile: no `{GATES}`, `{SHARDED}` and `{JOBS}` to read the jobs from")
         return 1
     binding = gatelib.read_text(root / gatelib.BINDING) or ""
-    return shape_planned(justfile, binding, output, found=found, tier="tier1")
+    return shape_planned(root, output, found=found, tier="tier1", binding=binding)
 
 
 def shape_tier2(root: Path, output: Path) -> int:
@@ -421,7 +476,7 @@ def shape_tier2(root: Path, output: Path) -> int:
     if justfile_text.defines_variable(justfile, TIER2_JOBS):
         found = lists_tier2(justfile)
         if found is not None:
-            return shape_planned(justfile, binding, output, found=found, tier="tier2")
+            return shape_planned(root, output, found=found, tier="tier2", binding=binding)
     gates = justfile_text.ordered(justfile, TIER2_GATES)
     sharded = justfile_text.ordered(justfile, TIER2_SHARDED)
     if gates is None or sharded is None:
@@ -439,7 +494,7 @@ def shape_tier2(root: Path, output: Path) -> int:
     long = [gate for gate in sharded if gate not in idle]
     long_set = set(long)
     short = [gate for gate in gates if gate not in idle and gate not in long_set]
-    return emit_shape(output, count=count, tier="tier2", short=short, long=long)
+    return emit_shape(output, Shape(count, "tier2", short, long))
 
 
 def write_group_log(path: Path | None, job: str, gates: tuple[str, ...]) -> None:

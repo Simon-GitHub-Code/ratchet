@@ -18,7 +18,7 @@ import ci_jobs
 import conformance
 import justfile_text
 import upgrade
-from tests import adopted
+from tests import adopted, repos
 from tests import test_conformance as base
 from tests import test_parallel as parallel_tests
 from tests.repos import git
@@ -341,6 +341,9 @@ def test_the_shape_job_starts_no_runner_for_a_gate_its_rows_wait_on_and_names_it
         "list": "[1,2]",
         "tier1": '["bite","rest"]',
         "tier1_long": '["alpha"]',
+        "tier1_long_matrix": (
+            '[{"gate":"alpha","shard":1,"shards":2},{"gate":"alpha","shard":2,"shards":2}]'
+        ),
     }
     assert capsys.readouterr().out == (
         "ci_jobs: no runner for the gates whose every row of the binding's Gates table says"
@@ -1231,6 +1234,10 @@ def workflow_faults(text: str) -> list[str]:
             for word in re.findall(r"[\w-]+", line.removeprefix("    needs:"))
         }
         matrix = keys_under(body, "      matrix:", MATRIX_KEY)
+        if any(
+            line.strip().startswith("include:") and "tier1_long_matrix" in line for line in body
+        ):
+            matrix |= {"gate", "shard", "shards"}
         for line in body:
             faults += [
                 f"{name}: {job}.{out} is read and not given"
@@ -1811,3 +1818,93 @@ def test_run_deep_executes_grouped_and_single_tier2_jobs(
         == 2
     )
     assert "`tier2_gates` names no gate `missing`" in capsys.readouterr().out
+
+
+def test_long_matrix_sizes_bite_and_sharded_gates_from_the_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.delenv("RATCHET_BITING", raising=False)
+    monkeypatch.delenv("RATCHET_FULL", raising=False)
+    repo = repos.repository(tmp_path / "repo")
+    base = repos.git(repo, "rev-parse", "HEAD")
+    assert ci_jobs.bite_shards(repo, max_shards=8, base=base) == 1
+    assert ci_jobs.long_matrix(repo, [], count=8) == []
+
+    binding = (
+        "# Binding\n\n## Gates\n\n"
+        "| Question | Tool | Tier | Threshold source | Entry point |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| lint | `ruff` | 0 | | `just lint` |\n"
+        "| types | `mypy` | 0 | | `just types` |\n"
+        "| deep | `fuzz` | 2 | | `just deep` |\n\n"
+        "## What each gate reads\n\n"
+        "- lint: `cfg/lint.toml`\n"
+        "- types: `cfg/types.toml`\n"
+        "- deep: `cfg/deep.toml`\n\n"
+        "## Speed\n\n- Shards: 8\n"
+    )
+    manifest = '[[group]]\nname = "tool-config"\nreason = "Tool configs"\npaths = ["cfg/**"]\n'
+    bites = "".join(
+        f'[[bite]]\ngate = "lint"\nname = "f{i}"\nexpect = "E"\n'
+        f'write = {{ path = "src/f{i}.py", content = "x" }}\n'
+        for i in range(6)
+    ) + (
+        '[[bite]]\ngate = "lint"\nname = "whole"\nexpect = "E"\n'
+        'whole = "needs whole tree"\n'
+        'write = { path = "src/w.py", content = "x" }\n'
+    )
+    repos.write(repo, "docs/process/binding.md", binding)
+    repos.write(repo, "guards/manifest.toml", manifest)
+    repos.write(repo, "quality/bites.toml", bites)
+    repos.write(repo, "cfg/lint.toml", "a = 1\n")
+    repos.write(repo, "cfg/types.toml", "a = 1\n")
+    repos.write(repo, "cfg/deep.toml", "a = 1\n")
+    repos.write(repo, "src/app.py", "x = 1\n")
+    repos.commit(repo, "chore: adopt")
+    repos.branch(repo, "feat/x")
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert len(ci_jobs.long_matrix(plain, ["bite"], count=4)) == 4
+
+    assert (
+        len(
+            [
+                e
+                for e in ci_jobs.long_matrix(repo, ["mutation-changed", "bite"], count=8)
+                if e["gate"] == "mutation-changed"
+            ]
+        )
+        == 8
+    )
+    assert [
+        e
+        for e in ci_jobs.long_matrix(repo, ["mutation-changed", "bite"], count=8)
+        if e["gate"] == "bite"
+    ] == [{"gate": "bite", "shard": 1, "shards": 1}]
+
+    repos.write(repo, "docs/notes.md", "hi\n")
+    assert ci_jobs.long_matrix(repo, ["mutation-changed", "bite"], count=8) == [
+        {"gate": "mutation-changed", "shard": 1, "shards": 1},
+        {"gate": "bite", "shard": 1, "shards": 1},
+    ]
+
+    repos.write(repo, "src/app.py", "x = 2\n")
+    entries = ci_jobs.long_matrix(repo, ["mutation-changed", "bite"], count=8)
+    assert [e for e in entries if e["gate"] == "bite"] == [
+        {"gate": "bite", "shard": 1, "shards": 1}
+    ]
+    assert len([e for e in entries if e["gate"] == "mutation-changed"]) == 8
+
+    repos.write(repo, "cfg/deep.toml", "a = 2\n")
+    assert ci_jobs.bite_shards(repo, max_shards=8, base=repos.git(repo, "rev-parse", "main")) == 1
+
+    repos.write(repo, "cfg/types.toml", "a = 2\n")
+    assert ci_jobs.bite_shards(repo, max_shards=8, base=repos.git(repo, "rev-parse", "main")) == 1
+
+    repos.write(repo, "cfg/lint.toml", "a = 2\n")
+    assert ci_jobs.bite_shards(repo, max_shards=8, base=repos.git(repo, "rev-parse", "main")) == 3
+
+    repos.write(repo, "quality/bites.toml", "not valid = [\n")
+    assert ci_jobs.bite_shards(repo, max_shards=8, base=repos.git(repo, "rev-parse", "main")) == 8
