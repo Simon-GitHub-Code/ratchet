@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -806,7 +806,7 @@ SERVICE_SCENARIOS: list[tuple[str, Gate, list[str], list[str]]] = [
 
 
 @contextmanager
-def stub_service() -> Iterator[str]:
+def stub_service() -> Generator[str, None, None]:
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             self.send_response(500 if self.path == "/boom" else 200)

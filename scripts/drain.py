@@ -40,7 +40,7 @@ from ratchet_guards import records
 from ratchet_guards.manifest import Manifest
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 CONCURRENCY = 3
 _DECLARED = re.findall(
@@ -340,7 +340,7 @@ class Scratch:
 
 
 @contextlib.contextmanager
-def scratch_store(where: Path) -> Iterator[Scratch]:
+def scratch_store(where: Path) -> Generator[Scratch, None, None]:
     objects = where / (gatelib.git(where, "rev-parse", "--git-path", "objects") or "")
     with tempfile.TemporaryDirectory() as scratch:
         (Path(scratch) / "objects").mkdir()
@@ -560,7 +560,7 @@ def state_dir(root: Path) -> Path:
 
 
 @contextlib.contextmanager
-def exclusive(root: Path) -> Iterator[None]:
+def exclusive(root: Path) -> Generator[None, None, None]:
     descriptor = os.open(state_dir(root) / LOCK, os.O_RDWR | os.O_CREAT, OWNER_FILE)
     try:
         deadline = time.monotonic() + LOCK_WAIT
@@ -1463,13 +1463,13 @@ def landing_path(root: Path, branch: str) -> Path:
 
 
 @contextlib.contextmanager
-def landing_lock(root: Path, branch: str) -> Iterator[int | None]:
+def landing_lock(root: Path, branch: str) -> Generator[int | None, None, None]:
     with merge.locked_retrying(landing_path(root, branch), LANDING_TRIES, LANDING_POLL) as held:
         yield held
 
 
 @contextlib.contextmanager
-def private_lock(root: Path) -> Iterator[Path]:
+def private_lock(root: Path) -> Generator[Path, None, None]:
     path = merge.private_lock_path(root, secrets.token_hex(8))
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, merge.OWNER_FILE)
     try:
@@ -1591,7 +1591,7 @@ def clean(root: Path, *, everything: bool, take_over: bool = False, token: str =
         lease(root, take_over=take_over, token=token)
     sweep_private_locks(root)
     merged = route.merged_features(root, merge_ready.default_ref(root))
-    heads = gatelib.git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/") or ""
+    heads = str(gatelib.git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/") or "")
     owners = {tree_of(root, branch): branch for branch in heads.splitlines()}
     registered = worktrees(root)
     busy = None if everything else other_drain(root, token)
@@ -2372,7 +2372,7 @@ def move_stashes(root: Path) -> None:
         branch, _, run = label.partition(": ")
         if run not in DRAIN_RUNS:
             continue
-        listed = (gatelib.git(root, "stash", "list", "--format=%H") or "").splitlines()
+        listed = str(gatelib.git(root, "stash", "list", "--format=%H") or "").splitlines()
         entry = f"stash@{{{listed.index(sha)}}}"
         said = f"kept: stash {sha} (`{subject}`) stays"
         word = STASHED.get(str(queue_notes.read_note(root, branch).get("outcome")), INTERRUPTED)

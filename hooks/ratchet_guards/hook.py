@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -517,7 +517,7 @@ def _late(_signal: int, _frame: FrameType | None) -> None:
 
 
 @contextlib.contextmanager
-def _deadline(seconds: float | None) -> Iterator[None]:
+def _deadline(seconds: float | None) -> Generator[None, None, None]:
     arm = getattr(signal, "setitimer", None)
     if seconds is None or arm is None:
         yield

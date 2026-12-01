@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import gatelib
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from pathlib import Path
 
 ENV = "RATCHET_BROWSER"
@@ -225,7 +225,7 @@ def stderr_tail(profile: Path) -> str:
 
 
 @contextlib.contextmanager
-def page(browser: str, profile: Path, *, width: int, height: int) -> Iterator[Page]:
+def page(browser: str, profile: Path, *, width: int, height: int) -> Generator[Page, None, None]:
     with contextlib.ExitStack() as stack:
         with gatelib.signals_held():
             scratch = tempfile.mkdtemp(prefix="ratchet-browser-", dir=SHORT_TMP)

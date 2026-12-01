@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 import unproven
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Generator, Iterable
     from types import FrameType
     from typing import TextIO
 
@@ -89,7 +89,7 @@ git_cache: contextvars.ContextVar[
 
 
 @contextlib.contextmanager
-def cached_git() -> Iterator[None]:
+def cached_git() -> Generator[None, None, None]:
     if git_cache.get() is not None:
         yield
         return
@@ -101,7 +101,7 @@ def cached_git() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def cached_listings() -> Iterator[None]:
+def cached_listings() -> Generator[None, None, None]:
     if listings.get() is not None:
         yield
         return
@@ -666,7 +666,7 @@ INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 @contextlib.contextmanager
-def interrupts_raise() -> Iterator[None]:
+def interrupts_raise() -> Generator[None, None, None]:
     _SIGNALS.fired = False
     _SIGNALS.reset(holding=False)
 
@@ -689,7 +689,7 @@ def interrupts_raise() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def signals_held() -> Iterator[None]:
+def signals_held() -> Generator[None, None, None]:
     _SIGNALS.reset(holding=True)
     try:
         yield

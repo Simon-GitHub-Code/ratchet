@@ -50,7 +50,7 @@ from ratchet_guards.manifest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
     from contextlib import AbstractContextManager
 
 AGENT = "merge: agent"
@@ -761,7 +761,7 @@ def labelled(change: Change) -> frozenset[str]:
 
 
 @contextlib.contextmanager
-def tracker_names(change: Change, ref: str) -> Iterator[Path]:
+def tracker_names(change: Change, ref: str) -> Generator[Path, None, None]:
     prefix = f"{TRACKER_DIRECTORY}/"
     with tempfile.TemporaryDirectory() as scratch:
         for path in tree_files(change.root, ref):

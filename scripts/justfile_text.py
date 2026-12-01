@@ -223,7 +223,7 @@ def with_plugin_block(template: str) -> Want:
     block = plugin_block(template)
 
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         if (
             not block
             or defines_variable(text, CARRIED_VARIABLE)
@@ -344,7 +344,7 @@ def with_template_recipe(template: str, name: str) -> Want:
     copied = with_recipe(template, name)
 
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         lines = text.split("\n")
         block = next((b for b in blocks(lines) if b.name == name), None)
         if block is None:
@@ -361,7 +361,7 @@ def with_first_dependency(recipe: str, dependency_name: str) -> Want:
 
 def with_dependency_after(recipe: str, dependency_name: str, after: str | None) -> Want:
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         lines = text.split("\n")
         block = next((b for b in blocks(lines) if b.name == recipe), None)
         if block is None or block.parsed is None or dependency_name in block.parsed.before:
@@ -388,7 +388,7 @@ def with_dependency_after(recipe: str, dependency_name: str, after: str | None) 
 
 def with_first_line(recipe: str, line: str) -> Want:
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         lines = text.split("\n")
         block = next((b for b in blocks(lines) if b.name == recipe), None)
         if block is None or block.parsed is None:
@@ -538,7 +538,7 @@ def dependencies(justfile: str, recipe: str) -> tuple[str, ...] | None:
 
 def with_dependency(recipe: str, name: str) -> Want:
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         before = dependencies(text, recipe)
         if before is None or name in before:
             return text
@@ -575,7 +575,7 @@ def with_words(name: str, change: Callable[[list[str]], list[str]]) -> Want:
 
 def with_variable(name: str, value: Callable[[str], str]) -> Want:
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         if defines_variable(text, name):
             return text
         lines = text.split("\n")

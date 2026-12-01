@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol, Self
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Sequence
     from collections.abc import Set as AbstractSet
     from types import FrameType
 
@@ -371,7 +371,7 @@ class Monitor:
         self._prev_sigchld: Callable[[int, FrameType | None], object] | int | None = None
 
     @contextlib.contextmanager
-    def spawning(self) -> Iterator[None]:
+    def spawning(self) -> Generator[None, None, None]:
         with self._lock:
             yield
 

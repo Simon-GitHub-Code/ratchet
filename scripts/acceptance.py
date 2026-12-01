@@ -30,7 +30,7 @@ import gatelib
 import kept_checks
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator
 
 HERE = Path(__file__).resolve().parent
 WITH_SERVICE = HERE / "with_service.py"
@@ -262,7 +262,7 @@ def sessions(place: Path, depth: int) -> list[Path]:
 
 
 @contextlib.contextmanager
-def serialized(place: Path, slug: str) -> Iterator[None]:
+def serialized(place: Path, slug: str) -> Generator[None, None, None]:
     place.mkdir(parents=True, exist_ok=True)
     with (place / f"{slug}.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

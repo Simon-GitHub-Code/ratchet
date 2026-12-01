@@ -36,8 +36,7 @@ lint:
     uv run ruff format --check hooks scripts evals/first-hour
 
 types:
-    uv run mypy --strict hooks/ratchet_guards scripts
-    uv run mypy --strict evals/first-hour/first_hour --exclude 'first_hour/drive\.py$'
+    uv run ty check
 
 validate:
     claude plugin validate .
