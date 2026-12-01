@@ -1401,7 +1401,7 @@ def test_an_upgrade_renders_opt_ins_before_summary_without_altering_plain_or_owe
         .replace(
             "- Build: <gate `build`; caches `path`, ...; cold Ns; warm Ns;"
             " reuse moved | shared `ENV=dir` | none: reason; consumers `smoke`, ...;"
-            " leave this placeholder while no gate builds>",
+            " env `KEY=value`, ...; leave this placeholder while no gate builds>",
             "- Build: gate `build`; caches `target`; cold 60s; warm 5s; reuse moved",
         )
         .replace(

@@ -557,3 +557,142 @@ def test_copy_directory_uses_fast_copy_and_falls_back_when_cp_fails_or_dest_exis
     )
     build_cache.copy_directory(source, fallback)
     assert (fallback / "nested/file.txt").read_text(encoding="utf-8") == "hello\n"
+
+
+def test_parse_and_seed_optional_env_clause_across_reuse_modes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared_line = speed_doc(
+        "- Build: gate `compile`; caches `out`; cold 60s; warm 5s;"
+        " reuse shared `CACHE_DIR=.cache-root`; consumers none;"
+        " env `WRAPPER=cache-tool`, `MODE=fast`"
+    )
+    spec = build_cache.parse_build_spec(shared_line)
+    assert spec == build_cache.BuildSpec(
+        gate="compile",
+        cache_paths=("out",),
+        cold_seconds=60.0,
+        warm_seconds=5.0,
+        reuse=build_cache.ReusePolicy(
+            kind=build_cache.ReuseKind.SHARED,
+            env_name="CACHE_DIR",
+            env_dir=".cache-root",
+        ),
+        consumers=(),
+        env=(("WRAPPER", "cache-tool"), ("MODE", "fast")),
+    )
+    assert build_cache.validate_build_spec(shared_line, known_gates={"compile"}) == []
+
+    env_none = speed_doc(
+        "- Build: gate `compile`; caches `out`; cold 60s; warm 5s; reuse moved; env none"
+    )
+    assert build_cache.parse_build_spec(env_none) == build_cache.BuildSpec(
+        gate="compile",
+        cache_paths=("out",),
+        cold_seconds=60.0,
+        warm_seconds=5.0,
+        reuse=build_cache.ReusePolicy(kind=build_cache.ReuseKind.MOVED),
+        env=(),
+    )
+
+    source = tmp_path / "src"
+    dest = tmp_path / "dst"
+    source.mkdir()
+    dest.mkdir()
+    seeded_shared = build_cache.seed_worktree(source, dest, spec)
+    assert seeded_shared == build_cache.SeedResult(
+        kind=build_cache.ReuseKind.SHARED,
+        env={
+            "WRAPPER": "cache-tool",
+            "MODE": "fast",
+            "CACHE_DIR": str((source / ".cache-root").resolve()),
+        },
+    )
+
+    moved_spec = build_cache.BuildSpec(
+        gate="compile",
+        cache_paths=("out",),
+        cold_seconds=60.0,
+        warm_seconds=5.0,
+        reuse=build_cache.ReusePolicy(kind=build_cache.ReuseKind.MOVED),
+        env=(("WRAPPER", "cache-tool"),),
+    )
+    (source / "out").mkdir()
+    (source / "out/stamp").write_text("ok", encoding="utf-8")
+    seeded_moved = build_cache.seed_worktree(source, dest, moved_spec)
+    assert seeded_moved.env == {"WRAPPER": "cache-tool"}
+
+    none_spec = build_cache.BuildSpec(
+        gate="compile",
+        cache_paths=(),
+        cold_seconds=60.0,
+        warm_seconds=60.0,
+        reuse=build_cache.ReusePolicy(kind=build_cache.ReuseKind.NONE, reason="cold"),
+        env=(("MODE", "fast"),),
+    )
+    assert build_cache.seed_worktree(source, dest, none_spec).env == {"MODE": "fast"}
+
+    binding = source / "docs/process/binding.md"
+    binding.parent.mkdir(parents=True)
+    binding.write_text(
+        speed_doc(
+            "- Build: gate `compile`; caches `out`; cold 60s; warm 5s;"
+            " reuse moved; env `WRAPPER=cache-tool`"
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        build_cache.main(["build_cache.py", "seed", "--source", str(source), "--dest", str(dest)])
+        == 0
+    )
+    assert "env=WRAPPER=cache-tool" in capsys.readouterr().out
+
+    probe_code = "import os, sys; sys.exit(0 if os.environ.get('WRAPPER') == 'cache-tool' else 1)"
+    probed = build_cache.probe_moved_cache(
+        source,
+        [sys.executable, "-c", probe_code],
+        moved_spec,
+    )
+    assert probed.survived is True
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            "- Build: gate `a`; caches `c`; cold 10s; warm 2s; reuse moved; env bad",
+            "backticked KEY=value pairs",
+        ),
+        (
+            "- Build: gate `a`; caches `c`; cold 10s; warm 2s; reuse moved; env `NOEQ`",
+            "must be non-empty `KEY=value`",
+        ),
+        (
+            "- Build: gate `a`; caches `c`; cold 10s; warm 2s; reuse moved; env `=val`",
+            "must be non-empty `KEY=value`",
+        ),
+        (
+            "- Build: gate `a`; caches `c`; cold 10s; warm 2s; reuse moved; env `KEY=`",
+            "must be non-empty `KEY=value`",
+        ),
+        (
+            "- Build: gate `a`; caches `c`; cold 10s; warm 2s; reuse moved; env `1BAD=val`",
+            "not a valid identifier",
+        ),
+        (
+            "- Build: gate `a`; caches `c`; cold 10s; warm 2s; reuse moved; env `K=a`, `K=b`",
+            "duplicate variable",
+        ),
+        (
+            (
+                "- Build: gate `a`; caches `c`; cold 10s; warm 2s;"
+                " reuse shared `CACHE_DIR=.cache`; env `CACHE_DIR=other`"
+            ),
+            "cannot redefine shared cache variable",
+        ),
+    ],
+)
+def test_parse_rejects_malformed_env_clauses(line: str, expected: str) -> None:
+    errors = build_cache.validate_build_spec(speed_doc(line))
+    assert any(expected in error for error in errors), errors
+    assert build_cache.parse_build_spec(speed_doc(line)) is None

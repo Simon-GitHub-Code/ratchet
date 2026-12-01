@@ -306,7 +306,8 @@ def available_opt_ins(sandbox: Path) -> tuple[tuple[str, str], ...]:
                 "Build cache (`- Build:`, ADR 0095)",
                 (
                     "declare `- Build: gate `build`; caches `<path>`; cold <N>s; warm <N>s;"
-                    " reuse moved | shared `ENV=dir` | none: <reason>; consumers `<gate>`, ...`"
+                    " reuse moved | shared `ENV=dir` | none: <reason>; consumers `<gate>`, ...;"
+                    " env `KEY=value`, ...`"
                     " (e.g. `- Build: gate `build`; caches `.next`; cold 45s; warm 5s;"
                     " reuse moved; consumers `smoke`, `a11y``)"
                     " under `## Speed` in `docs/process/binding.md` to enable build-once consumer"

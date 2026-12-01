@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -26,7 +27,7 @@ SPEED = "## Speed"
 BUILD = "Build"
 MIN_TICKED = 3
 REQUIRED = ("gate", "caches", "cold", "warm", "reuse")
-ALLOWED = frozenset((*REQUIRED, "consumers"))
+ALLOWED = frozenset((*REQUIRED, "consumers", "env"))
 NONE_REASON = re.compile(r"none:\s*(\S.*)")
 
 
@@ -52,6 +53,7 @@ class BuildSpec:
     warm_seconds: float
     reuse: ReusePolicy
     consumers: tuple[str, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,25 @@ def _parse_consumers(raw: str) -> tuple[tuple[str, ...] | None, str | None]:
     return _ticked_items(raw, "gate names")
 
 
+def _parse_env(raw: str) -> tuple[tuple[tuple[str, str], ...] | None, str | None]:
+    items, err = _ticked_items(raw, "KEY=value pairs")
+    if err is not None or items is None:
+        return None, err
+    seen: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+    for item in items:
+        name, sep, value = item.partition("=")
+        if not sep or not name or not value:
+            return None, f"env entry `{item}` must be non-empty `KEY=value`"
+        if not name.isidentifier():
+            return None, f"env variable `{name}` is not a valid identifier"
+        if name in seen:
+            return None, f"env lists duplicate variable `{name}`"
+        seen.add(name)
+        pairs.append((name, value))
+    return tuple(pairs), None
+
+
 def _split_clauses(value: str) -> tuple[dict[str, str], list[str]]:
     clauses: dict[str, str] = {}
     errors: list[str] = []
@@ -191,9 +212,17 @@ def _parse_spec_fields(clauses: dict[str, str]) -> tuple[BuildSpec | None, list[
     consumers, cons_err = (
         _parse_consumers(clauses["consumers"]) if "consumers" in clauses else ((), None)
     )
+    env, env_err = _parse_env(clauses["env"]) if "env" in clauses else ((), None)
+    if (
+        reuse is not None
+        and reuse.kind is ReuseKind.SHARED
+        and env is not None
+        and any(name == reuse.env_name for name, _ in env)
+    ):
+        env, env_err = None, f"env cannot redefine shared cache variable `{reuse.env_name}`"
     field_errors = [
         err
-        for err in (gate_err, caches_err, cold_err, warm_err, reuse_err, cons_err)
+        for err in (gate_err, caches_err, cold_err, warm_err, reuse_err, cons_err, env_err)
         if err is not None
     ]
     if (
@@ -203,9 +232,10 @@ def _parse_spec_fields(clauses: dict[str, str]) -> tuple[BuildSpec | None, list[
         or warm is None
         or reuse is None
         or consumers is None
+        or env is None
     ):
         return None, field_errors
-    return BuildSpec(gate, caches, cold, warm, reuse, consumers), []
+    return BuildSpec(gate, caches, cold, warm, reuse, consumers, env), []
 
 
 def parse_build_line(value: str) -> tuple[BuildSpec | None, list[str]]:
@@ -306,14 +336,18 @@ def _common_checkout(source: Path) -> Path | None:
 
 
 def seed_worktree(source: Path, dest: Path, spec: BuildSpec) -> SeedResult:
+    extra_env = dict(spec.env)
     if spec.reuse.kind is ReuseKind.NONE:
-        return SeedResult(kind=ReuseKind.NONE)
+        return SeedResult(kind=ReuseKind.NONE, env=extra_env)
     fallback = _common_checkout(source)
     if spec.reuse.kind is ReuseKind.SHARED:
         raw = Path(spec.reuse.env_dir).expanduser()
         resolved = (raw if raw.is_absolute() else (fallback or source) / raw).resolve()
         resolved.mkdir(parents=True, exist_ok=True)
-        return SeedResult(kind=ReuseKind.SHARED, env={spec.reuse.env_name: str(resolved)})
+        return SeedResult(
+            kind=ReuseKind.SHARED,
+            env={**extra_env, spec.reuse.env_name: str(resolved)},
+        )
     copied: list[str] = []
     missing: list[str] = []
     for rel in spec.cache_paths:
@@ -325,7 +359,12 @@ def seed_worktree(source: Path, dest: Path, spec: BuildSpec) -> SeedResult:
             copied.append(rel)
         else:
             missing.append(rel)
-    return SeedResult(kind=ReuseKind.MOVED, copied=tuple(copied), missing=tuple(missing))
+    return SeedResult(
+        kind=ReuseKind.MOVED,
+        copied=tuple(copied),
+        missing=tuple(missing),
+        env=extra_env,
+    )
 
 
 def seed_from_binding(source: Path, dest: Path) -> SeedResult | None:
@@ -376,10 +415,13 @@ def _copy_tree_without_caches(source: Path, dest: Path, cache_paths: tuple[str, 
             shutil.copy2(src, dst, follow_symlinks=False)
 
 
-def _run_timed(command: list[str], cwd: Path) -> tuple[int, float]:
+def _run_timed(
+    command: list[str], cwd: Path, extra_env: dict[str, str] | None = None
+) -> tuple[int, float]:
     started = time.monotonic()
+    run_env = {**os.environ, **extra_env} if extra_env else None
     try:
-        done = subprocess.run(command, cwd=cwd, capture_output=True, check=False)
+        done = subprocess.run(command, cwd=cwd, env=run_env, capture_output=True, check=False)
     except OSError:
         return 127, time.monotonic() - started
     return done.returncode, time.monotonic() - started
@@ -399,13 +441,14 @@ def probe_moved_cache(
     runner: Runner | None = None,
 ) -> ProbeResult:
     threshold = probe_threshold(spec)
-    run = runner or _run_timed
     with tempfile.TemporaryDirectory(prefix="ratchet-cache-probe-") as scratch:
         dest = Path(scratch) / "tree"
         dest.mkdir()
         _copy_tree_without_caches(source, dest, spec.cache_paths)
-        seed_worktree(source, dest, spec)
-        code, elapsed = run(command, dest)
+        seeded = seed_worktree(source, dest, spec)
+        code, elapsed = (
+            runner(command, dest) if runner is not None else _run_timed(command, dest, seeded.env)
+        )
     if code != 0:
         return ProbeResult(
             survived=False, seconds=elapsed, threshold=threshold, reason=f"command exited {code}"
@@ -431,7 +474,15 @@ def _cmd_seed(source: Path, dest: Path) -> int:
         print("build_cache: no build spec")
         return 0
     if result.kind is ReuseKind.MOVED:
-        print(f"build_cache: moved: copied={list(result.copied)} missing={list(result.missing)}")
+        suffix = (
+            " env=" + " ".join(f"{name}={value}" for name, value in sorted(result.env.items()))
+            if result.env
+            else ""
+        )
+        print(
+            f"build_cache: moved: copied={list(result.copied)} missing={list(result.missing)}"
+            f"{suffix}"
+        )
     elif result.kind is ReuseKind.SHARED:
         pairs = " ".join(f"{name}={value}" for name, value in sorted(result.env.items()))
         print(f"build_cache: shared: {pairs}")
