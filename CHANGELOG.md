@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.30
+
+This patch release holds pull requests #512, #513, and #514: watching exact repository file paths referenced in `bite.args`, adding an optional `env` clause to `- Build:` in `scripts/build_cache.py` so compiled stacks propagate compiler-cache wrapper variables into scratch copies and worktrees automatically, and encoding generic compiled-stack speed, `diff-coverage`, and worker-cleanup guidance across `skills/adopt` and `skills/method`.
+
+Upgrade from 0.15.29 as the README's Upgrading section says. These changes reach the project:
+
+- **Watch exact repo file paths referenced in `bite.args` (#512).** `scripts/project_bite.py` extracts exact repository-internal file paths from `bite.args` (handling `./` prefixes, `--flag=path` values, and `:line-range` / `::selector` suffixes while ignoring bare flags and never false-triggering on directory arguments) and records them as `from_args=True` targets so PRs editing a narrowed bite's target file catch bite drift immediately rather than waiting for the next guard-path PR.
+- **Optional `env` clause on `- Build:` in `scripts/build_cache.py` (#514).** `- Build:` in `docs/process/binding.md` now accepts `; env \`KEY=value\`, ...` alongside `reuse shared \`ENV=dir\`` or `reuse moved`, injecting non-path compiler-cache wrapper/launcher environment variables into `project_bite.py` scratch copies, `drain.py` worktrees (`build_env`), and `probe_moved_cache()`.
+- **Compiled-stack speed, `diff-coverage`, and worker-cleanup guidance (#513, #514).** `skills/adopt/SKILL.md`, `skills/method/tiers.md`, `skills/adopt/templates/docs/process/binding.md`, and `scripts/upgrade.py` encode generic guidance for excluding git-ignored build trees from directory scanners, keeping compiler flags identical across Tier 0 gates that share a build directory (and listing them in `- Apart:`), scoping/sharding compiled mutation runs with process-group cleanup, and keeping 100% changed-branch `diff-coverage` on absolute core units while allowing 100% changed-line + ratcheted branch floor + mutation on non-absolute I/O adapters in languages whose explicit error-propagation operators desugar into per-statement branches.
+
 ## 0.15.29
 
 This patch release holds pull requests #509 and #510: cutting git subprocess overhead across `documents.py`, `gatelib.py`, and `route.py`, adding a generic `--touches` path check to `lane.py`, and speeding up Ratchet's own CI lanes and test suite.
