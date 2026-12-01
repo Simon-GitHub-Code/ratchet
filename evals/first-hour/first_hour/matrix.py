@@ -143,7 +143,10 @@ def row(persona: Persona, metrics: Mapping[str, object] | None, error: str = "")
 
 
 def table(rows: Sequence[Sequence[str]]) -> str:
-    lines = ["| " + " | ".join(HEADER) + " |", "| " + " | ".join("---" for _ in HEADER) + " |"]
+    lines: list[str] = [
+        "| " + " | ".join(HEADER) + " |",
+        "| " + " | ".join("---" for _ in HEADER) + " |",
+    ]
     lines += ["| " + " | ".join(r) + " |" for r in rows]
     return "\n".join(lines) + "\n"
 

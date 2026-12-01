@@ -19,7 +19,7 @@ import markdown_text
 import plugin_pin
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
 
 RUN = "RATCHET_RUN"
 NO_RUN = "none: RATCHET_RUN is not set"
@@ -200,7 +200,7 @@ HELD: contextvars.ContextVar[dict[Path, Facts] | None] = contextvars.ContextVar(
 
 
 @contextlib.contextmanager
-def read_once() -> Iterator[None]:
+def read_once() -> Generator[None, None, None]:
     token = HELD.set({})
     try:
         yield

@@ -11,7 +11,7 @@ import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import gatelib
 
@@ -130,9 +130,8 @@ def read_body(handler: BaseHTTPRequestHandler) -> bytes:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server: Receiver
-
     def do_POST(self) -> None:
+        receiver = cast("Receiver", self.server)
         signal = PATHS.get(self.path.split("?")[0])
         if signal is None:
             self.send_error(404)
@@ -142,11 +141,11 @@ class Handler(BaseHTTPRequestHandler):
             body = read_body(self)
             blocks = json_blocks(signal, body) if "json" in kind else proto_blocks(body)
         except (ValueError, OSError, EOFError, zlib.error) as error:
-            self.server.rejected.append(f"{signal}: an export could not be read: {error}")
+            receiver.rejected.append(f"{signal}: an export could not be read: {error}")
             self.send_error(400)
             return
-        with self.server.lock:
-            self.server.blocks[signal].extend(blocks)
+        with receiver.lock:
+            receiver.blocks[signal].extend(blocks)
         reply = b"{}" if "json" in kind else b""
         self.send_response(200)
         self.send_header("Content-Type", kind or "application/x-protobuf")

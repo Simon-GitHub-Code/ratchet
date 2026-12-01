@@ -44,7 +44,7 @@ from ratchet_guards import diff as guard_paths
 from ratchet_guards.manifest import Manifest
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterator, Sequence
 
 REGISTRY = Path("quality/bites.toml")
 RULE = "bites"
@@ -435,7 +435,7 @@ class Tree:
             self.repo.close()
 
     @contextmanager
-    def use(self) -> Iterator[None]:
+    def use(self) -> Generator[None, None, None]:
         token = PINNED.set((self.path, self.repo))
         try:
             yield
@@ -456,7 +456,7 @@ class Tree:
     @contextmanager
     def at(
         self, path: str, *, make: bool = False, restoring: bool = False
-    ) -> Iterator[tuple[int, str]]:
+    ) -> Generator[tuple[int, str], None, None]:
         *way, name = PurePosixPath(path).parts
         here = self.open_root()
         try:
@@ -961,7 +961,7 @@ def unreplaced(root: Path, seen: set[str], fault: Replace) -> Unplanted | None:
 
 
 @contextmanager
-def as_git_sees(root: Path) -> Iterator[dict[str, str]]:
+def as_git_sees(root: Path) -> Generator[dict[str, str], None, None]:
     with tempfile.TemporaryDirectory(prefix="ratchet-bite-check-") as scratch:
         index, objects = Path(scratch) / "index", Path(scratch) / "objects"
         objects.mkdir()

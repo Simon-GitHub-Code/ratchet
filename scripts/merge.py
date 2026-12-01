@@ -25,7 +25,7 @@ import unproven
 from merge_ready import Reason
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator
 
 HEADS = "refs/heads/"
 CHECK = "check"
@@ -86,7 +86,9 @@ def state_dir(root: Path) -> Path:
 
 
 @contextlib.contextmanager
-def locked(path: Path, *, create: bool = True, wait: bool = False) -> Iterator[int | None]:
+def locked(
+    path: Path, *, create: bool = True, wait: bool = False
+) -> Generator[int | None, None, None]:
     try:
         descriptor = os.open(path, os.O_RDWR | (os.O_CREAT if create else 0), OWNER_FILE)
     except OSError:
@@ -112,7 +114,7 @@ def merge_lock_path(root: Path, branch: str) -> Path:
 
 
 @contextlib.contextmanager
-def locked_retrying(path: Path, tries: int, poll: float) -> Iterator[int | None]:
+def locked_retrying(path: Path, tries: int, poll: float) -> Generator[int | None, None, None]:
     for _ in range(tries - 1):
         with locked(path) as held:
             if held is not None:
@@ -365,7 +367,7 @@ def attempt(
 
 
 @contextlib.contextmanager
-def scratch_tree(root: Path) -> Iterator[Path]:
+def scratch_tree(root: Path) -> Generator[Path, None, None]:
     scratch = Path(tempfile.mkdtemp(prefix=SCRATCH))
     tree = scratch / "tree"
     with locked(scratch / HELD):
@@ -455,7 +457,7 @@ def merge(root: Path, branch: str) -> int:
 
 
 @contextlib.contextmanager
-def deep_lock(root: Path, default: str) -> Iterator[int | None]:
+def deep_lock(root: Path, default: str) -> Generator[int | None, None, None]:
     path = state_dir(root) / unproven.LOCK
     with locked(path) as held:
         if held is not None:

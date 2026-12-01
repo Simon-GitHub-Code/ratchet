@@ -153,7 +153,11 @@ def events(logs: Path) -> list[Event]:
     starts = [i for i in _lines(logs / "timeline.jsonl") if i["step"] != "probe"]
     zero = _clock(str(starts[0]["t"]))
     day = dt.datetime.fromtimestamp((logs / "timeline.jsonl").stat().st_mtime, dt.UTC).date()
-    found = [*_steps(logs, zero), *_owner(logs, zero), *_merges(logs, zero, day)]
+    found: list[dict[str, object]] = [
+        *_steps(logs, zero),
+        *_owner(logs, zero),
+        *_merges(logs, zero, day),
+    ]
     app = logs.parent / "app"
     if app.is_dir():
         start = appcheck.start_command(app)

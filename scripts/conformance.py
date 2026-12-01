@@ -14,11 +14,11 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 import application_types
 import architecture
@@ -525,7 +525,10 @@ class Finding:
         return (self.rule, self.path, self.identity or self.problem)
 
 
-Check = Callable[[Path], Iterable[Finding]]
+class Check(Protocol):
+    __name__: str
+
+    def __call__(self, root: Path, /) -> Iterable[Finding]: ...
 
 
 def under_guards(path: str) -> bool:
@@ -564,7 +567,7 @@ def _prepare_edit(
 
 
 @contextlib.contextmanager
-def _written(target: Path, data: bytes | None, after: bytes) -> Iterator[None]:
+def _written(target: Path, data: bytes | None, after: bytes) -> Generator[None, None, None]:
     created = [parent for parent in target.parents if not parent.exists()]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(after)
@@ -583,7 +586,7 @@ def _written(target: Path, data: bytes | None, after: bytes) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def made(tree: Path, name: str, want: gatelib.Want) -> Iterator[bool]:
+def made(tree: Path, name: str, want: gatelib.Want) -> Generator[bool, None, None]:
     prepared = _prepare_edit(tree, name, want)
     if prepared is None:
         yield False
@@ -786,7 +789,7 @@ def moved_items(text: str) -> list[str]:
 
 def with_plain_companions(names: Sequence[str]) -> gatelib.Want:
     def want(text: str | None) -> str:
-        lines = (text or "").splitlines(keepends=True)
+        lines = str(text or "").splitlines(keepends=True)
         moved: list[str] = []
         for item in reversed(list(companion_items(text or "", names))):
             if is_plain(item):
@@ -2405,7 +2408,7 @@ def bare_cache_keys(content: str) -> list[tuple[int, re.Match[str]]]:
 
 
 def per_run_keys(current: str | None) -> str:
-    lines = (current or "").split("\n")
+    lines = str(current or "").split("\n")
     for index, match in bare_cache_keys(current or ""):
         value = match["value"]
         quote = value[-1:] if len(value) > 1 and value[0] == value[-1] in "\"'" else ""
@@ -2484,7 +2487,7 @@ def budget_flags(workflow: str) -> gatelib.Want:
     flags = {OLD_TIER0_BUDGET: over, OLD_GATE_BUDGET: f" --tier {tier}{over}"}
 
     def want(current: str | None) -> str:
-        lines = (current or "").split("\n")
+        lines = str(current or "").split("\n")
         for index, line in enumerate(lines):
             indent, _, run = line.partition("- run: ")
             if not indent.strip() and run in flags and flags[run]:
@@ -2774,7 +2777,7 @@ def with_tier1(name: str) -> gatelib.Want:
     read_line = next((line for line in template if line.lstrip().startswith("tier1=")), None)
 
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         lines = text.split("\n")
         at = next(
             (i for i, line in enumerate(lines) if line.lstrip().startswith(("tier2=", "answer="))),
@@ -2998,7 +3001,7 @@ def with_kept_branch(name: str) -> gatelib.Want:
     indent = len(block[0]) - len(block[0].lstrip())
 
     def want(current: str | None) -> str:
-        lines = (current or "").split("\n")
+        lines = str(current or "").split("\n")
         at = next((i for i, line in enumerate(lines) if line.strip() == f"*) {deleted} ;;"), None)
         if at is not None:
             lead = lines[at][: len(lines[at]) - len(lines[at].lstrip())]
@@ -3800,7 +3803,7 @@ def with_template_jobs(template: str) -> gatelib.Want:
     )
 
     def want(current: str | None) -> str:
-        lines = (current or "").split("\n")
+        lines = str(current or "").split("\n")
         for index, line in enumerate(lines):
             if line in RELEASED_JOBS_LINES:
                 start = index
@@ -3844,7 +3847,7 @@ def exports_run(justfile: str) -> bool:
 
 def with_run_id(declaration: str) -> gatelib.Want:
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         lines = text.split("\n")
         anchor = next(
             (i for i, line in enumerate(lines) if line.startswith("ratchet_plugin :=")), None
@@ -4444,7 +4447,7 @@ def static_matrix(lines: list[str], job: str) -> Matrix | None:
 
 def with_matrix_gate(job: str, gate: str) -> gatelib.Want:
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         lines = text.split("\n")
         matrix = static_matrix(lines, job)
         if matrix is None or gate in matrix.gates:
@@ -4467,7 +4470,7 @@ def with_matrix_gate(job: str, gate: str) -> gatelib.Want:
 
 def ci_unrun(root: Path, binding: str) -> Iterable[Finding]:
     path = WORKFLOWS / "ci.yml"
-    lines = (read(root / path) or "").split("\n")
+    lines = str(read(root / path) or "").split("\n")
     matrix = static_matrix(lines, "tier1")
     if matrix is None:
         return
@@ -4514,7 +4517,7 @@ def with_loop_budget(recipe: str) -> gatelib.Want:
     before = after.replace(f" {LOOP_BUDGET_FLAG}", "", 1)
 
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         if not before or before == after:
             return text
         lines = text.split("\n")

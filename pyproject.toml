@@ -10,12 +10,12 @@ dependencies = []
 dev = [
     "coverage>=7.6",
     "hypothesis>=6.115",
-    "mypy>=1.13",
     "pytest>=8.3",
     "pytest-cov>=7.1.0",
     "pytest-randomly>=5.1.0",
     "pytest-xdist>=3.8.0",
     "ruff>=0.8",
+    "ty>=1.0.0",
 ]
 
 [tool.uv]
@@ -110,11 +110,28 @@ max-statements = 40
 [tool.ruff.lint.isort]
 known-first-party = ["ratchet_guards", "tests", "guard", "first_hour"]
 
-[tool.mypy]
-files = ["hooks"]
-python_version = "3.11"
-strict = true
-disallow_any_explicit = true
-disallow_any_unimported = true
-warn_unreachable = true
-enable_error_code = ["ignore-without-code", "truthy-bool", "redundant-expr"]
+[tool.ty.environment]
+python-version = "3.11"
+extra-paths = ["hooks", "scripts", "evals/first-hour"]
+
+[tool.ty.src]
+include = ["hooks/ratchet_guards", "scripts", "evals/first-hour/first_hour"]
+exclude = ["evals/first-hour/first_hour/drive.py"]
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+disjoint-cast = "error"
+division-by-zero = "error"
+missing-type-argument = "error"
+possibly-missing-attribute = "error"
+possibly-missing-import = "error"
+possibly-unresolved-reference = "error"
+redundant-condition = "error"
+truthiness-test-of-callable = "error"
+truthiness-test-of-iterable = "error"
+unused-ignore-comment = "error"
+unused-type-ignore-comment = "error"
+redundant-cast = "error"

@@ -249,7 +249,7 @@ def with_row(heading: str, row: str, template_order: Sequence[str]) -> Want:
     rank = _ranks(template_order, new[0])
 
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         found = table(text, heading)
         if found is None or len(found.header) != len(new):
             return text
@@ -271,7 +271,7 @@ def with_row(heading: str, row: str, template_order: Sequence[str]) -> Want:
 
 def with_cell(heading: str, key: str, *, column: int, value: str) -> Want:
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         found = table(text, heading)
         keys = [cells[0] for cells in found.rows] if found else []
         if found is None or key not in keys:
@@ -298,7 +298,7 @@ def with_section(heading: str, block: str, template_order: Sequence[str]) -> Wan
         raise ValueError(message)
 
     def want(current: str | None) -> str:
-        text = current or ""
+        text = str(current or "")
         if not text.strip():
             return block.rstrip("\n") + "\n"
         lines = text.split("\n")

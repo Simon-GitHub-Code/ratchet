@@ -296,7 +296,7 @@ def neutral_mutants(text: str, root: Path) -> tuple[list[Mutant], list[str]]:
             problems.append(f"mutants line {number}: {record}")
             continue
         if record.file not in sources:
-            sources[record.file] = (gatelib.read_text(root / record.file) or "").splitlines()
+            sources[record.file] = str(gatelib.read_text(root / record.file) or "").splitlines()
         found.append(placed(record, sources[record.file]))
     return found, problems
 
@@ -615,7 +615,7 @@ def _in_scope_entries(
 
     def units_for(file: str) -> list[tuple[int, int, str]]:
         if file not in unit_cache:
-            unit_cache[file] = _file_units((gatelib.read_text(root / file) or "").splitlines())
+            unit_cache[file] = _file_units(str(gatelib.read_text(root / file) or "").splitlines())
         return unit_cache[file]
 
     return [

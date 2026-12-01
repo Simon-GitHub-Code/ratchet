@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 import gatelib
@@ -131,8 +131,11 @@ class Sealed(Exception):  # noqa: N818 # -- a state the request ran into, not a 
 
 class Forward(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server: Proxy
     answered = False
+
+    @property
+    def proxy(self) -> Proxy:
+        return cast("Proxy", self.server)
 
     def __getattr__(self, name: str) -> Callable[[], None]:
         if name.startswith("do_"):
@@ -154,7 +157,7 @@ class Forward(http.server.BaseHTTPRequestHandler):
         return self.rfile.read(int(self.headers.get("Content-Length") or 0))
 
     def forward(self) -> None:
-        log = self.server.log
+        log = self.proxy.log
         ident = log.issue()
         entry, self.answered = None, False
         try:
@@ -163,13 +166,13 @@ class Forward(http.server.BaseHTTPRequestHandler):
             log.finish(entry, answered=self.answered)
 
     def send_response_only(self, code: int, message: str | None = None) -> None:
-        self.answered = self.server.log.answer()
+        self.answered = self.proxy.log.answer()
         if not self.answered:
             raise Sealed
         super().send_response_only(code, message)
 
     def exchange(self, ident: str) -> dict[str, object]:
-        log = self.server.log
+        log = self.proxy.log
         at, started = now(), time.monotonic()
         body = self.body()
         sent = [(k, v) for k, v in self.headers.items() if k.lower() not in HOP | {ENCODING}]
@@ -190,7 +193,7 @@ class Forward(http.server.BaseHTTPRequestHandler):
         return entry
 
     def relay(self, sent: list[tuple[str, str]], body: bytes) -> tuple[int, bytes, str | None]:
-        host, port = self.server.upstream
+        host, port = self.proxy.upstream
         connection = http.client.HTTPConnection(host, port, timeout=UPSTREAM_TIMEOUT)
         answer, began = b"", False
         try:

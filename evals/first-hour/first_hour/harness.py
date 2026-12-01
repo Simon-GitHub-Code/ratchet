@@ -129,8 +129,10 @@ class Log:
         return time.monotonic() - self.t0
 
     def emit(self, kind: str, **fields: object) -> None:
-        event: dict[str, object] = {"s": round(self.elapsed(), 1), "step": self.step, "kind": kind}
-        event.update(fields)
+        self.emit_record({"kind": kind, **fields})
+
+    def emit_record(self, fields: Mapping[str, object]) -> None:
+        event: dict[str, object] = {"s": round(self.elapsed(), 1), "step": self.step, **fields}
         with (self.root / "events.jsonl").open("a", encoding="utf-8") as out:
             out.write(json.dumps(event, default=str) + "\n")
 
@@ -321,7 +323,7 @@ class Driver:
             reply = await bounded(self.run, self.owner.read_turn(self.owner_text))
             if not reply.needs_reply:
                 return
-            self.log.emit(**owner.prose_question(self.owner_text, reply))  # type: ignore[arg-type]
+            self.log.emit_record(owner.prose_question(self.owner_text, reply))
             self.owner_text = await self.session.turn(reply.text, self.run.deadline)
 
     def run_gates(self, command: str, output: str) -> None:
@@ -404,7 +406,7 @@ class Driver:
             )
         finally:
             self.run.git("worktree", "remove", "--force", str(tree), writable=writable)
-        self.log.emit(**result.event())  # type: ignore[arg-type]
+        self.log.emit_record(result.event())
         return result
 
     def record_merges(self) -> list[merges.Landing]:
