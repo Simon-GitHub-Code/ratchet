@@ -20,11 +20,14 @@ Done when the pull request holds the config change and its rewritten copy.
 
 ### Answer a surviving mutant
 
-- **A test can kill it:** write that test.
+First ask whether anything needs the behaviour the mutant changed: a criterion in the spec, a promise in the ticket, or a caller.
+
+- **Something needs it:** write the test that kills it.
+- **Nothing needs it:** delete the code the mutant changed, or simplify it until the mutant can no longer be made. A test written for behaviour nothing needs pins a choice the product never made. The deletion is a change like any other: every gate and the review judge it.
 - **It is equivalent:** the plugin's `scripts/mutation_survivors.py` prints the entry to paste for every unregistered survivor. Paste this one's into `quality/mutation-register.toml`, with a reason of twenty characters or more.
 - **It timed out and the register holds an entry for it:** rerun it with less load. If it times out again on its own, it is killed: remove the entry.
 
-Done when every surviving mutant is killed by a test or has an entry of its own with its reason, and the mutation gate reports no registered mutant as timed out.
+Done when every surviving mutant is killed by a test, gone with the code it changed, or has an entry of its own with its reason, and the mutation gate reports no registered mutant as timed out.
 
 ## 1. Thresholds only rise
 
@@ -78,7 +81,7 @@ No suppression kind may rise. Test counts may not fall, and deleted test files a
 
 ## 4. Mutation gates on zero unexplained survivors
 
-The score is printed for the trend and does not gate. Every surviving mutant is killed by a test or listed in `quality/mutation-register.toml`:
+The score is printed for the trend and does not gate. Every surviving mutant is killed by a test, gone with the code it changed, or listed in `quality/mutation-register.toml`:
 
 ```toml
 [[survivor]]

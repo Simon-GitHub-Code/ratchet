@@ -119,6 +119,14 @@ def test_unit_hash_covers_the_enclosing_top_level_declaration() -> None:
     assert gate.unit_hash(["// comment", "x"], 2) != gate.unit_hash(["// comment"], 1)
 
 
+def test_an_unregistered_survivor_names_all_three_answers(tmp_path: Path, capsys: Out) -> None:
+    [survived] = twin_report(tmp_path, [(4, 12, "survived")])
+    assert any_tool(tmp_path) == 1
+    [line] = [x for x in capsys.readouterr().out.splitlines() if x.startswith(survived.identity)]
+    for answer in ("kill it with a test", "delete that code", "equivalent, register it"):
+        assert answer in line, f"the survivor's problem must offer `{answer}`: {line}"
+
+
 def test_the_gate_judges_the_records_of_a_run(tmp_path: Path, capsys: Out) -> None:
     root = tmp_path
     places = [(8, 11, "killed"), (4, 12, "survived"), (8, 13, "uncovered"), (4, 14, "timeout")]
