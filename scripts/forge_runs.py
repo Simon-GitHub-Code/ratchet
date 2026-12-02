@@ -65,7 +65,7 @@ import gatelib
 import unproven
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     import loop_budget
 
@@ -811,13 +811,20 @@ def resolve_loop_spans(
     return dag, order, assign_waits(parsed, dag)
 
 
+def format_work_path(path_spans: Sequence[JobSpan]) -> str:
+    if not path_spans:
+        return ""
+    chain = " -> ".join(f"{span.name} ({span.seconds:.1f}s)" for span in path_spans)
+    return f"work path: {chain}"
+
+
 def analyze_loop_reading(
     spans: list[JobSpan],
     dag: dict[str, tuple[str, ...]],
     order: list[str],
     *,
     artifacts: ArtifactData,
-) -> tuple[loop_budget.Reading, float, float, float]:
+) -> tuple[loop_budget.Reading, float, float, float, str]:
     import loop_budget  # noqa: PLC0415 # -- keep ci, deep and tier1 standalone without loop_budget
 
     raw_wp, net_wp, path_spans = compute_work_path(spans, dag, order, artifacts=artifacts)
@@ -837,7 +844,7 @@ def analyze_loop_reading(
             f"loop: runner wait: {max_wait:.1f}s max"
             f" ({wall_wait:.1f}s across {run_wall:.1f}s run, not judged)"
         )
-    return reading, raw_wp, wall_wait, max_wait
+    return reading, raw_wp, wall_wait, max_wait, format_work_path(path_spans)
 
 
 def run_loop_command(options: argparse.Namespace, jobs_text: str | None) -> int:
@@ -852,12 +859,12 @@ def run_loop_command(options: argparse.Namespace, jobs_text: str | None) -> int:
     resolved = resolve_loop_spans(gatelib.read_text(Path(options.workflow)), jobs_text, options)
     spans: list[JobSpan] = []
     raw_wp: float | None = None
-    wall_wait, max_wait = 0.0, 0.0
+    wall_wait, max_wait, work_path = 0.0, 0.0, ""
     if isinstance(resolved, str):
         reading = loop_budget.Reading(None, 1.0, machine_read=False, detail=resolved)
     else:
         dag, order, spans = resolved
-        reading, raw_wp, wall_wait, max_wait = analyze_loop_reading(
+        reading, raw_wp, wall_wait, max_wait, work_path = analyze_loop_reading(
             spans, dag, order, artifacts=artifacts
         )
     eval_opts = loop_budget.EvalOptions(
@@ -865,6 +872,7 @@ def run_loop_command(options: argparse.Namespace, jobs_text: str | None) -> int:
         tree=tree_id,
         run=run_id,
         exclude_proof=artifacts.forced is not None,
+        wall_clock=work_path,
     )
     result = loop_budget.evaluate_run(
         root, reading=reading, report=options.report, gates=artifacts.gates, options=eval_opts
