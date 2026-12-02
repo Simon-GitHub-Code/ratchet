@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.31
+
+This patch release holds pull requests #516, #517, and #518: reporting the critical-path job chain in `forge_runs.py` loop-budget output, weighting heavy bite shards deterministically in `project_bite.py`, encoding generic CI sharding, mutation-speed, and cache-reuse rules in `skills/adopt` and `skills/method`, and switching Ratchet's own Python type checker to `ty` 1.0.
+
+Upgrade from 0.15.30 as the README's Upgrading section says. These changes reach the project:
+
+- **Critical-path loop diagnostics and heavy bite shard weighting (#518).** `scripts/forge_runs.py` formats and passes the critical-path job chain (`work path: <job> (<secs>) -> ...`) into `loop_budget.EvalOptions.wall_clock` so `loop: over:` names the exact bottleneck sequence directly. `scripts/project_bite.py` reads committed `quality/thresholds.toml` `[ceilings.seconds]` and `justfile` sharded targets (`tier1_sharded`/`tier2_sharded`) to assign deterministic default gate weights (explicit `bite.weight` still wins), isolates heavy faults (`weight >= 4`) in `_shard_units`, and threads the same hints through both `--shard` and `--shard-check`.
+- **Generic CI sharding, mutation-speed, and cache-reuse guidance (#517).** `skills/adopt/SKILL.md` and `skills/method/tiers.md` encode stack-agnostic rules for round-robin Tier 1 sharding with tiny-shard coalescing, domain-scoped direct mutation tests, disabling property-test shrinking under mutation, keeping cold-compiling or service-booting tests out of unit mutation suites, concurrent multi-runtime shared-report producers with sibling process-group teardown, disabling debug symbols in dev/test/mutation profiles, read-only shared CI compiler caches vs per-job timing caches, and narrowing `code:doc-example` triggers to the example subtree.
+- **Faster internal type checking (#516).** Ratchet's own dev toolchain and CI migrate from `mypy --strict` to `ty 1.0.0` with strict diagnostic rules enabled (internal repository change; no consumer workflow changes required).
+
 ## 0.15.30
 
 This patch release holds pull requests #512, #513, and #514: watching exact repository file paths referenced in `bite.args`, adding an optional `env` clause to `- Build:` in `scripts/build_cache.py` so compiled stacks propagate compiler-cache wrapper variables into scratch copies and worktrees automatically, and encoding generic compiled-stack speed, `diff-coverage`, and worker-cleanup guidance across `skills/adopt` and `skills/method`.
