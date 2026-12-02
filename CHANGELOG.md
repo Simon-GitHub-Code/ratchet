@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.33
+
+This patch release holds pull request #521: fixing `loop_budget.py` and `forge_runs.py` so sharded `plugin-pin` upgrade runs subtract each bite shard's own forced duration and match 3-part dynamic matrix job names to their timing artifacts.
+
+Upgrade from 0.15.32 as the README's Upgrading section says. These changes reach the project:
+
+- **Per-shard forced `bite` subtraction and 3-part matrix stems (#521).** `scripts/loop_budget.py` (`forced_from_records`) keeps the maximum `bite` duration across shards instead of overwriting with whichever timing artifact sorted last. `scripts/forge_runs.py` tracks per-shard forced durations (`forced_by_label`) in `read_artifacts()` for `compute_work_path()`, and `span_stems()` emits 2-part `<gate>-<shard>` prefixes for 3-part dynamic matrix names (`tier1-long (bite, 1, 8)` -> `bite-1`) so both per-shard forced subtraction and `machine_for_path()` match `timing-<gate>-<shard>` artifacts accurately.
+
 ## 0.15.32
 
 This patch release holds pull request #520: a third answer to a surviving mutant, so a survivor that changes behaviour nothing needs is answered by deleting that code rather than by a test that pins it or a false claim of equivalence.
