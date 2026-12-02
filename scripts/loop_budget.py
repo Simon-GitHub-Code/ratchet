@@ -292,7 +292,7 @@ def forced_from_records(
             continue
         seconds = finite_seconds(rec.get("seconds"))
         if "kind" not in rec and rec.get("key") == PROOF_GATE and seconds is not None:
-            bite_seconds = seconds
+            bite_seconds = seconds if bite_seconds is None else max(bite_seconds, seconds)
         if (tag := forced_tag(rec.get("forced"))) is not None and seconds is not None:
             cause_info = tag
             forced_seconds += seconds
