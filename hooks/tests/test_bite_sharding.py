@@ -562,3 +562,65 @@ def test_slice_tasks_clusters_shared_gate_args_and_splits_oversized_groups() -> 
     assert max(formal_counts) == 2
     loads = [sum(project_bite.fault_weight(task) for task in part) for part in slices]
     assert max(loads) - min(loads) <= 1
+
+
+def test_gate_weights_reads_ceilings_and_sharded_lists_and_isolates_heavy_faults(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert project_bite.gate_weights(empty) == {}
+
+    repo = project(
+        tmp_path / "weighted",
+        {"heavy": LINT, "sharded": LINT, "fast": LINT},
+        bite_toml("heavy", "h1", path="src/h1.txt")
+        + bite_toml("heavy", "h2", path="src/h2.txt")
+        + bite_toml("sharded", "s1", path="src/s1.txt")
+        + bite_toml("sharded", "s2", path="src/s2.txt")
+        + bite_toml("fast", "f1", path="src/f1.txt")
+        + bite_toml("fast", "f2", path="src/f2.txt"),
+        tiers={"heavy": "1", "sharded": "1", "fast": "0"},
+    )
+    write(
+        repo,
+        "quality/thresholds.toml",
+        "[ceilings.seconds]\nfast = 10\nheavy = 90\n",
+    )
+    write(
+        repo,
+        "justfile",
+        'tier1_sharded := "sharded"\ntier2_sharded := "heavy"\n',
+    )
+    hints = project_bite.gate_weights(repo)
+    assert hints == {"heavy": 6, "sharded": 4}
+    assert "fast" not in hints
+
+    heavy_tasks = [make_task(f"heavy/h-{i}", tier="1", args=("src/a.txt",)) for i in range(3)]
+    sharded_tasks = [make_task(f"sharded/s-{i}", tier="1", args=("src/b.txt",)) for i in range(3)]
+    light_tasks = [make_task(f"fast/f-{i}", tier="0", args=(f"src/f{i}.txt",)) for i in range(6)]
+    tasks = [*heavy_tasks, *sharded_tasks, *light_tasks]
+    assert project_bite.fault_weight(heavy_tasks[0], hints) == 6
+    assert project_bite.fault_weight(sharded_tasks[0], hints) == 4
+    assert project_bite.fault_weight(light_tasks[0], hints) == 1
+
+    assert project_bite.check_shards(tasks, 3, gate_hints=hints) == 0
+    slices = [
+        project_bite.slice_tasks(tasks, project_bite.Shard(i, 3), gate_hints=hints)
+        for i in range(1, 4)
+    ]
+    for part in slices:
+        assert sum(1 for row, _ in part if row.gate == "heavy") == 1
+        assert sum(1 for row, _ in part if row.gate == "sharded") == 1
+
+    assert run_bite(repo, "--shard-check", "2") == 0
+    capsys.readouterr()
+    seen: list[tuple[str, str]] = []
+    for index in range(1, 3):
+        assert run_bite(repo, "--shard", f"{index}/2") == 0
+        part = proved_faults(capsys.readouterr().out)
+        assert sum(1 for gate, _ in part if gate == "heavy") == 1
+        assert sum(1 for gate, _ in part if gate == "sharded") == 1
+        seen.extend(part)
+    assert len(seen) == 6
+    assert len(set(seen)) == 6

@@ -32,6 +32,7 @@ import application_types
 import budget
 import build_cache
 import gatelib
+import justfile_text
 import owed
 import plugin_pin
 import report
@@ -44,7 +45,7 @@ from ratchet_guards import diff as guard_paths
 from ratchet_guards.manifest import Manifest
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 
 REGISTRY = Path("quality/bites.toml")
 RULE = "bites"
@@ -59,6 +60,9 @@ TIER2_WEIGHT = 2
 WHOLE_WEIGHT = 8
 UNNARROWED_WEIGHT = 2
 ALONE_WEIGHT = 2
+SHARDED_GATE_WEIGHT = 4
+HEAVY_WEIGHT = 4
+CEILING_WEIGHT_SECONDS = 15.0
 REAL_TREE = (*gatelib.REPOSITORY_VARIABLES, "VIRTUAL_ENV")
 IDENTITY = ("-c", "user.name=bite", "-c", "user.email=bite@example.invalid")
 COMMIT = (*IDENTITY, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m")
@@ -2502,7 +2506,23 @@ def parse_shard_count(raw: str) -> int:
     return int(raw)
 
 
-def fault_weight(task: Task) -> int:
+def gate_weights(root: Path) -> dict[str, int]:
+    weights: dict[str, int] = {}
+    thresholds = gatelib.read_text(root / gatelib.THRESHOLDS)
+    if thresholds is not None:
+        for gate, seconds in budget.seconds_ceilings(thresholds).items():
+            scaled = round(seconds / CEILING_WEIGHT_SECONDS)
+            if scaled > 1:
+                weights[gate] = scaled
+    justfile = gatelib.read_text(root / "justfile")
+    if justfile is not None:
+        for variable in ("tier1_sharded", "tier2_sharded"):
+            for gate in justfile_text.ordered(justfile, variable) or ():
+                weights[gate] = max(weights.get(gate, 1), SHARDED_GATE_WEIGHT)
+    return weights
+
+
+def fault_weight(task: Task, gate_hints: Mapping[str, int] | None = None) -> int:
     row, bites = task
     bite = bites[0]
     if bite.weight is not None:
@@ -2516,6 +2536,8 @@ def fault_weight(task: Task) -> int:
         weight *= UNNARROWED_WEIGHT
     if bite.alone:
         weight *= ALONE_WEIGHT
+    if gate_hints and row.gate in gate_hints:
+        weight = max(weight, gate_hints[row.gate])
     return weight
 
 
@@ -2523,12 +2545,12 @@ def fault_hash(gate: str, name: str) -> bytes:
     return hashlib.sha256(f"{gate}:{name}".encode()).digest()
 
 
-def _shard_units(tasks: Sequence[Task], total: int) -> list[list[int]]:
+def _shard_units(tasks: Sequence[Task], total: int, weights: Sequence[int]) -> list[list[int]]:
     grouped: dict[tuple[str, tuple[str, ...]], list[int]] = {}
     units: list[list[int]] = []
     for index, (row, bites) in enumerate(tasks):
         bite = bites[0]
-        if bite.whole:
+        if bite.whole or weights[index] >= HEAVY_WEIGHT:
             units.append([index])
         else:
             grouped.setdefault((row.gate, bite.args), []).append(index)
@@ -2537,7 +2559,7 @@ def _shard_units(tasks: Sequence[Task], total: int) -> list[list[int]]:
         ordered = sorted(
             indices,
             key=lambda idx: (
-                -fault_weight(tasks[idx]),
+                -weights[idx],
                 fault_hash(tasks[idx][0].gate, tasks[idx][1][0].name),
                 idx,
             ),
@@ -2554,9 +2576,14 @@ def _shard_units(tasks: Sequence[Task], total: int) -> list[list[int]]:
     return units
 
 
-def slice_tasks(tasks: Sequence[Task], shard: Shard) -> list[Task]:
-    weights = [fault_weight(task) for task in tasks]
-    units = _shard_units(tasks, shard.total)
+def slice_tasks(
+    tasks: Sequence[Task],
+    shard: Shard,
+    *,
+    gate_hints: Mapping[str, int] | None = None,
+) -> list[Task]:
+    weights = [fault_weight(task, gate_hints) for task in tasks]
+    units = _shard_units(tasks, shard.total, weights)
     unit_weights = [sum(weights[idx] for idx in unit) for unit in units]
     order = sorted(
         range(len(units)),
@@ -2586,12 +2613,25 @@ def task_id(task: Task) -> tuple[str, str]:
     return (row.gate, bites[0].name)
 
 
-def check_shards(tasks: Sequence[Task], shards: int) -> int:
+def _slice_for(
+    tasks: Sequence[Task], shard: Shard, gate_hints: Mapping[str, int] | None
+) -> list[Task]:
+    if gate_hints:
+        return slice_tasks(tasks, shard, gate_hints=gate_hints)
+    return slice_tasks(tasks, shard)
+
+
+def check_shards(
+    tasks: Sequence[Task],
+    shards: int,
+    *,
+    gate_hints: Mapping[str, int] | None = None,
+) -> int:
     expected = [task_id(task) for task in tasks]
     counts = Counter(
         task_id(task)
         for index in range(1, shards + 1)
-        for task in slice_tasks(tasks, Shard(index, shards))
+        for task in _slice_for(tasks, Shard(index, shards), gate_hints)
     )
     if counts != Counter(expected):
         missing = sorted(f"{gate}/{name}" for gate, name in set(expected) - counts.keys())
@@ -2644,10 +2684,11 @@ def run_selected(
     options: argparse.Namespace,
     forced_by: Forced | None,
 ) -> int:
+    hints = gate_weights(root) or None
     if options.shard_check is not None:
-        return check_shards(tasks, options.shard_check)
+        return check_shards(tasks, options.shard_check, gate_hints=hints)
     if options.shard is not None:
-        tasks = slice_tasks(tasks, options.shard)
+        tasks = _slice_for(tasks, options.shard, hints)
         if not tasks:
             print(
                 f"bite: green: slice {options.shard.index}/{options.shard.total}"

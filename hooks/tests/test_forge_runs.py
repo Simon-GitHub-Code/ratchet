@@ -1570,3 +1570,34 @@ def test_loop_handles_fallback_forced_bite_empty_jobs_missing_workflow_and_stdin
     )
     assert stdin_res.returncode == 0
     assert b"no budget" in stdin_res.stdout
+
+
+def test_loop_over_reports_critical_work_path_and_empty_path_helper(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert forge_runs.format_work_path([]) == ""
+    root = setup_loop_repo(tmp_path / "repo", budget=40.0)
+    art = tmp_path / "art"
+    write_artifact(art, "timing-rest", [gate_rec("lint", 10.0, machine_read=False)])
+    jobs = json.dumps(
+        {
+            "jobs": [
+                job_entry("shape", (0, 8)),
+                job_entry("tier0", (0, 20)),
+                job_entry("tier1 (rest)", (8, 30)),
+                job_entry("tier1-long (bite, 1, 4)", (8, 52)),
+            ]
+        }
+    )
+    code, out = run_loop(
+        root,
+        capsys,
+        jobs,
+        artifacts=art,
+        monkeypatch=monkeypatch,
+        run_id="r-path",
+    )
+    assert code == 1
+    assert "loop: over: 64.0s of 40s" in out
+    assert "work path: tier0 (20.0s) -> tier1-long (bite, 1, 4) (44.0s)" in out
+    assert "tier1 (rest)" not in out
