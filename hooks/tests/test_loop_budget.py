@@ -721,3 +721,18 @@ def test_judge_work_is_within_or_over_with_no_excuse() -> None:
     assert loop_budget.judge_work(12.0, -1.0) == OVER
     assert loop_budget.judge_work(12.0, float("nan")) == OVER
     assert loop_budget.judge_work(12.0, float("inf")) == OVER
+
+
+def test_forced_from_records_takes_max_bite_seconds_across_shards(tmp_path: Path) -> None:
+    root = pin_repo(tmp_path / "sharded", change_pin=True)
+    tree = runrecord.tree_id(root)
+    run_id = "run-sharded"
+    forced = {"cause": "plugin-pin", "record": "ADR 0069"}
+    records = [
+        {"kind": "fault", "seconds": 510.0, "forced": forced, "run": run_id, "tree": tree},
+        {"key": "bite", "seconds": 526.0, "run": run_id, "tree": tree},
+        {"kind": "fault", "seconds": 170.0, "forced": forced, "run": run_id, "tree": tree},
+        {"key": "bite", "seconds": 174.1, "run": run_id, "tree": tree},
+    ]
+    result = loop_budget.forced_from_records(root, records, run=run_id, tree=tree)
+    assert result == Forced("plugin-pin", "ADR 0069", 526.0)

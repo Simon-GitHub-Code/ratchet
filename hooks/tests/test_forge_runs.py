@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -1601,3 +1602,181 @@ def test_loop_over_reports_critical_work_path_and_empty_path_helper(
     assert "loop: over: 64.0s of 40s" in out
     assert "work path: tier0 (20.0s) -> tier1-long (bite, 1, 4) (44.0s)" in out
     assert "tier1 (rest)" not in out
+
+
+def test_loop_subtracts_per_shard_forced_seconds_and_matches_three_part_matrix_stems(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shard_span = forge_runs.JobSpan(
+        "tier1-long (bite, 1, 8)",
+        "tier1-long",
+        None,
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2026, 1, 1, 0, 8, 46, tzinfo=UTC),
+        526.0,
+    )
+    assert forge_runs.span_stems(shard_span) == (
+        "bite-1-8",
+        "tier1-long-bite-1-8",
+        "bite-1",
+        "tier1-long-bite-1",
+        "tier1-long",
+    )
+
+    root = setup_loop_repo(tmp_path / "sharded-pin", budget=180.0, change_pin=True)
+    tree = runrecord.tree_id(root)
+    run_id = "run-sharded-pin"
+    art = tmp_path / "art-sharded-pin"
+    forced_tag = {"cause": "plugin-pin", "record": "ADR 0069"}
+    write_artifact(
+        art,
+        "timing-bite-1",
+        [
+            {
+                "kind": "fault",
+                "gate": "lint",
+                "bite": "a",
+                "narrowed": False,
+                "seconds": 510.0,
+                "forced": forced_tag,
+                "run": run_id,
+                "tree": tree,
+            },
+            gate_rec("bite", 510.0, m=1.2, machine_read=True, run=run_id, tree=tree),
+        ],
+    )
+    write_artifact(
+        art,
+        "timing-bite-8",
+        [
+            {
+                "kind": "fault",
+                "gate": "lint",
+                "bite": "b",
+                "narrowed": False,
+                "seconds": 174.1,
+                "forced": forced_tag,
+                "run": run_id,
+                "tree": tree,
+            },
+            gate_rec("bite", 174.1, m=1.0, machine_read=True, run=run_id, tree=tree),
+        ],
+    )
+    write_artifact(
+        art,
+        "timing-tier0",
+        [gate_rec("tier0", 110.0, m=1.0, machine_read=True, run=run_id, tree=tree)],
+    )
+    jobs = json.dumps(
+        {
+            "jobs": [
+                job_entry("shape", (0, 8)),
+                job_entry("tier0", (0, 110)),
+                job_entry("tier1-long (bite, 1, 8)", (110, 636)),
+                job_entry("tier1-long (bite, 8, 8)", (110, 300)),
+            ]
+        }
+    )
+    code, out = run_loop(
+        root,
+        capsys,
+        jobs,
+        artifacts=art,
+        monkeypatch=monkeypatch,
+        run_id=run_id,
+    )
+    assert code == 0
+    assert (
+        "loop: within: 636.0s of 180s (126.0s without 510.0s forced by plugin-pin, ADR 0069)" in out
+    )
+
+    fallback_art = tmp_path / "art-fallback"
+    write_artifact(
+        fallback_art,
+        "timing-other",
+        [
+            {
+                "kind": "fault",
+                "gate": "lint",
+                "bite": "c",
+                "narrowed": False,
+                "seconds": 300.0,
+                "forced": forced_tag,
+                "run": run_id,
+                "tree": tree,
+            },
+            gate_rec("bite", 300.0, m=1.0, machine_read=True, run=run_id, tree=tree),
+        ],
+    )
+    jobs_fallback = json.dumps(
+        {
+            "jobs": [
+                job_entry("shape", (0, 8)),
+                job_entry("tier0", (0, 20)),
+                job_entry("tier1-long (bite, 2, 8)", (20, 340)),
+            ]
+        }
+    )
+    code_fb, out_fb = run_loop(
+        root,
+        capsys,
+        jobs_fallback,
+        artifacts=fallback_art,
+        monkeypatch=monkeypatch,
+        run_id=run_id,
+    )
+    assert code_fb == 0
+    assert (
+        "loop: within: 340.0s of 180s (40.0s without 300.0s forced by plugin-pin, ADR 0069)"
+        in out_fb
+    )
+
+    read_root = setup_loop_repo(tmp_path / "read-machine", budget=100.0)
+    read_art = tmp_path / "art-machine"
+    write_artifact(
+        read_art,
+        "timing-bite-1",
+        [
+            gate_rec(
+                "bite",
+                120.0,
+                m=1.5,
+                machine_read=True,
+                run="r-m",
+                tree=runrecord.tree_id(read_root),
+            )
+        ],
+    )
+    write_artifact(
+        read_art,
+        "timing-tier0",
+        [
+            gate_rec(
+                "tier0",
+                20.0,
+                m=1.0,
+                machine_read=True,
+                run="r-m",
+                tree=runrecord.tree_id(read_root),
+            )
+        ],
+    )
+    code_m, out_m = run_loop(
+        read_root,
+        capsys,
+        json.dumps(
+            {
+                "jobs": [
+                    job_entry("shape", (0, 8)),
+                    job_entry("tier0", (0, 20)),
+                    job_entry("tier1-long (bite, 1, 8)", (20, 140)),
+                ]
+            }
+        ),
+        artifacts=read_art,
+        monkeypatch=monkeypatch,
+        run_id="r-m",
+    )
+    assert code_m == 0
+    assert "the machine could not be read" not in out_m
+    assert "loop: not judged: the machine: 140.0s of 100s; the machine explains 40.0s" in out_m

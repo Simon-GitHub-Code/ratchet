@@ -56,7 +56,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     import loop_budget
 
 PAGE = 100
+SHARD_STEM_PARTS = 2
 CI_PATH = ".github/workflows/ci.yml"
 PULL_REQUEST = "pull_request"
 DEEP_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
@@ -471,6 +472,7 @@ class ArtifactData:
     bite_labels: frozenset[str]
     fallback_machine: tuple[float, bool]
     forced: loop_budget.Forced | None
+    forced_by_label: dict[str, float] = field(default_factory=dict)
 
 
 def combine_machine(pairs: list[tuple[float, float, bool]]) -> tuple[float, bool]:
@@ -501,11 +503,15 @@ def read_artifacts(artifacts_dir: Path | None, root: Path, *, run: str, tree: st
     gates_map: dict[str, tuple[float, bool]] = {}
     by_label: dict[str, tuple[float, bool]] = {}
     bite_labels: set[str] = set()
+    forced_by_label: dict[str, float] = {}
     all_machine: list[tuple[float, float, bool]] = []
     for path in sorted(artifacts_dir.rglob("timing.jsonl")):
         stem = path.parent.name.removeprefix("timing-")
         records = list(runrecord.read(path))
         all_records.extend(records)
+        label_forced = loop_budget.forced_from_records(root, records, run=run, tree=tree)
+        if label_forced is not None:
+            forced_by_label[stem] = label_forced.seconds
         label_pairs: list[tuple[float, float, bool]] = []
         for rec in records:
             if rec.get("key") == loop_budget.PROOF_GATE or loop_budget.forced_tag(
@@ -538,6 +544,7 @@ def read_artifacts(artifacts_dir: Path | None, root: Path, *, run: str, tree: st
         bite_labels=frozenset(bite_labels),
         fallback_machine=combine_machine(all_machine),
         forced=forced,
+        forced_by_label=forced_by_label,
     )
 
 
@@ -619,7 +626,12 @@ def span_stems(span: JobSpan) -> tuple[str, ...]:
     inner = span.name.partition(" (")[2].removesuffix(")")
     parts = [part.strip() for part in inner.split(",")]
     joined = "-".join(parts)
-    return (joined, f"{span.wf_job}-{joined}", span.wf_job)
+    stems = [joined, f"{span.wf_job}-{joined}"]
+    if len(parts) > SHARD_STEM_PARTS:
+        prefix = "-".join(parts[:SHARD_STEM_PARTS])
+        stems.extend((prefix, f"{span.wf_job}-{prefix}"))
+    stems.append(span.wf_job)
+    return tuple(stems)
 
 
 def assign_waits(spans: list[JobSpan], dag: dict[str, tuple[str, ...]]) -> list[JobSpan]:
@@ -699,13 +711,26 @@ def compute_work_path(
         best_end = -1.0
         for span in job_spans:
             stems = span_stems(span)
-            is_bite = forced is not None and (
-                any(stem in artifacts.bite_labels for stem in stems)
-                or f"({loop_budget.PROOF_GATE}" in span.name
+            shard_forced = next(
+                (
+                    artifacts.forced_by_label[stem]
+                    for stem in stems
+                    if stem in artifacts.forced_by_label
+                ),
+                None,
             )
-            dur = max(0.0, span.seconds - forced.seconds) if is_bite and forced else span.seconds
-            if is_bite:
+            if forced is not None and (
+                shard_forced is not None
+                or any(stem in artifacts.bite_labels for stem in stems)
+                or f"({loop_budget.PROOF_GATE}" in span.name
+            ):
+                dur = max(
+                    0.0,
+                    span.seconds - (shard_forced if shard_forced is not None else forced.seconds),
+                )
                 subtracted_any = True
+            else:
+                dur = span.seconds
             if net_base + dur > best_end:
                 best_end = net_base + dur
                 best_span = span
