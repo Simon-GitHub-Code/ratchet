@@ -20,7 +20,7 @@ Done when the pull request holds the config change and its rewritten copy.
 
 ### Answer a surviving mutant
 
-First ask whether anything needs the behaviour the mutant changed: a criterion in the spec, a promise in the ticket, or a caller.
+First check whether anything needs the behaviour the mutant changed: a criterion in the spec, a promise in the ticket, or a caller.
 
 - **Something needs it:** write the test that kills it.
 - **Nothing needs it:** delete the code the mutant changed, or simplify it until the mutant can no longer be made. A test written for behaviour nothing needs pins a choice the product never made. The deletion is a change like any other: every gate and the review judge it.
