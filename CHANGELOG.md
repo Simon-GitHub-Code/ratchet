@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.32
+
+This patch release holds pull request #520: a third answer to a surviving mutant, so a survivor that changes behaviour nothing needs is answered by deleting that code rather than by a test that pins it or a false claim of equivalence.
+
+Upgrade from 0.15.31 as the README's Upgrading section says. These changes reach the project:
+
+- **A survivor nothing needs is answered by deleting its code (#520).** `skills/method/ratchet.md` and `skills/method/SKILL.md` now ask, for each surviving mutant, whether the spec, the ticket or a caller needs the behaviour it changed. If something does, kill it with a test. If nothing does, delete that code: the deletion is an ordinary change, judged by every gate and the review. If the mutant is equivalent, register it as before. The mutation gate (`scripts/mutation_survivors.py`) now names all three answers in its message for an unregistered survivor. No gate's verdict changes and the register format is unchanged. ADR 0106 records the decision and what would show it wrong.
+
 ## 0.15.31
 
 This patch release holds pull requests #516, #517, and #518: reporting the critical-path job chain in `forge_runs.py` loop-budget output, weighting heavy bite shards deterministically in `project_bite.py`, encoding generic CI sharding, mutation-speed, and cache-reuse rules in `skills/adopt` and `skills/method`, and switching Ratchet's own Python type checker to `ty` 1.0.

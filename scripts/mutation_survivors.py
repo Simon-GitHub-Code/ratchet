@@ -457,8 +457,9 @@ def judge(
             problems.append(f"{mutant.identity}: {mutant.status}; the run did not decide it")
         elif mutant.state in LIVE and not _claim(unclaimed, mutant):
             problems.append(
-                f"{mutant.identity}: {mutant.status} and not in {REGISTER}; to register:\n"
-                f"{stanza(tool, mutant)}"
+                f"{mutant.identity}: {mutant.status} and not in {REGISTER}; kill it with a test"
+                " if something needs what it changed, delete that code if nothing does, or, if it"
+                f" is equivalent, register it:\n{stanza(tool, mutant)}"
             )
     problems.extend(
         f"{mutant.identity}: {mutant.status}; the run could not tell it from a survivor, and the"
