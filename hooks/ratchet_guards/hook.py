@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import contextlib
+import functools
 import json
 import os
 import re
@@ -6,15 +9,13 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
-from ratchet_guards import bash, events, records, tickets
 from ratchet_guards.committed import committed_manifest, default_branch
 from ratchet_guards.context import DETACHED, Context, Guard
+from ratchet_guards.early import FEATURE_STARTS
 from ratchet_guards.manifest import (
     EMPTY,
     MANIFEST_LOCK,
@@ -27,6 +28,12 @@ from ratchet_guards.manifest import (
 from ratchet_guards.paths import Checkout, Hit, Locator
 from ratchet_guards.refs import MAIN_BRANCHES, REMOTE
 from ratchet_guards.verdict import OWNER_ASKS, Decision, Verdict, strictest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Mapping
+    from types import FrameType
+
+    from ratchet_guards.records import Before
 
 EDIT_TOOLS = {
     "Edit": "file_path",
@@ -175,11 +182,13 @@ class LocalFilesystem:
         except OSError:
             return None
 
-    def merge_base(self, checkout: Path, relative: str) -> records.Before | None:
+    def merge_base(self, checkout: Path, relative: str) -> Before | None:
         ref = default_branch(checkout)
         commit = _git(checkout, "merge-base", ref, "HEAD") if ref else None
         if not commit:
             return None
+        from ratchet_guards import records  # noqa: PLC0415 # -- only needed for additive edits
+
         return records.before(lambda args: _output(checkout, *args), commit, relative)
 
     def glob(self, pattern: Path) -> list[Path]:
@@ -294,7 +303,7 @@ class GitRepoState:
             return None
         here = self.current_branch(cwd)
         drained = Path(common).parent / ".ratchet" / "queue" / "tickets"
-        alone = Path(common) / events.FEATURE_STARTS
+        alone = Path(common) / FEATURE_STARTS
         for directory, one_ticket in ((drained, False), (alone, True)):
             for path in sorted(directory.glob("*.json")):
                 branch = _awaiting(path, Path(tree))
@@ -367,7 +376,11 @@ def decide(payload: object, guard: Guard) -> Verdict | None:
 
 def _judge(call: Call, target: str, context: Context, *, guard: Guard) -> Verdict | None:
     if call.tool == "Bash":
+        from ratchet_guards import bash  # noqa: PLC0415 # -- only needed for shell calls
+
         return strictest(bash.check(target, context, guard))
+    from ratchet_guards import tickets  # noqa: PLC0415 # -- only needed for file edits
+
     path = context.cwd / target
     label = tickets.check(call.tool, call.tool_input, path, guard=guard)
     verdicts = [v for v in (_edit(call, path, context, guard=guard), label) if v is not None]
@@ -375,6 +388,8 @@ def _judge(call: Call, target: str, context: Context, *, guard: Guard) -> Verdic
 
 
 def _patch(tool_input: dict[str, object], cwd: Path, guard: Guard) -> Verdict | None:
+    from ratchet_guards import tickets  # noqa: PLC0415 # -- only needed for patch edits
+
     text = "\n".join(value for value in tool_input.values() if isinstance(value, str))
     context = Context(cwd)
     verdicts = []
@@ -406,6 +421,8 @@ def _simulated_tool(reported: str) -> str:
 
 
 def _not_additive(call: Call, path: Path, guard: Guard) -> str | None:
+    from ratchet_guards import records  # noqa: PLC0415 # -- only needed for additive edits
+
     filesystem = guard.locator.filesystem
     canonical = filesystem.canonical(path)
     root = filesystem.checkout(canonical)
@@ -426,6 +443,8 @@ def _not_additive(call: Call, path: Path, guard: Guard) -> str | None:
 
 
 def _manifest_edit(call: Call, hit: Hit, context: Context, *, guard: Guard) -> Verdict | None:
+    from ratchet_guards import records  # noqa: PLC0415 # -- only needed for manifest edits
+
     filesystem = guard.locator.filesystem
     after = records.written(
         _simulated_tool(call.reported), call.tool_input, filesystem.read_text(hit.at)
@@ -539,6 +558,8 @@ def common_directory(root: Path) -> Path | None:
 
 
 def _log(root: Path, payload: object, verdict: Verdict) -> None:
+    from ratchet_guards import events  # noqa: PLC0415 # -- only needed when logging a verdict
+
     deadline = time.monotonic() + LOG_TIMEOUT_SECONDS
     common = common_directory(root)
     if common is None:
@@ -579,7 +600,7 @@ def standard_manifest(plugin_root: Path) -> Manifest:
 def local_guard(root: Path, plugin_root: Path = PLUGIN_ROOT, project: Path | None = None) -> Guard:
     filesystem = LocalFilesystem(project or root)
     manifest = with_plugin_group(read_manifest(root, filesystem), plugin_root)
-    standard = standard_manifest(plugin_root)
+    standard = functools.lru_cache(maxsize=1)(lambda: standard_manifest(plugin_root))
     return Guard(Locator(manifest, filesystem, standard), GitRepoState())
 
 

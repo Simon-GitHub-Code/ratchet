@@ -42,6 +42,11 @@ def test_a_marker_inside_a_longer_word_is_not_counted(tmp_path: Path) -> None:
     assert markers.counts(root, None) == {"TODO": 0, "FIXME": 0, "HACK": 0, "XXX": 0}
 
 
+def test_markers_counts_each_distinct_marker_once_per_line(tmp_path: Path) -> None:
+    root = repository(tmp_path, {"a.py": "x = 1  # TODO FIXME TODO\ny = 2  # éTODO\n"})
+    assert markers.counts(root, None) == {"TODO": 2, "FIXME": 1, "HACK": 0, "XXX": 0}
+
+
 def test_markers_staged_judges_only_index_and_handles_deletes_and_chunks(
     tmp_path: Path, capsys: Out
 ) -> None:

@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath
 
-from ratchet_guards.events import FEATURE_STARTS, LOG_NAME, PLUGIN_RECORD
+from ratchet_guards.early import FEATURE_STARTS, LOG_NAME, PLUGIN_RECORD
 from ratchet_guards.globs import matches, normalised, regex
 
 MANIFEST_PATH = "guards/manifest.toml"

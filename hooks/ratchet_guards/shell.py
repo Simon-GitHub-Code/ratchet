@@ -3,7 +3,8 @@ import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
-PLACEHOLDER = "_substitution_"
+from ratchet_guards.early import PLACEHOLDER
+
 HEREDOC_MARK = "_heredoc_"
 _OPERATOR_CHARS = frozenset(";&|<>\n")
 _OPERATORS = (

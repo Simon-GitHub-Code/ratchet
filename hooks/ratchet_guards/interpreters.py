@@ -1,3 +1,4 @@
+import functools
 import re
 import shlex
 from collections.abc import Sequence
@@ -36,11 +37,16 @@ class Call:
     removes: bool = False
 
 
-def _calls(*patterns: str, removes: bool = False) -> tuple[Call, ...]:
-    return tuple(Call(re.compile(pattern), removes) for pattern in patterns)
+def _specs(*patterns: str, removes: bool = False) -> tuple[tuple[str, bool], ...]:
+    return tuple((pattern, removes) for pattern in patterns)
 
 
-PYTHON_CALLS = _calls(
+@functools.lru_cache(maxsize=16)
+def _compiled(specs: tuple[tuple[str, bool], ...]) -> tuple[Call, ...]:
+    return tuple(Call(re.compile(pattern), removes) for pattern, removes in specs)
+
+
+PYTHON_CALLS = _specs(
     rf"\bopen\s*\(\s*{_ARG},\s*(?:mode\s*=\s*)?{_PYTHON_MODE}",
     rf"\bopen\s*\((?:\s*{_ARG},)*\s*mode\s*=\s*{_PYTHON_MODE}",
     rf"\.open\s*\(\s*(?:mode\s*=\s*)?{_PYTHON_MODE}",
@@ -51,35 +57,35 @@ PYTHON_CALLS = _calls(
     r"\bshutil\.",
     r"\bsubprocess\b",
     r"\bos\.(?:system|popen|exec\w*|spawn\w*)\b",
-) + _calls(
+) + _specs(
     r"\.(?:unlink|rename|rmdir)\s*\(",
     rf"\.replace\s*\(\s*{_ARG}\)",
     r"\bos\.(?:remove|unlink|rename|replace|rmdir|removedirs|renames)\b",
     r"\bshutil\.(?:rmtree|move)\b",
     removes=True,
 )
-NODE_CALLS = _calls(
+NODE_CALLS = _specs(
     r"\b(?:writeFile|appendFile|createWriteStream|copyFile|chmod|truncate)\w*",
     rf"\bopen(?:Sync)?\s*\(\s*{_ARG},\s*{_NODE_MODE}",
     r"\bchild_process\b",
     r"\bDeno\.(?:write|copy|chmod|truncate|Command|run)\w*",
     r"\bBun\.(?:write|spawn)\w*",
-) + _calls(
+) + _specs(
     r"\b(?:rm|rmdir|unlink|rename)(?:Sync)?\s*\(",
     r"\bDeno\.(?:remove|rename)\w*",
     removes=True,
 )
-PERL_CALLS = _calls(
+PERL_CALLS = _specs(
     r"""\bopen\b[^;\n]*['"]\s*(?:\+[<>]|>)""",
     r"\b(?:system|exec|qx|sysopen|chmod|chown|truncate|symlink|link)\b|`",
     r"\b(?:File::Copy|File::Path|File::Slurp|Path::Tiny)\b",
-) + _calls(r"\b(?:unlink|rename|rmdir|rmtree)\b", removes=True)
-RUBY_CALLS = _calls(
+) + _specs(r"\b(?:unlink|rename|rmdir|rmtree)\b", removes=True)
+RUBY_CALLS = _specs(
     rf"\b(?:open|File\.open|File\.new|IO\.new)\s*\(?\s*{_ARG},\s*{_RUBY_MODE}",
     r"\b(?:File|IO)\.(?:write|binwrite|chmod|chown|truncate|symlink|link|utime)\b",
     r"\bFile::(?:WRONLY|RDWR|CREAT|APPEND|TRUNC)\b",
     r"\b(?:system|exec|spawn|fork|Open3|FileUtils)\b|`|%x",
-) + _calls(
+) + _specs(
     r"\b(?:File|Dir|FileUtils|Pathname)\.(?:delete|unlink|rename|rmdir|rm\w*|mv|remove\w*)\b",
     r"\.(?:unlink|rename)\b",
     removes=True,
@@ -90,7 +96,7 @@ RUBY_CALLS = _calls(
 class Interpreter:
     name: re.Pattern[str]
     program: re.Pattern[str]
-    calls: tuple[Call, ...]
+    calls: tuple[tuple[str, bool], ...]
     value_flags: frozenset[str] = frozenset()
     in_place: re.Pattern[str] = _NEVER
     stdin: bool = True
@@ -150,10 +156,15 @@ class Invocation:
     in_place: bool
 
     def writes(self, program: str) -> bool:
-        return self.in_place or any(call.pattern.search(program) for call in self.interpreter.calls)
+        return self.in_place or any(
+            call.pattern.search(program) for call in _compiled(self.interpreter.calls)
+        )
 
     def removes(self, program: str) -> bool:
-        return any(call.removes and call.pattern.search(program) for call in self.interpreter.calls)
+        return any(
+            call.removes and call.pattern.search(program)
+            for call in _compiled(self.interpreter.calls)
+        )
 
 
 @dataclass(slots=True)

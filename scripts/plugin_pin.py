@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -13,9 +15,13 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import gatelib
 import markdown_text
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 PLUGIN = Path(__file__).resolve().parents[1]
 MANIFEST = Path(".claude-plugin/plugin.json")
@@ -86,7 +92,27 @@ def release_commit(recorded: str | None) -> str | None:
     return text if COMMIT.fullmatch(text) else UNREADABLE
 
 
+_git_cache: contextvars.ContextVar[dict[tuple[Path, tuple[str, ...]], str | None] | None] = (
+    contextvars.ContextVar("plugin_pin_git_cache", default=None)
+)
+
+
+@contextlib.contextmanager
+def cached_git() -> Generator[None, None, None]:
+    if _git_cache.get() is not None:
+        yield
+        return
+    token = _git_cache.set({})
+    try:
+        yield
+    finally:
+        _git_cache.reset(token)
+
+
 def git_output(plugin: Path, *args: str) -> str | None:
+    cache = _git_cache.get()
+    if cache is not None and (key := (plugin, args)) in cache:
+        return cache[key]
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     result = subprocess.run(
         ["git", "-C", str(plugin), *args],
@@ -95,7 +121,10 @@ def git_output(plugin: Path, *args: str) -> str | None:
         check=False,
         env=env,
     )
-    return result.stdout if result.returncode == 0 else None
+    out = result.stdout if result.returncode == 0 else None
+    if cache is not None:
+        cache[(plugin, args)] = out
+    return out
 
 
 def checked_folder(plugin: Path) -> bool:
@@ -113,16 +142,14 @@ def working_tree_clean(plugin: Path) -> bool:
 def commit_of(plugin: Path) -> str | None:
     if checked_folder(plugin) or not (plugin / ".git").exists():
         return release_commit(gatelib.read_text(plugin / COMMIT_FILE))
-    head = git_output(plugin, "rev-parse", "HEAD")
-    if head is None:
+    parts = (git_output(plugin, "rev-list", "--parents", "-n", "1", "HEAD") or "").split()
+    if not parts:
         return UNREADABLE
-    if git_output(plugin, "ls-tree", "--name-only", "HEAD", "--", str(COMMIT_FILE)):
-        recorded = release_commit(git_output(plugin, "show", f"HEAD:{COMMIT_FILE}"))
-        parents = (git_output(plugin, "rev-list", "--parents", "-n", "1", "HEAD") or "").split()
-        parent = parents[1:]
-        if working_tree_clean(plugin) and len(parent) == 1 and recorded in (UNREADABLE, parent[0]):
-            return recorded
-    return head.strip()
+    head, *parent = parts
+    recorded = release_commit(git_output(plugin, "show", f"HEAD:{COMMIT_FILE}"))
+    if len(parent) == 1 and recorded in (UNREADABLE, parent[0]) and working_tree_clean(plugin):
+        return recorded
+    return head
 
 
 @dataclass(frozen=True)
@@ -223,8 +250,9 @@ def release_tree(plugin: Path) -> str | None:
 
 
 def line_for(plugin: Path) -> str:
-    version = version_of(plugin) or "<version>"
-    commit, tree = commit_of(plugin), release_tree(plugin)
+    with cached_git():
+        version = version_of(plugin) or "<version>"
+        commit, tree = commit_of(plugin), release_tree(plugin)
     if commit in (None, UNREADABLE):
         commit = f"<the full commit of {version}>"
     return f"- Ratchet plugin: {version} at {commit} tree {tree or f'<the tree of {version}>'}"
@@ -279,27 +307,28 @@ def write_refusal(root: Path, plugin: Path) -> str | None:
     commits = ci_commits(root)
     if not commits:
         return None
-    used = commit_of(plugin)
-    pin = pinned(gatelib.read_text(root / gatelib.BINDING))
-    if commits == {used} or (
-        len(commits) == 1 and used is None and pin and version_of(plugin) == pin.version
-    ):
-        return None
-    if len(commits) > 1:
-        named = ", ".join(sorted(commit[:12] for commit in commits))
+    with cached_git():
+        used = commit_of(plugin)
+        pin = pinned(gatelib.read_text(root / gatelib.BINDING))
+        if commits == {used} or (
+            len(commits) == 1 and used is None and pin and version_of(plugin) == pin.version
+        ):
+            return None
+        if len(commits) > 1:
+            named = ", ".join(sorted(commit[:12] for commit in commits))
+            return (
+                f"the pin and the workflows name {len(commits)} plugin commits ({named}), so an"
+                " upgrade is half done and a file written now would suit one of them only. Finish"
+                f" it with `{upgrade_command(plugin)}`, or point RATCHET_PLUGIN at a checkout of"
+                " the commit CI should run"
+            )
+        (commit,) = commits
         return (
-            f"the pin and the workflows name {len(commits)} plugin commits ({named}), so an"
-            " upgrade is half done and a file written now would suit one of them only. Finish it"
-            f" with `{upgrade_command(plugin)}`, or point RATCHET_PLUGIN at a checkout of the"
-            " commit CI should run"
+            f"CI runs the plugin at {commit[:12]} and this one is {in_use(plugin)}, so a file it"
+            " writes may be one CI rejects. Run it from a checkout of that commit, by pointing"
+            " RATCHET_PLUGIN at it, or move the pin, the workflow refs and this file together with"
+            f" `{upgrade_command(plugin)}`"
         )
-    (commit,) = commits
-    return (
-        f"CI runs the plugin at {commit[:12]} and this one is {in_use(plugin)}, so a file it"
-        " writes may be one CI rejects. Run it from a checkout of that commit, by pointing"
-        " RATCHET_PLUGIN at it, or move the pin, the workflow refs and this file together with"
-        f" `{upgrade_command(plugin)}`"
-    )
 
 
 def upgrade_command(plugin: Path) -> str:
@@ -344,7 +373,11 @@ def tree_problem(pin: Pin, plugin: Path) -> str | None:
             f" not the {pin.tree} that {home} pins: the pin names no release. Run `{apply}`"
             " from the release it should name"
         )
-    held = copy_tree_id(plugin)
+    held = (
+        committed
+        if checked_folder(plugin) or not (plugin / ".git").exists()
+        else copy_tree_id(plugin)
+    )
     if held != pin.tree:
         return (
             f"the plugin at {plugin} is tree {held or 'unreadable'}, not the {pin.tree} that"
@@ -355,6 +388,11 @@ def tree_problem(pin: Pin, plugin: Path) -> str | None:
 
 
 def judged(pin: Pin | None, plugin: Path) -> tuple[str, bool]:
+    with cached_git():
+        return _judged(pin, plugin)
+
+
+def _judged(pin: Pin | None, plugin: Path) -> tuple[str, bool]:
     version, commit = version_of(plugin), commit_of(plugin)
     used = in_use(plugin)
     home = gatelib.BINDING
@@ -412,8 +450,9 @@ def main(argv: list[str]) -> int:
     if not options.plugin or not Path(options.plugin).exists():
         return gatelib.report("plugin-pin", [NONE_RECORDED])
     plugin = Path(options.plugin)
-    print(f"plugin-pin: using {in_use(plugin)}, in {plugin}")
-    line, problem = judged(pinned(gatelib.read_text(options.root / gatelib.BINDING)), plugin)
+    with cached_git():
+        print(f"plugin-pin: using {in_use(plugin)}, in {plugin}")
+        line, problem = judged(pinned(gatelib.read_text(options.root / gatelib.BINDING)), plugin)
     if not problem:
         print(line)
     return gatelib.report("plugin-pin", [line] if problem else [])

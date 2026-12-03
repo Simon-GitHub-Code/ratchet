@@ -31,22 +31,27 @@ def fallback(problem: str, *, antigravity: bool = False) -> str:
     return json.dumps({"hookSpecificOutput": output})
 
 
-def root_of(text: str, environ: Mapping[str, str], default: Path) -> Path:
-    cwd = payload_of(text).get("cwd")
+def _root_from(payload: Mapping[str, object], environ: Mapping[str, str], default: Path) -> Path:
+    cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd:
         return Path(cwd)
     project = environ.get("CLAUDE_PROJECT_DIR")
     return Path(project) if project else default
 
 
+def root_of(text: str, environ: Mapping[str, str], default: Path) -> Path:
+    return _root_from(payload_of(text), environ, default)
+
+
 def main() -> int:
     text = sys.stdin.read()
-    antigravity = ANTIGRAVITY_CALL in payload_of(text)
+    payload = payload_of(text)
+    antigravity = ANTIGRAVITY_CALL in payload
     if sys.version_info < MINIMUM_PYTHON:
         problem = f"python3 is {sys.version.split()[0]}, 3.11+ needed"
         sys.stdout.write(fallback(problem, antigravity=antigravity) + "\n")
         return 0
-    root = root_of(text, os.environ, Path.cwd())
+    root = _root_from(payload, os.environ, Path.cwd())
     sys.path.insert(0, str(HOOKS))
     try:
         from ratchet_guards.hook import main as guard  # noqa: PLC0415 # -- after the path set-up above

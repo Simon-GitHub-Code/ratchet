@@ -1,8 +1,9 @@
+from __future__ import annotations
+
 import posixpath
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from ratchet_guards.early import Kind, kind_of
 from ratchet_guards.manifest import (
@@ -13,7 +14,11 @@ from ratchet_guards.manifest import (
     Scope,
     with_manifest_lock,
 )
-from ratchet_guards.records import Before
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+
+    from ratchet_guards.records import Before
 
 _GLOB_CHARS = frozenset("*?[")
 
@@ -24,7 +29,7 @@ class Filesystem(Protocol):
 
     def canonical(self, path: Path) -> Path: ...
 
-    def guarded_checkout(self, path: Path) -> "Checkout | None": ...
+    def guarded_checkout(self, path: Path) -> Checkout | None: ...
 
     def checkout(self, path: Path) -> Path | None: ...
 
@@ -60,7 +65,10 @@ class Acting:
 class Locator:
     manifest: Manifest
     filesystem: Filesystem
-    standard: Manifest = EMPTY
+    standard: Manifest | Callable[[], Manifest] = EMPTY
+
+    def _standard_manifest(self) -> Manifest:
+        return self.standard if isinstance(self.standard, Manifest) else self.standard()
 
     def _views(self, canonical: Path) -> Iterator[tuple[str, Scope, Manifest]]:
         yield canonical.as_posix(), Scope.ABSOLUTE, self.manifest
@@ -106,7 +114,7 @@ class Locator:
                 self._match(
                     manifest, relative.as_posix(), destructive=destructive, scope=Scope.REPOSITORY
                 )
-                for manifest in (self.manifest, self.standard, GIT_STATE)
+                for manifest in (self.manifest, self._standard_manifest(), GIT_STATE)
             ):
                 found.append(word)
         return found

@@ -1,4 +1,3 @@
-import argparse
 import errno
 import fcntl
 import hashlib
@@ -8,7 +7,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -159,6 +157,8 @@ def _common_directory(root: Path) -> Path | None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import argparse  # noqa: PLC0415 # -- only needed by the CLI entry point
+
     parser = argparse.ArgumentParser(description="Verify the Ratchet guard event log digest chain.")
     parser.add_argument("path", nargs="?", type=Path, help="Path to ratchet-guard-events.jsonl")
     parser.add_argument("--root", type=Path, default=Path(), help="Repository path")
@@ -181,6 +181,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def replace(record: Path, text: str) -> None:
+    import tempfile  # noqa: PLC0415 # -- only needed for atomic record replacement
+
     descriptor, name = tempfile.mkstemp(dir=record.parent, prefix=f".{record.name}.")
     try:
         try:
