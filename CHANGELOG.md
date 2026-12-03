@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.34
+
+This patch release holds pull requests #523, #524, and #525: raising the template default `ceilings.change.test_lines` to `5000` (`2× product_lines_hard`), instructing agents to split oversized changes rather than line-golfing product code or weakening tests, and encoding guidance to split pure and service-backed units in local mutation runs.
+
+Upgrade from 0.15.33 as the README's Upgrading section says. These changes reach the project:
+
+- **Default `test_lines = 5000` and split-instead-of-golfing rules (#524, #525).** `skills/adopt/templates/quality/thresholds.toml` and ADR 0104 raise the default `ceilings.change.test_lines` from `3000` to `5000` (`2× product_lines_hard = 2500`, keeping headroom for unit, integration, and critic tests on coherent 1,000–2,500 line features). `scripts/change_size.py`, `workflows/pipeline.js` (`CHANGE_SIZE_RULE`), `skills/method/SKILL.md`, `skills/feature/SKILL.md`, and `skills/conjecture/SKILL.md` explicitly name `test_lines` alongside hard product ceilings as split triggers and forbid compressing formatting, weakening or deleting tests, or line-golfing product code or tests to squeeze under a ceiling.
+- **Split pure and service-backed local mutation pools (#523).** `skills/adopt/SKILL.md` and `skills/method/tiers.md` advise splitting pure workspace units from service-backed or database-backed units in local mutation runs so pure units run at full worker concurrency instead of inheriting a shared-service concurrency cap, while keeping a low worker cap on tiny diffs where per-worker copy overhead dominates.
+
 ## 0.15.33
 
 This patch release holds pull request #521: fixing `loop_budget.py` and `forge_runs.py` so sharded `plugin-pin` upgrade runs subtract each bite shard's own forced duration and match 3-part dynamic matrix job names to their timing artifacts.
