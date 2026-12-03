@@ -1807,7 +1807,16 @@ TWO_HUNKS = (
 )
 OWN_BITES = "".join(
     f'[[bite]]\ngate = "{gate}"\nname = "{gate} word"\n'
-    f'write = {{ path = "src/x_{gate}.txt", content = "x" }}\nexpect = "x"\n'
+    + (
+        'proof = "silent-catch"\n'
+        if gate == "lint"
+        else 'proof = "type-escape"\n'
+        if gate == "types"
+        else 'proof = "intra-part-cycle"\n'
+        if gate == "imports"
+        else ""
+    )
+    + f'write = {{ path = "src/x_{gate}.txt", content = "x" }}\nexpect = "x"\n'
     for gate in ("fmt-check", "lint", "types", "imports", "deadcode", "lint-workflows", "secrets")
 ) + (
     '[[bite]]\ngate = "limits"\nname = "limits word"\n'

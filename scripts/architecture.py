@@ -7,6 +7,8 @@ import markdown_text
 
 SECTION = "## Architecture"
 DECISION = "Decision"
+COMPOSITION_ROOT = "Composition root"
+NONE = "none:"
 DECISION_SECTION = "## Decision"
 CHOSEN_BY = "Chosen by"
 OPTIONS_SECTION = "## Considered options"
@@ -38,6 +40,48 @@ NO_RECORD = (
     "the Architecture section's '- Decision:' line names no record; write the path of the"
     " architecture decision record in backticks (ADR 0049)"
 )
+NO_COMPOSITION_ROOT = (
+    "the Architecture section's '- Composition root:' line is missing or still the template's"
+    " placeholder; write backticked globs of the sole wiring hub or 'none: <reason>' (ADR 0107)"
+)
+
+
+def composition_root_value(binding: str) -> str:
+    body = markdown_text.section(binding, SECTION)
+    return markdown_text.bullets(body).get(COMPOSITION_ROOT, "").strip()
+
+
+def has_composition_root_path(binding: str) -> bool:
+    value = composition_root_value(binding)
+    return bool(
+        value
+        and not value.startswith(PLACEHOLDER)
+        and not value.startswith(NONE)
+        and markdown_text.ticked(value)
+    )
+
+
+def composition_root_problems(binding: str) -> list[str]:
+    value = composition_root_value(binding)
+    if not value or value.startswith(PLACEHOLDER):
+        return [NO_COMPOSITION_ROOT]
+    if value.startswith(NONE):
+        if not value.removeprefix(NONE).strip():
+            return [
+                (
+                    "the Architecture section's '- Composition root:' line says 'none:' with no"
+                    " reason (ADR 0107)"
+                )
+            ]
+        return []
+    if not markdown_text.ticked(value):
+        return [
+            (
+                "the Architecture section's '- Composition root:' line gives no path in backticks"
+                " and is not 'none: <reason>' (ADR 0107)"
+            )
+        ]
+    return []
 
 
 def _part_problems(binding: str) -> list[str]:

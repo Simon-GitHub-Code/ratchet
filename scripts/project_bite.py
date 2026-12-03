@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple
 
 import application_types
+import architecture
 import budget
 import build_cache
 import gatelib
@@ -1017,9 +1018,39 @@ def checked(root: Path, registry: Registry) -> tuple[list[Unplantable], dict[str
     return unplantable, {bite.gate: bite.gate not in skipped for bite in registry.bites}
 
 
+TOPOLOGY_RULE = "topology"
+FLOOR_PROOFS_RULE = "floor_proofs"
+TOPOLOGY_PROOFS = frozenset({"intra-part-cycle", "adapter-wired-outside-root"})
+FLOOR_PROOFS = frozenset({"type-escape", "silent-catch"})
+COMPOSITION_ROOT_PROOF = "adapter-wired-outside-root"
+DEPENDENCY_QUESTION = "dependency direction"
+PROOF_IN_PROBLEM = re.compile(r'proof = "([^"]+)"')
+
+
+def proof_of(problem: str | Unplantable) -> str | None:
+    if not isinstance(problem, str):
+        return None
+    match = PROOF_IN_PROBLEM.search(problem)
+    return match.group(1) if match else None
+
+
+def rule_of_problem(problem: str | Unplantable) -> str:
+    proof = proof_of(problem)
+    if proof in TOPOLOGY_PROOFS:
+        return TOPOLOGY_RULE
+    if proof in FLOOR_PROOFS:
+        return FLOOR_PROOFS_RULE
+    return RULE
+
+
 def unproven(
-    rows: Sequence[Row], bites: Sequence[Bite], catalogue: application_types.Catalogue
+    rows: Sequence[Row],
+    bites: Sequence[Bite],
+    catalogue: application_types.Catalogue,
+    *,
+    binding: str = "",
 ) -> Iterator[str]:
+    needs_root_proof = architecture.has_composition_root_path(binding)
     for row in rows:
         mine = [bite for bite in bites if bite.gate == row.gate]
         if not row.bound:
@@ -1037,7 +1068,12 @@ def unproven(
                 "'remove' to show it red when the collection is empty"
             )
         claimed = {bite.proof for bite in mine}
-        for proof in catalogue.proofs.get(row.question, ()):
+        required = [
+            proof
+            for proof in catalogue.proofs.get(row.question, ())
+            if proof != COMPOSITION_ROOT_PROOF or needs_root_proof
+        ]
+        for proof in required:
             if proof not in claimed:
                 yield (
                     f"gate '{row.gate}' ({row.question}) has no [[bite]] with proof = \"{proof}\": "
@@ -1046,11 +1082,12 @@ def unproven(
 
 
 def inspect(root: Path) -> tuple[list[Row], Registry, list[str], list[str]]:
-    rows = gate_rows(gatelib.read_text(root / gatelib.BINDING) or "")
+    binding = gatelib.read_text(root / gatelib.BINDING) or ""
+    rows = gate_rows(binding)
     source = gatelib.read_text(root / REGISTRY)
     registry, problems = read_registry(source) if source is not None else (Registry(), [MISSING])
     problems += misplaced(root, rows, registry.bites)
-    gaps = list(unproven(rows, registry.bites, application_types.load()))
+    gaps = list(unproven(rows, registry.bites, application_types.load(), binding=binding))
     return rows, registry, problems, gaps
 
 
@@ -1070,7 +1107,11 @@ def failures(root: Path) -> list[str]:
 
 
 def owed_key(problem: str | Unplantable) -> owed.Key:
-    return (RULE, str(REGISTRY), problem if isinstance(problem, str) else problem.identity)
+    return (
+        rule_of_problem(problem),
+        str(REGISTRY),
+        problem if isinstance(problem, str) else problem.identity,
+    )
 
 
 def owing(root: Path, problems: Sequence[str | Unplantable]) -> tuple[list[str], list[str]]:

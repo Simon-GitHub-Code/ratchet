@@ -141,7 +141,7 @@ prose-comment = "a prose comment in a file of a `listed` row of the binding's Co
 doc-comment = "a doc comment in a file outside the published interface"
 forced-colors = "an element that loses its visible border, outline, or contrast under emulated forced-colors mode"
 reduced-motion = "an animation or transition that remains active under emulated reduced-motion preference"
-code-departs-from-model = "a change to the code the model mirrors that breaks a property the model holds, with the model left as it was"
+code-departs-from-model = "a change to the code the model mirrors that breaks a state, transition, or invariant the model holds, caught by the model's state-space conformance harness with the model left as it was"
 unprotected-route = "an entry point registered with no explicit authorization policy"
 cross-tenant-read = "one actor or tenant reading or modifying another actor's or tenant's record"
 secret-logged = "a credential, token or sensitive field emitted to runtime logs, error responses or telemetry"
@@ -154,14 +154,20 @@ concurrent-race = "two overlapping writers over the same record or balance leave
 stale-input-accepted = "an expired or stale external value accepted to drive a decision instead of failing closed"
 bound-bypassed = "an out-of-range quantity, rate or threshold accepted instead of rejected at the boundary"
 schema-integrity = "a corrupted record or unbalanced transition persisted past the storage schema's integrity constraints"
+type-escape = "an unchecked dynamic type, unchecked cast, unguarded unwrap, or unreachable/abort escape hatch in product code"
+silent-catch = "an empty error-handling block anywhere, an untyped catch-and-swallow outside a tested I/O adapter boundary, or collapsing a failure result into a zero or sentinel default in pure domain or invariant code"
+intra-part-cycle = "a circular import between two modules inside the same declared part"
+adapter-wired-outside-root = "a concrete adapter constructed outside the declared composition root"
 
 [[question]]
 name = "lint, near-all rules"
 directives = true
+proofs = ["silent-catch"]
 
 [[question]]
 name = "strict types"
 directives = true
+proofs = ["type-escape"]
 
 [[question]]
 name = "no prose comments"
@@ -366,6 +372,7 @@ trigger = "code:source"
 [[question]]
 name = "dependency direction"
 trigger = "code:layer"
+proofs = ["intra-part-cycle", "adapter-wired-outside-root"]
 
 [[question]]
 name = "shipped-dependency audit"

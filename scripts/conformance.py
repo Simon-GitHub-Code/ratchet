@@ -14,7 +14,7 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -28,6 +28,7 @@ import change_size
 import changed_tests
 import ci_jobs
 import comments
+import coverage_groups
 import documents
 import formal_model
 import gatelib
@@ -1356,6 +1357,26 @@ def check_triggers(root: Path) -> Iterable[Finding]:
                 f"{BINDING_PATH}: the Triggers table names kind '{name}', which the catalogue"
                 f" lacks; the kinds are {', '.join(catalogue.kinds)}"
             )
+    yield from untrusted_input_trigger_problems(root, kinds)
+
+
+def untrusted_input_trigger_problems(
+    root: Path, kinds: Mapping[str, triggers.Kind]
+) -> Iterable[Finding]:
+    untrusted = kinds.get("untrusted-input")
+    entry = kinds.get("entry-point")
+    if untrusted is None or entry is None or not untrusted.paths or untrusted.pattern is not None:
+        return
+    tracked = gatelib.tracked_paths(root)
+    if not any(gatelib.matches(path, list(entry.paths)) for path in tracked):
+        return
+    if not any(gatelib.matches(path, list(untrusted.paths)) for path in tracked):
+        yield agent(
+            f"{BINDING_PATH}: the Triggers row for 'untrusted-input' has no Pattern and its"
+            " Paths match no tracked file while 'entry-point' is active; write a content"
+            " Pattern matching parsing, deserialization, or external-byte decoding across"
+            " product paths rather than an empty folder glob (ADR 0107)"
+        )
 
 
 def check_trigger_kinds(root: Path) -> Iterable[Finding]:
@@ -4908,6 +4929,45 @@ def check_bites(root: Path) -> Iterable[Finding]:
     return bite_findings(project_bite.registry_check(root))
 
 
+def check_topology(
+    root: Path, bites: project_bite.RegistryCheck | None = None
+) -> Iterable[Finding]:
+    text = read(root / BINDING_PATH)
+    if (
+        text is not None
+        and markdown_text.has_section(text, architecture.SECTION)
+        and architecture.declared(text).record is not None
+    ):
+        for problem in architecture.composition_root_problems(text):
+            yield agent(f"{BINDING_PATH}: {problem}")
+    told = project_bite.registry_check(root) if bites is None else bites
+    yield from bite_findings(told, only_rule=project_bite.TOPOLOGY_RULE)
+
+
+def coverage_unrecorded_problems(root: Path) -> Iterable[Finding]:
+    justfile = read_justfile(root)
+    if justfile is None or not justfile_text.defines_recipe(justfile, "coverage"):
+        return
+    body = justfile_text.code_of("\n".join(justfile_text.definition(justfile, "coverage")))
+    if "coverage_groups.py" not in body or "--check-unrecorded" in body:
+        return
+    if not any(group.absolute for group in coverage_groups.groups(gatelib.thresholds(root))):
+        return
+    yield agent(
+        "justfile: the `coverage` recipe invokes `coverage_groups.py` without"
+        " `--check-unrecorded`; pass `--check-unrecorded` so unmeasured files and stale globs"
+        " under `absolute = true` groups cannot pass vacuously (ADR 0107)"
+    )
+
+
+def check_floor_proofs(
+    root: Path, bites: project_bite.RegistryCheck | None = None
+) -> Iterable[Finding]:
+    yield from coverage_unrecorded_problems(root)
+    told = project_bite.registry_check(root) if bites is None else bites
+    yield from bite_findings(told, only_rule=project_bite.FLOOR_PROOFS_RULE)
+
+
 def bite_recipe_sharding(justfile: str) -> Iterable[Finding]:
     template = template_file("justfile")
     for variable, recipe in SHARDED_BITE_RECIPES:
@@ -4964,9 +5024,13 @@ def check_bite_sharding(root: Path) -> Iterable[Finding]:
     yield from bite_shard_check(root)
 
 
-def bite_findings(bites: project_bite.RegistryCheck) -> Iterator[Finding]:
+def bite_findings(
+    bites: project_bite.RegistryCheck, *, only_rule: str = project_bite.RULE
+) -> Iterator[Finding]:
     path = str(project_bite.REGISTRY)
     for problem in bites.failures:
+        if project_bite.rule_of_problem(problem) != only_rule:
+            continue
         if problem == project_bite.MISSING:
             yield whole_file(path, project_bite.MISSING)
         else:
@@ -5051,6 +5115,7 @@ CHECKS: tuple[Check, ...] = (
     check_adrs,
     check_binding,
     check_architecture,
+    check_topology,
     check_triggers,
     check_trigger_kinds,
     check_formal_verification,
@@ -5087,6 +5152,7 @@ CHECKS: tuple[Check, ...] = (
     check_local_caches,
     check_gate_reads,
     check_bites,
+    check_floor_proofs,
     check_bite_sharding,
     check_incidents,
     check_disputes,
@@ -5111,7 +5177,15 @@ def raised(
             found = [
                 (check, replace(failure, rule=rule_of(check)))
                 for check in CHECKS
-                for failure in (bite_findings(told) if check is check_bites else check(root))
+                for failure in (
+                    bite_findings(told)
+                    if check is check_bites
+                    else check_topology(root, told)
+                    if check is check_topology
+                    else check_floor_proofs(root, told)
+                    if check is check_floor_proofs
+                    else check(root)
+                )
             ]
     finally:
         gatelib.listings.reset(listed)
@@ -5336,6 +5410,31 @@ def architecture_mutations() -> list[Mutation]:
             "architecture record has no reversal cost",
             record_edit(architecture.REVERSAL_SECTION, "## Reversal"),
         ),
+        (
+            "architecture composition root missing",
+            rebind(f"- {architecture.COMPOSITION_ROOT}: `src/cli/**`\n", ""),
+        ),
+        (
+            "architecture composition root placeholder",
+            rebind(
+                f"- {architecture.COMPOSITION_ROOT}: `src/cli/**`",
+                f"- {architecture.COMPOSITION_ROOT}: <globs>",
+            ),
+        ),
+        (
+            "architecture composition root none without reason",
+            rebind(
+                f"- {architecture.COMPOSITION_ROOT}: `src/cli/**`",
+                f"- {architecture.COMPOSITION_ROOT}: none:",
+            ),
+        ),
+        (
+            "architecture composition root without backticks",
+            rebind(
+                f"- {architecture.COMPOSITION_ROOT}: `src/cli/**`",
+                f"- {architecture.COMPOSITION_ROOT}: src/cli/main",
+            ),
+        ),
     ]
 
 
@@ -5558,15 +5657,32 @@ def bite_mutations() -> list[Mutation]:
         (root / project_bite.REGISTRY).unlink()
 
     lint = 'gate = "lint"\nname = "a fault"\n'
+    fmt = 'gate = "fmt-check"\nname = "a fault"\n'
     empty = 'gate = "perf"\nname = "nothing to run"\nremove = ["collection/**"]\n'
     slow = 'gate = "perf"\nname = "slow"\nwrite = { path = "a", content = "b" }\n'
     return [
         ("repository without the bite registry", no_registry),
-        ("bound gate with no bite", reregister(lint, 'gate = "fmt-check"\nname = "another"\n')),
+        ("bound gate with no bite", reregister(fmt, 'gate = "lint"\nname = "another"\n')),
         ("collection gate never shown red when empty", reregister(empty, slow)),
         (
             "bound gate without the proof its question requires",
             reregister('\nproof = "outside-the-seam"\n', "\n"),
+        ),
+        (
+            "strict types gate without type-escape proof",
+            reregister('\nproof = "type-escape"\n', "\n"),
+        ),
+        (
+            "lint gate without silent-catch proof",
+            reregister('\nproof = "silent-catch"\n', "\n"),
+        ),
+        (
+            "dependency direction gate without intra-part-cycle proof",
+            reregister('\nproof = "intra-part-cycle"\n', "\n"),
+        ),
+        (
+            "dependency direction gate without adapter-wired-outside-root proof",
+            reregister('\nproof = "adapter-wired-outside-root"\n', "\n"),
         ),
         ("bite that does not say why the gate is red", reregister('expect = "a fault"\n', "")),
         ("bite naming a gate the binding lacks", reregister(lint, 'gate = "lnit"\nname = "x"\n')),
@@ -6179,6 +6295,7 @@ SELF_TEST_COMMENTS = "| `**` | none: the self-test writes no code by hand |"
 DOCUMENTS_PLACEHOLDER = re.compile(r"^\| <kind> \| <`globs` of its files>[^\n]*$", re.MULTILINE)
 SELF_TEST_DOCUMENTS = "| self-test pages | `**/*.md` | `never` |"
 PUBLISHED_PLACEHOLDER = re.compile(r"^- Published interface: <[^\n]*>$", re.MULTILINE)
+COMPOSITION_ROOT_PLACEHOLDER = re.compile(r"^- Composition root: <[^\n]*>$", re.MULTILINE)
 REPORTS_PLACEHOLDER = re.compile(r"^\| `suite` \|[^\n]*$", re.MULTILINE)
 SELF_TEST_REPORTS = "| none: the self-test shares no report | none | none | none | none |"
 SUITES_PLACEHOLDER = re.compile(r"^\| <suite name> \|[^\n]*$", re.MULTILINE)
@@ -6217,6 +6334,9 @@ def fill_binding(text: str) -> str:
     text = TYPES_PLACEHOLDER.sub("- Application types: cli", text)
     text = TEST_PATHS_PLACEHOLDER.sub("- Tests: `tests/**`", text)
     text = DECISION_PLACEHOLDER.sub(f"- Decision: `{SELF_TEST_RECORD}`", text)
+    text = COMPOSITION_ROOT_PLACEHOLDER.sub(
+        f"- {architecture.COMPOSITION_ROOT}: `src/cli/**`", text
+    )
     text = PARTS_PLACEHOLDER.sub(SELF_TEST_PARTS, text)
     text = text.replace("| contract drift | |", "| contract drift | none: not a service |")
     text = text.replace(f"| {LIBRARY_ONLY} | |", f"| {LIBRARY_ONLY} | {comments.NOT_A_LIBRARY} |")
@@ -6271,10 +6391,13 @@ def fill_registry(binding: str) -> str:
         if row.question in catalogue.collections:
             emptied = 'remove = ["collection/**"]\nexpect = "nothing to run"\n'
             entries.append(f'{head}name = "nothing to run"\n{emptied}')
-        entries += [
-            f'{head}name = "{proof}"\nproof = "{proof}"\n{fault}'
+        required = [
+            proof
             for proof in catalogue.proofs.get(row.question, ())
+            if proof != project_bite.COMPOSITION_ROOT_PROOF
+            or architecture.has_composition_root_path(binding)
         ]
+        entries += [f'{head}name = "{proof}"\nproof = "{proof}"\n{fault}' for proof in required]
     return "\n".join(entries)
 
 
