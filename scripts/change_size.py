@@ -441,6 +441,10 @@ def _judge(root: Path, base: str, *, size: Size, limits: Ceilings) -> int:
         print(f"change-size: {reason}")
         return 0
     if reasons := over(size, limits):
+        print(
+            "change-size: split the change into smaller slices; do not compress formatting or"
+            " line-golf code to squeeze under the ceiling"
+        )
         return gatelib.report("change-size", reasons, base)
     for warning in over_autonomous(size, limits):
         print(

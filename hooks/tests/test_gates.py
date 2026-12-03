@@ -922,6 +922,8 @@ def test_change_size_two_tier_warns_between_autonomous_and_hard_ceilings_and_blo
     out = capsys.readouterr().out
     assert "product files: 4 changed, hard ceiling 3" in out
     assert "product lines: 13 added, hard ceiling 10" in out
+    assert "split the change into smaller slices" in out
+    assert "line-golf code" in out
 
 
 def test_change_size_rejects_hard_ceiling_below_autonomous_ceiling_and_supports_set_hard(

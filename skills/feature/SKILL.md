@@ -235,7 +235,7 @@ When the critic did not run, the pull request says so and why, from the result's
 
 ## Too large: the agent splits it
 
-A ticket that passes the hard product ceilings (`product_lines_hard` / `product_files_hard` when declared, otherwise `product_lines` / `product_files` — the preflight's `size` failure, the spec stage's estimate, or the measured stop) is split by size by you, never by the owner and never with a question. Do not split a coherent ticket that sits between the autonomous ceiling and the hard ceiling: it finishes and routes to `merge: owner` (`size`, ADR 0104). The parts are tickets in the project's tracker, so they are built like any other.
+A ticket that passes the hard product ceilings (`product_lines_hard` / `product_files_hard` when declared, otherwise `product_lines` / `product_files` — the preflight's `size` failure, the spec stage's estimate, or the measured stop) is split by size by you, never by the owner and never with a question. Do not split a coherent ticket that sits between the autonomous ceiling and the hard ceiling: it finishes and routes to `merge: owner` (`size`, ADR 0104). Never compress formatting or line-golf code to squeeze an oversized change under the hard ceiling; return the measured size and split it into clean slices instead. The parts are tickets in the project's tracker, so they are built like any other.
 
 1. **The plan.** Write a JSON file made with `mktemp`: `{"parts": [{"title": "...", "summary": "...", "promises": ["..."]}]}`.
    - **`tooLarge.proposedSplit` is there:** start from it. Take each part's `title` and `promises`, and its `summary` from its `criteria`.
