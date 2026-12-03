@@ -14,6 +14,7 @@ import application_types
 import budget
 import companions
 import documents
+import drift
 import feature_preflight as preflight
 import flags
 import formal_model
@@ -1156,6 +1157,8 @@ def event_proposals(root: Path) -> list[str]:
 
 
 def decline(root: Path, event: str) -> int:
+    if event == drift.EVENT:
+        return drift.decline(root, today=questions.today())
     signs = application_types.signs_seen(root).get(event, {})
     if not signs:
         print(f"route: no sign of `{event}` is proposed, so there is nothing to decline")
@@ -1366,6 +1369,7 @@ def main(argv: list[str]) -> int:
             + ceiling_proposals(root)
             + slow_bite_proposals(root)
             + tier2_projection.proposals(root)
+            + drift.proposals(root)
         )
     if options.as_json:
         print(json.dumps({**asdict(step), "also": also}, indent=2))
