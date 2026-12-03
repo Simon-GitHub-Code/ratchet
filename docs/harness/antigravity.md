@@ -14,6 +14,14 @@ agy plugin list
 - Antigravity has no `SubagentStart` event, so the install skips that hook. Subagents do not get the stance.
 - Antigravity has no dependency field, so `/ratchet:init` installs whichever of `mattpocock-skills`, `pstack` and `impeccable` is missing without asking, and says so in its hand-over.
 
+## Upgrade
+
+```bash
+agy plugin install https://github.com/Simon-GitHub-Code/ratchet
+```
+
+`agy plugin` has no separate `update` or `upgrade` subcommand. Running `agy plugin install` again replaces `~/.gemini/config/plugins/ratchet/` in place and regenerates its `hooks.json`.
+
 ## The guard
 
 The install maps the matcher to Antigravity's tools: `run_command`, `write_to_file`, `write_file`, `replace_file_content`, `edit_file`, `multi_replace_file_content` and `notebook_edit`. Hooks run with the plugin folder as their working directory. The agent's directory is `cwd` in the input.
