@@ -387,7 +387,7 @@ const CHANGE_SIZE_FIELD = {
     required: ['lines', 'ceiling'],
   },
 }
-const CHANGE_SIZE_RULE = 'Run the binding\'s change-size entry point last and return what it prints as `changeSize`: `lines` and `ceiling` are its product lines and the ceiling beside them (with `hardCeiling` for the hard ceiling when printed apart from the autonomous ceiling), `testLines` and `testCeiling` its test lines and theirs (leave the last two out when it prints no test ceiling); omit `changeSize` when the binding binds no such gate.'
+const CHANGE_SIZE_RULE = 'Run the binding\'s change-size entry point last and return what it prints as `changeSize`: `lines` and `ceiling` are its product lines and the ceiling beside them (with `hardCeiling` for the hard ceiling when printed apart from the autonomous ceiling), `testLines` and `testCeiling` its test lines and theirs (leave the last two out when it prints no test ceiling); omit `changeSize` when the binding binds no such gate. If `change-size` is red over the hard ceiling, do not compress formatting or line-golf code to squeeze under it; return `changeSize` as measured so the pipeline splits the ticket.'
 const TRIGGERS_RULE = 'If `check` is red on the `triggers` gate (a line `triggers: \'<kind>\' gained N instance(s)`: a second instance of a kind whose safeguards are owed), do not edit the binding, the justfile or quality/ to quiet it and do not write a dispute. Finish the rest, then return with `checkPasses: false`, keep that gate line verbatim in `checkOutput`, and name the kind and `/ratchet:safeguard` in `notes`.'
 const OWED_RED = /triggers: '[^']+' gained \d+ instance/
 const ROOM_NUMERATOR = 2
