@@ -273,6 +273,15 @@ SPECIFIED = {
     "testFiles": ["tests/test_expiry.py"],
     "layersTouched": [],
     "touchesUI": False,
+    "programDesign": {
+        "fileTreeDiff": ["~ src/expiry.py"],
+        "callStackDiff": ["expire -> checkDeadline"],
+        "keySignatures": ["expire(link, now) -> bool"],
+        "addsNewSeam": False,
+        "spansMultipleParts": False,
+        "touchesHighConsequenceCore": False,
+        "touchesFormalModel": False,
+    },
     "openQuestions": [],
     "assumptions": [{"question": "q", "assumed": "a", "refuter": "r"}],
     "dependencies": [],
@@ -711,7 +720,7 @@ def test_a_ticket_whose_whole_change_cannot_fit_is_split_by_the_spec_stage() -> 
     }
     within_hard = {**fits, "implementationLines": 400, "recordLines": 0}
     ran = _run(
-        {"ref": "4"},
+        {"ref": "4", "designApproved": True},
         preflight=PREFLIGHT,
         spec={**two_tier, "changeEstimate": within_hard},
         **answers,
@@ -3014,3 +3023,85 @@ def test_ui_changes_require_structured_visual_verification_even_before_depended_
     assert repaired["result"]["visualVerification"] == verified
     assert "visualVerification" in repaired["schemas"]["fix-1"]["required"]
     assert "scratch/login-desktop.png" in repaired["prompts"]["review-1"]
+
+
+def test_program_design_gate_pauses_high_leverage_slices_and_proceeds_when_approved() -> None:
+    high_leverage = {
+        **SPECIFIED,
+        "layersTouched": ["domains/write", "platform"],
+        "programDesign": {
+            "fileTreeDiff": ["+ src/domains/write/seam.py", "~ src/platform/store.py"],
+            "callStackDiff": ["write -> WriteSeam.save -> Store.put"],
+            "keySignatures": ["WriteSeam.save(record: Record) -> Receipt"],
+            "addsNewSeam": True,
+            "spansMultipleParts": True,
+            "touchesHighConsequenceCore": False,
+            "touchesFormalModel": False,
+        },
+    }
+    blocked = _run({"ref": "4"}, preflight=YOUNG, spec=high_leverage)
+    assert blocked["result"]["verdict"] == "blocked"
+    assert blocked["result"]["designApprovalRequired"] is True
+    assert any("new seam" in r for r in blocked["result"]["designApprovalReasons"])
+    assert any(
+        "multiple architecture parts" in r for r in blocked["result"]["designApprovalReasons"]
+    )
+    assert blocked["result"]["programDesign"] == high_leverage["programDesign"]
+    assert "implement" not in blocked["prompts"]
+
+    approved = _run(
+        {"ref": "4", "designApproved": True},
+        preflight=YOUNG,
+        spec=high_leverage,
+        implement=IMPLEMENTED,
+        review=REVIEW,
+    )
+    assert approved["result"]["verdict"] == "approve"
+    assert approved["result"]["programDesign"] == high_leverage["programDesign"]
+    assert "WriteSeam.save(record: Record) -> Receipt" in approved["prompts"]["review"]
+    assert "programDesign" in approved["schemas"]["spec"]["required"]
+
+    core_spec = {
+        **SPECIFIED,
+        "programDesign": {
+            **SPECIFIED["programDesign"],
+            "touchesHighConsequenceCore": True,
+        },
+    }
+    core_blocked = _run({"ref": "4"}, preflight=YOUNG, spec=core_spec)
+    assert core_blocked["result"]["verdict"] == "blocked"
+    assert core_blocked["result"]["designApprovalRequired"] is True
+    assert any(
+        "high-consequence core" in r for r in core_blocked["result"]["designApprovalReasons"]
+    )
+
+    formal_spec = {
+        **SPECIFIED,
+        "programDesign": {
+            **SPECIFIED["programDesign"],
+            "touchesFormalModel": True,
+        },
+    }
+    formal_blocked = _run({"ref": "4"}, preflight=YOUNG, spec=formal_spec)
+    assert formal_blocked["result"]["verdict"] == "blocked"
+    assert formal_blocked["result"]["designApprovalRequired"] is True
+    assert any("model-first" in r for r in formal_blocked["result"]["designApprovalReasons"])
+    formal_approved = _run(
+        {"ref": "4", "designApproved": True},
+        preflight=YOUNG,
+        spec=formal_spec,
+        implement=IMPLEMENTED,
+        review=REVIEW,
+    )
+    assert formal_approved["result"]["verdict"] == "approve"
+    assert "full bounded reachable state space" in formal_approved["prompts"]["implement"]
+
+    oversized_auto = {
+        **SPECIFIED,
+        "changeSize": {"lines": 400, "ceiling": 1000, "hardCeiling": 2500},
+        "changeEstimate": {"implementationLines": 800, "recordLines": 0, "criticLines": 0},
+    }
+    auto_blocked = _run({"ref": "4"}, preflight=YOUNG, spec=oversized_auto)
+    assert auto_blocked["result"]["verdict"] == "blocked"
+    assert auto_blocked["result"]["designApprovalRequired"] is True
+    assert any("autonomous ceiling" in r for r in auto_blocked["result"]["designApprovalReasons"])

@@ -112,6 +112,12 @@ skills = ["architecture"]
 kind = "architecture"
 text = "<what the project now does that the way it is built did not plan for, and two or three ways forward, each with what someone using it would notice, what it costs, and how hard it is to undo, the recommended one first>"
 
+[[ask]]
+key = "architecture.program-design"
+skills = ["feature"]
+kind = "architecture"
+text = "Before writing code for this cross-cutting change, does this layout of files, calls, and public functions match what you want?"
+
 [[assume]]
 key = "init.defaults"
 skills = ["init"]
