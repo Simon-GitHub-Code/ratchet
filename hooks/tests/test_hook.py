@@ -1106,3 +1106,12 @@ def test_git_repo_state_remembers_each_checkout_on_its_own(tmp_path: Path) -> No
     assert state.default_file(tmp_path / "main", "t.md") == "main\n"
     assert state.default_file(tmp_path / "master", "t.md") == "master\n"
     assert state.default_branches(tmp_path / "master") == frozenset({"main", "master"})
+
+
+def test_local_guard_loads_standard_manifest_when_unfollowed_directory_needs_it(
+    tmp_path: Path,
+) -> None:
+    present = hook.local_guard(tmp_path)
+    assert present.locator.could_hit(["justfile"], destructive=False) == ["justfile"]
+    absent = hook.local_guard(tmp_path, plugin_root=tmp_path / "missing")
+    assert absent.locator.could_hit(["justfile"], destructive=False) == []

@@ -9,9 +9,7 @@ from ratchet_guards.paths import Hit, Locator
 from ratchet_guards.refs import MAIN_BRANCHES
 from ratchet_guards.verdict import ACTING_RULES, MERGE_JOB, NO_MERGE_JOB, UNADOPTED, Verdict
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import justfile_text
-
+_SCRIPTS = str(Path(__file__).resolve().parents[2] / "scripts")
 DETACHED = "HEAD"
 RECIPES = "justfile"
 MERGES_BY_ITSELF = ("merge-ready", "merge")
@@ -87,6 +85,13 @@ class Context:
         return self.maybe | (frozenset({self.branch}) if self.branch is not None else frozenset())
 
 
+def _defines_merges(recipes: str) -> bool:
+    sys.path.insert(0, _SCRIPTS)
+    import justfile_text  # noqa: PLC0415 # -- only needed when checking a merge command
+
+    return all(justfile_text.defines_recipe(recipes, name) for name in MERGES_BY_ITSELF)
+
+
 @dataclass(frozen=True, slots=True)
 class Guard:
     locator: Locator
@@ -141,11 +146,7 @@ class Guard:
         filesystem = self.locator.filesystem
         checkout = filesystem.guarded_checkout(filesystem.canonical(cwd))
         recipes = None if checkout is None else self.repo.default_file(checkout.root, RECIPES)
-        if (
-            checkout is None
-            or recipes is None
-            or not all(justfile_text.defines_recipe(recipes, name) for name in MERGES_BY_ITSELF)
-        ):
+        if checkout is None or recipes is None or not _defines_merges(recipes):
             return Verdict(UNADOPTED[rule], detail)
         if rule not in NO_MERGE_JOB:
             return Verdict(rule, detail)

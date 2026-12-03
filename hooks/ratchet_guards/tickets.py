@@ -3,10 +3,8 @@ import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from ratchet_guards import splits
 from ratchet_guards.context import Context, Guard
-from ratchet_guards.gh import ready_label
-from ratchet_guards.shell import PLACEHOLDER
+from ratchet_guards.early import PLACEHOLDER
 from ratchet_guards.verdict import Verdict
 
 TRACKER_DIRECTORY = ".scratch"
@@ -80,6 +78,8 @@ def check(
 ) -> Verdict | None:
     if not any(map(_is_ticket, _readings(path, guard))):
         return None
+    from ratchet_guards.gh import ready_label  # noqa: PLC0415 # -- only needed for ticket edits
+
     label = ready_label(Context(path.parent), guard)
     before = guard.locator.filesystem.read_text(path) or ""
     text = after(tool, tool_input, before)
@@ -100,6 +100,8 @@ def _tracker_root(path: Path) -> Path | None:
 
 
 def inherits(path: Path, text: str, label: str, *, guard: Guard) -> str | None:
+    from ratchet_guards import splits  # noqa: PLC0415 # -- only needed when setting ready status
+
     root = _tracker_root(path)
     ref = splits.split_from(text)
     if root is None or ref is None:
@@ -134,6 +136,8 @@ def named(
         ticket, relevant = _classify(_readings(found, guard), wild=wild)
         if not relevant:
             continue
+        from ratchet_guards.gh import ready_label  # noqa: PLC0415 # -- only needed for ticket paths
+
         label = ready_label(Context(found.parent), guard)
         held = statuses(filesystem.read_text(found) or "") if ticket else set[str]()
         if label in text and label not in held:

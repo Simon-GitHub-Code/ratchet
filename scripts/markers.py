@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,11 +13,23 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 MARKERS = ("TODO", "FIXME", "HACK", "XXX")
+MARKER_PATTERN = "|".join(MARKERS)
+MARKER_WORDS = re.compile(rf"\b(?:{MARKER_PATTERN})\b", re.ASCII)
 CHUNK = 200
 
 
 def _sum_counts(out: str | None) -> int:
     return sum(int(line.rsplit(":", 1)[1]) for line in out.splitlines()) if out else 0
+
+
+def _tally_lines(out: str | None) -> dict[str, int]:
+    found = dict.fromkeys(MARKERS, 0)
+    if not out:
+        return found
+    for line in out.split("\n"):
+        for marker in set(MARKER_WORDS.findall(line)):
+            found[marker] += 1
+    return found
 
 
 def diff_paths(root: Path, base: str, *, in_index: bool, outside: str | None = None) -> list[str]:
@@ -81,11 +94,37 @@ def grep_count_paths(
 
 
 def counts(root: Path, ref: str | None) -> dict[str, int]:
-    return {marker: grep_count(root, marker, ref) for marker in MARKERS}
+    args = ["grep", "-I", "-h", "-E", "-w", *([] if ref else ["--untracked"]), MARKER_PATTERN]
+    return _tally_lines(
+        gatelib.git(root, *args, *([ref] if ref else []), "--", ".", errors="replace")
+    )
 
 
 def counts_paths(root: Path, paths: Sequence[str], *, ref: str | None = None) -> dict[str, int]:
-    return {marker: grep_count_paths(root, marker, paths, ref=ref) for marker in MARKERS}
+    if not paths:
+        return dict.fromkeys(MARKERS, 0)
+    target = ["--cached"] if ref is None else []
+    tail = [ref] if ref is not None else []
+    args = [
+        "--literal-pathspecs",
+        "grep",
+        *target,
+        "-I",
+        "-h",
+        "-E",
+        "-w",
+        "-e",
+        MARKER_PATTERN,
+        *tail,
+    ]
+    total = dict.fromkeys(MARKERS, 0)
+    for start in range(0, len(paths), CHUNK):
+        chunk = _tally_lines(
+            gatelib.git(root, *args, "--", *paths[start : start + CHUNK], errors="replace")
+        )
+        for marker in MARKERS:
+            total[marker] += chunk[marker]
+    return total
 
 
 def risen(before: dict[str, int], after: dict[str, int]) -> list[str]:

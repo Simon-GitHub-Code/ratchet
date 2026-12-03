@@ -1,14 +1,21 @@
+from __future__ import annotations
+
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import dropwhile, islice, pairwise, product
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
-from ratchet_guards import environment, gh, git, interpreters, tickets, writes
-from ratchet_guards.context import Context, Guard
+from ratchet_guards import environment, interpreters, writes
 from ratchet_guards.options import Options, Spec, scan
 from ratchet_guards.shell import PLACEHOLDER, Script, SimpleCommand, parse
 from ratchet_guards.verdict import Verdict
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+
+    from ratchet_guards.context import Context, Guard
+    from ratchet_guards.git import Switch
 
 MAX_DEPTH = 8
 SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
@@ -385,9 +392,11 @@ def _mover(words: Sequence[str]) -> list[str]:
 def _hides_switch(words: Sequence[str], rest: Sequence[str], cwd: Path) -> bool:
     if not rest or _name(rest[0]) != "git":
         return _switches(" ".join(words))
-    fed = _XARGS in map(_name, words[: len(words) - len(rest)])
-    texts = [" ".join(rest)] if fed else git.scripts(rest, cwd)
-    return any(map(_switches, texts))
+    if _XARGS in map(_name, words[: len(words) - len(rest)]):
+        return _switches(" ".join(rest))
+    from ratchet_guards import git  # noqa: PLC0415 # -- only needed for git commands
+
+    return any(map(_switches, git.scripts(rest, cwd)))
 
 
 def _command_keeps_remote(words: Sequence[str], cwd: Path) -> bool:
@@ -396,8 +405,12 @@ def _command_keeps_remote(words: Sequence[str], cwd: Path) -> bool:
     if environment.declared(words):
         return False
     if words[0] == "git":
+        from ratchet_guards import git  # noqa: PLC0415 # -- only needed for git commands
+
         return git.keeps_remote(words, cwd)
     if words[0] == "gh":
+        from ratchet_guards import gh  # noqa: PLC0415 # -- only needed for gh commands
+
         return gh.keeps_remote(words)
     return words[0] in _NO_EFFECT or _apart_from_git(words, cwd)
 
@@ -451,7 +464,7 @@ class _Checker:
         self.memo = memo
         self.modelled = True
 
-    def _deeper(self) -> "_Checker":
+    def _deeper(self) -> _Checker:
         return _Checker(self.guard, self.depth + 1, self.line, memo=self.memo)
 
     def script(self, text: str, context: Context, heredoc: str = "") -> list[Verdict]:
@@ -572,7 +585,10 @@ class _Checker:
             for command in interpreters.git_commands(program):
                 verdicts += inner.script(command, context)
             names = interpreters.named_paths(program)
-            verdicts += tickets.named(names, self.line, context, guard=self.guard, wild=False)
+            if names:
+                from ratchet_guards import tickets  # noqa: PLC0415 # -- only when paths appear
+
+                verdicts += tickets.named(names, self.line, context, guard=self.guard, wild=False)
             removes = call.removes(program)
             locator = self.guard.locator
             hits = locator.hits(locator.named(names, context.cwd), destructive=removes)
@@ -599,6 +615,10 @@ class _Checker:
         by = "a redirect" if verb == _REDIRECT else verb
         verdicts += self.guard.unfollowed(context, written, destructive=False, by=by)
         verdicts += self.guard.unfollowed(context, removed, destructive=True, by=by)
+        if not written:
+            return verdicts
+        from ratchet_guards import tickets  # noqa: PLC0415 # -- only when files are written
+
         return verdicts + tickets.named(written, self.line, context, guard=self.guard)
 
     def words(self, words: Sequence[str], context: Context) -> list[Verdict]:
@@ -640,9 +660,13 @@ class _Checker:
 
     def _ruled(self, head: str, words: Sequence[str], context: Context) -> list[Verdict]:
         if head == "git":
+            from ratchet_guards import git  # noqa: PLC0415 # -- only needed for git commands
+
             ran = self._scripts(git.scripts(words, context.cwd), context)
             return ran + git.check(words, context, self.guard)
         if head == "gh":
+            from ratchet_guards import gh  # noqa: PLC0415 # -- only needed for gh commands
+
             return gh.check(words, context, self.guard)
         direct = _DIRECT.get(head)
         if direct is not None:
@@ -677,7 +701,7 @@ class _Checker:
         rest = _mover(words)
         head = _name(rest[0]) if rest else ""
         bare = bool(rest) and list(words) == rest and rest[0] == head
-        quiet = head in _DIRECTORY_MOVERS or (head == "git" and git.settled(rest, context.cwd))
+        quiet = head in _DIRECTORY_MOVERS or (head == "git" and _git_settled(rest, context.cwd))
         still = bare and quiet
         context = context if still else context.unsettling()
         keeps = self._keeps_remote(command, unreserved, context.cwd)
@@ -689,7 +713,7 @@ class _Checker:
             return self._moved(words, context, seen, plain=plain, values=values)
         if _hides_switch(words, rest, context.cwd):
             return [context.switching_unseen()]
-        move = git.switch(rest, context, self.guard) if head == "git" else None
+        move = _git_switch(rest, context, self.guard) if head == "git" else None
         if move is None:
             return [context]
         if plain and move.certain:
@@ -762,10 +786,26 @@ class _Checker:
         return _distinct(places)
 
 
+def _git_settled(words: Sequence[str], cwd: Path) -> bool:
+    from ratchet_guards import git  # noqa: PLC0415 # -- only needed for git commands
+
+    return git.settled(words, cwd)
+
+
+def _git_switch(words: Sequence[str], context: Context, guard: Guard) -> Switch | None:
+    from ratchet_guards import git  # noqa: PLC0415 # -- only needed for git commands
+
+    return git.switch(words, context, guard)
+
+
 def check(command: str, context: Context, guard: Guard) -> list[Verdict]:
     verdicts = _Checker(guard, 0, command, memo=_Memo()).script(command, context)
+    if not verdicts:
+        return verdicts
     elsewhere = {verdict for verdict in verdicts if not verdict.heredoc}
     verdicts = [v for v in verdicts if not v.heredoc or replace(v, heredoc="") not in elsewhere]
+    from ratchet_guards import tickets  # noqa: PLC0415 # -- only needed when verdicts exist
+
     verdicts = tickets.together(verdicts)
     refused = any(verdict.rule in _PATH_REFUSALS for verdict in verdicts)
     return [v for v in verdicts if not (refused and v.rule == "unresolved-directory")]

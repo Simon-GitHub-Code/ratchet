@@ -5,6 +5,10 @@ INSTRUCTION_NAMES = frozenset({"claude.md", "claude.local.md", "agents.md", "gem
 INSTRUCTION_DIRECTORY = ".claude"
 WORKTREES = "worktrees"
 WORKFLOWS = (".github", "workflows")
+LOG_NAME = "ratchet-guard-events.jsonl"
+PLUGIN_RECORD = "ratchet-plugin"
+FEATURE_STARTS = "ratchet-feature-starts"
+PLACEHOLDER = "_substitution_"
 
 
 class Kind(Enum):
