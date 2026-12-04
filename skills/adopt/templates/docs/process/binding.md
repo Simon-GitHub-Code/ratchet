@@ -36,7 +36,7 @@ One row per part, inner to outer. `Path` is the globs of the files that belong t
 
 ## Entry points
 
-Every entry point is one command that exits non-zero on any failure. `check` is tier 0 plus tier 1; `check-deep` adds tier 2; `check-fast` is `check` stopped at the first red, the inner loop. `tier0-tree` is tier 0 less the history gate, which the pre-commit hook runs; `hooks-installed` is red while a commit would not run tier 0, and `hooks-install` installs the repository's own hooks and asks it again; `settings` writes the permission rules from the manifest; `bite-one <gate>` shows one gate's bites while its recipe is written. The method's skills and hooks call every entry point of the first table below by name, and the conformance gate requires each. Each tier runs its gates at once, and the `justfile`'s lists are the only list of a tier's gates: CI builds its matrices from them.
+Every entry point is one command that exits non-zero on any failure. `check` is tier 0 plus tier 1; `check-deep` adds tier 2; `check-fast` is `check` stopped at the first red, the inner loop; all three run tier 0 first (`--first {{tier0_gates}}`) so a tier 0 red stops before heavy tier 1 or tier 2 gates start. `tier0-tree` is tier 0 less the history gate, which the pre-commit hook runs; `hooks-installed` is red while a commit would not run tier 0, and `hooks-install` installs the repository's own hooks and asks it again; `settings` writes the permission rules from the manifest; `bite-one <gate>` shows one gate's bites while its recipe is written. The method's skills and hooks call every entry point of the first table below by name, and the conformance gate requires each. Each tier runs its gates at once, and the `justfile`'s lists are the only list of a tier's gates: CI builds its matrices from them.
 
 | Entry point | Command |
 | --- | --- |
@@ -72,10 +72,11 @@ Every entry point is one command that exits non-zero on any failure. `check` is 
 | bite-one | `just bite-one` |
 | triggers | `just triggers` |
 
-The second table's entry points are conveniences for the roles and the owner, which no gate requires or runs: `test-files <file>...` runs the tests named, or every test, with the runner the Tests section names, bound or not; `start` runs the deliverable for a person and prints where to open it; `ui-preview` (optional; ADR 0109) captures and delivers a visual preview (walkthrough recording or rendered mockup/diagram image) to the owner's configured preview channel, or prints a no-op notice when no notifier is configured.
+The second table's entry points are conveniences for the roles and the owner, which no gate requires or runs: `check-push` (ADR 0113) runs tier 0 first followed by the fast affected-only and structural tier 1 gates (`push_gates`) for iterative pre-push checks on a forge-backed repository whose sharded CI runs full tier 1 before merge (never a substitute for `check` on a no-forge repository); `test-files <file>...` runs the tests named, or every test, with the runner the Tests section names, bound or not; `start` runs the deliverable for a person and prints where to open it; `ui-preview` (optional; ADR 0109) captures and delivers a visual preview (walkthrough recording or rendered mockup/diagram image) to the owner's configured preview channel, or prints a no-op notice when no notifier is configured.
 
 | Convenience | Command |
 | --- | --- |
+| check-push | `just check-push` |
 | test-files | `just test-files` |
 | start | `just start` |
 | ui-preview | `just ui-preview` |

@@ -195,9 +195,10 @@ RUNNER = '"$RATCHET_PLUGIN_DIR/scripts/parallel.py" --runner'
         ("tier0-staged", ["tier0_staged_gates"], ""),
         ("tier1", ["tier1_gates"], ""),
         ("tier2", ["tier2_gates"], ""),
-        ("check", ["tier0_gates", "tier1_gates"], "--budget loop"),
-        ("check-fast", ["tier0_gates", "tier1_gates"], "--budget loop --fail-fast"),
-        ("check-deep", ["tier0_gates", "tier1_gates", "tier2_gates"], ""),
+        ("check", ["tier0_gates", "tier1_gates"], "--budget loop --first"),
+        ("check-fast", ["tier0_gates", "tier1_gates"], "--budget loop --fail-fast --first"),
+        ("check-push", ["tier0_gates", "push_gates"], "--partial --first"),
+        ("check-deep", ["tier0_gates", "tier1_gates", "tier2_gates"], "--first"),
     ],
 )
 def test_every_tier_runs_its_gates_at_once_through_the_runner(
@@ -210,6 +211,9 @@ def test_every_tier_runs_its_gates_at_once_through_the_runner(
     assert runner
     assert ("--fail-fast" in said) is ("--fail-fast" in flag)
     assert ("--budget loop" in said) is ("--budget loop" in flag)
+    assert ("--partial" in said) is ("--partial" in flag)
+    first_flag = f"--first {' '.join(gate_list('tier0_gates'))}"
+    assert (first_flag in said) is ("--first" in flag)
     assert "--report .ratchet/timing.jsonl" in said
     assert said.endswith(" -- " + " ".join(gate for item in lists for gate in gate_list(item)))
 
@@ -547,8 +551,9 @@ def test_start_and_test_files_are_entry_points_and_in_no_tier() -> None:
         "weekly_gates",
     )
     for name in lists:
-        assert not {"start", "test-files", "ui-preview"} & set(gate_list(name)), name
-    assert {"start", "test-files", "ui-preview"} <= all_recipes()
+        assert not {"check-push", "start", "test-files", "ui-preview"} & set(gate_list(name)), name
+    assert {"check-push", "start", "test-files", "ui-preview"} <= all_recipes()
+    assert set(gate_list("push_gates")) <= set(gate_list("tier1_gates"))
 
 
 def entry_point_blocks() -> tuple[list[str], list[list[str]]]:
