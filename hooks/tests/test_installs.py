@@ -55,6 +55,7 @@ def stack(root: Path, lines: str = NEEDED, *, wired: bool = True) -> None:
             "tier2",
             "check",
             "check-fast",
+            "check-push",
             "check-deep",
             "weekly",
         ):
@@ -244,6 +245,7 @@ def test_a_recipe_that_reaches_install_through_another_is_wired(repo: Path) -> N
         "tier2",
         "check",
         "check-fast",
+        "check-push",
         "check-deep",
         "weekly",
     ):
