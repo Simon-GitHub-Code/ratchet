@@ -508,3 +508,22 @@ def test_cache_release_and_find_cached_pin_edge_cases(
     assert session.find_cached_pin(plugin_pin.Pin("../bad", "a" * 40, "b" * 40), versions) is None
     assert session.find_cached_pin(plugin_pin.Pin("0.99.0", "a" * 40, "b" * 40), versions) is None
     assert session.find_cached_pin(plugin_pin.Pin("0.16.1", "a" * 40, "b" * 40), versions) is None
+
+
+def test_check_push_note_surfaces_only_on_forge_repos_defining_check_push(tmp_path: Path) -> None:
+    root = checkout(tmp_path, stanza=True, binding=True)
+    assert session.check_push_note(root) == ""
+
+    (root / "justfile").write_text("check:\n    true\n", encoding="utf-8")
+    assert session.check_push_note(root) == ""
+
+    (root / ".github/workflows").mkdir(parents=True)
+    (root / ".github/workflows/ci.yml").write_text("name: ci\n", encoding="utf-8")
+    assert session.check_push_note(root) == ""
+
+    (root / "justfile").write_text(
+        "check:\n    true\ncheck-push: plugin-pin\n    true\n", encoding="utf-8"
+    )
+    note = session.check_push_note(root)
+    assert "Fast local loop (ADR 0113)" in note
+    assert "`just check-push`" in (session.message(root, plugin(tmp_path)) or "")

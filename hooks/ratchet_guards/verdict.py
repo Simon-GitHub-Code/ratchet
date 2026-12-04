@@ -114,6 +114,8 @@ RULES: dict[str, Rule] = {
     "default-ref": Rule(
         Decision.DENY,
         "moves, deletes or re-points the default branch, or a ref or setting it is read through",
+        "Fetch instead (`git fetch origin <default>`) and work against `origin/<default>` "
+        "without moving the local default branch.",
     ),
     "amend-pushed": Rule(
         Decision.DENY, "amends a commit that is already pushed", WITHOUT_REWRITING

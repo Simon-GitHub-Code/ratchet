@@ -2756,6 +2756,11 @@ def parse_options(argv: list[str]) -> argparse.Namespace:
         metavar="N",
         help="verify slices 1..N partition every fault once",
     )
+    parser.add_argument(
+        "--check-plantable",
+        action="store_true",
+        help="verify every bite fault plants cleanly without running any gate",
+    )
     options = parser.parse_args(argv[1:])
     if options.changed and options.pull_request_gates:
         parser.error("--changed and --pull-request-gates are two ways to choose the gates")
@@ -2809,13 +2814,27 @@ def main(argv: list[str]) -> int:
     root = options.root.resolve()
     rows, registry, problems, gaps = inspect(root)
     problems += [] if options.gate and not options.changed else gaps
-    partial = options.changed or options.pull_request_gates
+    partial = options.changed or options.pull_request_gates or options.check_plantable
     unplantable, planted = checked(root, registry) if partial else ([], {})
     red, notes = owing(root, [*problems, *unplantable])
     for line in notes:
         print(line)
     if red:
         return gatelib.report("bite", red)
+    if options.check_plantable:
+        print(f"bite: plantable: green ({len(registry.bites)} faults)")
+        return 0
+    return _dispatch_bites(root, rows, registry, planted=planted, options=options)
+
+
+def _dispatch_bites(
+    root: Path,
+    rows: Sequence[Row],
+    registry: Registry,
+    *,
+    planted: dict[str, bool],
+    options: argparse.Namespace,
+) -> int:
     selected: list[Task] = [
         (row, [bite for bite in registry.bites if bite.gate == row.gate])
         for row in (pull_request_gates(rows) if options.pull_request_gates else rows)

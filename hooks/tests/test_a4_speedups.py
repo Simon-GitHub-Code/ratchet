@@ -9,6 +9,7 @@ import loop_budget
 import pages_lane
 import project_bite
 import runrecord
+from ratchet_guards import verdict
 from tests.repos import commit, git, repository, write
 
 if TYPE_CHECKING:
@@ -442,3 +443,41 @@ expect = "error"
         )
         == 0
     )
+
+
+def test_project_bite_check_plantable_and_default_ref_advice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert "git fetch origin" in verdict.RULES["default-ref"].way_out
+
+    repo = repository(
+        tmp_path / "plantable",
+        {
+            "docs/process/binding.md": """# Binding
+
+## Gates
+
+- Application types: library
+- Life events: none
+
+| Question | Tool | Tier | Threshold source | Entry point |
+| --- | --- | --- | --- | --- |
+| lint | ruff | 0 | | `just lint` |
+""",
+            "quality/bites.toml": """
+[[bite]]
+gate = "lint"
+name = "stale-anchor"
+replace = { path = "a.py", old = "x = 1", new = "def(" }
+expect = "error"
+""",
+            "a.py": "x = 1\n",
+        },
+    )
+    capsys.readouterr()
+    assert project_bite.main(["project_bite.py", "--root", str(repo), "--check-plantable"]) == 0
+    assert "bite: plantable: green (1 faults)" in capsys.readouterr().out
+
+    (repo / "a.py").write_text("y = 2\n", encoding="utf-8")
+    assert project_bite.main(["project_bite.py", "--root", str(repo), "--check-plantable"]) == 1
+    assert "cannot be planted" in capsys.readouterr().out
