@@ -430,14 +430,12 @@ def test_cache_release_and_record_plugin_preserve_pinned_version_across_in_place
     pin_line = f"- Ratchet plugin: 0.16.0 at {'a' * 40} tree {pinned_tree}\n"
     root = repos.repository(tmp_path / "repo", {"docs/process/binding.md": pin_line})
 
-    # First session on 0.16.0 snapshots it into ~/.ratchet/versions/0.16.0
     session.record_plugin(root, agy_copy)
     cached_v16 = versions_dir / "0.16.0"
     assert cached_v16.is_dir()
     assert (cached_v16 / ".claude-plugin/commit").read_text(encoding="utf-8").strip() == "a" * 40
     assert plugin_pin.copy_tree_id(cached_v16) == pinned_tree
 
-    # Simulate agy in-place upgrade of agy_copy to 0.16.1 and fresh repo without prior record
     (agy_copy / ".claude-plugin/plugin.json").write_text(
         '{"name": "ratchet", "version": "0.16.1"}\n', encoding="utf-8"
     )
@@ -448,7 +446,6 @@ def test_cache_release_and_record_plugin_preserve_pinned_version_across_in_place
     assert (versions_dir / "0.16.1").is_dir()
     assert recorded(fresh_repo).read_text(encoding="utf-8") == f"{cached_v16}\n"
 
-    # Git working checkouts are not copied into the version cache
     dev_copy = tmp_path / "dev/ratchet"
     (dev_copy / ".git").mkdir(parents=True)
     (dev_copy / ".claude-plugin").mkdir(parents=True)
@@ -472,20 +469,16 @@ def test_cache_release_and_find_cached_pin_edge_cases(
     versions = tmp_path / "versions"
     first = session.cache_release(copy, versions_dir=versions)
     assert first == versions / "0.16.1"
-    # Second call hits existing cached directory immediately
     assert session.cache_release(copy, versions_dir=versions) == first
 
-    # Symlink base directory is refused
     link_base = tmp_path / "link-versions"
     link_base.symlink_to(tmp_path / "elsewhere")
     assert session.cache_release(copy, versions_dir=link_base) is None
 
-    # Regular file at base triggers OSError guard
     file_base = tmp_path / "not-a-dir"
     file_base.write_text("blocked\n", encoding="utf-8")
     assert session.cache_release(copy, versions_dir=file_base) is None
 
-    # Concurrent rename race where target appears before rename succeeds
     race_base = tmp_path / "race-versions"
     real_rename = Path.rename
 
@@ -498,7 +491,6 @@ def test_cache_release_and_find_cached_pin_edge_cases(
     monkeypatch.setattr(Path, "rename", racing_rename)
     assert session.cache_release(copy, versions_dir=race_base) == race_base / "0.16.1"
 
-    # Rename error with no target directory returns None and cleans staging
     fail_base = tmp_path / "fail-versions"
 
     def failing_rename(self: Path, dst: Path) -> Path:
@@ -510,7 +502,6 @@ def test_cache_release_and_find_cached_pin_edge_cases(
     assert session.cache_release(copy, versions_dir=fail_base) is None
     assert [p for p in fail_base.iterdir() if p.name.startswith(".staging-")] == []
 
-    # find_cached_pin rejects missing tree, unsafe versions, missing dirs, and mismatched trees
     assert session.find_cached_pin(None, versions_dir=versions) is None
     assert session.find_cached_pin(plugin_pin.Pin("0.16.1", "a" * 40, None), versions) is None
     assert session.find_cached_pin(plugin_pin.Pin("../bad", "a" * 40, "b" * 40), versions) is None

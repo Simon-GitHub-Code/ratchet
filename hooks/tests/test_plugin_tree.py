@@ -500,7 +500,6 @@ def test_direct_version_folder_and_hook_probe_fast_path(tmp_path: Path) -> None:
     repos.write(good, ".claude-plugin/plugin.json", '{"name": "ratchet", "version": "0.15.34"}\n')
     pinned = raw_tree_id(good, tmp_path / "oracle")
 
-    # Add earlier sibling folders with broken/unreadable contents to verify direct version hit
     for name in ("0.13.1", "0.14.0"):
         other = release_copy(versions / name)
         repos.write(other, "scripts/extra.py", f"print('{name}')\n")
