@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ratchet_guards.environment import TRACKED
+from ratchet_guards.manifest import Manifest
 from ratchet_guards.paths import Hit, Locator
 from ratchet_guards.refs import MAIN_BRANCHES
 from ratchet_guards.verdict import ACTING_RULES, MERGE_JOB, NO_MERGE_JOB, UNADOPTED, Verdict
@@ -29,6 +30,8 @@ class RepoState(Protocol):
     def default_file(self, root: Path, relative: str) -> str | None: ...
 
     def full_name(self, cwd: Path, name: str) -> str | None: ...
+
+    def branch_guard_paths(self, cwd: Path, manifest: Manifest) -> tuple[str, ...] | None: ...
 
 
 @dataclass(frozen=True, slots=True)

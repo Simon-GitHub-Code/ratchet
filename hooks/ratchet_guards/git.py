@@ -12,7 +12,8 @@ from ratchet_guards.refs import MAIN_BRANCHES, tracking
 from ratchet_guards.shell import PLACEHOLDER
 from ratchet_guards.verdict import Verdict
 
-_FORCE = frozenset({"-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror"})
+_HARD_FORCE = frozenset({"-f", "--force", "--mirror"})
+_LEASE_FORCE = frozenset({"--force-with-lease", "--force-if-includes"})
 _ALL_BRANCHES = frozenset({"--all", "--branches"})
 _READ_CONFIG = frozenset({"--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list"})
 _CONFIG_MODIFIERS = frozenset(
@@ -110,15 +111,32 @@ def _push_flag(flag: str) -> str:
     return flag
 
 
+def _lease_push_allowed(
+    call: Invocation, context: Context, guard: Guard, *, protected: bool
+) -> bool:
+    if (
+        protected
+        or call.redirected
+        or context.unread
+        or context.unsettled
+        or context.repointed
+        or guard.on_main(context, call.cwd)
+        or guard.repo.awaiting_final(call.cwd) is not None
+    ):
+        return False
+    filesystem = guard.locator.filesystem
+    checkout = filesystem.guarded_checkout(filesystem.canonical(call.cwd))
+    if checkout is None:
+        return False
+    return guard.repo.branch_guard_paths(checkout.root, checkout.manifest) == ()
+
+
 def _push(call: Invocation, context: Context, guard: Guard) -> list[Verdict]:
     scanned = scan(call.args, _PUSH)
     options = replace(scanned, flags=frozenset(_push_flag(flag) for flag in scanned.flags))
     refspecs = options.operands[1:]
     targets = list(refmoves.push_targets(refspecs)) or [None]
     named = [target for target in targets if target is not None]
-    verdicts: list[Verdict] = []
-    if options.flags & _FORCE or any(refspec.startswith("+") for refspec in refspecs):
-        verdicts.append(Verdict("force-push", "git push " + " ".join(call.args)))
     current = guard.branches(context, call.cwd) if None in targets else frozenset()
     bare = [spec.removeprefix("+") for spec in refspecs if ":" not in spec]
     pushed = (
@@ -126,9 +144,23 @@ def _push(call: Invocation, context: Context, guard: Guard) -> list[Verdict]:
     )
     names = guard.defaults(context, call.cwd)
     default = current & names or refmoves.pushes_default(named, names)
-    if options.flags & _ALL_BRANCHES or default or any(name in tracking(names) for name in pushed):
+    pushes_default = bool(
+        options.flags & _ALL_BRANCHES or default or any(name in tracking(names) for name in pushed)
+    )
+    strays = refmoves.pushes(call, named, names)
+    verdicts: list[Verdict] = []
+    hard_force = bool(options.flags & _HARD_FORCE) or any(
+        refspec.startswith("+") for refspec in refspecs
+    )
+    lease_force = bool(options.flags & _LEASE_FORCE)
+    if hard_force or (
+        lease_force
+        and not _lease_push_allowed(call, context, guard, protected=pushes_default or bool(strays))
+    ):
+        verdicts.append(Verdict("force-push", "git push " + " ".join(call.args)))
+    if pushes_default:
         verdicts.append(Verdict("push-main", "git push " + " ".join(call.args)))
-    return verdicts + refmoves.pushes(call, named, names)
+    return verdicts + strays
 
 
 def _commit_tree(call: Invocation, context: Context, guard: Guard) -> list[Verdict]:

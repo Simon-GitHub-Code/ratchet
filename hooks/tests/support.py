@@ -121,6 +121,7 @@ class FakeRepo:
     default_files: dict[str, str] = field(
         default_factory=lambda: {"justfile": JUSTFILE, MERGE_JOB: MERGE_WORKFLOW}
     )
+    guard_paths: tuple[str, ...] | None = None
 
     def awaiting_final(self, cwd: Path) -> str | None:
         del cwd
@@ -149,6 +150,10 @@ class FakeRepo:
     def full_name(self, cwd: Path, name: str) -> str | None:
         self.asked.append(f"name {cwd} {name}")
         return self.names.get(name)
+
+    def branch_guard_paths(self, cwd: Path, manifest: Manifest) -> tuple[str, ...] | None:
+        del cwd, manifest
+        return self.guard_paths
 
 
 def make_guard(
