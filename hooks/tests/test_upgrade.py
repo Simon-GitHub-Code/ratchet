@@ -18,6 +18,7 @@ import justfile_text
 import markdown_text
 import owed
 import plugin_pin
+import ratchet_run
 import upgrade
 from tests import adopted, repos
 from tests.support import PLUGIN_ROOT
@@ -1415,7 +1416,7 @@ def test_an_upgrade_renders_opt_ins_before_summary_without_altering_plain_or_owe
         "[ceilings.change]\nproduct_files = 10\n\n[ceilings.loop]\nseconds = 300\n",
         encoding="utf-8",
     )
-    (root / "justfile").write_text(
+    configured_justfile = (
         (root / "justfile")
         .read_text(encoding="utf-8")
         .replace(
@@ -1427,6 +1428,16 @@ def test_an_upgrade_renders_opt_ins_before_summary_without_altering_plain_or_owe
         .replace(
             'coverage_groups.py" --report "$report"',
             'coverage_groups.py" --report "$report" --check-unrecorded',
+        )
+    )
+    (root / "justfile").write_text(
+        ratchet_run.simplify_justfile(configured_justfile)[0], encoding="utf-8"
+    )
+    deep_file = root / ".github/workflows/deep.yml"
+    deep_file.write_text(
+        deep_file.read_text(encoding="utf-8").replace(
+            'ci_jobs.py" --deep --output',
+            'ci_jobs.py" --deep --previous-deep none --output',
         ),
         encoding="utf-8",
     )
@@ -1435,6 +1446,61 @@ def test_an_upgrade_renders_opt_ins_before_summary_without_altering_plain_or_owe
     assert upgrade.main(["upgrade.py", "--root", str(root)]) == 0
     clean = capsys.readouterr().out
     assert "Available opt-in capabilities" not in clean
+
+
+def test_v017_available_opt_ins_covers_all_five_recommendations(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "docs/process").mkdir(parents=True)
+    (repo / "quality").mkdir(parents=True)
+    (repo / ".github/workflows").mkdir(parents=True)
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "tools/gates").mkdir(parents=True)
+    (repo / BINDING).write_text("# Binding\n\n## Speed\n", encoding="utf-8")
+    (repo / "quality/thresholds.toml").write_text(
+        "[ceilings.loop]\nseconds = 300\n\n[ceilings.seconds]\ntier0 = 60\n",
+        encoding="utf-8",
+    )
+    (repo / ".github/workflows/deep.yml").write_text(
+        'run: python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --deep --output "$GITHUB_OUTPUT"\n',
+        encoding="utf-8",
+    )
+    (repo / "justfile").write_text(
+        'tier0_gates := "commits"\n'
+        'commits: _plugin\n    {{plugin_py}} "{{ratchet_plugin}}/scripts/commits.py"\n',
+        encoding="utf-8",
+    )
+    (repo / "scripts/staged_router.py").write_text("# local copy\n", encoding="utf-8")
+    (repo / "tools/gates/with_pgroup.py").write_text("# local copy\n", encoding="utf-8")
+
+    found = dict(upgrade.available_opt_ins(repo))
+    assert "Forge-backed `check-push` (ADR 0113)" in found
+    assert "Split local/CI ceilings (ADR 0114)" in found
+    assert "Docs-only `deep.yml` skip (`--previous-deep`, ADR 0114)" in found
+    assert "Justfile simplification (`ratchet_run.py`, ADR 0117)" in found
+    assert "Replaceable repo-local helper scripts (A2)" in found
+    assert "`scripts/staged_router.py`" in found["Replaceable repo-local helper scripts (A2)"]
+    assert "`tools/gates/with_pgroup.py`" in found["Replaceable repo-local helper scripts (A2)"]
+
+    (repo / "quality/thresholds.toml").write_text(
+        "[ceilings.loop]\nseconds = 300\n\n[ceilings.seconds]\ntier0 = 60\n"
+        "\n[ceilings.local_seconds]\ntier0 = 15\n",
+        encoding="utf-8",
+    )
+    (repo / ".github/workflows/deep.yml").write_text(
+        'run: python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --deep --previous-deep green\n',
+        encoding="utf-8",
+    )
+    (repo / "justfile").write_text(
+        ratchet_run.simplify_justfile(
+            'tier0_gates := "commits"\n'
+            "check-push: plugin-pin\n    just tier0\n"
+            'commits: _plugin\n    {{plugin_py}} "{{ratchet_plugin}}/scripts/commits.py"\n'
+        )[0],
+        encoding="utf-8",
+    )
+    (repo / "scripts/staged_router.py").unlink()
+    (repo / "tools/gates/with_pgroup.py").unlink()
+    assert upgrade.available_opt_ins(repo) == ()
 
 
 def test_an_offered_finding_is_separated_from_owed_and_matches_conformance(

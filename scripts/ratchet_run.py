@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -75,6 +76,100 @@ def resolve_command(name: str, extra: Sequence[str]) -> list[str] | None:
     return [sys.executable, "-E", "-s", str(SCRIPTS_DIR / script), *defaults, *extra]
 
 
+SIMPLIFY_SKIP = frozenset(
+    {
+        "plugin-pin",
+        "bite-all",
+        "bite-changed",
+        "parallel",
+        "ci-jobs",
+        "budget",
+        "audit",
+        "route",
+        "upgrade",
+        "with-pgroup",
+        "staged-router",
+        "mutation-plan",
+        "test-counts",
+    }
+)
+RATCHET_RUN_DECL = "ratchet_run := plugin_py + ' \"' + ratchet_plugin + '/scripts/ratchet_run.py\"'"
+GUARD_DIFF_LINE = (
+    "{{plugin_py}} -P -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); "
+    'from ratchet_guards import diff; sys.exit(diff.main())\' "{{ratchet_plugin}}/hooks" '
+    "--root . || true"
+)
+RATCHET_PLUGIN_LINE = re.compile(r"^ratchet_plugin[ \t]*:=[^\n]*$", re.MULTILINE)
+SIMPLIFY_ORDER: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
+    sorted(
+        (
+            (name, script, defaults)
+            for name, (script, defaults) in COMMANDS.items()
+            if name not in SIMPLIFY_SKIP
+        ),
+        key=lambda item: (-len(item[2]), item[0]),
+    )
+)
+
+
+def _simplify_line(body: str) -> str | None:
+    if body == GUARD_DIFF_LINE:
+        return "{{ratchet_run}} guard-diff"
+    if "|" in body or ";" in body:
+        return None
+    for name, script, defaults in SIMPLIFY_ORDER:
+        prefix = f'{{{{plugin_py}}}} "{{{{ratchet_plugin}}}}/scripts/{script}"'
+        target = f"{prefix} {' '.join(defaults)}" if defaults else prefix
+        if body == target:
+            return f"{{{{ratchet_run}}}} {name}"
+        if body.startswith(f"{target} "):
+            return f"{{{{ratchet_run}}}} {name}{body[len(target) :]}"
+    return None
+
+
+def simplify_justfile(text: str) -> tuple[str, int]:
+    out: list[str] = []
+    changed = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip(" \t")
+        indent = line[: len(line) - len(stripped)]
+        body = stripped.rstrip("\r\n")
+        nl = stripped[len(body) :]
+        replacement = _simplify_line(body) if indent else None
+        if replacement is not None:
+            out.append(f"{indent}{replacement}{nl}")
+            changed += 1
+        else:
+            out.append(line)
+    if changed == 0:
+        return text, 0
+    updated = "".join(out)
+    if "ratchet_run :=" not in updated:
+        if RATCHET_PLUGIN_LINE.search(updated):
+            updated = RATCHET_PLUGIN_LINE.sub(
+                lambda match: f"{match.group(0)}\n{RATCHET_RUN_DECL}", updated, count=1
+            )
+        else:
+            updated = f"{RATCHET_RUN_DECL}\n{updated}"
+    return updated, changed
+
+
+def _run_simplify(args: Sequence[str]) -> int:
+    target = Path(args[0])
+    check_only = "--check" in args[1:]
+    before = target.read_text(encoding="utf-8")
+    after, count = simplify_justfile(before)
+    if count == 0:
+        sys.stdout.write(f"{target}: already simplified\n")
+        return 0
+    if check_only:
+        sys.stdout.write(f"{target}: {count} lines can be simplified\n")
+        return 1
+    target.write_text(after, encoding="utf-8")
+    sys.stdout.write(f"{target}: simplified {count} lines\n")
+    return 0
+
+
 def format_list() -> str:
     names = sorted((*COMMANDS, "guard-diff"))
     return "\n".join(names) + "\n"
@@ -84,7 +179,8 @@ def main(argv: Sequence[str]) -> int:
     args = list(argv[1:])
     if not args or args[0] in ("-h", "--help"):
         sys.stdout.write(
-            "usage: ratchet_run.py [--list] <command> [args...]\n\n"
+            "usage: ratchet_run.py [--list | --simplify-justfile PATH [--check]]"
+            " <command> [args...]\n\n"
             "Available commands:\n"
             + "\n".join(f"  {name}" for name in sorted((*COMMANDS, "guard-diff")))
             + "\n"
@@ -93,6 +189,8 @@ def main(argv: Sequence[str]) -> int:
     if args[0] == "--list":
         sys.stdout.write(format_list())
         return 0
+    if args[0] == "--simplify-justfile" and args[1:]:
+        return _run_simplify(args[1:])
     name, extra = args[0], args[1:]
     cmd = resolve_command(name, extra)
     if cmd is None:

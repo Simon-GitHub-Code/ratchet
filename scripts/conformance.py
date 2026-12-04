@@ -473,6 +473,7 @@ TIMED = frozenset({"perf", "load"})
 LOOP_RECIPES = ("check", "check-fast")
 LOOP_BUDGET_FLAG = "--budget loop"
 FIRST_TIER0_RECIPES = ("check", "check-fast", "check-push", "check-deep")
+BITE_TIMING_FLAG = "--timing .ratchet/timing.jsonl"
 FIRST_TIER0_FLAG = "--first {{tier0_gates}}"
 
 
@@ -4606,6 +4607,38 @@ def check_first_tier0(justfile: str) -> Iterable[Finding]:
         yield Finding("justfile", problem, edit, identity=f"no {FIRST_TIER0_FLAG} on {recipe}")
 
 
+def with_bite_timing(text: str | None) -> str:
+    source = str(text or "")
+    lines = source.split("\n")
+    found = next((block for block in justfile_text.blocks(lines) if block.name == "bite-all"), None)
+    if found is None:
+        return source
+    held = "\n".join(lines[found.head + 1 : found.end])
+    updated = SHARD_FLAG.sub(lambda match: f"{match.group(0)} {BITE_TIMING_FLAG}", held, count=1)
+    lines[found.head + 1 : found.end] = updated.split("\n")
+    return "\n".join(lines)
+
+
+def check_bite_timing(justfile: str) -> Iterable[Finding]:
+    defn = justfile_text.definition(justfile, "bite-all")
+    if not defn:
+        return
+    code = justfile_text.code_of("\n".join(defn))
+    if "project_bite.py" not in code or not SHARD_FLAG.search(code) or "--timing" in code:
+        return
+    problem = (
+        "`bite-all` passes `--shard` without `--timing .ratchet/timing.jsonl`, so shards"
+        " pack by file count instead of measured fault duration (ADR 0114)"
+    )
+    does = f"pass `{BITE_TIMING_FLAG}` to `project_bite.py` in `bite-all`"
+    yield Finding(
+        "justfile",
+        problem,
+        Edit(does, with_bite_timing, Agent(start=template_definition("bite-all"))),
+        identity="bite-all-timing-weights",
+    )
+
+
 def check_runner(root: Path) -> Iterable[Finding]:
     justfile = read_justfile(root)
     if justfile is None:
@@ -4615,6 +4648,7 @@ def check_runner(root: Path) -> Iterable[Finding]:
     yield from check_tier_lists(root, justfile)
     yield from check_loop_budget(justfile)
     yield from check_first_tier0(justfile)
+    yield from check_bite_timing(justfile)
     code = justfile_text.code_of(justfile)
     gates = answered_gates(read(root / BINDING_PATH) or "")
     if gates & OVER_THE_CHANGE and "changed.py" not in code:
@@ -5831,6 +5865,14 @@ def speed_mutations() -> list[Mutation]:
                 'project_bite.py" --shard "${SHARD:-1}/${SHARDS:-1}"',
                 'project_bite.py"',
             ),
+        ),
+        (
+            "sharded bite-all recipe that omits --timing",
+            rewrite("justfile", f" {BITE_TIMING_FLAG}", ""),
+        ),
+        (
+            "plugin_choice that omits RATCHET_VERSIONS_DIR",
+            rewrite("justfile", "RATCHET_VERSIONS_DIR", "LEGACY_VERSIONS_DIR"),
         ),
     ]
 

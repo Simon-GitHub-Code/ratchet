@@ -1121,3 +1121,22 @@ def test_deep_gains_shard_check_and_unsharded_bite_recipes_upgrade_via_auto_edit
     assert all(isinstance(f.fix, conformance.Auto) for f in found_just)
     assert settle(repo) == []
     assert text(repo, JUSTFILE) == before_just
+
+
+def test_plugin_choice_and_bite_all_timing_upgrade_via_auto_edits(repo: Path) -> None:
+    before = text(repo, JUSTFILE)
+    aged = before.replace("RATCHET_VERSIONS_DIR", "LEGACY_VERSIONS_DIR").replace(
+        f" {conformance.BITE_TIMING_FLAG}", ""
+    )
+    assert aged != before
+    (repo / JUSTFILE).write_text(aged, encoding="utf-8")
+    found = conformance.findings(repo)
+    assert {f.identity for f in found} == {
+        "ratchet_plugin falls back to the marketplace",
+        "bite-all-timing-weights",
+    }
+    assert all(isinstance(f.fix, (conformance.Auto, conformance.Edit)) for f in found)
+    assert settle(repo) == []
+    assert text(repo, JUSTFILE) == before
+    assert conformance.with_bite_timing("other:\n    true\n") == "other:\n    true\n"
+    assert list(conformance.check_bite_timing("other:\n    true\n")) == []

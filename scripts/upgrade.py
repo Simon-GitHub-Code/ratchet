@@ -24,6 +24,7 @@ import loop_budget
 import markdown_text
 import owed
 import plugin_pin
+import ratchet_run
 import suites
 from conformance import Agent, Auto, Finding, Owner
 
@@ -296,6 +297,94 @@ def _needs_adr0097(justfile: str) -> bool:
     return needs_fuzz or needs_oracle
 
 
+REPLACEABLE_HELPERS = ("with_pgroup.py", "staged_router.py", "mutation_plan.py")
+HELPER_DIRS = ("scripts", "tools", "tools/gates")
+
+
+def _replaceable_helpers(sandbox: Path) -> list[str]:
+    return [
+        f"{folder}/{name}"
+        for folder in HELPER_DIRS
+        for name in REPLACEABLE_HELPERS
+        if (sandbox / folder / name).is_file()
+    ]
+
+
+def _v017_opt_ins(sandbox: Path, justfile: str) -> list[tuple[str, str]]:
+    opt_ins: list[tuple[str, str]] = []
+    if justfile_text.defines_variable(justfile, "tier0_gates") and not justfile_text.defines_recipe(
+        justfile, "check-push"
+    ):
+        opt_ins.append(
+            (
+                "Forge-backed `check-push` (ADR 0113)",
+                (
+                    'add `push_gates := "<fast subset>"` and `check-push: plugin-pin`'
+                    " (`{{parallel}} --partial --first {{tier0_gates}} {{serial0}} --"
+                    " {{tier0_gates}} {{push_gates}}`) to `justfile` for a fast local"
+                    " pre-push sanity check when forge CI is authoritative"
+                ),
+            )
+        )
+    thresholds = gatelib.read_text(sandbox / gatelib.THRESHOLDS) or ""
+    if (
+        "[ceilings.seconds]" in thresholds
+        and "[ceilings.local_seconds]" not in thresholds
+        and "[ceilings.ci_seconds]" not in thresholds
+    ):
+        opt_ins.append(
+            (
+                "Split local/CI ceilings (ADR 0114)",
+                (
+                    "add `[ceilings.local_seconds]` / `[ceilings.ci_seconds]` (and"
+                    " `local_seconds` / `ci_seconds` / `cold_margin` under `[ceilings.loop]`)"
+                    " in `quality/thresholds.toml` so warm local edits are not held to cold"
+                    " CI runner ceilings"
+                ),
+            )
+        )
+    deep_workflow = sandbox / conformance.WORKFLOWS / "deep.yml"
+    deep_text = gatelib.read_text(deep_workflow) or ""
+    if deep_workflow.is_file() and "--previous-deep" not in deep_text:
+        opt_ins.append(
+            (
+                "Docs-only `deep.yml` skip (`--previous-deep`, ADR 0114)",
+                (
+                    "pass `--previous-deep green|red|none` to `ci_jobs.py --deep` in"
+                    " `.github/workflows/deep.yml` (with `fetch-depth: 2` on `shape`) so"
+                    " docs-only pushes on `main` skip heavy Tier-2 gates fail-closed"
+                ),
+            )
+        )
+    _, simplifiable = ratchet_run.simplify_justfile(justfile)
+    if simplifiable > 0:
+        opt_ins.append(
+            (
+                "Justfile simplification (`ratchet_run.py`, ADR 0117)",
+                (
+                    f"{simplifiable} boilerplate plugin recipe lines can be collapsed onto"
+                    " `{{ratchet_run}} <command>`: run"
+                    ' `python3 "$RATCHET_PLUGIN_DIR/scripts/ratchet_run.py"'
+                    " --simplify-justfile justfile`"
+                ),
+            )
+        )
+    helpers = _replaceable_helpers(sandbox)
+    if helpers:
+        joined_helpers = ", ".join(f"`{path}`" for path in helpers)
+        opt_ins.append(
+            (
+                "Replaceable repo-local helper scripts (A2)",
+                (
+                    f"delete {joined_helpers} and call Ratchet's built-in copies under"
+                    ' `"$RATCHET_PLUGIN_DIR/scripts/"` (or `ratchet_run.py`'
+                    " `with-pgroup` / `staged-router` / `mutation-plan`)"
+                ),
+            )
+        )
+    return opt_ins
+
+
 def available_opt_ins(sandbox: Path) -> tuple[tuple[str, str], ...]:
     binding = gatelib.read_text(sandbox / gatelib.BINDING) or ""
     justfile = gatelib.read_text(sandbox / JUSTFILE) or ""
@@ -352,6 +441,7 @@ def available_opt_ins(sandbox: Path) -> tuple[tuple[str, str], ...]:
                 ),
             )
         )
+    opt_ins.extend(_v017_opt_ins(sandbox, justfile))
     return tuple(opt_ins)
 
 
