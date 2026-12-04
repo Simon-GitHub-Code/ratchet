@@ -458,3 +458,48 @@ def test_only_restricts_judgement_and_unrecorded_checks_and_fails_closed(
         coverage_groups.main(["x", "--root", str(root), "--only", "src/core/a.py", "--write"]) == 1
     )
     assert "--only cannot be used with --write" in capsys.readouterr().out
+
+
+def test_check_unrecorded_honors_ignore_and_skips_declaration_only_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    thresholds = (
+        '[rust.coverage.domain]\npaths = ["crates/kernel/**"]\nabsolute = true\n'
+        '[rust.coverage.rest]\npaths = ["crates/**"]\nline = 100.0\nbranch = 100.0\n'
+    )
+    root = project(tmp_path, thresholds=thresholds)
+    write(root, "crates/kernel/src/lib.rs", "mod math;\npub use math::add;\n")
+    write(root, "crates/kernel/src/constants.rs", "pub const LIMIT: i64 = 10;\n")
+    write(root, "crates/kernel/src/types.d.ts", "export type Id = string;\n")
+    write(root, "crates/kernel/src/math.rs", "pub fn add(a: i64, b: i64) -> i64 { a + b }\n")
+    write(root, "crates/kernel/src/math_tests.rs", "fn test_add() { assert_eq!(add(1, 2), 3); }\n")
+    write(root, "crates/kernel/tests/smoke.rs", "fn smoke() {}\n")
+    info = root / "coverage.info"
+    info.write_text(
+        f"TN:\nSF:{root}/crates/kernel/src/math.rs\nDA:1,1\nend_of_record\n",
+        encoding="utf-8",
+    )
+    argv = [
+        "x",
+        "--root",
+        str(root),
+        "--report",
+        str(info),
+        "--check-unrecorded",
+        "--ignore",
+        "**/tests/**",
+        "--ignore",
+        "**/*_tests.rs",
+    ]
+    assert coverage_groups.main(argv) == 0
+    capsys.readouterr()
+
+    write(root, "crates/kernel/src/untested.rs", "pub fn miss() -> i64 { 1 }\n")
+    assert coverage_groups.main(argv) == 1
+    out = capsys.readouterr().out
+    expected = (
+        "crates/kernel/src/untested.rs in rust.coverage.domain has no recorded executable lines"
+    )
+    assert expected in out
+    for skipped in ("lib.rs", "constants.rs", "types.d.ts", "math_tests.rs", "smoke.rs"):
+        assert skipped not in out
