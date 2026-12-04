@@ -32,6 +32,7 @@ import plugin_pin
 import project_bite
 import queue_notes
 import split
+import test_counts
 import unproven
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
@@ -1748,6 +1749,50 @@ def _prefetch(change: Change) -> None:
     gatelib.show_specs(change.root, specs)
 
 
+def retirement_reasons(change: Change) -> list[Reason]:
+    reasons: list[Reason] = []
+    for path in change.paths:
+        if not (path.startswith(f"{test_counts.ADRS}/") and path.endswith(".md")):
+            continue
+        held = Counter((change.before(path) or "").splitlines())
+        for line in (change.after(path) or "").splitlines():
+            if held[line] > 0:
+                held[line] -= 1
+                continue
+            if match := test_counts.RETIRES.match(line):
+                reasons.append(
+                    Reason(
+                        "retirement",
+                        f"{path}: Retires: {match['subject']}"
+                        " (test-counts re-baseline requires owner review)",
+                    )
+                )
+    if registry.REGISTRY in change.paths:
+        before, after = change.before(registry.REGISTRY), change.after(registry.REGISTRY)
+        old, unread = registry.parse(before or "")
+        new, unreadable = registry.parse(after or "")
+        if after is not None and not unread and not unreadable:
+            removed_on = sorted(
+                registry.name(flag)
+                for flag in old
+                if flag.get("default") is True
+                and registry.name(flag) not in {registry.name(item) for item in new}
+            )
+            test_globs, _ = change_size.test_paths(change.tip(BINDING) or "")
+            touched_tests = bool(
+                test_globs and any(gatelib.matches(path, test_globs) for path in change.paths)
+            )
+            if removed_on and touched_tests:
+                reasons.append(
+                    Reason(
+                        "retirement",
+                        f"{registry.REGISTRY}: retired flag(s) {', '.join(removed_on)}"
+                        " alongside test changes (requires owner review)",
+                    )
+                )
+    return reasons
+
+
 def _judge(
     root: Path,
     base_ref: str,
@@ -1812,6 +1857,7 @@ def _judge(
         *steering_reasons(change, manifest, found),
         *agreement_reasons(change, manifest, found),
         *record_reasons(change, manifest),
+        *retirement_reasons(change),
     ]
 
 
