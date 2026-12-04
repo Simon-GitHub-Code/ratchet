@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -24,6 +26,22 @@ TYPES = (
 SUBJECT = re.compile(rf"^(?:{'|'.join(TYPES)})(?:\([a-z0-9][a-z0-9/._-]*\))?!?: \S.*$")
 MAX_SUBJECT = 72
 SQUASH_NUMBER = re.compile(r" \(#\d+\)$")
+PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
+
+
+def pr_title_from_event() -> str | None:
+    if os.environ.get("GITHUB_EVENT_NAME") not in PR_EVENTS:
+        return None
+    raw_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if not raw_path:
+        return None
+    try:
+        payload = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pr = payload.get("pull_request") if isinstance(payload, dict) else None
+    title = pr.get("title") if isinstance(pr, dict) else None
+    return title.strip() if isinstance(title, str) and title.strip() else None
 
 
 def faults(subject: str) -> list[str]:
@@ -70,8 +88,14 @@ def main(argv: list[str]) -> int:
     base = gatelib.base_commit(root, options.base)
     if base is None:
         head = gatelib.git(root, "log", "-1", "--format=%s") or ""
-        return gatelib.report("commits", problems([head] if head else []))
-    return gatelib.report("commits", problems(gatelib.subjects(root, base)), base)
+        subjects = [head] if head else []
+    else:
+        subjects = gatelib.subjects(root, base)
+    found = problems(subjects)
+    title = pr_title_from_event()
+    if title is not None:
+        found.extend(f"PR title: {fault}" for fault in faults(title))
+    return gatelib.report("commits", found, base)
 
 
 if __name__ == "__main__":

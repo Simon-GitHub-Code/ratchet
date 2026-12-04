@@ -113,7 +113,12 @@ def stance(plugin_root: Path = PLUGIN_ROOT) -> str:
 
 def unpinned(root: Path, plugin_root: Path) -> str:
     pin = plugin_pin.pinned((root / BINDING).read_text(encoding="utf-8", errors="replace"))
-    if pin is None or pin.tree is None or plugin_pin.copy_tree_id(plugin_root) == pin.tree:
+    if (
+        pin is None
+        or pin.tree is None
+        or plugin_pin.copy_tree_id(plugin_root) == pin.tree
+        or find_cached_pin(pin) is not None
+    ):
         return ""
     return NOT_PINNED.format(plugin=plugin_root)
 

@@ -356,7 +356,10 @@ def test_snapshots_need_the_group(tmp_path: Path) -> None:
     assert snapshots.patterns(root, "tool-config") == []
 
 
-def test_commit_subjects_follow_the_convention(tmp_path: Path, capsys: Out) -> None:
+def test_commit_subjects_follow_the_convention(
+    tmp_path: Path, capsys: Out, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     assert (
         commits.problems(["feat(core): add", "fix!: break", "chore(method): adopt the method"])
         == []
@@ -432,6 +435,52 @@ def test_the_number_a_squash_merge_appends_is_not_counted() -> None:
         f"'{written[:30]}...': 76 characters, at most 72",
         f"'{written[:30]}...': 77 characters, at most 72",
     ], "only a number in brackets after a space, at the very end, is the forge's"
+
+
+def test_pr_title_from_github_event_is_validated(
+    tmp_path: Path, capsys: Out, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    assert commits.pr_title_from_event() is None
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    assert commits.pr_title_from_event() is None
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    assert commits.pr_title_from_event() is None
+
+    missing = tmp_path / "missing.json"
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(missing))
+    assert commits.pr_title_from_event() is None
+
+    event = tmp_path / "event.json"
+    event.write_text("not json", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    assert commits.pr_title_from_event() is None
+
+    event.write_text("[]", encoding="utf-8")
+    assert commits.pr_title_from_event() is None
+
+    event.write_text('{"pull_request": "bad"}', encoding="utf-8")
+    assert commits.pr_title_from_event() is None
+
+    event.write_text('{"pull_request": {"title": "   "}}', encoding="utf-8")
+    assert commits.pr_title_from_event() is None
+
+    root = repository(tmp_path / "repo")
+    branch(root)
+    commit(root, "feat(core): short commit")
+
+    event.write_text('{"pull_request": {"title": "feat(core): valid PR title"}}', encoding="utf-8")
+    assert run(commits, root) == 0
+
+    long_title = "feat(portability): " + "x" * 73
+    event.write_text(f'{{"pull_request": {{"title": "{long_title}"}}}}', encoding="utf-8")
+    assert run(commits, root) == 1
+    out = capsys.readouterr().out
+    assert "PR title:" in out
+    assert "92 characters, at most 72" in out
 
 
 def test_change_size_does_not_count_the_methods_own_records(tmp_path: Path) -> None:
