@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.16.0
+
+This minor release holds pull requests #527, #528, and #529: anti-rot topology and hygiene floors (ADR 0107), vertical tracer-bullet slicing and function-centered module limits (ADR 0108), risk-tiered Program Design checkpoints with stack-neutral `ui-preview` (ADR 0109), structural-drift tripwires in `route.py` (ADR 0110), model-first formal verification with exhaustive bounded state-space conformance (ADR 0111), plus guard/script startup speedups and Antigravity plugin upgrade docs.
+
+Upgrade from 0.15.34 as the README's Upgrading section says. These changes reach the project:
+
+- **Anti-rot topology and hygiene floors (#529, ADR 0107).** `scripts/architecture.py` and `scripts/conformance.py` require `- Composition root:` in `docs/process/binding.md` (`## Architecture`), require non-oweable `topology` (`intra-part-cycle`, `adapter-wired-outside-root`) and `floor_proofs` bites in `quality/bites.toml` (`scripts/owed.py`), tighten `type-escape` (product `unreachable!`/`todo!`/`unimplemented!` panic escapes) and `silent-catch` (domain/invariant error-to-zero/sentinel collapses), require `--check-unrecorded` in `scripts/coverage_groups.py` and `templates/justfile` to reject dead/unmeasured `absolute = true` coverage groups, and reject empty-folder `untrusted-input` triggers.
+- **Vertical tracer-bullet slicing and function-centered limits (#529, ADR 0108).** Method guidance and templates (`skills/method/{code,tiers,SKILL}.md`, `skills/adopt/SKILL.md`, `skills/feature/SKILL.md`, `skills/conjecture/SKILL.md`) hold function complexity (`<= 15`) and function length (`<= 60`) as primary modularity limits with a high file runaway cap (`~1000` non-blank lines) and guide vertical slicing over horizontal file splits.
+- **Program Design checkpoint, `ui-preview`, and model-first formal flow (#529, ADR 0109, ADR 0111).** `workflows/pipeline.js`, `skills/method/pipeline.md`, `skills/method/questions.toml`, `skills/method/application-types.toml`, `skills/safeguard/SKILL.md`, and `templates/justfile` add the `programDesign` gate (with `architecture.program-design` owner question), `ui-preview` convenience recipe, and `touchesFormalModel` model-first flow requiring specs to be written and checked before code and conformance to exercise the exhaustive bounded reachable state space of real code against the model.
+- **Structural-drift tripwires (#529, ADR 0110).** New `scripts/drift.py` wired into `scripts/route.py` (`--decline drift`) surfaces co-change coupling, commit hotspots, and file-cap crowding once recent product commits cross thresholds.
+- **Faster guard hooks and Antigravity upgrade docs (#527, #528).** Guard modules lazy-load and batch git subprocess calls, and `README.md` documents `agy plugin upgrade`.
+
 ## 0.15.34
 
 This patch release holds pull requests #523, #524, and #525: raising the template default `ceilings.change.test_lines` to `5000` (`2× product_lines_hard`), instructing agents to split oversized changes rather than line-golfing product code or weakening tests, and encoding guidance to split pure and service-backed units in local mutation runs.
