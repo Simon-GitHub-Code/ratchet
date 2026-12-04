@@ -63,6 +63,7 @@ Pick the mode from what the owner typed:
    - Name the stash in the hand-over.
 
    Then, for each of these the result holds:
+   - **`designApprovalRequired`:** print the result's concise `programDesign` card (`fileTreeDiff`, `callStackDiff`, `keySignatures`, and which risk triggers fired; ADR 0109) directly in the terminal and ask `architecture.program-design` as [Questions for the owner](#questions-for-the-owner) says. When the owner confirms the layout, record `- Design approved: <summary>` under `## Answers` on the ticket and rerun the pipeline with `"designApproved": true` in `args`. When the owner requests shape changes, record their steering under `## Answers` and rerun from step 1.
    - **`openQuestions`:** ask each as `feature.open-question`, as [Questions for the owner](#questions-for-the-owner) says. When every one is answered and there is no guard edit, build the ticket again from step 1 in the same turn.
    - **`guardEdits`:** list them. The owner lands them on the default branch, or asks this session to make the guard edits and build the ticket while present.
    - **`tooLarge`:** split it yourself and go on, as [Too large](#too-large-the-agent-splits-it) says. Splitting by size is no product decision, so the owner is asked nothing and is told afterwards, in the hand-over.
@@ -230,6 +231,7 @@ With a forge, open the pull request with every section of the template filled.
 - **Conjecture:** each of the result's `assumptions` with its refuter.
 - **Guard paths:** each of its `dependencies` with its reason, beside the versions in `dependencyNotes`.
 - **Decisions:** every addition in `recordNotes`. Name a new term by its name only: a glossary's _Avoid_ words quoted there fail the prose gate.
+- **Evidence (UI changes):** when `touchesUI` is true, include the visually inspected surfaces, defects fixed, and any preview reference from `visualVerification` (plus run the binding's optional `ui-preview` convenience when configured; ADR 0105, ADR 0109).
 
 When the critic did not run, the pull request says so and why, from the result's `critic`, in both modes.
 
@@ -239,7 +241,7 @@ A ticket that passes the hard product ceilings (`product_lines_hard` / `product_
 
 1. **The plan.** Write a JSON file made with `mktemp`: `{"parts": [{"title": "...", "summary": "...", "promises": ["..."]}]}`.
    - **`tooLarge.proposedSplit` is there:** start from it. Take each part's `title` and `promises`, and its `summary` from its `criteria`.
-   - **None is there:** divide the ticket yourself, so each part is a slice a person could use and fits both ceilings.
+   - **None is there:** divide the ticket yourself into thin **vertical tracer-bullet slices** (each runnable and usable end-to-end, never horizontal schema-only or store-only layers; ADR 0108) that fit both ceilings.
    - A part's `promises` are the ticket's own `- [ ]` lines, copied verbatim without the checkbox. Every such line of the ticket goes in exactly one part: add none, drop none, reword none.
    - A part waits on the one before, unless a part gives `after` as a list of part indexes.
 
@@ -270,6 +272,7 @@ A ticket that passes the hard product ceilings (`product_lines_hard` / `product_
 A question reaches the owner only when it is a product question: its answer shapes the product (`direction`) or cannot be taken back (`irreversible`). Never ask the owner to confirm what you would do anyway, and never ask whether to go on.
 
 1. **Ask** `feature.open-question`: "<the question the build stopped on, in the words of someone using the product>" All of them in one message, each as the spec role wrote it, so the owner can accept them all at once. The recommended option is first and its label ends with `(recommended)`; the description gives the reason.
+   - When `designApprovalRequired` stopped the run, **Ask** `architecture.program-design`: "Before writing code for this cross-cutting change, does this layout of files, calls, and public functions match what you want?" beside the printed `programDesign` card.
 2. **Write each answer on the ticket** under `## Answers`, the question and the answer in one line each.
    - **A local ticket:** write them at the end of the file and land it from the default branch. With no forge, `just merge --records` (the `merge` entry point) commits it on a branch of its own. With a forge it goes on a branch of its own and through a pull request. Never commit on the default branch itself.
      - **A ticket that already carries the agent-ready label, or the spec such a ticket inherits from,** changes only by the owner's merge, with a forge or without (only a ticket's link paths may change alone). With no forge, the run prints `merge: owner` and the owner's command: relay both as they are. With a forge, the merge job leaves the pull request to the owner and comments why: relay that comment as it is.

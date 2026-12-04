@@ -163,6 +163,8 @@ After its three lines the route prints an `also:` line for each of these, in thi
 
 **A sign of a life event.** When the tree shows a sign of a life event the binding does not declare, the line names the sign, the event's meaning and `/ratchet:safeguard <event>`. A sign is a glob of the binding's `## Life event signs` table, or a shipped sign of `application-types.toml`, such as the files a maintainer writes for strangers. A README or a licence is no sign: a private project has them too. Declaring it is the owner's. When the owner says not yet, `/ratchet:next` runs `route.py --decline <event>`, which records each sign it saw in `.ratchet/events.tsv`. The line comes back only when a sign appears that was not there then, so an owner who said no is not asked again for the same evidence.
 
+**Structural-drift tripwires (ADR 0110).** Over the last *N* first-parent merges on the default branch (default 15, requiring at least 5 product-touching commits), `scripts/drift.py` checks for repeated product co-change pairs, single-file churn hotspots, and file-cap crowding. When one or more fire, the route prints one non-blocking `also:` line summarizing the signals and suggesting `/ratchet:architecture` (or a structural refactoring pass). When the owner says not now, `route.py --decline drift` records the current metric snapshot in `.ratchet/events.tsv` so the line stays quiet until a new signal appears or an existing one worsens.
+
 ## What the route cannot see
 
 **An incident.** When the owner reports one (something broke for them or a user, data was lost, a deploy went wrong), the agent they told proposes an incident record ([records.md](records.md#incident-record-docsincidentsnnnn-slugmd)).

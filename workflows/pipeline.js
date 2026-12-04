@@ -1,7 +1,7 @@
 export const meta = {
   name: 'pipeline',
   description: 'Build one feature from an agent-ready ticket with the Ratchet method: preflight -> spec -> ticket check (one amend of the spec when it finds a gap) -> implement -> adversarial critique -> fix loop (up to two rounds when the project is depended-on, one pass on a review blocker before that) -> independent review',
-  whenToUse: 'Run by the /ratchet:feature skill with args { ref, branch, base?, root?, preflight?, namedGates?, ticketFindings? } after its own preflight is green; not by hand. ticketFindings are the last run\'s, when its review found the build lost a promise of the ticket. With args.rejudge = { slug, specPath, conflicts?, checkRed?, dependencies?, namedGates?, assumptions?, settled?, parent?, deployed?, flag? } it judges again a branch that was brought up to date behind another merge: Reconcile when the rebase conflicted or check went red, then Review. Never commits, pushes or opens a PR; the orchestrator does that after reading the result.',
+  whenToUse: 'Run by the /ratchet:feature skill with args { ref, branch, base?, root?, preflight?, namedGates?, ticketFindings?, designApproved? } after its own preflight is green; not by hand. ticketFindings are the last run\'s, when its review found the build lost a promise of the ticket. designApproved is true once the owner has approved a high-leverage ticket\'s Program Design card (ADR 0109). With args.rejudge = { slug, specPath, conflicts?, checkRed?, dependencies?, namedGates?, assumptions?, settled?, parent?, deployed?, flag? } it judges again a branch that was brought up to date behind another merge: Reconcile when the rebase conflicted or check went red, then Review. Never commits, pushes or opens a PR; the orchestrator does that after reading the result.',
   phases: [
     { title: 'Preflight', detail: 'scripts/feature_preflight.py on the ticket: open, `## Conjecture` stated, agent-ready label, clean tree; stops with verdict "blocked" naming what produces each missing piece' },
     { title: 'Spec', detail: 'ticket -> docs/features/<slug>/spec.md + failing tests; stops with verdict "blocked" if the ticket leaves open questions' },
@@ -37,6 +37,7 @@ const YOUNG_FIX_ROUNDS = 1
 const REJUDGE = ARGS.rejudge && typeof ARGS.rejudge === 'object' ? ARGS.rejudge : null
 const SETTLED = REJUDGE && REJUDGE.settled && typeof REJUDGE.settled === 'object' ? REJUDGE.settled : null
 const TICKET_FINDINGS = Array.isArray(ARGS.ticketFindings) ? ARGS.ticketFindings.filter(Boolean) : []
+const DESIGN_APPROVED = ARGS.designApproved === true
 let BRANCH = typeof ARGS.branch === 'string' && ARGS.branch ? ARGS.branch : ''
 let SLUG = ''
 let CRITIC = true
@@ -453,6 +454,44 @@ const SPEC_SCHEMA = {
       type: 'boolean',
       description: 'true when this feature introduces or modifies any user-facing screen, page, view, component, layout, or visual state; false only for pure backend, API, CLI, data, or non-visual changes',
     },
+    programDesign: {
+      type: 'object',
+      description: 'Concise plain-text Program Design card (ADR 0109) capturing internal code shape before implementation: file-tree diff, call-stack diff, key internal types/signatures, and risk flags deciding whether owner sign-off is required before Implement.',
+      properties: {
+        fileTreeDiff: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Concise +/-/~ path lines showing files added, modified, or removed',
+        },
+        callStackDiff: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Concise indented pseudocode lines showing control-flow and call-stack changes',
+        },
+        keySignatures: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Key internal types and function/method signatures introduced or changed',
+        },
+        addsNewSeam: {
+          type: 'boolean',
+          description: 'true when the change introduces a new module boundary, port/protocol, or public seam',
+        },
+        spansMultipleParts: {
+          type: 'boolean',
+          description: 'true when the change modifies two or more declared parts in binding.md ## Architecture',
+        },
+        touchesHighConsequenceCore: {
+          type: 'boolean',
+          description: 'true when the change modifies high-consequence core or ## Absolute paths',
+        },
+        touchesFormalModel: {
+          type: 'boolean',
+          description: 'true when the change introduces or modifies a state-machine, concurrency, or untrusted-input unit or any file matched by ## Formal verification - Mirrors: (model-first; ADR 0111)',
+        },
+      },
+      required: ['fileTreeDiff', 'callStackDiff', 'keySignatures', 'addsNewSeam', 'spansMultipleParts', 'touchesHighConsequenceCore', 'touchesFormalModel'],
+    },
     openQuestions: {
       type: 'array',
       items: {
@@ -530,7 +569,7 @@ const SPEC_SCHEMA = {
     },
     ...checkOutputField(true),
   },
-  required: ['slug', 'specPath', 'namedGates', 'testFiles', 'layersTouched', 'touchesUI', 'openQuestions', 'assumptions', 'dependencies', 'guardEdits', 'failingForRightReason', 'failures', 'checkOutput'],
+  required: ['slug', 'specPath', 'namedGates', 'testFiles', 'layersTouched', 'touchesUI', 'programDesign', 'openQuestions', 'assumptions', 'dependencies', 'guardEdits', 'failingForRightReason', 'failures', 'checkOutput'],
 }
 
 const DISPUTES_FIELD = {
@@ -694,6 +733,10 @@ const VISUAL_VERIFICATION_FIELD = {
         type: 'array',
         items: { type: 'string' },
         description: 'Visual defects spotted during screenshot inspection and fixed before returning (re-verified by screenshot); empty when the first capture was clean',
+      },
+      preview: {
+        type: 'string',
+        description: 'Optional preview URL or delivery note returned when binding.md configures the optional ui-preview convenience entry point; empty string when unused or applicable is false',
       },
     },
     required: ['applicable', 'command', 'surfaces', 'defectsFixed'],
@@ -1188,7 +1231,11 @@ Your tasks, in order:
      architecture) and to the parts its table declares, by name. Seams: each
      seam the feature adds or changes, its interface, and why the module behind it is deep
      (much behaviour behind a small interface) rather than a shallow wrapper. Considered: the
-     placements and shapes you weighed and rejected, each with the reason. Read the
+     placements and shapes you weighed and rejected, each with the reason. Also include a
+     concise plain-text **Program Design** block (ADR 0109) with: a file-tree diff (\`+\`/\`~\`/\`-\`),
+     a call-stack / control-flow diff in indented pseudocode, and the key internal types and
+     function signatures introduced or changed, and return those exact fields plus the risk flags
+     (\`addsNewSeam\`, \`spansMultipleParts\`, \`touchesHighConsequenceCore\`) in \`programDesign\`. Read the
      architecture decision record and the declared parts before placing anything, and keep the feature
      inside them; where the project records none, say so and place by the existing code's
      shape. Whether this change implies a change to the architecture is the question below
@@ -1363,7 +1410,7 @@ ${UNSTATED_RULE}
 ${DEPARTURE_RULE}
 
 Load the \`${COMPANIONS.tdd}\` skill and work its loop one slice at a time: run the listed
-tests, implement the smallest change that makes one pass, re-run, repeat. ${spec.touchesUI ? 'This feature touches a user interface (`touchesUI: true`): ' : 'If the change touches a user interface, '}load \`${COMPANIONS.ui_design}\` as well: \`shape\` before you build the surface,
+tests, implement the smallest change that makes one pass, re-run, repeat. ${spec.programDesign && spec.programDesign.touchesFormalModel ? 'This feature touches a formal model or state-machine/concurrency/untrusted-input unit (`touchesFormalModel: true`, ADR 0111): work **model-first** — (1) write or update the formal model (states, enabled actions, transitions, invariants) and verify it with the model checker to zero counterexamples BEFORE writing or modifying production code; (2) implement the production code second to conform to the verified model; (3) write or extend the state-space conformance harness in `just formal` so it exercises the model\'s full bounded reachable state space (every reachable state and enabled transition) against the real implementation, asserting post-state and invariant equivalence on every step (falling back to high-budget seeded trace conformance only when full enumeration exceeds the gate\'s time budget, with the bound recorded). ' : ''}${spec.touchesUI ? 'This feature touches a user interface (`touchesUI: true`): ' : 'If the change touches a user interface, '}load \`${COMPANIONS.ui_design}\` as well: \`shape\` before you build the surface,
 \`polish\` before you return, and DESIGN.md is the standard you build to. Visually verify every new
 or changed screen, route, component, and interactive state before returning: boot the live
 deliverable (via binding.md's \`start\` convenience entry point or the project's preview command),
@@ -1371,7 +1418,9 @@ capture rendered screenshots to temporary scratch space (never commit scratch sc
 each screenshot visually against DESIGN.md, fix any layout, spacing, contrast, overflow, or state
 defects you spot and re-capture to confirm, and return that evidence in \`visualVerification\`
 (the script forces \`request_changes\` when \`touchesUI\` is true and \`visualVerification\` is
-missing or incomplete). When no UI is touched, return \`visualVerification\` with
+missing or incomplete). If binding.md configures an optional \`ui-preview\` convenience entry point
+(not \`none:\`), run it after visual inspection and record its preview URL or delivery note in
+\`visualVerification.preview\` (ADR 0109). When no UI is touched, return \`visualVerification\` with
 \`applicable: false\` and empty fields. The spec's tests and expected text are fixed inputs: a test you believe wrong stays red and is
 named in \`notes\`. Only where an expected output is too large to state by hand may you record it
 with the recorded-output tool binding.md's \`## Tests\` section names, placing any recorded files
@@ -1645,6 +1694,7 @@ ${parentInput()}- The spec: \`${spec.specPath}\`
 - Any generated contract artefacts that binding.md names
 - Recorded outputs recorded by implement/fix with the tool: ${JSON.stringify(recordedOutputs || [])} (plus any recorded output added or altered in the diff, which the plugin's \`scripts/expect_outputs.py\` lists against the base branch)
 - Visual verification reported by implement/fix (\`spec.touchesUI=${spec.touchesUI === true}\`): ${JSON.stringify(visualVerification)}
+- Program Design from spec.md: ${JSON.stringify(spec.programDesign || null)}
 ${outsideInputs(CRITIC)} are outside your inputs:
 judge the spec against the ticket, and the code against the spec and the standards.
 
@@ -1699,13 +1749,17 @@ E. Inputs. ${INPUT_READINGS} A case is null when the change does not decide it a
 F. Design. Judge the change against the project's architecture: read the architecture decision
    record the \`## Architecture\` section of docs/process/binding.md names on its \`- Decision:\`
    line (the one that records the macro and micro architecture) and the parts its table declares
-   with what each may depend on, and the spec's Design section for what was decided and why. Issues on the \`design\`
-   axis are: a layer or seam violated, a module that reaches around the seam the architecture
-   declares for what it uses, logic placed in a layer that should not hold it, a dependency
-   direction the architecture does not allow, a shallow wrapper (a module whose interface is
-   nearly as large as what it hides, that only forwards), and a change that makes an
-   architecture decision (a new layer, a new kind of storage, a new process boundary) the spec
-   did not raise with the owner. Where the project records no architecture,
+   with what each may depend on, and the spec's Design section and \`programDesign\` (file-tree diff,
+   call-stack diff, key signatures; ADR 0109) for what was decided and why. Issues on the \`design\`
+   axis are: a layer, intra-part acyclicity, or composition-root rule violated, a module that reaches
+   around the seam the architecture declares for what it uses, logic placed in a layer that should not
+   hold it, a dependency direction the architecture does not allow, a shallow wrapper or artificial
+   spillover file, an unreachable/abort panic backdoor or a fail-open collapse of an arithmetic or
+   domain error into a zero or sentinel default, a silent departure from the approved \`programDesign\`
+   shape, a \`touchesFormalModel: true\` change that skipped model-first authoring or left reachable
+   model states and transitions unexercised against the real implementation (ADR 0111), and a change that
+   makes an architecture decision (a new layer, a new kind of storage, a new process boundary) the
+   spec did not raise with the owner. Where the project records no architecture,
    judge only the declared layers and the spec's own Design section.
 G. Cases no record states. A case you saw or measured where no record says which behaviour is right
    is no issue: return it as an \`unstated\` entry.
@@ -1873,6 +1927,57 @@ function tooLarge(stop, spec, extra) {
     requiredByOrchestrator: [
       'Commit nothing and open no PR. The ticket is too large to build as one change; splitting it is no product decision, so the orchestrator splits it and the owner is not asked',
       'Write a plan from `tooLarge.proposedSplit` (each part\'s `title` and `promises`, `summary` from its `criteria`) and run `drain.py split <ticket> --plan <file>`, which files the parts with the parent\'s label, each waiting on the one before, and closes the parent as split with its text untouched. It refuses a plan that adds, drops, rewords or doubles one of the ticket\'s `- [ ]` promises, and names the line; with no `proposedSplit`, divide the ticket\'s promises yourself, by what a person can use, and the spec at `specPath` says which criteria and tests there are to divide',
+    ],
+  }
+}
+
+function designApprovalReasons(spec) {
+  if (DESIGN_APPROVED) return []
+  const design = spec && spec.programDesign && typeof spec.programDesign === 'object' ? spec.programDesign : null
+  const reasons = []
+  if (design && design.addsNewSeam === true) reasons.push('adds a new seam')
+  const layers = Array.isArray(spec && spec.layersTouched) ? spec.layersTouched.filter(Boolean) : []
+  if ((design && design.spansMultipleParts === true) || layers.length >= 2) {
+    reasons.push(`spans multiple architecture parts (${layers.join(', ') || 'declared'})`)
+  }
+  if (design && design.touchesHighConsequenceCore === true) reasons.push('touches high-consequence core')
+  if (design && design.touchesFormalModel === true) {
+    reasons.push('touches a formal model or state-machine/concurrency/untrusted-input unit (model-first; ADR 0111)')
+  }
+  const size = spec && spec.changeSize
+  const est = spec && spec.changeEstimate
+  const autoCeiling = size && Number.isInteger(size.ceiling) && size.ceiling > 0 ? size.ceiling : null
+  const estLines = est
+    ? (Number.isInteger(size && size.lines) ? size.lines : 0) + (est.implementationLines || 0) + (est.recordLines || 0)
+    : null
+  if (autoCeiling !== null && estLines !== null && estLines > autoCeiling) {
+    reasons.push(`estimated product lines (${estLines}) exceed autonomous ceiling (${autoCeiling})`)
+  }
+  return reasons
+}
+
+function designStop(spec) {
+  const reasons = designApprovalReasons(spec)
+  if (!reasons.length) return null
+  log(`Blocked before Implement for Program Design approval: ${reasons.join('; ')}`)
+  return {
+    slug: SLUG,
+    ref: REF,
+    verdict: 'blocked',
+    ...FINDINGS_SO_FAR,
+    designApprovalRequired: true,
+    designApprovalReasons: reasons,
+    programDesign: spec.programDesign || null,
+    openQuestions: [],
+    guardEdits: [],
+    specPath: spec.specPath,
+    testFiles: spec.testFiles,
+    branch: BRANCH,
+    checkOutput: spec.checkOutput,
+    requiredByOrchestrator: [
+      'Present the plain-text `programDesign` card (`fileTreeDiff`, `callStackDiff`, `keySignatures`, and `designApprovalReasons`) to the owner in the terminal for approval or resteering (ADR 0109); if `touchesUI` is true and binding.md configures an optional `ui-preview` convenience, push a visual mockup there',
+      'Once the owner approves the Program Design, record `- Design approved: <summary>` under `## Answers` on the ticket and rerun the pipeline with `"designApproved": true` in `args`',
+      'Do not open a PR from a blocked run',
     ],
   }
 }
@@ -2377,6 +2482,8 @@ const kept = keptFromTicket(check)
 const assumedByRun = assumedCases(check)
 if (kept.length) log(`Ticket check: ${kept.length} promise(s) still left out of the plan, built as the ticket says`)
 if (assumedByRun.length) log(`Ticket check: ${assumedByRun.length} input case(s) still undecided, built with the safe answer`)
+const designGate = designStop(spec)
+if (designGate) return designGate
 
 phase('Implement')
 const impl = must(
@@ -2562,6 +2669,7 @@ return {
   filesChanged,
   recordedOutputs,
   touchesUI: spec.touchesUI === true,
+  programDesign: spec.programDesign || null,
   visualVerification: lastVisualVerification,
   critic: { ran: CRITIC, reason: CRITIC ? CRITIC_REASON : `the critic was not run: ${CRITIC_REASON || 'the preflight says it does not run'}` },
   criticFindings: critique.findings,
@@ -2623,7 +2731,7 @@ return {
     'adrSuggested, if set, is written in docs/adr/ in the same PR, under the next free number; the guard lets a new ADR through and asks the owner for one that supersedes another or carries a Relaxes: line',
     'every addition in recordNotes (each new term, Avoid item and ADR) is listed in the pull request under Decisions',
     'every entry in assumptions is listed in the pull request under Conjecture, with its refuter, for the owner to counter',
-    'when touchesUI is true, list the visually inspected surfaces (and any visual defects fixed) from visualVerification in the pull request description; keep scratch screenshots out of the commit',
+    'when touchesUI is true, list the visually inspected surfaces (and any visual defects fixed, plus visualVerification.preview when binding.md wired ui-preview) from visualVerification in the pull request description; keep scratch screenshots out of the commit',
     'after the change is committed, verdictRecord goes on stdin to the `merge-ready` entry point with `record`, and the docs/features/<slug>/verdict.json it writes is committed alone, last: a commit after it sends the merge to the owner',
     'the merge is the merge judge\'s to decide, never the orchestrator\'s: report `merge: agent` or `merge: owner` with the judge\'s reasons, and merge nothing by hand',
   ],

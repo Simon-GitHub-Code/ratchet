@@ -71,6 +71,9 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
     required = {proof for proofs in SHIPPED.proofs.values() for proof in proofs}
     assert required == set(SHIPPED.meanings)
     assert SHIPPED.proofs == {
+        "lint, near-all rules": ("silent-catch",),
+        "strict types": ("type-escape",),
+        "dependency direction": ("intra-part-cycle", "adapter-wired-outside-root"),
         "no prose comments": ("prose-comment", "doc-comment"),
         "telemetry emitted": ("outside-the-seam",),
         "changed flags off and on": ("broken-flag-state",),

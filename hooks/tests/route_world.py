@@ -97,6 +97,7 @@ ARCHITECTURE_RECORD = (
 )
 ARCHITECTURE_SECTION = (
     "\n" + architecture.SECTION + "\n\n- Decision: `{record}`\n"
+    "- Composition root: none: single-process fixture\n"
     f"- {comments.PUBLISHED}: {comments.NOT_A_LIBRARY}\n\n| Part | Path | May depend on |\n"
     "| --- | --- | --- |\n| rules | `src/rules/**` | nothing |\n| web | `src/**` | rules |\n"
 )

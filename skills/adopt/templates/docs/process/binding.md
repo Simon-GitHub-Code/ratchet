@@ -25,6 +25,7 @@ The shape of the system, chosen with the owner at adoption (ADR 0049 in the `rat
 The published interface is chosen with the architecture, since which surfaces are promises is the question `depended-on` reopens. Only a file it matches may carry a doc comment, and only while `- Application types:` declares `library` (ADR 0063).
 
 - Decision: <`docs/adr/NNNN-<slug>.md`, the decision record of the architecture>
+- Composition root: <globs of the sole wiring hub allowed to construct concrete adapters, each in backticks, or `none: <reason>`>
 - Published interface: <globs of the files whose doc comments are this library's promise to its users, each in backticks, or `none: not a library`>
 
 One row per part, inner to outer. `Path` is the globs of the files that belong to the part, each in backticks. `May depend on` names other parts of this table, comma-separated, or `nothing`.
@@ -71,12 +72,13 @@ Every entry point is one command that exits non-zero on any failure. `check` is 
 | bite-one | `just bite-one` |
 | triggers | `just triggers` |
 
-The second table's entry points are conveniences for the roles and the owner, which no gate requires or runs: `test-files <file>...` runs the tests named, or every test, with the runner the Tests section names, bound or not; `start` runs the deliverable for a person and prints where to open it.
+The second table's entry points are conveniences for the roles and the owner, which no gate requires or runs: `test-files <file>...` runs the tests named, or every test, with the runner the Tests section names, bound or not; `start` runs the deliverable for a person and prints where to open it; `ui-preview` (optional; ADR 0109) captures and delivers a visual preview (walkthrough recording or rendered mockup/diagram image) to the owner's configured preview channel, or prints a no-op notice when no notifier is configured.
 
 | Convenience | Command |
 | --- | --- |
 | test-files | `just test-files` |
 | start | `just start` |
+| ui-preview | `just ui-preview` |
 
 ## Gates
 
@@ -185,7 +187,7 @@ One bullet per tier 0 or tier 1 gate, keyed by the last word of its entry point:
 
 ## Triggers
 
-Where each `code:<kind>` trigger of the Gates table finds its instances in this stack (ADR 0028). One row per kind that a question asked of this repository's application types names, and one per kind whose arrival reopens the architecture, whatever the types (ADR 0052); `skills/method/application-types.toml` in the `ratchet` plugin lists the kinds and what each means. `Paths` are comma-separated globs over tracked files. Without a `Pattern` each matching file is one instance; with one, each matching line is, and a literal `|` in it is written `\|`. A repository that never has the kind writes `none: <reason>`. The `triggers` gate counts instances at the merge base and at head, reads this table as the merge base holds it, and holds the rule that the change that brings a kind is free, in any number of files, and a later one that adds another instance while a row it owes is still `later:`, or while the architecture review its arrival reopened has not landed as a decision record, is red.
+Where each `code:<kind>` trigger of the Gates table finds its instances in this stack (ADR 0028). One row per kind that a question asked of this repository's application types names, and one per kind whose arrival reopens the architecture, whatever the types (ADR 0052); `skills/method/application-types.toml` in the `ratchet` plugin lists the kinds and what each means. `Paths` are comma-separated globs over tracked files. Without a `Pattern` each matching file is one instance; with one, each matching line is, and a literal `|` in it is written `\|`. For `untrusted-input`, write a content `Pattern` matching deserialization, schema/pattern validation, or external-byte decoding over the product paths rather than a speculative empty folder glob. A repository that never has the kind writes `none: <reason>`. The `triggers` gate counts instances at the merge base and at head, reads this table as the merge base holds it, and holds the rule that the change that brings a kind is free, in any number of files, and a later one that adds another instance while a row it owes is still `later:`, or while the architecture review its arrival reopened has not landed as a decision record, is red.
 
 | Kind | Paths | Pattern |
 | --- | --- | --- |
@@ -332,7 +334,7 @@ Where expect tests keep recorded outputs (files or inline snapshots) beside the 
 
 ## Limits
 
-<The ceilings the gates hold, per path group where they differ: size and complexity (cognitive and cyclomatic complexity, nesting depth, unit and file length); change size per pull request; performance (latency, allocation, bundle size); load (the arrival rate the `load` gate drives, the percentile latency and the error rate it must hold, the concurrency and seconds of the `load-smoke`). Hard limits: split the unit rather than raise one.>
+<The ceilings the gates hold, per path group where they differ: function-level complexity and length (cognitive and cyclomatic complexity, nesting depth, function length) paired with a generous runaway per-file length guard (recommended soft warning ~600 lines, hard ceiling ~1,000 lines, rather than a tight 400-line cliff; ADR 0108); change size per pull request; performance (latency, allocation, bundle size); load (the arrival rate the `load` gate drives, the percentile latency and the error rate it must hold, the concurrency and seconds of the `load-smoke`). Split complex functions rather than raising complexity limits, and prefer cohesive deep modules over shallow spillover files.>
 
 ## Telemetry
 

@@ -396,6 +396,12 @@ def test_check_unrecorded_catches_zero_da_lines_and_missing_files_in_lcov(tmp_pa
     assert coverage_groups.problems(root, [info], check_unrecorded=True) == [expected]
     info.write_text("TN:\nSF:src/app/b.py\nDA:1,1\nDA:2,0\nend_of_record\n", encoding="utf-8")
     assert coverage_groups.problems(root, [info], check_unrecorded=True) == [expected]
+    stale = thresholds + '\n[typescript.coverage.dead]\npaths = ["src/gone/**"]\nabsolute = true\n'
+    (root / "quality/thresholds.toml").write_text(stale, encoding="utf-8")
+    assert coverage_groups.problems(root, [info], check_unrecorded=True) == [
+        expected,
+        "typescript.coverage.dead matches no tracked file on disk (stale absolute path)",
+    ]
 
 
 def test_only_restricts_judgement_and_unrecorded_checks_and_fails_closed(

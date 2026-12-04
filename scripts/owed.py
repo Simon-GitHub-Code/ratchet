@@ -36,6 +36,16 @@ NEVER: dict[tuple[str, str | None], str] = {
     ): "the changed-code mutation gate fails on the recipe, whatever the ledger says",
     ("quality", "quality/thresholds.toml"): "ratchet-lowered reads the file and is red without it",
     ("quality", "quality/mutation-register.toml"): "the mutation gates read the register",
+    (
+        "topology",
+        None,
+    ): "intra-part acyclicity and composition-root wiring are immediate anti-rot invariants"
+    " (ADR 0107)",
+    (
+        "floor_proofs",
+        None,
+    ): "standard-stakes type-escape and silent-catch proofs are immediate floor invariants"
+    " (ADR 0107)",
 }
 FILL_FIRST = frozenset(
     {

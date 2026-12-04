@@ -60,15 +60,15 @@ In the `pre-commit` hook (`tier0-staged`), tier 0 splits into per-file or staged
 | Question | What commonly answers it |
 | --- | --- |
 | Is every file in one canonical form? | a formatter in check mode, leaving `docs/features/*/verdict.json` out so it accepts the verdict record `merge_ready.py record` writes |
-| Does the code break any rule a linter can state? | a linter with near-all rules on; each opt-out carries a written reason |
-| Is every type as strict as the language allows? | the strictest static checking the language offers; its dynamic escape hatch is banned |
-| Do dependencies point only the way the design says? | a dependency tool over the imports, and a fitness test that checks it again |
+| Does the code break any rule a linter can state? | a linter with near-all rules on; each opt-out carries a written reason; bans empty error-handling blocks everywhere and untyped catch-and-swallow outside tested I/O adapter boundaries (`silent-catch` bite; ADR 0107) |
+| Is every type as strict as the language allows? | the strictest static checking the language offers; unchecked dynamic types, unchecked casts, and unguarded unwraps are banned in product code (`type-escape` bite; ADR 0107) |
+| Do dependencies point only the way the design says? | a dependency tool over the imports and a fitness test checking it again, enforcing intra-part acyclicity (`intra-part-cycle` bite) and, when `## Architecture` declares a `- Composition root:`, single-root adapter wiring (`adapter-wired-outside-root` bite; ADR 0107) |
 | Is everything reachable and declared? | dead-code and dependency-hygiene tools |
 | Is the build held to the same bar as the product? | shell, CI and config linters |
 | Is anything secret in the commit, the tree or the history? | a secret scanner |
 | Is every feature flag declared once, owned, off when new and due for removal? | the method's flags gate over `flags.toml`, one `[[flag]]` table per flag: `key`, `owner`, `default`, a `remove-by` date or `permanent = true`, and a `reason` of twenty characters or more |
 | Is every dependency, action and image pinned exactly, and every CI job least-privileged? | lockfile matches the manifest with no floating range; actions and images pinned by digest; workflow permissions declared and minimal |
-| Is every unit within its size and complexity limits? | the linter's size and complexity rules plus a fitness test, with the numbers the binding's Limits section holds; a hard limit, split the unit |
+| Is every unit within its size and complexity limits? | the linter's function complexity, nesting, and length rules plus a fitness test, paired with a generous runaway per-file length guard (soft warning ~600, hard cap ~1,000) rather than a 400-line cliff (ADR 0108); the binding holds the numbers |
 | Did the count of TODO, FIXME, HACK and XXX markers rise? | counted at the merge base and at head, never stored |
 | Is every comment a directive a tool reads? | the method's comments gate over the binding's lister: a comment only on a line a Suppressions kind matches, a doc comment only in a library's published interface; what existed at adoption is owed until it is gone |
 | Does prose use the glossary too? | a prose linter carrying the _Avoid_ lists over docs and comments |
@@ -230,7 +230,7 @@ Each group says why its questions wait for that trigger and no later. A row's ap
 | `code:listener`: a server, a worker loop, a consumer | shuts down gracefully (1) | The shutdown path is written once, beside the loop. Added later, it meets work in flight the loop was never built to finish. |
 | `code:stored-format`: a schema, migration or file format written and read back | old data still loads (1); under `high-consequence` stakes also rolls back safely (1), idempotency and concurrent write safety (1), schema and ledger integrity (1) | A fixture of an old version can only be captured while that version exists. |
 | `code:public-interface`: an exported symbol, a published route or schema | contract drift (1), public surface changed on purpose (1), documentation coverage (1, a library only), deep interface conformance (2) | Before there is a surface there is nothing to snapshot. After it, a change to it should be on purpose, and its documentation ratchets from the size it had. |
-| `code:untrusted-input`: a parser or decoder of outside bytes | fuzzing (2), symbolic checking (2), formal verification of untrusted input (2) | A fuzz target sits beside one parser. Its corpus grows from the first run, and a solver takes the branches it cannot reach. |
+| `code:untrusted-input`: a parser or decoder of outside bytes | fuzzing (2), symbolic checking (2), formal verification of untrusted input (2) | A fuzz target sits beside one parser. Its corpus grows from the first run, and a solver takes the branches it cannot reach. Match with a content `Pattern` over product paths (deserializers, schema/pattern validators, token decoders), not a speculative empty folder glob. |
 | `code:user-interface`: a page, screen or component | accessibility (2) | Accessible components are built, not retrofitted: the fortieth screen copies the first. |
 | `code:container`: an image or infrastructure file | configuration hardening (1), artefact and image scan (1) | Nothing to scan before there is an image; one hardened container build file is the template for the rest. |
 | `code:dependency`: a shipped third-party package | shipped-dependency audit (1) | An audit with no dependency audits nothing. |

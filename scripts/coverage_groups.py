@@ -256,14 +256,16 @@ def unrecorded(
     for group in found:
         if not group.absolute:
             continue
-        for path in candidates:
-            if gatelib.matches(path, group.paths):
-                tally = files.get(path)
-                if tally is None or tally.lines == 0:
-                    faults.append(
-                        f"{path} in {group.key} has no recorded executable lines in the coverage"
-                        " report"
-                    )
+        matched = [path for path in candidates if gatelib.matches(path, group.paths)]
+        if only is None and not matched and not any(gatelib.matches(p, group.paths) for p in files):
+            faults.append(f"{group.key} matches no tracked file on disk (stale absolute path)")
+            continue
+        for path in matched:
+            tally = files.get(path)
+            if tally is None or tally.lines == 0:
+                faults.append(
+                    f"{path} in {group.key} has no recorded executable lines in the coverage report"
+                )
     return faults
 
 

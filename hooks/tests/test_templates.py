@@ -315,8 +315,8 @@ def test_a_recipe_learns_its_shard_from_the_environment_and_is_whole_without_one
     assert 'report="$(' in body, "coverage keeps report.py's exit status"
     assert "--reader coverage --path " in body, "coverage asks for its path"
     assert (
-        '&& {{plugin_py}} "{{ratchet_plugin}}/scripts/coverage_groups.py" --report "$report"'
-        in body
+        '&& {{plugin_py}} "{{ratchet_plugin}}/scripts/coverage_groups.py"'
+        ' --report "$report" --check-unrecorded' in body
     )
     assert "--report coverage.xml" not in recipe("coverage")
     assert "test_runner" in recipe("suite-report"), "the producer runs the runner adoption set up"
@@ -547,8 +547,8 @@ def test_start_and_test_files_are_entry_points_and_in_no_tier() -> None:
         "weekly_gates",
     )
     for name in lists:
-        assert not {"start", "test-files"} & set(gate_list(name)), name
-    assert {"start", "test-files"} <= all_recipes()
+        assert not {"start", "test-files", "ui-preview"} & set(gate_list(name)), name
+    assert {"start", "test-files", "ui-preview"} <= all_recipes()
 
 
 def entry_point_blocks() -> tuple[list[str], list[list[str]]]:

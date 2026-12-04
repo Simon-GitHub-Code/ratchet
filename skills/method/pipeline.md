@@ -18,7 +18,7 @@ Each role does its work with the other plugins' skills. The method fixes what a 
 
 - numbered Given/When/Then criteria: one for every promise the ticket makes, and, for each thing users or other systems send the product, one each for an empty, an oversized and a hostile value;
 - glossary terms;
-- a Design section: placement tied to the architecture ADR and the declared layers, the seams it adds or changes and why each module behind one is deep, and what was considered and rejected;
+- a Design section: placement tied to the architecture ADR and the declared layers, the seams it adds or changes and why each module behind one is deep, what was considered and rejected, and a concise **Program Design** block (ADR 0109, ADR 0111): a file-tree diff (`+`/`~`/`-`), a call-stack / control-flow diff in indented pseudocode, the key internal types and function signatures introduced or changed, and `touchesFormalModel` when introducing or modifying a state machine, concurrency protocol, untrusted-input parser, or `- Mirrors:` file;
 - the seams under test;
 - the telemetry that shows each criterion working;
 - the feature flag that gates the behaviour, or why there is none;
@@ -61,7 +61,7 @@ Done when every promise of the ticket has its reading in `ticketPromises`, and e
 
 ### Implement
 
-- **Works with:** `mattpocock-skills:tdd`, one slice at a time; `impeccable` (`shape`, then `polish`) for any user interface.
+- **Works with:** `mattpocock-skills:tdd`, one slice at a time; `impeccable` (`shape`, then `polish`) for any user interface. When `programDesign.touchesFormalModel` is `true`, work **model-first** (ADR 0111): author or update the formal model and verify it to zero counterexamples first, write the conforming production code second, and exercise the model's full bounded reachable state space (every reachable state and enabled transition) against the real implementation.
 - **Sees:** the spec and its tests, the paths named, and each promise the run kept from the ticket and each input case it assumed after the amend.
 - **Never sees:** the ticket, the spec author's reasoning.
 - The spec's tests and expected text are fixed inputs: only where an expected output is too large to state by hand may implement record it with the recorded-output tool, placing any recorded files beside the tests (never under `quality/**`) and returning each such path in `recordedOutputs` for the reviewer; it never re-accepts an existing recorded output silently.
@@ -99,7 +99,7 @@ Done when every attack above is done, every finding carries the command and outp
   - axis B, the standards, the telemetry and the flag among them;
   - axis C, guard paths;
   - axis D, the ticket, and axis E, the inputs: starting from the readings the ticket check settled, and not arguing them again, whether the change as built still keeps each promise and decides each input case as `spec.md` states, or as the settled reading states where the run kept the promise from the ticket or assumed the case;
-  - axis F, the design, with `mattpocock-skills:codebase-design`'s vocabulary: the change against the architecture ADR and the declared layers (a layer or seam violated, a module that bypasses a declared seam, logic in the wrong layer, a new dependency direction, a shallow wrapper, an architecture decision the spec did not raise).
+  - axis F, the design, with `mattpocock-skills:codebase-design`'s vocabulary: the change against the architecture ADR, the declared layers, and the spec's `programDesign` (a layer, acyclicity, or composition-root rule violated, a module that bypasses a declared seam, logic in the wrong layer, a new dependency direction, a shallow wrapper or spillover file, an architecture decision the spec did not raise, or a silent departure from the approved file-tree/call-stack/signature shape).
 - It approves only with no blocker or major issue, no dropped promise, no undecided input case, no undisputed guard change, and `check` exit 0.
 
 Done when axes A to F are judged and the verdict approves only under that rule.
@@ -136,6 +136,7 @@ The script is a pure function of its arguments and the agents' structured result
    - A non-empty `guardEdits` stops the run the same way: criteria that need a guard path changed (an import contract, a shared test fixture, a row of the binding's Architecture table, the definition of a term the glossary already has) cannot be met by a run with no owner at the keyboard. The owner lands those edits first, or asks this session to make the guard edits and build the ticket while present and merges the change.
    - A word the glossary lacks is not a guard edit where the manifest marks the glossary `edit = "append"`: the spec role adds the term with its *Avoid* list, the guard lets an addition through, and the pull request lists it.
 2. **Ticket check.** A gap the check finds, a promise `dropped` or `bent` or an input case no criterion decides, goes back to the spec role, which amends `spec.md` once while no code exists, and the check reads it again. After that the run decides, and the script asks the owner nothing.
+   - **Risk-tiered Program Design checkpoint (ADR 0109):** once the spec passes Ticket Check, if `args.designApproved` is not true and the spec's `programDesign` triggers a high-leverage condition (`addsNewSeam`, `spansMultipleParts` or `layersTouched.length >= 2`, `touchesHighConsequenceCore`, or estimated product lines above the autonomous ceiling), the pipeline stops before `Implement` with `verdict: "blocked"` and `designApprovalRequired: true`, returning the plain-text `programDesign` card (file-tree diff, call-stack diff, key signatures) for fast review. Small, single-part contained slices auto-proceed without pausing. When the binding configures an optional `ui-preview` convenience entry point, pre-code visual mockups or diagrams may be pushed there for visual review.
    - **A promise still `dropped`** is kept from the ticket. The readings the script settles say, in the ticket's words, that the app does it. The implementer builds it with a test, and the review judges the build against it. It joins the `assumptions` as "the plan left this out, so it was built as your ticket says", which the owner overrules as he would any assumption. A ticket line about how the change is built, such as a tool to run, is kept the same way.
    - **A case still undecided** takes the safe answer the same way (an empty value: nothing is saved and nothing breaks; an oversized one: refused with a message, saving nothing and keeping what the user typed; a hostile one: kept as plain text that does nothing, shown as text and never run, followed or used as a path), and joins the `assumptions` under the input's plain name.
    - **A promise still read as `bent`** is a reading the two roles do not share. It joins the `assumptions` and holds nothing.

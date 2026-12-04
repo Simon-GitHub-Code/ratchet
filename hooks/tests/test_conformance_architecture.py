@@ -5,6 +5,10 @@ import pytest
 
 import architecture
 import conformance
+import owed
+import project_bite
+import triggers
+from tests.repos import repository
 from tests.test_conformance import BINDING, Mutate, pristine, remove, replace
 
 RECORD = conformance.SELF_TEST_RECORD
@@ -130,3 +134,89 @@ def test_the_record_readers_take_only_structure() -> None:
         "## Reversal cost\n\nA day to move the store, nothing else redone.\n"
     )
     assert architecture.record_problems(whole) == []
+
+
+def test_topology_and_floor_proofs_are_enforced_and_never_owed(repo: Path) -> None:
+    assert list(conformance.check_topology(repo)) == []
+    assert list(conformance.check_floor_proofs(repo)) == []
+    assert owed.never(("topology", "docs/process/binding.md", "any"))
+    assert owed.never(("floor_proofs", "quality/bites.toml", "any"))
+
+    binding = repo / BINDING
+    binding.write_text(
+        binding.read_text(encoding="utf-8").replace(
+            "- Composition root: `src/cli/**`",
+            "- Composition root: none: pure library with no concrete adapter wiring",
+        ),
+        encoding="utf-8",
+    )
+    bites = repo / project_bite.REGISTRY
+    bites.write_text(
+        bites.read_text(encoding="utf-8").replace('proof = "adapter-wired-outside-root"\n', ""),
+        encoding="utf-8",
+    )
+    assert list(conformance.check_topology(repo)) == []
+
+    bites.write_text(
+        bites.read_text(encoding="utf-8")
+        .replace('proof = "intra-part-cycle"\n', "")
+        .replace('proof = "type-escape"\n', "")
+        .replace('proof = "silent-catch"\n', ""),
+        encoding="utf-8",
+    )
+    topo = [str(f) for f in conformance.check_topology(repo)]
+    floor = [str(f) for f in conformance.check_floor_proofs(repo)]
+    assert any("intra-part-cycle" in line for line in topo)
+    assert any("type-escape" in line for line in floor)
+    assert any("silent-catch" in line for line in floor)
+    assert project_bite.proof_of(project_bite.Unplantable("lint", "a")) is None
+
+
+def test_coverage_unrecorded_and_untrusted_input_trigger_guards(repo: Path, tmp_path: Path) -> None:
+    justfile = repo / "justfile"
+    thresholds = repo / "quality/thresholds.toml"
+    assert list(conformance.coverage_unrecorded_problems(repo)) == []
+
+    original_just = justfile.read_text(encoding="utf-8")
+    justfile.write_text(original_just.replace(" --check-unrecorded", ""), encoding="utf-8")
+    assert list(conformance.coverage_unrecorded_problems(repo)) == []
+
+    thresholds.write_text(
+        thresholds.read_text(encoding="utf-8")
+        + '\n[python.coverage.core]\npaths = ["src/core/**"]\nabsolute = true\n',
+        encoding="utf-8",
+    )
+    missing = [str(f) for f in conformance.coverage_unrecorded_problems(repo)]
+    assert len(missing) == 1
+    assert "--check-unrecorded" in missing[0]
+
+    justfile.write_text(original_just, encoding="utf-8")
+    assert list(conformance.coverage_unrecorded_problems(repo)) == []
+    justfile.unlink()
+    assert list(conformance.coverage_unrecorded_problems(repo)) == []
+
+    git_repo = repository(tmp_path / "gitrepo", {"src/app.py": "x = 1\n"})
+    binding = repo / BINDING
+    text = binding.read_text(encoding="utf-8")
+    kinds, _ = triggers.parse(text)
+    assert list(conformance.untrusted_input_trigger_problems(git_repo, kinds)) == []
+
+    active = {
+        "entry-point": triggers.Kind("entry-point", ("src/**",), None),
+        "untrusted-input": triggers.Kind("untrusted-input", ("src/parsers/**",), None),
+    }
+    found = [str(f) for f in conformance.untrusted_input_trigger_problems(git_repo, active)]
+    assert len(found) == 1
+    assert "empty folder glob" in found[0]
+
+    inactive_entry = {
+        "entry-point": triggers.Kind("entry-point", ("nonexistent/**",), None),
+        "untrusted-input": triggers.Kind("untrusted-input", ("src/parsers/**",), None),
+    }
+    assert list(conformance.untrusted_input_trigger_problems(git_repo, inactive_entry)) == []
+
+    matched_untrusted = {
+        "entry-point": triggers.Kind("entry-point", ("src/**",), None),
+        "untrusted-input": triggers.Kind("untrusted-input", ("src/**",), None),
+    }
+    assert list(conformance.untrusted_input_trigger_problems(git_repo, matched_untrusted)) == []
