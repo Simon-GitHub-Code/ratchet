@@ -80,8 +80,19 @@ def plugin_pin_section(binding: str, plugin: Path) -> Section:
     return Section("plugin-pin", "green", line.removeprefix("plugin-pin: "))
 
 
-def hooks_section(root: Path) -> Section:
-    problem = hooks_installed.check(root)
+def hooks_section(
+    root: Path,
+    *,
+    probe_hooks: bool = True,
+    hook_timeout: float | None = None,
+) -> Section:
+    if not probe_hooks:
+        return Section("hooks", "warn", "skipped (--no-hook-probe)")
+    problem = (
+        hooks_installed.check(root)
+        if hook_timeout is None
+        else hooks_installed.check(root, timeout=hook_timeout)
+    )
     if problem is not None:
         return Section("hooks", "red", problem.detail, (f"fix: {problem.produce}",))
     return Section("hooks", "green", "installed and answering")
@@ -315,7 +326,13 @@ def binding_review_section(binding: str) -> Section:
     )
 
 
-def audit(root: Path, plugin: Path) -> list[Section]:
+def audit(
+    root: Path,
+    plugin: Path,
+    *,
+    probe_hooks: bool = True,
+    hook_timeout: float | None = None,
+) -> list[Section]:
     binding = gatelib.read_text(root / gatelib.BINDING) or ""
     branch = default_branch(root)
     bites = project_bite.registry_check(root)
@@ -326,7 +343,7 @@ def audit(root: Path, plugin: Path) -> list[Section]:
         return [
             conformance_section(red, [str(item) for item in bites.unchecked]),
             plugin_pin_section(binding, plugin),
-            hooks_section(root),
+            hooks_section(root, probe_hooks=probe_hooks, hook_timeout=hook_timeout),
             settings_section(root),
             incidents_section(root),
             triggers_section(root),
@@ -373,8 +390,20 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--root", default=".")
     parser.add_argument("--plugin", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--no-hook-probe", action="store_true")
+    parser.add_argument("--hook-timeout", type=float, default=None)
     options = parser.parse_args(argv[1:])
-    sections = audit(Path(options.root).resolve(), Path(options.plugin).resolve())
+    root_path = Path(options.root).resolve()
+    plugin_path = Path(options.plugin).resolve()
+    if options.no_hook_probe or options.hook_timeout is not None:
+        sections = audit(
+            root_path,
+            plugin_path,
+            probe_hooks=not options.no_hook_probe,
+            hook_timeout=options.hook_timeout,
+        )
+    else:
+        sections = audit(root_path, plugin_path)
     print(render_json(sections) if options.as_json else render_text(sections), end="")
     return 1 if any(section.status == "red" for section in sections) else 0
 

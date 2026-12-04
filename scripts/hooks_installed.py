@@ -108,12 +108,13 @@ def run_hook(argv: list[str], *, token: Path, log: Path, deadline: float) -> int
             return None
 
 
-def run_hooks(root: Path, git_options: Sequence[str]) -> Probe:
+def run_hooks(root: Path, git_options: Sequence[str], *, timeout: float | None = None) -> Probe:
+    limit = TIMEOUT if timeout is None else timeout
     with tempfile.TemporaryDirectory(prefix="ratchet-hooks-") as scratch:
         message = Path(scratch) / "message"
         message.write_text("probe\n", encoding="utf-8")
         for hook in HOOKS:
-            deadline = time.monotonic() + TIMEOUT
+            deadline = time.monotonic() + limit
             token, log = Path(scratch) / hook, Path(scratch) / f"{hook}.log"
             argv = ["git", "-C", str(root), *git_options, "hook", "run", "--ignore-missing", hook]
             if hook == "commit-msg":
@@ -211,7 +212,8 @@ def unprobeable(root: Path) -> Problem | None:
     return None
 
 
-def unanswered(root: Path, hooks: Path, probe: Probe) -> Problem:
+def unanswered(root: Path, hooks: Path, probe: Probe, *, timeout: float | None = None) -> Problem:
+    limit = TIMEOUT if timeout is None else timeout
     if probe.answer is Answer.FAILED:
         return Problem(
             f"{probe.detail}, so whether a commit would run tier 0 is not known; git would refuse"
@@ -221,7 +223,7 @@ def unanswered(root: Path, hooks: Path, probe: Probe) -> Problem:
         )
     if probe.answer is Answer.TIMED_OUT:
         return Problem(
-            f"a commit hook had not finished after {TIMEOUT:g} seconds, so whether a commit would"
+            f"a commit hook had not finished after {limit:g} seconds, so whether a commit would"
             " run tier 0 is not known. A busy machine is the usual cause",
             "run this again when the machine is quieter. If it happens on a quiet machine, time"
             " `git hook run pre-commit`: something the hooks run before they reach the"
@@ -229,23 +231,25 @@ def unanswered(root: Path, hooks: Path, probe: Probe) -> Problem:
             owner=False,
         )
     scopes = hooks_path_scopes(root)
-    own = bool(scopes) and run_hooks(root, ("-c", f"core.hooksPath={hooks}")).answer is (
-        Answer.ANSWERED
-    )
+    own = bool(scopes) and run_hooks(
+        root, ("-c", f"core.hooksPath={hooks}"), timeout=limit
+    ).answer is (Answer.ANSWERED)
     return diagnose(
         scopes, repo_installed=own, hooks=hooks, source=mechanism(root), entry=install_entry(root)
     )
 
 
-def check(root: Path) -> Problem | None:
+def check(root: Path, *, timeout: float | None = None) -> Problem | None:
     hooks = hooks_dir(root)
     if hooks is None:
         return Problem(f"{root} is not a git repository", "run `git init` there")
     blocked = unprobeable(root)
     if blocked is not None:
         return blocked
-    probe = run_hooks(root, ())
-    return None if probe.answer is Answer.ANSWERED else unanswered(root, hooks, probe)
+    probe = run_hooks(root, (), timeout=timeout)
+    return (
+        None if probe.answer is Answer.ANSWERED else unanswered(root, hooks, probe, timeout=timeout)
+    )
 
 
 def report(problem: Problem | None) -> int:

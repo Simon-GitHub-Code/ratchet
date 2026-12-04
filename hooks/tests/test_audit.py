@@ -67,6 +67,19 @@ def test_plugin_pin_hooks_settings_and_incidents_sections(
     assert "run pre-commit install" in bad_hooks.items[0]
     monkeypatch.setattr(audit.hooks_installed, "check", lambda _root: None)
     assert audit.hooks_section(tmp_path).status == "green"
+    skipped = audit.hooks_section(tmp_path, probe_hooks=False)
+    assert skipped.status == "warn"
+    assert "skipped" in skipped.summary
+    seen_timeouts: list[float] = []
+
+    def check_with_timeout(_root: Path, *, timeout: float) -> hooks_installed.Problem | None:
+        seen_timeouts.append(timeout)
+        return None
+
+    monkeypatch.setattr(audit.hooks_installed, "check", check_with_timeout)
+    assert audit.hooks_section(tmp_path, hook_timeout=7.5).status == "green"
+    assert seen_timeouts == [7.5]
+    assert audit.main(["audit.py", "--root", str(tmp_path), "--no-hook-probe"]) == 1
 
     drift = settings_rules.Drift("missing rule", settings_rules.Fault.MISSING)
     monkeypatch.setattr(audit.settings_rules, "drifts", lambda _root: [drift])
