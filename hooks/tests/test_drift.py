@@ -87,11 +87,9 @@ def test_parse_and_analyze_commits_cochange_and_hotspots() -> None:
     assert drift.parse_git_commits(raw) == [["src/a.py", "src/b.py"], ["src/a.py"]]
     assert drift.parse_git_commits("") == []
 
-    # Fewer than MIN_COMMITS -> silent
     total, co, hot = drift.analyze_commits([["a.py", "b.py"]] * 4)
     assert (total, co, hot) == (4, [], [])
 
-    # Bulk refactor (> MAX_COMMIT_FILES) ignored; window respected
     bulk = [f"f{i}.py" for i in range(drift.MAX_COMMIT_FILES + 5)]
     commits = [bulk, [], *([["a.py", "b.py"]] * 6), *([["c.py"]] * 12)]
     total, co, hot = drift.analyze_commits(commits, window=10)
@@ -121,7 +119,6 @@ def test_end_to_end_drift_proposals_decline_and_retrigger(
     write(root, "src/domains/cli.py", "b = 0\n")
     commit(root, "chore: seed")
 
-    # Initially too few product commits, but crowding is active
     assert drift.proposals(root) != []
 
     for step in range(1, 6):
@@ -135,7 +132,6 @@ def test_end_to_end_drift_proposals_decline_and_retrigger(
     assert "hotspot `src/kernel/ports.py`" in props[0]
     assert "file-cap crowding (5/7 files near 200-line limit)" in props[0]
 
-    # CLI --json and text output
     capsys.readouterr()
     assert drift.main(["drift.py", "--root", str(root), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
@@ -147,13 +143,11 @@ def test_end_to_end_drift_proposals_decline_and_retrigger(
     assert drift.main(["drift.py", "--root", str(root)]) == 0
     assert "structural-drift tripwire" in capsys.readouterr().out
 
-    # Decline via route.py --decline drift snoozes unchanged signals
     capsys.readouterr()
     assert route.decline(root, drift.EVENT) == 0
     assert "snoozed" in capsys.readouterr().out
     assert drift.proposals(root) == []
 
-    # Declining again when nothing is active returns 2
     capsys.readouterr()
     assert route.decline(root, drift.EVENT) == 2
     assert "nothing to decline" in capsys.readouterr().out
@@ -200,7 +194,6 @@ def test_measure_handles_binary_file_and_no_limit(tmp_path: Path) -> None:
     commit(no_limit, "feat: add a")
     assert drift.measure(no_limit).crowding is None
 
-    # Partial fresh signals in format_proposal (one declined, one fresh)
     partial_report = drift.Report(
         commits=10,
         cochanges=(drift.CoChange("a.py", "b.py", 5, 10),),
