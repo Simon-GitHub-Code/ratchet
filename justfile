@@ -23,10 +23,10 @@ tier1: sync
     {{parallel}} -- {{tier1_gates}}
 
 check: sync
-    {{parallel}} -- {{tier0_gates}} {{tier1_gates}}
+    {{parallel}} --first {{tier0_gates}} -- {{tier0_gates}} {{tier1_gates}}
 
 check-fast: sync
-    {{parallel}} --fail-fast -- {{tier0_gates}} {{tier1_gates}}
+    {{parallel}} --fail-fast --first {{tier0_gates}} -- {{tier0_gates}} {{tier1_gates}}
 
 sync:
     uv sync --locked
