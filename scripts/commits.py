@@ -29,8 +29,11 @@ SQUASH_NUMBER = re.compile(r" \(#\d+\)$")
 PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
 
 
-def pr_title_from_event() -> str | None:
+def pr_title_from_event(root: Path) -> str | None:
     if os.environ.get("GITHUB_EVENT_NAME") not in PR_EVENTS:
+        return None
+    workspace = os.environ.get("GITHUB_WORKSPACE", "").strip()
+    if workspace and root != Path(workspace).resolve():
         return None
     raw_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
     if not raw_path:
@@ -92,7 +95,7 @@ def main(argv: list[str]) -> int:
     else:
         subjects = gatelib.subjects(root, base)
     found = problems(subjects)
-    title = pr_title_from_event()
+    title = pr_title_from_event(root)
     if title is not None:
         found.extend(f"PR title: {fault}" for fault in faults(title))
     return gatelib.report("commits", found, base)

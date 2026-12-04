@@ -440,37 +440,42 @@ def test_the_number_a_squash_merge_appends_is_not_counted() -> None:
 def test_pr_title_from_github_event_is_validated(
     tmp_path: Path, capsys: Out, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    root = repository(tmp_path / "repo")
+    branch(root)
+    commit(root, "feat(core): short commit")
+
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
-    assert commits.pr_title_from_event() is None
+    monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+    assert commits.pr_title_from_event(root) is None
 
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
-    assert commits.pr_title_from_event() is None
+    assert commits.pr_title_from_event(root) is None
 
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
-    assert commits.pr_title_from_event() is None
+    assert commits.pr_title_from_event(root) is None
 
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path / "other"))
+    assert commits.pr_title_from_event(root) is None
+
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(root))
     missing = tmp_path / "missing.json"
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(missing))
-    assert commits.pr_title_from_event() is None
+    assert commits.pr_title_from_event(root) is None
 
     event = tmp_path / "event.json"
     event.write_text("not json", encoding="utf-8")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
-    assert commits.pr_title_from_event() is None
+    assert commits.pr_title_from_event(root) is None
 
     event.write_text("[]", encoding="utf-8")
-    assert commits.pr_title_from_event() is None
+    assert commits.pr_title_from_event(root) is None
 
     event.write_text('{"pull_request": "bad"}', encoding="utf-8")
-    assert commits.pr_title_from_event() is None
+    assert commits.pr_title_from_event(root) is None
 
     event.write_text('{"pull_request": {"title": "   "}}', encoding="utf-8")
-    assert commits.pr_title_from_event() is None
-
-    root = repository(tmp_path / "repo")
-    branch(root)
-    commit(root, "feat(core): short commit")
+    assert commits.pr_title_from_event(root) is None
 
     event.write_text('{"pull_request": {"title": "feat(core): valid PR title"}}', encoding="utf-8")
     assert run(commits, root) == 0
