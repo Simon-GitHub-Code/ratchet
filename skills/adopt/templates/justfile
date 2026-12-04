@@ -1,7 +1,9 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 plugin_choice := ```
-    want=$(sed -n 's/^- Ratchet plugin: [^ ]* at [0-9a-f]\{40\} tree \([0-9a-f]\{40\}\)[ \t\r]*$/\1/p' docs/process/binding.md 2>/dev/null | head -n 1 || true)
+    [ -n "${RATCHET_HOOK_PROBE:-}" ] && exit 0
+    pin_line=$(sed -n 's/^- Ratchet plugin: \([^ ]*\) at [0-9a-f]\{40\} tree \([0-9a-f]\{40\}\)[ \t\r]*$/\1 \2/p' docs/process/binding.md 2>/dev/null | head -n 1 || true)
+    want_ver=${pin_line%% *}; want=${pin_line#* }; [ "$want_ver" = "$pin_line" ] && { want_ver=; want=; }
     checked=${RATCHET_PLUGIN_CHECKED:-}
     rec=${RATCHET_PLUGIN:-}; file=0
     if [ -n "$want" ] && [ "${checked:0:41}" = "D$want" ] && [ "${checked:41:1}" = " " ]; then rec=${checked:42}
@@ -32,11 +34,16 @@ plugin_choice := ```
     have=$(treeof "$rec") || have=
     if [ "$have" = "$want" ]; then printf 'D%s %s' "$want" "$rec"; exit 0; fi
     if [ "$file" = 1 ]; then
-      for root in "${rec%/*}" "${CLAUDE_CONFIG_DIR:+${CLAUDE_CONFIG_DIR}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.claude/plugins/cache/ratchet/ratchet}" "${CODEX_HOME:+${CODEX_HOME}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.codex/plugins/cache/ratchet/ratchet}"; do
+      safe_ver=; case "$want_ver" in ""|.|..|*/*) ;; *) safe_ver=$want_ver ;; esac
+      for root in "${rec%/*}" "${RATCHET_VERSIONS_DIR:-${HOME:+${HOME}/.ratchet/versions}}" "${CLAUDE_CONFIG_DIR:+${CLAUDE_CONFIG_DIR}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.claude/plugins/cache/ratchet/ratchet}" "${CODEX_HOME:+${CODEX_HOME}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.codex/plugins/cache/ratchet/ratchet}"; do
         [ -n "$root" ] && [ -d "$root" ] || continue
+        if [ -n "$safe_ver" ]; then
+          direct="$root/$safe_ver"
+          [ "$direct" != "$rec" ] && [ -f "$direct/.claude-plugin/plugin.json" ] && [ "$(treeof "$direct" || true)" = "$want" ] && { printf 'D%s %s' "$want" "$direct"; exit 0; }
+        fi
         for sibling in "$root"/*/; do
           sibling=${sibling%/}
-          [ "$sibling" != "$rec" ] && [ -f "$sibling/.claude-plugin/plugin.json" ] && [ "$(treeof "$sibling" || true)" = "$want" ] && { printf 'D%s %s' "$want" "$sibling"; exit 0; }
+          [ "$sibling" != "$rec" ] && [ "$sibling" != "$root/$safe_ver" ] && [ -f "$sibling/.claude-plugin/plugin.json" ] && [ "$(treeof "$sibling" || true)" = "$want" ] && { printf 'D%s %s' "$want" "$sibling"; exit 0; }
         done
       done
     fi
