@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.1
+
+This patch release holds pull request #531: fixing `coverage_groups.py --check-unrecorded` false positives on Rust repositories with `absolute = true` crate globs.
+
+Upgrade from 0.16.0 as the README's Upgrading section says. These changes reach the project:
+
+- **`--ignore` globs and declaration-only skipping in `coverage_groups.py --check-unrecorded` (#531).** `scripts/coverage_groups.py` accepts repeatable `--ignore <glob>` flags (so guarded `justfile` recipes pass test-file exclusions matching their coverage tool) and skips `.d.ts` ambient declaration files and declaration-only `.rs` files (no `fn` or `#[derive(`) when checking for unrecorded executable files in `absolute = true` groups.
+
 ## 0.16.0
 
 This minor release holds pull requests #527, #528, and #529: anti-rot topology and hygiene floors (ADR 0107), vertical tracer-bullet slicing and function-centered module limits (ADR 0108), risk-tiered Program Design checkpoints with stack-neutral `ui-preview` (ADR 0109), structural-drift tripwires in `route.py` (ADR 0110), model-first formal verification with exhaustive bounded state-space conformance (ADR 0111), plus guard/script startup speedups and Antigravity plugin upgrade docs.
