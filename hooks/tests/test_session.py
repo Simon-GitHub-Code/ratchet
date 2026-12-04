@@ -445,6 +445,7 @@ def test_cache_release_and_record_plugin_preserve_pinned_version_across_in_place
     session.record_plugin(fresh_repo, agy_copy)
     assert (versions_dir / "0.16.1").is_dir()
     assert recorded(fresh_repo).read_text(encoding="utf-8") == f"{cached_v16}\n"
+    assert session.unpinned(fresh_repo, agy_copy) == ""
 
     dev_copy = tmp_path / "dev/ratchet"
     (dev_copy / ".git").mkdir(parents=True)
