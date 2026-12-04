@@ -122,11 +122,39 @@ def test_pipeline_py_matches_pipeline_js_on_full_feature_and_rejudge() -> None:
     assert py_out["result"] == js_out["result"]
     assert py_out["result"]["verdict"] == "approve"
     assert py_out["labels"] == js_out["labels"]
-    assert py_out["prompts"] == js_out["prompts"]
+    ns = load_pipeline_module()
+    expected_stance = ns["load_stance"](PIPELINE_JS)
+    assert expected_stance.startswith("## The stance")
+    assert "critical rationalist" in expected_stance
+    for label, js_prompt in js_out["prompts"].items():
+        py_prompt = py_out["prompts"][label]
+        assert py_prompt.startswith(f"{expected_stance}\n\n")
+        assert py_prompt.removeprefix(f"{expected_stance}\n\n") == js_prompt
     assert py_out["schemas"] == js_out["schemas"]
     assert py_out["logs"] == js_out["logs"]
     assert "Preflight" in py_out["phases"]
     assert "Review" in py_out["phases"]
+
+    no_stance_prompts: dict[str, str] = {}
+
+    async def capture_no_stance(
+        prompt: str, *, schema: object = None, role: str | None = None
+    ) -> object:
+        assert schema is not None
+        no_stance_prompts[role or ""] = prompt
+        return answers.get(role or "")
+
+    asyncio.run(
+        ns["run_pipeline"](
+            workflow_args,
+            agent=capture_no_stance,
+            phase=lambda _name: None,
+            log=lambda *_parts: None,
+            pipeline_js=PIPELINE_JS,
+            inject_stance=False,
+        )
+    )
+    assert no_stance_prompts == js_out["prompts"]
 
     rejudge_args = {"ref": "4", "branch": "feature/4-expiry", "rejudge": {**REJUDGE}}
     rejudge_answers: dict[str, Any] = {"review-again": REVIEW}

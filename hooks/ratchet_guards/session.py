@@ -1,4 +1,8 @@
 import json
+import os
+import re
+import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -43,6 +47,9 @@ NOT_PINNED = (
 ROUTE_SCRIPT = Path("scripts/route.py")
 ROUTE_TIMEOUT = 5
 NEXT = "Next, for the owner to type: {command}. Why: {why}. Then: {then}."
+VERSIONS_ENV = "RATCHET_VERSIONS_DIR"
+VERSIONS_DIR = Path(".ratchet/versions")
+SAFE_VERSION = re.compile(r"^[0-9A-Za-z._-]+$")
 Runner = Callable[[list[str]], str | None]
 
 
@@ -173,7 +180,78 @@ def _kept_pinned(record: Path, binding: Path, plugin_root: Path) -> bool:
     return existing.is_dir() and plugin_pin.copy_tree_id(existing) == pin.tree
 
 
+def versions_directory() -> Path:
+    configured = os.environ.get(VERSIONS_ENV, "").strip()
+    return Path(configured) if configured else Path.home() / VERSIONS_DIR
+
+
+def _safe_version(version: str | None) -> str | None:
+    if version is None or version in (".", "..") or not SAFE_VERSION.fullmatch(version):
+        return None
+    return version
+
+
+CACHE_SKIP = frozenset({".git", "__pycache__", ".in_use", ".orphaned_at"})
+
+
+def _copy_release_tree(source: Path, destination: Path) -> None:
+    def ignore(_directory: str, names: list[str]) -> set[str]:
+        return {name for name in names if name in CACHE_SKIP}
+
+    shutil.copytree(source, destination, symlinks=True, ignore=ignore)
+
+
+def _is_cached_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _stage_release(plugin_root: Path, base: Path, target: Path) -> Path | None:
+    if base.is_symlink():
+        return None
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
+    staging = base / f".staging-{os.getpid()}-{secrets.token_hex(4)}"
+    try:
+        _copy_release_tree(plugin_root, staging)
+        staging.rename(target)
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        return target if _is_cached_dir(target) else None
+    else:
+        return target
+
+
+def cache_release(plugin_root: Path, versions_dir: Path | None = None) -> Path | None:
+    if (plugin_root / ".git").exists():
+        return None
+    version = _safe_version(plugin_pin.version_of(plugin_root))
+    if version is None:
+        return None
+    base = versions_dir if versions_dir is not None else versions_directory()
+    target = base / version
+    try:
+        if _is_cached_dir(target):
+            return target
+        return _stage_release(plugin_root, base, target)
+    except OSError:
+        return None
+
+
+def find_cached_pin(pin: plugin_pin.Pin | None, versions_dir: Path | None = None) -> Path | None:
+    if pin is None or pin.tree is None:
+        return None
+    version = _safe_version(pin.version)
+    if version is None:
+        return None
+    base = versions_dir if versions_dir is not None else versions_directory()
+    candidate = base / version
+    if not _is_cached_dir(candidate):
+        return None
+    return candidate if plugin_pin.copy_tree_id(candidate) == pin.tree else None
+
+
 def record_plugin(cwd: Path, plugin_root: Path) -> None:
+    cache_release(plugin_root)
     common = common_directory(cwd)
     binding = repository_root(cwd) / BINDING
     if common is None or not binding.is_file():
@@ -181,8 +259,17 @@ def record_plugin(cwd: Path, plugin_root: Path) -> None:
     record = common / events.PLUGIN_RECORD
     if _kept_pinned(record, binding, plugin_root):
         return
+    target = plugin_root
+    pin = plugin_pin.pinned(binding.read_text(encoding="utf-8", errors="replace"))
+    if (
+        pin is not None
+        and pin.tree is not None
+        and plugin_pin.copy_tree_id(plugin_root) != pin.tree
+        and (cached := find_cached_pin(pin)) is not None
+    ):
+        target = cached
     try:
-        events.replace(record, f"{plugin_root}\n")
+        events.replace(record, f"{target}\n")
     except OSError:
         return
 

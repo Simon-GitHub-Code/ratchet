@@ -114,6 +114,7 @@ def just(
         not in (
             "RATCHET_PLUGIN",
             "RATCHET_PLUGIN_DIR",
+            "RATCHET_VERSIONS_DIR",
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
         )
@@ -215,6 +216,8 @@ def test_a_sibling_that_matches_runs_when_the_recorded_copy_does_not(tmp_path: P
 @pytest.mark.parametrize(
     ("env_var", "rel"),
     [
+        ("RATCHET_VERSIONS_DIR", ".ratchet-custom/0.15.8"),
+        ("HOME", ".ratchet/versions/0.15.8"),
         ("CLAUDE_CONFIG_DIR", ".claude-custom/plugins/cache/ratchet/ratchet/0.15.8"),
         ("HOME", ".claude/plugins/cache/ratchet/ratchet/0.15.8"),
         ("CODEX_HOME", ".codex-custom/plugins/cache/ratchet/ratchet/0.15.8"),
@@ -488,3 +491,29 @@ def test_just_plugin_pin_passes_for_agy_codex_and_pi_layouts_and_catches_script_
     tampered_pin = just(root, "plugin-pin", plugin=pi)
     assert tampered_pin.returncode == 1
     assert tampered_pin.stdout.startswith(f"the plugin at {pi} is tree ")
+
+
+def test_direct_version_folder_and_hook_probe_fast_path(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    versions = home / ".ratchet/versions"
+    good = release_copy(versions / "0.15.34")
+    repos.write(good, ".claude-plugin/plugin.json", '{"name": "ratchet", "version": "0.15.34"}\n')
+    pinned = raw_tree_id(good, tmp_path / "oracle")
+
+    for name in ("0.13.1", "0.14.0"):
+        other = release_copy(versions / name)
+        repos.write(other, "scripts/extra.py", f"print('{name}')\n")
+
+    recorded = release_copy(home / ".gemini/config/plugins/ratchet")
+    repos.write(recorded, "scripts/extra.py", "print('newer')\n")
+    root = project(tmp_path / "repo", good, pinned, record=recorded)
+    env = {"HOME": str(home)}
+
+    done = just(root, "plugin-pin", env=env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.splitlines()[0] == f"plugin-pin: using 0.15.34, in {good}"
+
+    probe_file = tmp_path / "probe.txt"
+    probed = just(root, "pre-commit", env={**env, "RATCHET_HOOK_PROBE": str(probe_file)})
+    assert probed.returncode == 0, probed.stdout + probed.stderr
+    assert probe_file.read_text(encoding="utf-8").strip() == "pre-commit"

@@ -232,6 +232,8 @@ def test_the_plugin_group_is_prepended_and_locked() -> None:
             "~/.gemini/config/plugins/**",
             "~/.gemini/config/hooks.json",
             "~/.gemini/config/config.json",
+            "~/.ratchet/versions",
+            "~/.ratchet/versions/**",
         ),
         EditRule.DENY,
         source="",
@@ -275,6 +277,8 @@ def _scope(pattern: str) -> Scope:
         HOME / ".gemini/config/plugins",
         HOME / ".gemini/config/hooks.json",
         HOME / ".gemini/config/config.json",
+        HOME / ".ratchet/versions",
+        HOME / ".ratchet/versions/0.16.1/hooks/guard.py",
     ],
 )
 def test_plugin_files_are_locked_with_or_without_a_manifest(path: Path) -> None:

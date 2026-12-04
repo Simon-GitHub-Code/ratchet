@@ -102,6 +102,23 @@ def resolve_pipeline_js(
     return None
 
 
+STANCE_HEADING = "## The stance"
+METHOD_SKILL = Path("skills/method/SKILL.md")
+
+
+def load_stance(js_path: Path) -> str:
+    skill = js_path.resolve().parents[1] / METHOD_SKILL
+    if not skill.is_file():
+        return ""
+    text = skill.read_text(encoding="utf-8", errors="replace")
+    start = text.find(STANCE_HEADING)
+    if start < 0:
+        return ""
+    body = text[start:]
+    end = body.find("\n## ", len(STANCE_HEADING))
+    return (body if end < 0 else body[:end]).strip()
+
+
 async def run_pipeline(
     workflow_args: object,
     *,
@@ -111,6 +128,7 @@ async def run_pipeline(
     script_path: str | Path | None = None,
     pipeline_js: str | Path | None = None,
     node_bin: str | None = None,
+    inject_stance: bool = True,
 ) -> Any:
     js_path = (
         Path(pipeline_js)
@@ -153,11 +171,16 @@ async def run_pipeline(
             proc.stdin.write(raw)
             await proc.stdin.drain()
 
+    stance_text = load_stance(js_path) if inject_stance else ""
+
     async def handle_agent(msg: dict[str, Any]) -> None:
         req_id = msg["id"]
+        prompt = msg["prompt"]
+        if stance_text and STANCE_HEADING not in prompt:
+            prompt = f"{stance_text}\n\n{prompt}"
         try:
             answer = await agent(
-                msg["prompt"],
+                prompt,
                 schema=msg["schema"],
                 role=msg["label"] or None,
             )

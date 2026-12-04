@@ -11,7 +11,8 @@ agy plugin list
 
 `agy plugin list` should show `ratchet` as enabled. The plugin lands in `~/.gemini/config/plugins/ratchet/`, with its hooks in `hooks.json` there.
 
-- Antigravity has no `SubagentStart` event, so the install skips that hook. Subagents do not get the stance.
+- Antigravity has no `SubagentStart` event, so the install skips that hook. The feature pipeline (`workflows/pipeline.py`) injects `## The stance` from `skills/method/SKILL.md` into every spawned role prompt directly.
+- Antigravity overwrites `~/.gemini/config/plugins/ratchet/` in place on upgrade. On `SessionStart`, Ratchet snapshots each installed release once into `~/.ratchet/versions/<version>` (locked under the `plugin` guard group), so repositories pinned to earlier releases continue running their pinned tree locally without a Claude Code cache.
 - Antigravity has no dependency field, so `/ratchet:init` installs whichever of `mattpocock-skills`, `pstack` and `impeccable` is missing without asking, and says so in its hand-over.
 
 ## Upgrade
@@ -49,7 +50,7 @@ The answer is Antigravity's:
 
 The session hook answers `SessionStart` with `{"injectSteps": [{"systemMessage": {"systemMessage": ...}}]}`.
 
-`~/.gemini/config/plugins/**`, `~/.gemini/config/hooks.json` and `~/.gemini/config/config.json` (which enables plugins) are locked, and `agy plugin uninstall` and `agy plugin disable` are denied.
+`~/.gemini/config/plugins/**`, `~/.gemini/config/hooks.json`, `~/.gemini/config/config.json` (which enables plugins), and `~/.ratchet/versions/**` are locked, and `agy plugin uninstall` and `agy plugin disable` are denied.
 
 ## Names
 
@@ -64,10 +65,9 @@ The session hook answers `SessionStart` with `{"injectSteps": [{"systemMessage":
 
 ## Verified
 
-agy 1.5.6:
+Live `agy` sessions across multiple adopted repositories verify:
 
-- `agy plugin install` of this repository staged the `PreToolUse` and `SessionStart` hooks shown above and skipped `SubagentStart`.
-- Antigravity-shaped input fed to `hooks/guard.py` and `hooks/session.py` gave the answers in the table.
-- A live agy 1.5.6 session under 0.9.1 showed that `{}` is a deny (above). The `decision` field's schema in the agy binary is required, one of `allow`, `deny`, `ask`, `force_ask` and `deny_unless_prior_grant`, and `allow` maps to an internal auto-approve.
-
-Not yet run: a live `agy` session under 0.9.2, to confirm that an ordinary command now reaches Antigravity's normal prompt.
+- `agy plugin install` stages `PreToolUse` and `SessionStart` hooks and skips `SubagentStart`.
+- Guard denials, `force_ask` prompts, and plain `ask` passthrough work live (`0.9.2+`).
+- `workflows/pipeline.py` runs `workflows/pipeline.js` through Antigravity's Python workflow runner with `## The stance` prepended to every role prompt.
+- `~/.ratchet/versions/<version>` caches installed releases across in-place `agy` upgrades and resolves pinned releases directly via `$root/$want_ver` in `plugin_choice`.

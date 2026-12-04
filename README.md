@@ -223,7 +223,7 @@ The feature pipeline runs on Claude Code's Workflow tool. The method, its gates 
 | [Claude Code](docs/harness/claude-code.md) | yes | The home harness. Everything is written for it. |
 | [Grok](docs/harness/grok.md) | no | The guard denied a forced push and writes to locked files in a live session. |
 | [pi](docs/harness/pi.md) | no | The skills load, and the guard blocked a forced push in a live session. |
-| [Antigravity](docs/harness/antigravity.md) | no | The hooks install and answer as documented. It has no subagent hook, so subagents do not get the stance. |
+| [Antigravity](docs/harness/antigravity.md) | yes | Hooks install and run live (`PreToolUse`, `SessionStart`). `workflows/pipeline.py` runs the feature pipeline with stance injection, and `~/.ratchet/versions/<ver>` preserves pinned releases across in-place `agy` upgrades. |
 | [Codex](docs/harness/codex.md) | no | Checked against its source. The plugin's hooks have not yet been run from a Codex install. |
 | [OpenCode](docs/harness/opencode.md) | no | Written from its documentation. Not yet run against a live OpenCode. |
 

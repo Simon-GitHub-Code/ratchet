@@ -51,6 +51,8 @@ PLUGIN_HOME_PATTERNS = (
     "~/.gemini/config/plugins/**",
     "~/.gemini/config/hooks.json",
     "~/.gemini/config/config.json",
+    "~/.ratchet/versions",
+    "~/.ratchet/versions/**",
 )
 
 
