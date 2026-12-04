@@ -209,9 +209,11 @@ def rebase(call: Invocation, context: Context, guard: Guard) -> list[Verdict]:
     options = scan(expand_long(call.args, _REBASE_LONG), _REBASE)
     operands = options.operands
     named = operands[:1] if "--root" in options.flags else operands[1:2]
+    moves_head = not named or any(name in _HEAD for name in named)
     return (
         _refused(call)
-        if _writes(call, named, guard, context=context) or guard.on_main(context, call.cwd)
+        if _writes(call, named, guard, context=context)
+        or (moves_head and guard.on_main(context, call.cwd))
         else []
     )
 

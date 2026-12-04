@@ -230,7 +230,6 @@ def test_git_state_is_asked_only_by_the_rules_that_need_it() -> None:
             "git branch -m other": 1,
             "git update-ref HEAD x": 1,
             "git rebase main": 1,
-            "git rebase main feature/x": 1,
             "git reset HEAD~1": 1,
         }
         assert len(repo.asked) == wanted.get(case, 0), case

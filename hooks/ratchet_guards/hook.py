@@ -318,6 +318,17 @@ class GitRepoState:
     def full_name(self, cwd: Path, name: str) -> str | None:
         return _git(cwd, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", name) or None
 
+    def branch_guard_paths(self, cwd: Path, manifest: Manifest) -> tuple[str, ...] | None:
+        ref = self._default_ref(cwd)
+        base = _git(cwd, "merge-base", ref, "HEAD") if ref else None
+        if not base:
+            return None
+        diff = _output(cwd, "diff", "--name-only", "--no-renames", "-z", f"{base}..HEAD")
+        if diff is None:
+            return None
+        paths = [path for path in diff.split("\0") if path]
+        return tuple(path for path in paths if manifest.group_of(path) is not None)
+
 
 def _unreadable(detail: str) -> Verdict:
     return Verdict("unreadable", detail)
