@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.17.1
+
+This patch release holds pull request #545: SessionStart and method guidance for `just check-push` on forge-backed repositories, a fast static `bites.toml` plantability check (`project_bite.py --check-plantable` / `ratchet_run.py bite-plantable`), and an actionable `origin/<default>` hint on `default-ref` guard denials.
+
+Upgrade from 0.17.0 as the README's Upgrading section says. These changes reach the project:
+
+- **`SessionStart` and `skills/method/SKILL.md` guidance for `just check-push` (#545, ADR 0113).** `hooks/ratchet_guards/session.py` (`check_push_note`) detects forge-backed repositories defining `check-push` alongside `.github/workflows/ci.yml` and reminds agents to iterate on `just check-push` and leave the full heavy matrix to CI.
+- **Static `bites.toml` plantability check (#545).** `scripts/project_bite.py --check-plantable` (exposed via `scripts/ratchet_run.py bite-plantable`) validates every fault in `quality/bites.toml` plants cleanly in milliseconds without running any gate command.
+- **Actionable `default-ref` denial guidance (#545).** `hooks/ratchet_guards/verdict.py` adds a `way_out` hint telling agents to run `git fetch origin <default>` and work against `origin/<default>` instead of moving the local default branch.
+
 ## 0.17.0
 
 This minor release holds pull requests #533–#543: Tier-1 Antigravity version caching and fast pin lookup (ADR 0112), Tier-0 `--first` fail-fast barriers and forge-backed `check-push` (ADR 0113), timing-weighted `bite-all` sharding, fail-closed docs-only `deep` skipping, and split local/CI ceilings (ADR 0114), feature-branch rebase and clean `--force-with-lease` guard ergonomics (ADR 0115), `test-counts` retirement re-baselining (ADR 0116), `scripts/ratchet_run.py` CLI dispatcher with deterministic justfile simplification (ADR 0117), stack-agnostic helper scripts (`with_pgroup.py`, `staged_router.py`, `mutation_plan.py`), PR-title validation in `commits.py`, and automatic `0.17.0` upgrade propagation in `upgrade.py`.
