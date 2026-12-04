@@ -81,7 +81,7 @@ The method fixes the contract. A repository's `AGENTS.md` holds only what the me
 Every repository on the method keeps all eleven. The conformance gate checks the artefacts; the owner reads for the rest.
 
 1. **One set of entry points.** The binding's table is the only list of gates: one row per question, the application types deciding which rows apply, each row's trigger deciding when it is asked, and the repository choosing each tool once the row is owed. CI runs the same entry points. A gate once asked is red with nothing to run. Every gate the repository bound to a tool carries a fault in `quality/bites.toml` that shows it red. Read [tiers.md](tiers.md#application-types) for the rows each application type applies.
-2. **Three tiers, two aggregates.** `check` is tier 0 plus tier 1 and runs before every pull request. `check-deep` adds tier 2 and runs on the default branch and nightly. A red tier 2 there is the next piece of work.
+2. **Three tiers, two aggregates.** `check` is tier 0 plus tier 1 and runs before every pull request; on forge-backed repositories that define `check-push` (ADR 0113), run `just check-push` locally before pushing and let forge CI run the sharded heavy Tier 1 gates (`mutation-changed`, `bite`, `test-stability-changed`) in parallel. `check-deep` adds tier 2 and runs on the default branch and nightly. A red tier 2 there is the next piece of work.
    - A question that applies and has no tool in the stack is bound to `none` with a reason and an ADR. The row is green, and a standing criticism of the binding.
    - A question the application types leave out is bound `none: not a <type>`, and one whose trigger has not fired is bound `later: <trigger>`. Both rows stay.
 
@@ -144,7 +144,7 @@ Done when you can name the project's parts and what each may depend on, its decl
 
 1. Branch from the default branch.
 2. Work the loop as `mattpocock-skills:tdd` describes: the test goes red for the right reason, then green, then refactor.
-3. Run `check`.
+3. Run `check` — or on a forge-backed repository that defines `check-push` (ADR 0113), run `just check-push` locally (covering `tier0` and `conformance`) and let forge CI run sharded `mutation-changed`, `bite`, and `test-stability-changed` in parallel.
 4. Hand the change over:
    - **With a forge:** open one pull request with every section of the template filled and the tail of `check` pasted.
    - **With no forge:** write the change description at `.scratch/changes/<branch>.md` (the branch's `/` written as `-`) with every section of the template filled and the tail of `check` pasted, then run `just merge <branch>`.

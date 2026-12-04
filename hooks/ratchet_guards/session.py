@@ -14,6 +14,7 @@ from ratchet_guards.hook import PLUGIN_ROOT, common_directory, repository_root
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import change_size
+import justfile_text
 import plugin_pin
 
 BINDING = Path("docs/process/binding.md")
@@ -144,6 +145,21 @@ def change_size_note(root: Path) -> str:
     )
 
 
+def check_push_note(root: Path) -> str:
+    justfile = root / "justfile"
+    if not justfile.is_file() or not (root / ".github/workflows/ci.yml").is_file():
+        return ""
+    text = justfile.read_text(encoding="utf-8", errors="replace")
+    if not justfile_text.defines_recipe(text, "check-push"):
+        return ""
+    return (
+        "Fast local loop (ADR 0113): this forge-backed repository defines `just check-push`. "
+        "Run `just check-push` (which runs `tier0` and `conformance`) before pushing, and let "
+        "forge CI run sharded `mutation-changed`, `bite`, and `test-stability-changed` in "
+        "parallel instead of duplicating them locally."
+    )
+
+
 def message(cwd: Path, plugin_root: Path = PLUGIN_ROOT, run: Runner = run_route) -> str | None:
     root = repository_root(cwd)
     if not (root / ".git").exists():
@@ -157,6 +173,7 @@ def message(cwd: Path, plugin_root: Path = PLUGIN_ROOT, run: Runner = run_route)
             ADOPTED.format(root=root),
             unpinned(root, plugin_root),
             change_size_note(root),
+            check_push_note(root),
             stance(plugin_root),
         ]
     parts.append(next_step(root, plugin_root, run))

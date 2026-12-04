@@ -196,6 +196,7 @@ def test_only_a_rule_with_a_way_out_of_its_own_points_somewhere_other_than_a_dis
         "guard-path-unseen-switch",
         "unresolved-directory",
         "push-main",
+        "default-ref",
         "queue-final-check",
         "merge-pr",
         "merge-pr-unadopted",
