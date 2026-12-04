@@ -201,6 +201,13 @@ def seconds_ceilings(text: str) -> dict[str, float]:
     return _finite_numbers(_ceilings_table(text).get("seconds"))
 
 
+def scoped_seconds_ceilings(text: str, *, ci: bool | None = None) -> dict[str, float]:
+    table = _ceilings_table(text)
+    in_ci = bool(os.environ.get("CI")) if ci is None else ci
+    override = _finite_numbers(table.get("ci_seconds" if in_ci else "local_seconds"))
+    return {**_finite_numbers(table.get("seconds")), **override}
+
+
 def work_ceilings(text: str, gate: str) -> dict[str, float]:
     work = _ceilings_table(text).get("work")
     return _finite_numbers(work.get(gate) if isinstance(work, dict) else {})
@@ -213,8 +220,8 @@ def work_outcomes(text: str, gate: str, measured: Mapping[str, float]) -> list[W
     ]
 
 
-def ceiling_of(text: str, key: str) -> float | None:
-    return seconds_ceilings(text).get(key)
+def ceiling_of(text: str, key: str, *, ci: bool | None = None) -> float | None:
+    return scoped_seconds_ceilings(text, ci=ci).get(key)
 
 
 def _toml_key(key: str) -> str:

@@ -2563,11 +2563,45 @@ def gate_weights(root: Path) -> dict[str, int]:
     return weights
 
 
-def fault_weight(task: Task, gate_hints: Mapping[str, int] | None = None) -> int:
+def timing_weights(timing_path: Path) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
+    fault_hints: dict[tuple[str, str], int] = {}
+    for (gate, fault), (seconds, _alone) in runrecord.facts(timing_path).faults.items():
+        if seconds > 0:
+            fault_hints[str(gate), str(fault)] = max(1, round(seconds / CEILING_WEIGHT_SECONDS))
+    samples: dict[str, list[float]] = {}
+    for rec in runrecord.read(timing_path):
+        if "kind" in rec or rec.get("status") not in ("green", "unbounded"):
+            continue
+        gate = rec.get("key")
+        seconds = rec.get("seconds")
+        if (
+            isinstance(gate, str)
+            and isinstance(seconds, (int, float))
+            and not isinstance(seconds, bool)
+            and seconds > 0
+        ):
+            samples.setdefault(gate, []).append(float(seconds))
+    gate_hints: dict[str, int] = {}
+    for gate, values in samples.items():
+        ordered = sorted(values)
+        median = ordered[len(ordered) // 2]
+        scaled = round(median / CEILING_WEIGHT_SECONDS)
+        if scaled > 1:
+            gate_hints[gate] = scaled
+    return fault_hints, gate_hints
+
+
+def fault_weight(
+    task: Task,
+    gate_hints: Mapping[str, int] | None = None,
+    fault_hints: Mapping[tuple[str, str], int] | None = None,
+) -> int:
     row, bites = task
     bite = bites[0]
     if bite.weight is not None:
         return bite.weight
+    if fault_hints and (row.gate, bite.name) in fault_hints:
+        return fault_hints[(row.gate, bite.name)]
     weight = 1
     if row.tier == DEEP_TIER:
         weight *= TIER2_WEIGHT
@@ -2622,8 +2656,9 @@ def slice_tasks(
     shard: Shard,
     *,
     gate_hints: Mapping[str, int] | None = None,
+    fault_hints: Mapping[tuple[str, str], int] | None = None,
 ) -> list[Task]:
-    weights = [fault_weight(task, gate_hints) for task in tasks]
+    weights = [fault_weight(task, gate_hints, fault_hints) for task in tasks]
     units = _shard_units(tasks, shard.total, weights)
     unit_weights = [sum(weights[idx] for idx in unit) for unit in units]
     order = sorted(
@@ -2655,10 +2690,14 @@ def task_id(task: Task) -> tuple[str, str]:
 
 
 def _slice_for(
-    tasks: Sequence[Task], shard: Shard, gate_hints: Mapping[str, int] | None
+    tasks: Sequence[Task],
+    shard: Shard,
+    *,
+    gate_hints: Mapping[str, int] | None,
+    fault_hints: Mapping[tuple[str, str], int] | None = None,
 ) -> list[Task]:
-    if gate_hints:
-        return slice_tasks(tasks, shard, gate_hints=gate_hints)
+    if gate_hints or fault_hints:
+        return slice_tasks(tasks, shard, gate_hints=gate_hints, fault_hints=fault_hints)
     return slice_tasks(tasks, shard)
 
 
@@ -2667,12 +2706,15 @@ def check_shards(
     shards: int,
     *,
     gate_hints: Mapping[str, int] | None = None,
+    fault_hints: Mapping[tuple[str, str], int] | None = None,
 ) -> int:
     expected = [task_id(task) for task in tasks]
     counts = Counter(
         task_id(task)
         for index in range(1, shards + 1)
-        for task in _slice_for(tasks, Shard(index, shards), gate_hints)
+        for task in _slice_for(
+            tasks, Shard(index, shards), gate_hints=gate_hints, fault_hints=fault_hints
+        )
     )
     if counts != Counter(expected):
         missing = sorted(f"{gate}/{name}" for gate, name in set(expected) - counts.keys())
@@ -2704,6 +2746,11 @@ def parse_options(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--limit", type=float, help="seconds a run may take, for every gate")
     parser.add_argument("--shard", type=parse_shard, help="run only slice K/N of the faults")
     parser.add_argument(
+        "--timing",
+        type=Path,
+        help="weight shard packing from a shared timing.jsonl snapshot",
+    )
+    parser.add_argument(
         "--shard-check",
         type=parse_shard_count,
         metavar="N",
@@ -2725,11 +2772,20 @@ def run_selected(
     options: argparse.Namespace,
     forced_by: Forced | None,
 ) -> int:
-    hints = gate_weights(root) or None
+    hints = gate_weights(root)
+    fault_hints: dict[tuple[str, str], int] | None = None
+    if options.timing is not None:
+        timing_path = options.timing if options.timing.is_absolute() else root / options.timing
+        fault_hints, timed_gates = timing_weights(timing_path)
+        for gate, weight in timed_gates.items():
+            hints[gate] = max(hints.get(gate, 1), weight)
+    gate_hints = hints or None
     if options.shard_check is not None:
-        return check_shards(tasks, options.shard_check, gate_hints=hints)
+        return check_shards(
+            tasks, options.shard_check, gate_hints=gate_hints, fault_hints=fault_hints
+        )
     if options.shard is not None:
-        tasks = _slice_for(tasks, options.shard, hints)
+        tasks = _slice_for(tasks, options.shard, gate_hints=gate_hints, fault_hints=fault_hints)
         if not tasks:
             print(
                 f"bite: green: slice {options.shard.index}/{options.shard.total}"
