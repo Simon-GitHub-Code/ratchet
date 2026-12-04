@@ -15,7 +15,8 @@ import suppressions
 FULL = 100.0
 CONDITION = re.compile(r"\((\d+)/(\d+)\)")
 QUESTION = "coverage, absolute and ratcheted"
-EXCLUDED_FROM_SCAN = (".xml", ".toml", ".md", ".json", ".lock")
+EXCLUDED_FROM_SCAN = (".xml", ".toml", ".md", ".json", ".lock", ".d.ts")
+RUST_EXECUTABLE = re.compile(r"\bfn\s+[A-Za-z_]|#\[derive\(")
 
 
 @dataclass
@@ -237,20 +238,36 @@ def write(root: Path, found: list[Group], totals: dict[str, Tally]) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+@dataclass(frozen=True)
+class Scope:
+    only: list[str] | None = None
+    ignore: list[str] | None = None
+
+
+def _has_executable_code(path: str, text: str) -> bool:
+    if path.endswith(".rs"):
+        return bool(RUST_EXECUTABLE.search(text))
+    return True
+
+
 def unrecorded(
     root: Path,
     found: list[Group],
     files: dict[str, Tally],
     *,
-    only: list[str] | None = None,
+    scope: Scope | None = None,
 ) -> list[str]:
+    only = scope.only if scope else None
+    ignore = scope.ignore if scope else None
     candidates = [
         path
         for path in gatelib.seen(root)
         if not path.endswith(EXCLUDED_FROM_SCAN)
         and (only is None or gatelib.matches(path, only))
+        and not (ignore and gatelib.matches(path, ignore))
         and (text := gatelib.read_text(root / path)) is not None
         and text.strip()
+        and _has_executable_code(path, text)
     ]
     faults = []
     for group in found:
@@ -291,8 +308,9 @@ def problems(
     *,
     write_back: bool = False,
     check_unrecorded: bool = False,
-    only: list[str] | None = None,
+    scope: Scope | None = None,
 ) -> list[str]:
+    only = scope.only if scope else None
     if only and write_back:
         return ["--only cannot be used with --write"]
     missing = [
@@ -327,7 +345,7 @@ def problems(
             print(f"{group.key}: not measured; no file in the report falls in it")
         faults += judge(group, tally, root, patterns=patterns)
     if check_unrecorded:
-        faults += unrecorded(root, found, files, only=only)
+        faults += unrecorded(root, found, files, scope=scope)
     return faults
 
 
@@ -343,6 +361,12 @@ def main(argv: list[str]) -> int:
         default=None,
         help="repeatable glob restricting measured files (for narrowed bites)",
     )
+    parser.add_argument(
+        "--ignore",
+        action="append",
+        default=None,
+        help="repeatable glob excluded from --check-unrecorded (e.g. test files)",
+    )
     options = parser.parse_args(argv[1:])
     root = Path(options.root).resolve()
     reports = [Path(r) for r in options.report or ["coverage.xml"]]
@@ -354,7 +378,7 @@ def main(argv: list[str]) -> int:
             reports,
             write_back=options.write,
             check_unrecorded=options.check_unrecorded,
-            only=options.only,
+            scope=Scope(only=options.only, ignore=options.ignore),
         ),
     )
 
