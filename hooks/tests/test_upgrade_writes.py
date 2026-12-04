@@ -936,7 +936,8 @@ def test_a_justfile_check_and_check_fast_with_extra_prerequisites_gain_budget_lo
     ).replace("check-fast: plugin-pin\n", "check-fast: plugin-pin install\n", 1)
 
     edited_body = with_prereq.replace(
-        "{{parallel}} {{serial0}}", "{{parallel}} --jobs 2 {{serial0}}"
+        "{{parallel}} --first {{tier0_gates}} {{serial0}}",
+        "{{parallel}} --jobs 2 --first {{tier0_gates}} {{serial0}}",
     )
     (repo / JUSTFILE).write_text(edited_body, encoding="utf-8")
     left = settle(repo)
@@ -951,13 +952,50 @@ def test_a_hand_edited_justfile_check_without_budget_loop_is_left_for_an_agent(
     repo: Path,
 ) -> None:
     replace(
-        JUSTFILE, "{{parallel}} --budget loop {{serial0}}", "{{parallel}} --jobs 2 {{serial0}}"
+        JUSTFILE,
+        "{{parallel}} --budget loop --first {{tier0_gates}} {{serial0}}",
+        "{{parallel}} --jobs 2 --first {{tier0_gates}} {{serial0}}",
     )(repo)
     written = text(repo, JUSTFILE)
     [found] = settle(repo)
     assert found.path == JUSTFILE
     assert "--budget loop" in found.problem
     assert isinstance(found.fix, conformance.Agent)
+    assert text(repo, JUSTFILE) == written
+
+
+def test_a_justfile_check_recipes_gain_first_tier0_and_upgrade_across_both_flags(
+    repo: Path,
+) -> None:
+    before = text(repo, JUSTFILE)
+    replace(JUSTFILE, " --first {{tier0_gates}}", "")(repo)
+    found = conformance.findings(repo)
+    assert [(f.path, type(f.fix)) for f in found] == [
+        (JUSTFILE, conformance.Auto),
+        (JUSTFILE, conformance.Auto),
+        (JUSTFILE, conformance.Auto),
+        (JUSTFILE, conformance.Auto),
+    ]
+    assert settle(repo) == []
+    assert text(repo, JUSTFILE) == before
+    replace(JUSTFILE, " --budget loop --first {{tier0_gates}}", "")(repo)
+    replace(JUSTFILE, " --budget loop --fail-fast --first {{tier0_gates}}", " --fail-fast")(repo)
+    replace(JUSTFILE, " --first {{tier0_gates}}", "")(repo)
+    assert settle(repo) == []
+    assert text(repo, JUSTFILE) == before
+    assert conformance.with_first_tier0("check-deep")(None) == ""
+    assert conformance.with_first_tier0("check-deep")("other:\n    true\n") == "other:\n    true\n"
+    assert conformance.with_first_tier0("nonexistent")("check:\n    true\n") == "check:\n    true\n"
+    replace(
+        JUSTFILE,
+        "{{parallel}} --budget loop --first {{tier0_gates}} {{serial0}}",
+        "{{parallel}} --budget loop --jobs 2 {{serial0}}",
+    )(repo)
+    written = text(repo, JUSTFILE)
+    [left] = settle(repo)
+    assert left.path == JUSTFILE
+    assert "--first {{tier0_gates}}" in left.problem
+    assert isinstance(left.fix, conformance.Agent)
     assert text(repo, JUSTFILE) == written
 
 

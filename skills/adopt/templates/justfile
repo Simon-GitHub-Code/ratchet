@@ -122,6 +122,7 @@ tier0_staged_gates := "fmt-check lint types imports deadcode lint-workflows secr
 tier0_gates := tier0_tree_gates + " commits"
 tier1_gates := "test coverage diff-coverage test-counts tests-changed test-stability-changed mutation-changed contracts-check audit duplication build smoke telemetry flag-states load-smoke bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults config-refusal graceful-stop"
 tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers perf dast pentest load telemetry-e2e flags-expired a11y formal bite-all"
+push_gates := "tests-changed build contracts-check change-size guard-diff settings-check conformance triggers incidents"
 
 tier1_sharded := "test mutation-changed bite"
 tier2_sharded := "mutation e2e test-stability bite-all"
@@ -189,13 +190,16 @@ ci-job name: _plugin
     {{plugin_py}} "{{ratchet_plugin}}/scripts/ci_jobs.py" --run {{name}} --jobs {{jobs}} --report .ratchet/timing.jsonl
 
 check: plugin-pin
-    {{parallel}} --budget loop {{serial0}} {{serial1}} -- {{tier0_gates}} {{tier1_gates}}
+    {{parallel}} --budget loop --first {{tier0_gates}} {{serial0}} {{serial1}} -- {{tier0_gates}} {{tier1_gates}}
 
 check-fast: plugin-pin
-    {{parallel}} --budget loop --fail-fast {{serial0}} {{serial1}} -- {{tier0_gates}} {{tier1_gates}}
+    {{parallel}} --budget loop --fail-fast --first {{tier0_gates}} {{serial0}} {{serial1}} -- {{tier0_gates}} {{tier1_gates}}
+
+check-push: plugin-pin
+    {{parallel}} --partial --first {{tier0_gates}} {{serial0}} -- {{tier0_gates}} {{push_gates}}
 
 check-deep: plugin-pin
-    {{parallel}} {{serial0}} {{serial1}} {{serial2}} -- {{tier0_gates}} {{tier1_gates}} {{tier2_gates}}
+    {{parallel}} --first {{tier0_gates}} {{serial0}} {{serial1}} {{serial2}} -- {{tier0_gates}} {{tier1_gates}} {{tier2_gates}}
 
 ratchet-lowered: _plugin
     {{plugin_py}} "{{ratchet_plugin}}/scripts/lowered.py"

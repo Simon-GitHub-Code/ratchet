@@ -472,6 +472,8 @@ VARIADIC = re.compile(r"\s[*+]\w")
 TIMED = frozenset({"perf", "load"})
 LOOP_RECIPES = ("check", "check-fast")
 LOOP_BUDGET_FLAG = "--budget loop"
+FIRST_TIER0_RECIPES = ("check", "check-fast", "check-push", "check-deep")
+FIRST_TIER0_FLAG = "--first {{tier0_gates}}"
 
 
 @dataclass(frozen=True)
@@ -4531,27 +4533,41 @@ def ratchet_asks(justfile: str) -> Finding:
     return Finding("justfile", problem, Edit(does, want, Agent(start=start)))
 
 
-def with_loop_budget(recipe: str) -> gatelib.Want:
+def with_parallel_flag(recipe: str, flag: str, also_without: str = "") -> gatelib.Want:
     template = template_file("justfile")
     block = next((b for b in justfile_text.blocks(template.split("\n")) if b.name == recipe), None)
     after = "\n".join(template.split("\n")[block.head + 1 : block.end]) if block is not None else ""
-    before = after.replace(f" {LOOP_BUDGET_FLAG}", "", 1)
+    pairs: list[tuple[str, str]] = []
+    if f" {flag}" in after:
+        pairs.append((after.replace(f" {flag}", "", 1), after))
+        if also_without and f" {also_without}" in after:
+            stripped = after.replace(f" {also_without}", "", 1)
+            pairs.append((stripped.replace(f" {flag}", "", 1), stripped))
 
     def want(current: str | None) -> str:
         text = str(current or "")
-        if not before or before == after:
+        if not pairs:
             return text
         lines = text.split("\n")
         found = next((b for b in justfile_text.blocks(lines) if b.name == recipe), None)
         if found is None:
             return text
         held = "\n".join(lines[found.head + 1 : found.end])
-        if before not in held:
-            return text
-        lines[found.head + 1 : found.end] = held.replace(before, after, 1).split("\n")
-        return "\n".join(lines)
+        for before, target in pairs:
+            if before in held:
+                lines[found.head + 1 : found.end] = held.replace(before, target, 1).split("\n")
+                return "\n".join(lines)
+        return text
 
     return want
+
+
+def with_loop_budget(recipe: str) -> gatelib.Want:
+    return with_parallel_flag(recipe, LOOP_BUDGET_FLAG, also_without=FIRST_TIER0_FLAG)
+
+
+def with_first_tier0(recipe: str) -> gatelib.Want:
+    return with_parallel_flag(recipe, FIRST_TIER0_FLAG, also_without=LOOP_BUDGET_FLAG)
 
 
 def check_loop_budget(justfile: str) -> Iterable[Finding]:
@@ -4571,6 +4587,25 @@ def check_loop_budget(justfile: str) -> Iterable[Finding]:
         yield Finding("justfile", problem, edit, identity=f"no {LOOP_BUDGET_FLAG} on {recipe}")
 
 
+def check_first_tier0(justfile: str) -> Iterable[Finding]:
+    for recipe in FIRST_TIER0_RECIPES:
+        body = "\n".join(justfile_text.definition(justfile, recipe))
+        code = justfile_text.code_of(body)
+        if (
+            ("{{parallel}}" not in code and "parallel.py" not in code)
+            or "--first" in code
+            or "{{tier0_gates}}" not in code
+        ):
+            continue
+        problem = (
+            f"the `{recipe}` recipe runs `parallel.py` without `{FIRST_TIER0_FLAG}`,"
+            " so a tier 0 red starts heavy gates before stopping"
+        )
+        does = f"pass `{FIRST_TIER0_FLAG}` to `parallel.py` in `{recipe}`"
+        edit = Edit(does, with_first_tier0(recipe), Agent(start=template_definition(recipe)))
+        yield Finding("justfile", problem, edit, identity=f"no {FIRST_TIER0_FLAG} on {recipe}")
+
+
 def check_runner(root: Path) -> Iterable[Finding]:
     justfile = read_justfile(root)
     if justfile is None:
@@ -4579,6 +4614,7 @@ def check_runner(root: Path) -> Iterable[Finding]:
     yield from ci_unrun(root, read(root / BINDING_PATH) or "")
     yield from check_tier_lists(root, justfile)
     yield from check_loop_budget(justfile)
+    yield from check_first_tier0(justfile)
     code = justfile_text.code_of(justfile)
     gates = answered_gates(read(root / BINDING_PATH) or "")
     if gates & OVER_THE_CHANGE and "changed.py" not in code:
@@ -5567,6 +5603,10 @@ def upgrade_mutations() -> list[Mutation]:
         (
             "justfile check without --budget loop",
             rewrite("justfile", " --budget loop", ""),
+        ),
+        (
+            "justfile check without --first {{tier0_gates}}",
+            rewrite("justfile", " --first {{tier0_gates}}", ""),
         ),
     ]
 
