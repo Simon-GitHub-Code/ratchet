@@ -1679,7 +1679,7 @@ ON_MAIN: list[tuple[str, list[str]]] = [
     ("git rebase", [D]),
     ("git rebase --abort", [D]),
     ("git rebase feat/x", [D]),
-    ("git rebase --onto x y feat/x", [D]),
+    ("git rebase --onto x y feat/x", []),
     ("git update-ref HEAD old", [D]),
     ("git update-ref -m why HEAD old", [D]),
     ("git update-ref --no-deref HEAD old", []),
