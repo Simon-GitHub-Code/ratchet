@@ -47,7 +47,7 @@ import runrecord
 import schedule
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 GATES, SHARDED, JOBS = "tier1_gates", "tier1_sharded", "tier1_jobs"
 TIER2_GATES, TIER2_SHARDED, TIER2_JOBS = "tier2_gates", "tier2_sharded", "tier2_jobs"
@@ -437,7 +437,41 @@ def emit_shape(output: Path, shaped: Shape) -> int:
     return 0
 
 
-def shape_planned(root: Path, output: Path, *, found: Lists | Own, tier: str, binding: str) -> int:
+def filter_deep_shape(
+    root: Path,
+    shaped: Shape,
+    *,
+    previous_deep: str,
+    jobs: Mapping[str, tuple[str, ...]] | None = None,
+) -> Shape:
+    decision = pages_lane.classify_deep_push(root, previous_deep=previous_deep)
+    if not decision.active:
+        return shaped
+    kept_short: list[str] = []
+    skipped: list[str] = []
+    for name in shaped.short:
+        gates = jobs[name] if jobs and name in jobs else (name,)
+        kept_gates, skipped_gates = pages_lane.filter_deep_gates(gates, decision)
+        if kept_gates:
+            kept_short.append(name)
+        else:
+            skipped.extend(skipped_gates)
+    kept_long, skipped_long = pages_lane.filter_deep_gates(shaped.long, decision)
+    skipped.extend(skipped_long)
+    if skipped:
+        say(pages_lane.deep_summary(decision, skipped))
+    return Shape(shaped.count, shaped.tier, kept_short, kept_long, shaped.matrix)
+
+
+def shape_planned(
+    root: Path,
+    output: Path,
+    *,
+    found: Lists | Own,
+    tier: str,
+    previous_deep: str = "none",
+) -> int:
+    binding = gatelib.read_text(root / gatelib.BINDING) or ""
     count = shard_count(binding)
     if isinstance(found, Own):
         say(f"justfile: {found.reason}, so no jobs are read from it")
@@ -457,7 +491,11 @@ def shape_planned(root: Path, output: Path, *, found: Lists | Own, tier: str, bi
     long = [job.name for job in plan.jobs if job.alone and job.name in found.sharded]
     short = [job.name for job in plan.jobs if job.name not in long]
     matrix = long_matrix(root, long, count=count) if tier == "tier1" else None
-    return emit_shape(output, Shape(count, tier, short, long, matrix))
+    shaped = Shape(count, tier, short, long, matrix)
+    if tier == "tier2":
+        by_name = {job.name: job.gates for job in plan.jobs}
+        shaped = filter_deep_shape(root, shaped, previous_deep=previous_deep, jobs=by_name)
+    return emit_shape(output, shaped)
 
 
 def shape(root: Path, output: Path) -> int:
@@ -466,17 +504,22 @@ def shape(root: Path, output: Path) -> int:
     if found is None:
         say(f"justfile: no `{GATES}`, `{SHARDED}` and `{JOBS}` to read the jobs from")
         return 1
-    binding = gatelib.read_text(root / gatelib.BINDING) or ""
-    return shape_planned(root, output, found=found, tier="tier1", binding=binding)
+    return shape_planned(root, output, found=found, tier="tier1")
 
 
-def shape_tier2(root: Path, output: Path) -> int:
+def shape_tier2(root: Path, output: Path, *, previous_deep: str = "none") -> int:
     justfile = schedule.justfile(root)
     binding = gatelib.read_text(root / gatelib.BINDING) or ""
     if justfile_text.defines_variable(justfile, TIER2_JOBS):
         found = lists_tier2(justfile)
         if found is not None:
-            return shape_planned(root, output, found=found, tier="tier2", binding=binding)
+            return shape_planned(
+                root,
+                output,
+                found=found,
+                tier="tier2",
+                previous_deep=previous_deep,
+            )
     gates = justfile_text.ordered(justfile, TIER2_GATES)
     sharded = justfile_text.ordered(justfile, TIER2_SHARDED)
     if gates is None or sharded is None:
@@ -494,7 +537,10 @@ def shape_tier2(root: Path, output: Path) -> int:
     long = [gate for gate in sharded if gate not in idle]
     long_set = set(long)
     short = [gate for gate in gates if gate not in idle and gate not in long_set]
-    return emit_shape(output, Shape(count, "tier2", short, long))
+    shaped = filter_deep_shape(
+        root, Shape(count, "tier2", short, long), previous_deep=previous_deep
+    )
+    return emit_shape(output, shaped)
 
 
 def write_group_log(path: Path | None, job: str, gates: tuple[str, ...]) -> None:
@@ -612,13 +658,14 @@ def main(argv: list[str]) -> int:
     action.add_argument("--run", metavar="NAME")
     parser.add_argument("--runner", default="just")
     parser.add_argument("--deep", action="store_true")
+    parser.add_argument("--previous-deep", choices=("green", "red", "none"), default="none")
     parser.add_argument("--jobs", type=int)
     parser.add_argument("--report")
     options = parser.parse_args(argv[1:])
     options.root = options.root.resolve()
     if options.output is not None:
         if options.deep:
-            return shape_tier2(options.root, options.output)
+            return shape_tier2(options.root, options.output, previous_deep=options.previous_deep)
         return shape(options.root, options.output)
     return run(options.root, options.run, options)
 

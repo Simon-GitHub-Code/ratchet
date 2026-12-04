@@ -248,14 +248,39 @@ def judge_work(ceiling: float, value: float | None) -> Judgement:
     return WITHIN if value is not None and math.isfinite(value) and 0 < value <= ceiling else OVER
 
 
-def budget_of(root: Path) -> float | None:
+def budget_of(root: Path, *, place: Place = Place.LOCAL) -> float | None:
     try:
         data = gatelib.thresholds(root)
     except tomllib.TOMLDecodeError:
         return None
     loop = gatelib.table(data, "ceilings", "loop")
+    scoped_key = "local_seconds" if place is Place.LOCAL else "ci_seconds"
+    scoped = finite_seconds(loop.get(scoped_key))
+    if scoped is not None and scoped > 0:
+        return scoped
     value = finite_seconds(loop.get("seconds"))
     return value if value is not None and value > 0 else None
+
+
+def cold_margin_of(root: Path) -> float:
+    try:
+        data = gatelib.thresholds(root)
+    except tomllib.TOMLDecodeError:
+        return 1.0
+    loop = gatelib.table(data, "ceilings", "loop")
+    value = finite_seconds(loop.get("cold_margin"))
+    return value if value is not None and value > 1.0 else 1.0
+
+
+def has_cold_build(records: Sequence[Mapping[str, object]], *, run: str, tree: str) -> bool:
+    if not run or run == runrecord.NO_RUN or not tree or tree == runrecord.NO_TREE:
+        return False
+    return any(
+        rec.get("kind") == runrecord.COLD_BUILD
+        and rec.get("run") == run
+        and rec.get("tree") == tree
+        for rec in records
+    )
 
 
 def pin_changed(root: Path) -> bool:
@@ -553,7 +578,11 @@ def _evaluate_with(
     tree_hash = options.tree if options.tree is not None else runrecord.tree_id(root)
     forced = reading.forced or forced_from_records(root, records, run=run, tree=tree_hash)
     resolved = Reading(reading.seconds, reading.m, reading.machine_read, forced, reading.detail)
-    budget = budget_of(root)
+    budget = budget_of(root, place=options.place)
+    if budget is not None and has_cold_build(records, run=run, tree=tree_hash):
+        margin = cold_margin_of(root)
+        if margin > 1.0:
+            budget = round(budget * margin, 3)
     judgement = judge(budget, resolved)
     streak = (
         not_judged_streak(records, judgement.reason) + 1 if isinstance(judgement, NotJudged) else 0
