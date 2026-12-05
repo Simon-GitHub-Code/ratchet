@@ -265,6 +265,10 @@ EXEMPT_STEPS = (
         "skips default-branch push CI when a pull request run already settled tree and base",
     ),
     (
+        "--merge-timing",
+        "merges bite-all shard timings into one shared snapshot so every shard packs identically",
+    ),
+    (
         "actions: write",
         "the deep workflow dispatches the merge workflow when it finishes",
     ),
@@ -473,7 +477,8 @@ TIMED = frozenset({"perf", "load"})
 LOOP_RECIPES = ("check", "check-fast")
 LOOP_BUDGET_FLAG = "--budget loop"
 FIRST_TIER0_RECIPES = ("check", "check-fast", "check-push", "check-deep")
-BITE_TIMING_FLAG = "--timing .ratchet/timing.jsonl"
+BITE_TIMING_FLAG = "--timing .ratchet/bite-timing.jsonl"
+LEGACY_BITE_TIMING_FLAG = "--timing .ratchet/timing.jsonl"
 FIRST_TIER0_FLAG = "--first {{tier0_gates}}"
 
 
@@ -2473,7 +2478,7 @@ def with_timing_cache() -> gatelib.Want:
             line = lines[index]
             stripped = line.lstrip(" ")
             if stripped.startswith("- "):
-                in_cache = CACHE_USES in line
+                in_cache = "uses: actions/cache@" in line
             if in_cache and stripped.startswith("path:"):
                 indent = line[: len(line) - len(stripped)]
                 value = stripped.partition(":")[2].strip()
@@ -2931,7 +2936,21 @@ def with_deep_finish() -> gatelib.Want:
 def with_deep_tier2_guard(body: str) -> str:
     old = "\n  tier2:\n    runs-on:"
     new = "\n  tier2:\n    if: needs.shape.outputs.tier2 != '[]'\n    runs-on:"
-    return body.replace(old, new, 1) if body.count(old) == 1 else body
+    updated = body.replace(old, new, 1) if body.count(old) == 1 else body
+    download = (
+        "      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8\n"
+        "        if: matrix.gate == 'bite-all'\n"
+        "        continue-on-error: true\n"
+        "        with: { name: bite-timing, path: .ratchet }\n"
+    )
+    marker = (
+        "          restore-keys: |\n"
+        "            tier2-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-\n"
+    )
+    tail = updated.partition("\n  tier2-long:\n")[2]
+    if marker in tail and "name: bite-timing" not in tail:
+        updated = updated.replace(marker, marker + download, 1)
+    return updated
 
 
 def with_deep_ci_jobs() -> gatelib.Want:
@@ -2951,11 +2970,12 @@ def with_deep_ci_jobs() -> gatelib.Want:
 def with_deep_shard_check(name: str) -> gatelib.Want:
     template = template_file(f".github/workflows/{name}")
     new_shape = template[template.index("\n  shape:\n") + 1 : template.index("\n  tier2:\n") + 1]
+    shape_lines = new_shape.splitlines()
+    ci_jobs_idx = next(i for i, line in enumerate(shape_lines) if "ci_jobs.py" in line)
     stripped = [
         line.replace('\\nquality/"', '"')
-        for line in new_shape.splitlines()
+        for line in shape_lines[: ci_jobs_idx + 1]
         if "repository: Simon-GitHub-Code/ratchet" not in line
-        and DEEP_SHARD_CHECK_MARKER not in line
     ]
     checkout_prefix = "      - uses: actions/checkout@"
     kept = [
@@ -4614,7 +4634,11 @@ def with_bite_timing(text: str | None) -> str:
     if found is None:
         return source
     held = "\n".join(lines[found.head + 1 : found.end])
-    updated = SHARD_FLAG.sub(lambda match: f"{match.group(0)} {BITE_TIMING_FLAG}", held, count=1)
+    updated = (
+        held.replace(LEGACY_BITE_TIMING_FLAG, BITE_TIMING_FLAG, 1)
+        if LEGACY_BITE_TIMING_FLAG in held
+        else SHARD_FLAG.sub(lambda match: f"{match.group(0)} {BITE_TIMING_FLAG}", held, count=1)
+    )
     lines[found.head + 1 : found.end] = updated.split("\n")
     return "\n".join(lines)
 
@@ -4624,11 +4648,11 @@ def check_bite_timing(justfile: str) -> Iterable[Finding]:
     if not defn:
         return
     code = justfile_text.code_of("\n".join(defn))
-    if "project_bite.py" not in code or not SHARD_FLAG.search(code) or "--timing" in code:
+    if "project_bite.py" not in code or not SHARD_FLAG.search(code) or BITE_TIMING_FLAG in code:
         return
     problem = (
-        "`bite-all` passes `--shard` without `--timing .ratchet/timing.jsonl`, so shards"
-        " pack by file count instead of measured fault duration (ADR 0114)"
+        f"`bite-all` passes `--shard` without `{BITE_TIMING_FLAG}`, so shards"
+        " risk uneven packing or per-shard timing skew (ADR 0114)"
     )
     does = f"pass `{BITE_TIMING_FLAG}` to `project_bite.py` in `bite-all`"
     yield Finding(

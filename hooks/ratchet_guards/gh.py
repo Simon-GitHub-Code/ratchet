@@ -13,10 +13,28 @@ _LABEL_WRITES = frozenset({"create", "edit", "delete", "clone"})
 _FORCE = frozenset({"-f", "--force"})
 _LABEL_CREATE = Spec("Rcd", _REPO_FLAGS | {"--color", "--description"})
 LABELS_RECORD = Path("docs/agents/triage-labels.md")
+BINDING_RECORD = Path("docs/process/binding.md")
 _TRACKER_COLUMN = "label in our tracker"
 _ROLE_COLUMN = "label in mattpocock/skills"
 READY_ROLE = "ready-for-agent"
 _LABEL_FLAGS = frozenset({"--add-label", "--label", "-l"})
+_TITLE_FLAGS = frozenset({"--title", "-t"})
+_PR_TYPES = (
+    "build",
+    "chore",
+    "ci",
+    "docs",
+    "feat",
+    "fix",
+    "perf",
+    "refactor",
+    "revert",
+    "style",
+    "test",
+)
+_PR_SUBJECT = re.compile(rf"^(?:{'|'.join(_PR_TYPES)})(?:\([a-z0-9][a-z0-9/._-]*\))?!?: \S.*$")
+_PR_MAX_SUBJECT = 72
+_SHELL_EXPANSION = re.compile(r"\$[\w({]")
 _LABEL_APPLIERS = frozenset(
     {("issue", "edit"), ("issue", "create"), ("pr", "edit"), ("pr", "create")}
 )
@@ -226,10 +244,15 @@ def label_for_role(record: str, role: str) -> str | None:
     return None
 
 
-def _record(context: Context, guard: Guard) -> str | None:
+def _record(context: Context, guard: Guard, path: Path = LABELS_RECORD) -> str | None:
     filesystem = guard.locator.filesystem
     root = filesystem.checkout(filesystem.canonical(context.cwd))
-    return None if root is None else filesystem.read_text(root / LABELS_RECORD)
+    return None if root is None else filesystem.read_text(root / path)
+
+
+def _binds_commits(context: Context, guard: Guard) -> bool:
+    binding = _record(context, guard, BINDING_RECORD)
+    return binding is not None and "| commits |" in binding
 
 
 def _recorded(name: str, context: Context, guard: Guard) -> bool:
@@ -259,6 +282,29 @@ def _applies_ready_label(words: Sequence[str], context: Context, guard: Guard) -
     return label if label in applied_labels(words) else None
 
 
+def pr_title_of(words: Sequence[str]) -> str | None:
+    remaining = iter(words)
+    for word in remaining:
+        flag, equals, inline = word.partition("=")
+        if flag in _TITLE_FLAGS:
+            return inline if equals else next(remaining, None)
+    return None
+
+
+def _bad_pr_title(words: Sequence[str]) -> str | None:
+    title = pr_title_of(words)
+    if title is None or _SHELL_EXPANSION.search(title):
+        return None
+    stripped = title.strip()
+    if len(stripped) > _PR_MAX_SUBJECT:
+        return f"{len(stripped)} chars (max {_PR_MAX_SUBJECT}): '{stripped[:30]}...'"
+    if not _PR_SUBJECT.match(stripped):
+        return f"'{stripped}' is not `type(scope): summary`"
+    if stripped.endswith("."):
+        return f"'{stripped}' ends with a full stop"
+    return None
+
+
 def _label_create(words: Sequence[str], context: Context, guard: Guard) -> bool:
     options = scan(words[1:], _LABEL_CREATE)
     names = options.operands[2:]
@@ -285,10 +331,15 @@ def check(words: Sequence[str], context: Context, guard: Guard) -> list[Verdict]
         if action == "create" and _label_create(words, context, guard):
             rule = None
     elif (group, action) in _LABEL_APPLIERS:
+        verdicts: list[Verdict] = []
         label = _applies_ready_label(words, context, guard)
-        return (
-            [] if label is None else [Verdict("agent-ready-label", f"gh {group} {action} {label}")]
-        )
+        if label is not None:
+            verdicts.append(Verdict("agent-ready-label", f"gh {group} {action} {label}"))
+        if group == "pr" and _binds_commits(context, guard):
+            bad_title = _bad_pr_title(words)
+            if bad_title is not None:
+                verdicts.append(Verdict("pr-title", f"gh {group} {action} --title ({bad_title})"))
+        return verdicts
     elif (group, action) == _RELEASE_CREATE and operands[2:3] and operands[2] in MAIN_BRANCHES:
         rule = "default-ref"
     else:

@@ -410,7 +410,7 @@ def changed_ranges(root: Path, base: str | None) -> list[str]:
             "core.quotepath=false",
             "diff",
             "-U0",
-            "--no-renames",
+            "-M",
             "--diff-filter=AMCR",
             before,
         )

@@ -2761,6 +2761,17 @@ def parse_options(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="verify every bite fault plants cleanly without running any gate",
     )
+    parser.add_argument(
+        "--merge-timing",
+        type=Path,
+        metavar="DIR",
+        help="merge per-shard timing.jsonl files under DIR into --out",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="output path for --merge-timing",
+    )
     options = parser.parse_args(argv[1:])
     if options.changed and options.pull_request_gates:
         parser.error("--changed and --pull-request-gates are two ways to choose the gates")
@@ -2807,8 +2818,30 @@ def run_selected(
     )
 
 
+def merge_timing(source_dir: Path, out: Path) -> int:
+    records: dict[str, None] = {}
+    if source_dir.is_dir():
+        for path in sorted(source_dir.rglob("*.jsonl")):
+            if not path.is_file():
+                continue
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if stripped:
+                    records[stripped] = None
+    if not records:
+        print("bite: no timing records to merge")
+        return 0
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(records) + "\n", encoding="utf-8")
+    print(f"bite: merged {len(records)} timing records into {out}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     options = parse_options(argv)
+    if options.merge_timing is not None:
+        out = options.out or Path(".ratchet/bite-timing.jsonl")
+        return merge_timing(options.merge_timing, out)
     if os.environ.get(BITING):
         return gatelib.report("bite", ["a bite cannot plant a fault for the gate that runs it"])
     root = options.root.resolve()

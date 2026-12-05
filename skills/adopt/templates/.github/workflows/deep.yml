@@ -29,7 +29,15 @@ jobs:
       - id: shards
         run: |
           python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --deep --output "$GITHUB_OUTPUT"
-      - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --shard-check "${{ steps.shards.outputs.count }}"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .ratchet/bite-timing.jsonl
+          key: bite-timing-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            bite-timing-${{ runner.os }}-
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: bite-timing, path: .ratchet/bite-timing.jsonl, if-no-files-found: ignore }
+      - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --shard-check "${{ steps.shards.outputs.count }}" --timing .ratchet/bite-timing.jsonl
   tier2:
     if: needs.shape.outputs.tier2 != '[]'
     runs-on: ubuntu-latest
@@ -82,6 +90,10 @@ jobs:
           key: tier2-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-${{ hashFiles('**/*.lock') }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
           restore-keys: |
             tier2-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.gate == 'bite-all'
+        continue-on-error: true
+        with: { name: bite-timing, path: .ratchet }
       - { name: "bind: toolchain setup, pinned, with the setup action's own cache on", run: exit 1 }
       - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}" --tier tier2 --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"
         env:
@@ -109,6 +121,18 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        continue-on-error: true
+        with: { pattern: "timing-bite-all-*", path: .ratchet/bite-timings }
+      - id: merge-timing
+        run: |
+          python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --merge-timing .ratchet/bite-timings --out .ratchet/bite-timing.jsonl
+          if [ -s .ratchet/bite-timing.jsonl ]; then echo "has_timing=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        if: steps.merge-timing.outputs.has_timing == 'true'
+        with:
+          path: .ratchet/bite-timing.jsonl
+          key: bite-timing-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}
       - run: |
           state=red
           case "$SHAPE_RESULT:$TIER2_RESULT:$TIER2_LONG_RESULT" in
