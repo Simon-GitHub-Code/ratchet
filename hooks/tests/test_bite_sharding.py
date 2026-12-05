@@ -624,3 +624,26 @@ def test_gate_weights_reads_ceilings_and_sharded_lists_and_isolates_heavy_faults
         seen.extend(part)
     assert len(seen) == 6
     assert len(set(seen)) == 6
+
+
+def test_fault_hints_keep_alone_weight_and_reserve_shard_one_overhead() -> None:
+    outlier = make_task("api-deep/outlier", tier="2", args=("src/api.py",))
+    alone_task = make_task("stability/alone", tier="2", args=("src/s.py",), alone=True)
+    light = [make_task(f"lint/l-{i}", tier="0", args=(f"src/l{i}.py",)) for i in range(4)]
+    tasks = [outlier, alone_task, *light]
+    fault_hints = {
+        ("api-deep", "outlier"): 16,
+        ("stability", "alone"): 2,
+        **{("lint", f"l-{i}"): 1 for i in range(4)},
+    }
+    assert project_bite.fault_weight(outlier, fault_hints=fault_hints) == 16
+    assert project_bite.fault_weight(alone_task, fault_hints=fault_hints) == 4
+    assert project_bite.check_shards(tasks, 2, fault_hints=fault_hints) == 0
+
+    shard1 = project_bite.slice_tasks(tasks, project_bite.Shard(1, 2), fault_hints=fault_hints)
+    shard2 = project_bite.slice_tasks(tasks, project_bite.Shard(2, 2), fault_hints=fault_hints)
+    assert ("api-deep", "outlier") in [project_bite.task_id(t) for t in shard2]
+    assert ("api-deep", "outlier") not in [project_bite.task_id(t) for t in shard1]
+
+    single = project_bite.slice_tasks(tasks, project_bite.Shard(1, 1), fault_hints=fault_hints)
+    assert len(single) == len(tasks)

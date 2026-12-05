@@ -736,3 +736,43 @@ def test_forced_from_records_takes_max_bite_seconds_across_shards(tmp_path: Path
     ]
     result = loop_budget.forced_from_records(root, records, run=run_id, tree=tree)
     assert result == Forced("plugin-pin", "ADR 0069", 526.0)
+
+
+def test_broad_uniform_slowdown_reports_noisy_runner_when_machine_unread(tmp_path: Path) -> None:
+    root = pin_repo(tmp_path / "noisy", change_pin=False)
+    (root / "quality/thresholds.toml").write_text(
+        "[ceilings.loop]\nseconds = 30\n", encoding="utf-8"
+    )
+    report = root / ".ratchet/timing.jsonl"
+    report.parent.mkdir(parents=True)
+    prior_records = [
+        json.dumps({"key": f"g{i}", "seconds": 10.0, "status": "green", "run": "r0"})
+        for i in range(10)
+    ] + [
+        json.dumps(
+            {"kind": "tier", "seconds": 20.0, "status": "green", "judgement": "within", "run": "r0"}
+        )
+    ]
+    report.write_text("\n".join(prior_records) + "\n", encoding="utf-8")
+
+    slow_gates = [GateTime(f"g{i}", 12.0) for i in range(10)]
+    noisy = loop_budget.evaluate_run(
+        root,
+        reading=Reading(40.0, 1.0, machine_read=False),
+        report=report,
+        gates=slow_gates,
+        options=loop_budget.EvalOptions(tree="t1", run="r1"),
+    )
+    assert (
+        "broad slowdown across 10 gates (>=15% over median) suggests noisy runner contention"
+        in noisy.line()
+    )
+
+    small = loop_budget.evaluate_run(
+        root,
+        reading=Reading(40.0, 1.0, machine_read=False),
+        report=report,
+        gates=slow_gates[:3],
+        options=loop_budget.EvalOptions(tree="t1", run="r1"),
+    )
+    assert "noisy runner contention" not in small.line()

@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 RECENT = 10
 MIN_GROWTH_RATIO = 1.1
 MIN_GROWTH_SECONDS = 0.1
+BROAD_SLOWDOWN_GATES = 10
+BROAD_SLOWDOWN_RATIO = 1.15
 PASSING_STATUSES = ("green", "unbounded")
 DEEP_HOLD_FLAG = "--deep"
 FORCED_CAUSE = "plugin-pin"
@@ -467,6 +469,22 @@ def forced_note(reading: Reading) -> str:
     )
 
 
+def broad_slowdown_count(
+    gates: Sequence[GateTime],
+    medians: Mapping[str, float],
+    *,
+    exclude: str | None,
+) -> int:
+    return sum(
+        1
+        for gate in gates
+        if gate.name != exclude
+        and (median := medians.get(gate.name)) is not None
+        and median > 0
+        and gate.seconds >= median * BROAD_SLOWDOWN_RATIO
+    )
+
+
 def growth_summary(
     gates: Sequence[GateTime],
     medians: Mapping[str, float],
@@ -592,6 +610,14 @@ def _evaluate_with(
         medians, prior_history = gate_medians(records, current_run=run)
         exclude = PROOF_GATE if (forced is not None or options.exclude_proof) else None
         blame = growth_summary(gates, medians, prior_history=prior_history, exclude=exclude)
+        if not resolved.machine_read:
+            broad = broad_slowdown_count(gates, medians, exclude=exclude)
+            if broad >= BROAD_SLOWDOWN_GATES:
+                pct = round((BROAD_SLOWDOWN_RATIO - 1) * 100)
+                blame = (
+                    f"{blame}; broad slowdown across {broad} gates (>={pct}% over median)"
+                    " suggests noisy runner contention; rerun before tuning"
+                )
     message = format_message(
         root,
         budget,

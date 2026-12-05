@@ -121,6 +121,7 @@ DEEP_ARGUMENT = '--deep "$answer"'
 DEEP_FINISH_MARKER = "cancel-in-progress: false"
 DEEP_SPEAKS_MARKER = 'forge_runs.py" speaks'
 DEEP_SHARD_CHECK_MARKER = "--shard-check"
+DEEP_BITE_TIMING_MARKER = "--merge-timing"
 DEEP_CI_JOBS_MARKER = "ci_jobs.py"
 LEGACY_DEEP_SHARDS_STEP = (
     "      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4\n"
@@ -213,6 +214,10 @@ TIER_STEP_SHAPE = {
     "deep.yml": (
         (DEEP_CI_JOBS_MARKER, "turns the justfile's tier lists into the jobs tier 2 runs"),
         (DEEP_SHARD_CHECK_MARKER, "proves every fault of quality/bites.toml lands in one slice"),
+        (
+            DEEP_BITE_TIMING_MARKER,
+            "merges bite-all shard timings into one shared cache for the next deep run",
+        ),
         (DEEP_FINISH_MARKER, "lets a deep run that started finish instead of cancelling it"),
         (
             DEEP_SPEAKS_MARKER,
@@ -3008,6 +3013,45 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
 
 
 @functools.cache
+def with_deep_bite_timing(name: str) -> gatelib.Want:
+    template = template_file(f".github/workflows/{name}")
+    shard_anchor = '      - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --shard-check'
+    shape_steps = template[
+        template.index("      - uses: actions/cache/restore@") : template.index(shard_anchor)
+    ]
+    speaks_part = template[template.index("\n  speaks:\n") :]
+    speaks_anchor = "      - run: |\n          state=red\n"
+    speaks_steps = speaks_part[
+        speaks_part.index("      - uses: actions/download-artifact@") : speaks_part.index(
+            speaks_anchor
+        )
+    ]
+
+    def want(current: str | None) -> str:
+        text = current or ""
+        eol = "\r\n" if "\r\n" in text else "\n"
+        updated = text.replace("\r\n", "\n")
+        head, sep, rest = updated.partition("\n  tier2:\n")
+        if shard_anchor in head and "name: bite-timing" not in head:
+            lines = head.split("\n")
+            new_lines: list[str] = []
+            for line in lines:
+                updated_line = line
+                if line.startswith(shard_anchor):
+                    new_lines.extend(shape_steps.rstrip("\n").split("\n"))
+                    if BITE_TIMING_FLAG not in line:
+                        updated_line = f"{line} {BITE_TIMING_FLAG}"
+                new_lines.append(updated_line)
+            updated = "\n".join(new_lines) + sep + rest
+        updated = with_deep_tier2_guard(updated)
+        if speaks_anchor in updated and DEEP_BITE_TIMING_MARKER not in updated:
+            updated = updated.replace(speaks_anchor, speaks_steps + speaks_anchor, 1)
+        return updated.replace("\n", eol)
+
+    return want
+
+
+@functools.cache
 def with_deep_speaks(name: str) -> gatelib.Want:
     template = template_file(f".github/workflows/{name}")
     job = template[template.index("\n  speaks:\n") + 1 :].rstrip("\n")
@@ -3214,6 +3258,9 @@ def tier_step_findings(root: Path, path: Path, content: str) -> Iterable[Finding
         elif marker == DEEP_SHARD_CHECK_MARKER:
             does = "check bite slice partitioning in the shape job, as the template does"
             yield Finding(name, problem, Edit(does, with_deep_shard_check(path.name), Agent()))
+        elif marker == DEEP_BITE_TIMING_MARKER:
+            does = "share merged bite-all timings across shards in deep.yml, as the template does"
+            yield Finding(name, problem, Edit(does, with_deep_bite_timing(path.name), Agent()))
         elif marker == DEEP_SPEAKS_MARKER:
             does = (
                 "add the job that reports which merges each deep run speaks for,"
@@ -5865,6 +5912,10 @@ def speed_mutations() -> list[Mutation]:
         ),
         ("group that holds a gate with a ceiling of its own", rewrite(*AUDIT_CEILING)),
         ("nightly without bite slice check", rewrite(deep, DEEP_SHARD_CHECK_MARKER, "--no-check")),
+        (
+            "nightly without shared bite timing merge",
+            rewrite(deep, DEEP_BITE_TIMING_MARKER, "--no-merge"),
+        ),
         (
             "nightly whose tier2-long job skips slice shards",
             rewrite(deep, "needs.shape.outputs.shards", "[1]"),

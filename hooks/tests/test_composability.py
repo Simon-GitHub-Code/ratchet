@@ -254,3 +254,36 @@ def test_check_playbooks_validates_with_pstack_and_is_silent_standalone(
 
     monkeypatch.setattr(shutil, "which", lambda _cmd: None)
     assert companions.check_playbooks(repo, home=home) is None
+
+
+def test_antigravity_slug_note_and_session_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_home = tmp_path / "home-empty"
+    empty_home.mkdir()
+    assert companions.antigravity_slug_note(home=empty_home) == ""
+
+    flat_home = tmp_path / "home-flat"
+    _install_subset(flat_home, ("pstack",))
+    assert companions.antigravity_slug_note(home=flat_home) == ""
+
+    nested_home = tmp_path / "home-nested"
+    base = nested_home / ".gemini/config/plugins/mattpocock-skills/skills"
+    for rel in ("engineering/triage/SKILL.md", "productivity/grill-with-docs/SKILL.md"):
+        path = base / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("---\nname: s\ndescription: d\n---\n", encoding="utf-8")
+    note = companions.antigravity_slug_note(home=nested_home)
+    assert "/mattpocock-skills:engineering:<skill>" in note
+    assert "/mattpocock-skills:productivity:<skill>" in note
+
+    repo = tmp_path / "adopted"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "AGENTS.md").write_text("ratchet:method\n", encoding="utf-8")
+    (repo / "docs/process").mkdir(parents=True)
+    (repo / "docs/process/binding.md").write_text("# Binding\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(nested_home))
+    claude_msg = session.message(repo, run=lambda _argv: None, antigravity=False) or ""
+    agy_msg = session.message(repo, run=lambda _argv: None, antigravity=True) or ""
+    assert "Antigravity slash commands:" not in claude_msg
+    assert "Antigravity slash commands:" in agy_msg

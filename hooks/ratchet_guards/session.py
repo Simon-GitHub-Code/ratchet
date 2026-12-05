@@ -14,6 +14,7 @@ from ratchet_guards.hook import PLUGIN_ROOT, common_directory, repository_root
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import change_size
+import companions
 import justfile_text
 import plugin_pin
 
@@ -159,7 +160,13 @@ def check_push_note(root: Path) -> str:
     )
 
 
-def message(cwd: Path, plugin_root: Path = PLUGIN_ROOT, run: Runner = run_route) -> str | None:
+def message(
+    cwd: Path,
+    plugin_root: Path = PLUGIN_ROOT,
+    run: Runner = run_route,
+    *,
+    antigravity: bool = False,
+) -> str | None:
     root = repository_root(cwd)
     if not (root / ".git").exists() or (root / IGNORE_FILE).is_file():
         return None
@@ -173,6 +180,7 @@ def message(cwd: Path, plugin_root: Path = PLUGIN_ROOT, run: Runner = run_route)
             unpinned(root, plugin_root),
             change_size_note(root),
             check_push_note(root),
+            companions.antigravity_slug_note() if antigravity else "",
             stance(plugin_root),
         ]
     parts.append(next_step(root, plugin_root, run))
@@ -296,7 +304,7 @@ def record_plugin(cwd: Path, plugin_root: Path) -> None:
 
 
 def main(root: Path, event: str, *, antigravity: bool = False) -> int:
-    text = message(root)
+    text = message(root, antigravity=antigravity)
     if text:
         print(render(event, text, antigravity=antigravity))
     return 0

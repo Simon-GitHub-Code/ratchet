@@ -63,6 +63,7 @@ UNNARROWED_WEIGHT = 2
 ALONE_WEIGHT = 2
 SHARDED_GATE_WEIGHT = 4
 HEAVY_WEIGHT = 4
+SHARD_ONE_OVERHEAD = 1
 CEILING_WEIGHT_SECONDS = 15.0
 REAL_TREE = (*gatelib.REPOSITORY_VARIABLES, "VIRTUAL_ENV")
 IDENTITY = ("-c", "user.name=bite", "-c", "user.email=bite@example.invalid")
@@ -2601,7 +2602,8 @@ def fault_weight(
     if bite.weight is not None:
         return bite.weight
     if fault_hints and (row.gate, bite.name) in fault_hints:
-        return fault_hints[(row.gate, bite.name)]
+        hinted = fault_hints[(row.gate, bite.name)]
+        return hinted * ALONE_WEIGHT if bite.alone else hinted
     weight = 1
     if row.tier == DEEP_TIER:
         weight *= TIER2_WEIGHT
@@ -2671,11 +2673,14 @@ def slice_tasks(
         ),
     )
     loads = [0] * shard.total
+    if shard.total > 1 and fault_hints:
+        loads[0] = SHARD_ONE_OVERHEAD
     counts = [0] * shard.total
     assigned = [0] * len(tasks)
     for u in order:
         bucket = min(
-            range(shard.total), key=lambda candidate: (loads[candidate], counts[candidate])
+            range(shard.total),
+            key=lambda candidate: (loads[candidate], counts[candidate], -candidate),
         )
         for index in units[u]:
             assigned[index] = bucket + 1
