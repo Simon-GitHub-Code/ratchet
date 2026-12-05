@@ -1404,6 +1404,7 @@ def test_a_switch_to_a_branch_the_guard_cannot_name_may_leave_a_shell_write_on_m
         "echo $(sh -c 'git checkout main')",
         "git rebase -x 'git switch main' feat/x",
         "xargs -I{} git switch {} < branch.txt",
+        "bash -c 'git checkout -- src/a.py && git checkout main'",
     ],
 )
 def test_a_switch_the_guard_cannot_read_may_leave_a_shell_write_on_main(switch: str) -> None:
@@ -1424,6 +1425,7 @@ def test_a_write_after_an_unseen_switch_names_the_switch_alone_as_the_way_out() 
         "bash -c 'git status' && echo x > justfile",
         "echo git && echo x > justfile",
         "sudo git checkout -- main && echo x > justfile",
+        "bash -c 'git checkout -- src/scope.py' && echo x > justfile",
         "git rebase -x 'make test' feat/x && echo x > justfile",
     ],
 )
