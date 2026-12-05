@@ -158,6 +158,13 @@ type-escape = "an unchecked dynamic type, unchecked cast, unguarded unwrap, or u
 silent-catch = "an empty error-handling block anywhere, an untyped catch-and-swallow outside a tested I/O adapter boundary, or collapsing a failure result into a zero or sentinel default in pure domain or invariant code"
 intra-part-cycle = "a circular import between two modules inside the same declared part"
 adapter-wired-outside-root = "a concrete adapter constructed outside the declared composition root"
+stateful-sequence-break = "a multi-step sequence of valid interface calls violates a cross-request invariant or returns a server error"
+isolation-anomaly = "two barrier-stepped database transactions interleave to produce a write skew, phantom anomaly or lock-order deadlock"
+blocking-migration = "a schema migration acquires a blocking table-rewrite or non-concurrent index lock on an existing stored table"
+transient-storage-fault = "a dropped storage connection, reset or transient serialization error leaves partial state or an unhandled failure"
+aborted-request-leaks-lock = "a client disconnecting mid-request while a write holds a transaction or lock leaks connections, locks or partial state"
+complexity-blowup = "a pathological but syntactically valid untrusted input triggers superlinear CPU time or unbounded memory growth past the declared ceiling"
+query-plan-regression = "a critical read or tenant-scoped query degrades to an unindexed full table scan at realistic row scale"
 
 [[question]]
 name = "lint, near-all rules"
@@ -217,6 +224,7 @@ collection = true
 name = "deep interface conformance"
 trigger = "code:public-interface"
 applies-to = ["service", "library"]
+proofs = ["stateful-sequence-break"]
 
 [[question]]
 name = "fuzzing"
@@ -338,7 +346,7 @@ stakes = "high-consequence"
 applies-to = ["service", "app", "job"]
 trigger = "code:stored-format"
 collection = true
-proofs = ["duplicate-action", "concurrent-race"]
+proofs = ["duplicate-action", "concurrent-race", "isolation-anomaly"]
 
 [[question]]
 name = "fail-closed on stale or out-of-bounds input"
@@ -354,7 +362,7 @@ stakes = "high-consequence"
 applies-to = ["service", "app", "job"]
 trigger = "code:stored-format"
 collection = true
-proofs = ["schema-integrity"]
+proofs = ["schema-integrity", "blocking-migration"]
 
 [[question]]
 name = "changed tests order-independent"
@@ -440,6 +448,30 @@ name = "rolls back safely"
 applies-to = ["service", "app", "cli", "job"]
 trigger = "life:deployed and code:stored-format"
 high-consequence-trigger = "code:stored-format"
+
+[[question]]
+name = "survives storage faults and aborted requests"
+applies-to = ["service", "app", "job"]
+trigger = "life:deployed and code:stored-format"
+high-consequence-trigger = "code:stored-format"
+collection = true
+proofs = ["transient-storage-fault", "aborted-request-leaks-lock"]
+
+[[question]]
+name = "resists adversarial resource exhaustion"
+applies-to = ["service", "job", "library"]
+trigger = "life:depended-on and code:untrusted-input"
+high-consequence-trigger = "code:untrusted-input"
+collection = true
+proofs = ["complexity-blowup"]
+
+[[question]]
+name = "query plan holds at scale"
+applies-to = ["service", "app", "job"]
+trigger = "life:depended-on and code:stored-format"
+high-consequence-trigger = "code:stored-format"
+collection = true
+proofs = ["query-plan-regression"]
 
 [[question]]
 name = "survives failing dependencies"
