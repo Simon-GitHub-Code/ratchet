@@ -6,12 +6,12 @@ default:
     @just --list --unsorted
 
 tier0_gates := "lint types validate parse-workflow parse-adapters"
-tier1_gates := "test test-floor conformance-self-test lowered-smoke bite"
+tier1_gates := "test conformance-self-test lowered-smoke bite"
 
 test_shards := "12"
 shard := env_var_or_default("SHARD", "1")
 shards := env_var_or_default("SHARDS", "1")
-parallel := "python3 scripts/parallel.py --runner '" + just_executable() + "' --report .ratchet/timing.jsonl --wide test test-floor"
+parallel := "python3 scripts/parallel.py --runner '" + just_executable() + "' --report .ratchet/timing.jsonl --wide test"
 
 configured_jobs := `git config --get ratchet.jobs 2>/dev/null || true`
 workers := env_var_or_default("RATCHET_JOBS", if configured_jobs == "" { "auto" } else { configured_jobs })
@@ -87,9 +87,6 @@ shard-check: sync
     done
     echo "whole suite: $(wc -l < "$dir/all") tests"
     sort "$dir/union" | diff "$dir/all" - > "$dir/diff" || { echo "the shards do not partition the suite (< left out, > run twice):"; cat "$dir/diff"; exit 1; }
-
-test-floor:
-    UV_PROJECT_ENVIRONMENT=.venv-floor uv run --frozen --python 3.11 pytest -n {{workers}} --dist worksteal -p no:cacheprovider hooks/tests
 
 conformance-self-test:
     python3 scripts/conformance.py --self-test

@@ -174,6 +174,9 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | telemetry arrives | `ratchet` plugin `scripts/telemetry_sink.py` around `with_service.py` | 2 | the Telemetry section below | `just telemetry-e2e` |
 | no flag past its removal date | `ratchet` plugin `scripts/flags.py --expired` | 2 | `flags.toml` | `just flags-expired` |
 | accessibility | | 2 | | `just a11y` |
+| survives storage faults and aborted requests | | 2 | | `just storage-faults` |
+| resists adversarial resource exhaustion | | 2 | | `just resource-bounds` |
+| query plan holds at scale | | 2 | | `just query-plans` |
 | formal verification | | 2 | the project-local verification skill | `just formal` |
 | formal verification of concurrency | | 2 | the project-local verification skill | `just formal` |
 | formal verification of untrusted input | | 2 | the project-local verification skill | `just formal` |

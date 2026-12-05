@@ -83,6 +83,9 @@ TIER2_GATES: frozenset[str] = frozenset(
         "telemetry-e2e",
         "flags-expired",
         "a11y",
+        "storage-faults",
+        "resource-bounds",
+        "query-plans",
         "formal",
         "bite-all",
     }

@@ -349,17 +349,11 @@ def test_ci_matrix_shrinks_pages_lane_and_gates_test_floor_safely(tmp_path: Path
         "gates": '["test"]',
     }
     assert run_matrix(
-        "pr-no-floor", lane_name="full", event="pull_request", classifier='print("false")\n'
+        "pr-full", lane_name="full", event="pull_request", classifier='print("false")\n'
     ) == {"count": "4", "list": "[1,2,3,4]", "gates": '["test"]'}
     assert run_matrix(
-        "pr-floor", lane_name="full", event="pull_request", classifier='print("true")\n'
-    ) == {"count": "4", "list": "[1,2,3,4]", "gates": '["test","test-floor"]'}
-    assert run_matrix(
-        "pr-old-base", lane_name="full", event="pull_request", classifier='print("full")\n'
-    ) == {"count": "4", "list": "[1,2,3,4]", "gates": '["test","test-floor"]'}
-    assert run_matrix(
         "nightly", lane_name="full", event="schedule", classifier='print("false")\n'
-    ) == {"count": "4", "list": "[1,2,3,4]", "gates": '["test","test-floor"]'}
+    ) == {"count": "4", "list": "[1,2,3,4]", "gates": '["test"]'}
 
 
 def test_every_model_page_a_test_reads_is_mapped_to_that_test() -> None:

@@ -78,6 +78,7 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
         "telemetry emitted": ("outside-the-seam",),
         "changed flags off and on": ("broken-flag-state",),
         "load smoke": ("erroring-route",),
+        "deep interface conformance": ("stateful-sequence-break",),
         "fuzzing": ("guarded-crash",),
         "symbolic checking": ("related-fields",),
         "accessibility": ("forced-colors", "reduced-motion"),
@@ -86,13 +87,50 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
         "execution determinism and replay": ("ambient-nondeterminism", "replay-drift"),
         "exact-value and unit safety": ("imprecise-or-untyped-quantity",),
         "differential oracle agreement": ("oracle-divergence",),
-        "idempotency and concurrent write safety": ("duplicate-action", "concurrent-race"),
+        "idempotency and concurrent write safety": (
+            "duplicate-action",
+            "concurrent-race",
+            "isolation-anomaly",
+        ),
         "fail-closed on stale or out-of-bounds input": ("stale-input-accepted", "bound-bypassed"),
-        "schema and ledger integrity": ("schema-integrity",),
+        "schema and ledger integrity": ("schema-integrity", "blocking-migration"),
+        "survives storage faults and aborted requests": (
+            "transient-storage-fault",
+            "aborted-request-leaks-lock",
+        ),
+        "resists adversarial resource exhaustion": ("complexity-blowup",),
+        "query plan holds at scale": ("query-plan-regression",),
         "formal verification of concurrency": ("code-departs-from-model",),
         "formal verification of untrusted input": ("code-departs-from-model",),
         "formal verification of state": ("code-departs-from-model",),
     }
+    assert (
+        SHIPPED.trigger_of("survives storage faults and aborted requests")
+        == "life:deployed and code:stored-format"
+    )
+    assert (
+        SHIPPED.trigger_of(
+            "survives storage faults and aborted requests", application_types.HIGH_CONSEQUENCE
+        )
+        == "code:stored-format"
+    )
+    assert (
+        SHIPPED.trigger_of("resists adversarial resource exhaustion")
+        == "life:depended-on and code:untrusted-input"
+    )
+    assert (
+        SHIPPED.trigger_of(
+            "resists adversarial resource exhaustion", application_types.HIGH_CONSEQUENCE
+        )
+        == "code:untrusted-input"
+    )
+    assert (
+        SHIPPED.trigger_of("query plan holds at scale") == "life:depended-on and code:stored-format"
+    )
+    assert (
+        SHIPPED.trigger_of("query plan holds at scale", application_types.HIGH_CONSEQUENCE)
+        == "code:stored-format"
+    )
     assert SHIPPED.trigger_of("authorization and tenant isolation") == "code:access-control"
     assert (
         SHIPPED.trigger_of("sensitive data kept out of logs")

@@ -121,7 +121,7 @@ tier0_tree_gates := "fmt-check lint types imports deadcode lint-workflows secret
 tier0_staged_gates := "fmt-check lint types imports deadcode lint-workflows secrets flags pins limits markers-staged prose snapshots-check ratchet-lowered suppressions-staged comments"
 tier0_gates := tier0_tree_gates + " commits"
 tier1_gates := "test coverage diff-coverage test-counts tests-changed test-stability-changed mutation-changed contracts-check audit duplication build smoke telemetry flag-states load-smoke bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults config-refusal graceful-stop"
-tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers perf dast pentest load telemetry-e2e flags-expired a11y formal bite-all"
+tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers perf dast pentest load telemetry-e2e flags-expired a11y storage-faults resource-bounds query-plans formal bite-all"
 push_gates := "tests-changed build contracts-check change-size guard-diff settings-check conformance triggers incidents"
 
 tier1_sharded := "test mutation-changed bite"
@@ -461,6 +461,15 @@ telemetry-e2e: _plugin
 
 a11y:
     @echo "bind: accessibility checks inside the end-to-end suite; red when no surface is checked"; exit 1
+
+storage-faults:
+    @echo "bind: storage fault injection (e.g. scripts/tcp_fault_proxy.py) and mid-flight client-abort tests; red when no fault scenario runs"; exit 1
+
+resource-bounds:
+    @echo "bind: adversarial worst-case input complexity and memory ceiling checks; red when no target runs"; exit 1
+
+query-plans:
+    @echo "bind: EXPLAIN query-plan assertions on realistically seeded storage; red when no query is checked"; exit 1
 
 bite-all: _plugin
     @if [ "${SHARD:-1}" = "1" ]; then {{plugin_py}} "{{ratchet_plugin}}/scripts/bite.py"; fi
