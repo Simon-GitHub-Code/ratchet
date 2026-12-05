@@ -265,6 +265,10 @@ EXEMPT_STEPS = (
         "skips default-branch push CI when a pull request run already settled tree and base",
     ),
     (
+        "--merge-timing",
+        "merges bite-all shard timings into one shared snapshot so every shard packs identically",
+    ),
+    (
         "actions: write",
         "the deep workflow dispatches the merge workflow when it finishes",
     ),
