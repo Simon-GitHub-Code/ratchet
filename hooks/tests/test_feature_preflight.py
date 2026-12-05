@@ -14,6 +14,7 @@ import drain
 import feature_preflight as preflight
 import owed
 import publish_check
+import queue_notes
 import route
 import run_time
 import split
@@ -338,6 +339,23 @@ def test_the_checkout_must_be_clean_and_on_the_branch(tmp_path: Path) -> None:
     assert run(root, "4", gh, branch="feature/4-x").ok
     assert checks(run(root, "4", gh, base="feature/4-x", branch="feature/4-x")) == ["branch"]
     assert checks(run(root, "4", gh, base="main", branch="main"))[0] == "branch"
+    git(root, "switch", "-q", "-c", "feat/other-312")
+    mismatch = run(root, "4", gh, branch="feat/other-312")
+    assert checks(mismatch) == ["branch"]
+    assert "does not name ticket #4" in mismatch.failures[0].detail
+    assert mismatch.start is None
+    assert run_time.stamps(root)["branch"] == "feature/4-x"
+    other_note = queue_notes.feature_start_path(root, "feat/other-312")
+    assert other_note is None or not other_note.exists()
+    unnumbered = ".scratch/f/issues/plain.md"
+    write(
+        root,
+        unnumbered,
+        f"---\nlabels: [ready-for-agent]\n---\n\n# Plain\n\n{CONJECTURE}\n{OPERABILITY}\n",
+    )
+    git(root, "add", unnumbered)
+    git(root, "commit", "-q", "-m", "add unnumbered ticket")
+    assert "branch" not in checks(run(root, unnumbered, gh, branch="feat/other-312"))
 
 
 def test_on_its_branch_the_report_carries_the_start_the_publish_check_reads(

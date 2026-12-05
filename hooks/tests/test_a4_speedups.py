@@ -442,7 +442,7 @@ expect = "error"
     )
     assert (
         project_bite.main(
-            ["project_bite.py", "--root", str(repo), "--timing", str(timing), "--shard", "2/2"]
+            ["project_bite.py", "--root", str(repo), "--timing", str(timing), "--shard", "1/2"]
         )
         == 0
     )

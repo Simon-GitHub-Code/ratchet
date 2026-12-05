@@ -1153,3 +1153,67 @@ def test_plugin_choice_and_bite_all_timing_upgrade_via_auto_edits(repo: Path) ->
     assert conformance.with_bite_timing(legacy) == before
     assert conformance.with_bite_timing("other:\n    true\n") == "other:\n    true\n"
     assert list(conformance.check_bite_timing("other:\n    true\n")) == []
+
+
+def test_deep_bite_timing_upgrades_custom_shape_jobs_automatically(repo: Path) -> None:
+    before = text(repo, DEEP).replace("timeout-minutes: 2", "timeout-minutes: 5")
+    download_action = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8"
+    stripped = (
+        before.replace(
+            "      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+            "        with:\n"
+            "          path: .ratchet/bite-timing.jsonl\n"
+            "          key: bite-timing-${{ runner.os }}-${{ github.sha }}\n"
+            "          restore-keys: |\n"
+            "            bite-timing-${{ runner.os }}-\n"
+            "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\n"
+            "        with: { name: bite-timing, path: .ratchet/bite-timing.jsonl,"
+            " if-no-files-found: ignore }\n",
+            "",
+            1,
+        )
+        .replace(f" {conformance.BITE_TIMING_FLAG}", "")
+        .replace(
+            f"      - uses: {download_action}\n"
+            "        if: matrix.gate == 'bite-all'\n"
+            "        continue-on-error: true\n"
+            "        with: { name: bite-timing, path: .ratchet }\n",
+            "",
+            1,
+        )
+        .replace(
+            f"      - uses: {download_action}\n"
+            "        continue-on-error: true\n"
+            '        with: { pattern: "timing-bite-all-*", path: .ratchet/bite-timings }\n'
+            "      - id: merge-timing\n"
+            "        run: |\n"
+            '          python3 "$RATCHET_PLUGIN/scripts/project_bite.py"'
+            " --merge-timing .ratchet/bite-timings --out .ratchet/bite-timing.jsonl\n"
+            '          if [ -s .ratchet/bite-timing.jsonl ]; then echo "has_timing=true"'
+            ' >> "$GITHUB_OUTPUT"; fi\n'
+            "      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+            "        if: steps.merge-timing.outputs.has_timing == 'true'\n"
+            "        with:\n"
+            "          path: .ratchet/bite-timing.jsonl\n"
+            "          key: bite-timing-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}\n",
+            "",
+            1,
+        )
+    )
+    assert stripped != before
+    (repo / DEEP).write_text(stripped, encoding="utf-8")
+    found = conformance.findings(repo)
+    assert [f.path for f in found] == [DEEP]
+    assert isinstance(found[0].fix, conformance.Auto)
+    assert settle(repo) == []
+    assert text(repo, DEEP) == before
+
+    want = conformance.with_deep_bite_timing("deep.yml")
+    assert want(before) == before
+    assert want("name: bare\n") == "name: bare\n"
+    already_flagged = stripped.replace(
+        '--shard-check "${{ steps.shards.outputs.count }}"',
+        f'--shard-check "${{{{ steps.shards.outputs.count }}}}" {conformance.BITE_TIMING_FLAG}',
+        1,
+    )
+    assert want(already_flagged) == before

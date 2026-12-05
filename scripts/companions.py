@@ -270,6 +270,27 @@ def pipeline_map(
     return found
 
 
+def antigravity_slug_note(
+    *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
+) -> str:
+    examples: list[str] = []
+    for plugin in sorted(declared_plugins()):
+        root = plugin_root(plugin, home=home, overrides=overrides)
+        if root is None:
+            continue
+        groups = sorted({skill.group for skill in scan_skills(root) if skill.group})
+        if not groups:
+            continue
+        sample = ", ".join(f"/{plugin}:{group}:<skill>" for group in groups)
+        examples.append(f"{plugin} ({sample})")
+    if not examples:
+        return ""
+    return (
+        f"Antigravity slash commands: {'; '.join(examples)} use nested category slugs. "
+        "Run /ratchet:next or scripts/companions.py before quoting slash commands to the owner."
+    )
+
+
 def check_playbooks(
     root: Path, *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
 ) -> str | None:

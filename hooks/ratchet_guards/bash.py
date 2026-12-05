@@ -90,6 +90,7 @@ _KEEPS = frozenset({";", "&&", "||", "\n", ""})
 _CROWDED = Verdict("unreadable", "the command line moves between too many directories")
 _GIT_WORD = re.compile(r"(?<![\w.-])git(?![\w.-])")
 _SWITCH_WORD = re.compile(r"(?<![\w-])(?:switch|checkout|symbolic-ref|bisect)(?![\w-])")
+_CHECKOUT_FILES_ONLY = re.compile(r"\s+--(?:\s|$)")
 _XARGS = "xargs"
 _PATH_REFUSALS = frozenset({"guard-path-write", "guard-path-default", "guard-path-unseen-switch"})
 _NO_EFFECT = frozenset({"true", "false", ":", "echo", "printf"})
@@ -423,7 +424,13 @@ def _apart_from_git(words: Sequence[str], cwd: Path) -> bool:
 
 def _switches(text: str) -> bool:
     found = _GIT_WORD.search(text)
-    return found is not None and _SWITCH_WORD.search(text, found.end()) is not None
+    if found is None:
+        return False
+    for match in _SWITCH_WORD.finditer(text, found.end()):
+        if match.group(0) == "checkout" and _CHECKOUT_FILES_ONLY.match(text, match.end()):
+            continue
+        return True
+    return False
 
 
 def _directories(words: Sequence[str]) -> list[str]:
