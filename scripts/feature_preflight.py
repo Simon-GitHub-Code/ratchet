@@ -754,6 +754,16 @@ def check_checkout(report: Report, root: Path, *, base: str, branch: str | None)
         report.fail("branch", f"HEAD is `{head}`, not `{branch}`")
     if branch == base:
         report.fail("branch", f"`{branch}` is the base branch")
+    elif (
+        report.number is not None
+        and re.search(rf"(?<![0-9]){report.number}(?![0-9])", branch) is None
+    ):
+        report.fail(
+            "branch",
+            f"`{branch}` does not name ticket #{report.number};"
+            " refusing to lock another ticket's branch",
+            f"git switch -c {report.branch} {base}",
+        )
 
 
 def check_fill_first(report: Report, root: Path) -> None:
@@ -843,7 +853,13 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--root", default=".")
     parser.add_argument("--base", help="the branch features start from (the default branch)")
-    parser.add_argument("--branch", help="the working branch HEAD must be on")
+    parser.add_argument(
+        "--branch",
+        help=(
+            "the working branch HEAD must be on (arms the one-ticket publish_check.py commit lock;"
+            " omit to check readiness without locking)"
+        ),
+    )
     options = parser.parse_args(argv[1:])
     root = Path(options.root).resolve()
     base = options.base or gatelib.default_branches(root)[0].removeprefix("origin/")
