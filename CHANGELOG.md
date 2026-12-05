@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.18.0
+
+This minor release holds pull request #549: first-class four-plugin composition via a native `pstack` playbook extension (`.agents/playbooks/ratchet.md`), Antigravity nested companion slash-command slugs, a zero-friction `Spike and explore` lane with `.ratchet-ignore`, narrowed pipeline pauses (`FORK_TEST` and `designApprovalReasons`), and harness-aware setup guidance.
+
+Upgrade from 0.17.2 as the README's Upgrading section says. These changes reach the project:
+
+- **Aligned `poteto-mode` playbook (`skills/adopt/templates/.agents/playbooks/ratchet.md`) (#549).** Uses `pstack`'s native `extends: [feature, bug-fix, opening-a-pr, shipping]` extension mechanism so paired `pstack:poteto-mode` builds obey Ratchet's branch shape, `just check-push` / `just check`, `mattpocock-skills:tdd`, `mattpocock-skills:pr` + PR template, architecture boundaries, and `merge_ready.py` merge rule without fighting guards. `scripts/upgrade.py` surfaces adding this playbook as an opt-in on existing adopted repositories whose `AGENTS.md` names `pstack`.
+- **Antigravity nested companion slugs (`scripts/companions.py`, `scripts/companions.json`) (#549).** Resolves `OWNER` companion skills installed under `.gemini/.../plugins/...` using Antigravity's `/<plugin>:<group>:<slug>` form (e.g. `/mattpocock-skills:engineering:to-spec`) while keeping Claude Code flat and `AGENT` references unchanged. Registers `prototype`, `improve-codebase-architecture`, `arena`, `interrogate`, and `correct`.
+- **`Spike and explore` lane and `.ratchet-ignore` sentinel (`hooks/ratchet_guards/session.py`, `skills/method/route.md`, `README.md`) (#549).** Dropping `.ratchet-ignore` silences the `SessionStart` banner in scratch/prototype directories, `NO_STANZA` welcomes exploring freely before adoption, `route.md` adds Stage 0 (`Spike and explore`), and `README.md` adds a `Which lane fits?` table and `/ratchet:prune` command entry.
+- **Reduced pipeline pause noise and `design` hold parity (`workflows/pipeline.js`, `skills/method/pipeline.md`, `scripts/queue_notes.py`, `skills/feature/SKILL.md`) (#549).** Syncs `FORK_TEST` between `workflows/pipeline.js` and `skills/method/pipeline.md` so reversible presentation choices no longer stall runs, narrows `designApprovalReasons()` so routine vertical slices (`layersTouched.length >= 2` without `spansMultipleParts`) auto-proceed, and adds `DESIGN = "design"` to `queue_notes.holds_of()` with hand-over guidance in `skills/feature/SKILL.md`.
+- **Harness-aware setup and four-plugin precedence (`skills/init/SKILL.md`, `skills/adopt/SKILL.md`, `skills/architecture/SKILL.md`, `skills/method/SKILL.md`) (#549).** Removes Claude-only hardcoding for plugin discovery and `pstack-models.md` paths/tiers, documents Ratchet merge-safety precedence and the `mattpocock-skills:tdd` tie-breaker, and routes architecture/maintenance steps to `/mattpocock-skills:improve-codebase-architecture`, `pstack:arena`, `pstack:interrogate`, `pstack:correct`, and `mattpocock-skills:pr`.
+
 ## 0.17.2
 
 This patch release holds pull request #547: fixing `bite-all` shard-partition skew via a shared `.ratchet/bite-timing.jsonl` snapshot across shards, enabling git `-M` rename detection in `mutation_survivors.py --changed --ranges`, and adding a PreToolUse PR-title guard on `gh pr create` / `gh pr edit`.
