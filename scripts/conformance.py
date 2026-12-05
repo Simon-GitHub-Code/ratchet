@@ -3259,6 +3259,8 @@ def tier_step_findings(root: Path, path: Path, content: str) -> Iterable[Finding
             does = "check bite slice partitioning in the shape job, as the template does"
             yield Finding(name, problem, Edit(does, with_deep_shard_check(path.name), Agent()))
         elif marker == DEEP_BITE_TIMING_MARKER:
+            if DEEP_SHARD_CHECK_MARKER not in content or DEEP_SPEAKS_MARKER not in content:
+                continue
             does = "share merged bite-all timings across shards in deep.yml, as the template does"
             yield Finding(name, problem, Edit(does, with_deep_bite_timing(path.name), Agent()))
         elif marker == DEEP_SPEAKS_MARKER:
