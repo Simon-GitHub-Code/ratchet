@@ -141,7 +141,7 @@ Carrying on is free in both cases until a change adds another of the same kind.
 - **Four plugins.** Ratchet says what must be true before a merge. [`mattpocock-skills`](https://github.com/mattpocock/skills) says how the work is done, [`pstack`](https://github.com/michael-denyer/pstack-claude) in what style, and [`impeccable`](https://github.com/pbakaus/impeccable) how anything a person sees is designed.
 - **Time at adoption.** Measured on empty repositories, one run at a time: 35 and 42 minutes where the language's tools were quick to install and run, 81 minutes where adoption first installed the language's tools, and still unfinished after 87 minutes where they were slowest to set up. A repository with code takes longer, because the safeguards its code already needs are set up at once.
 - **Agents.** A ticket built while you are away takes five agents, or seven when its plan is sent back once, or nine when the review also finds a blocker and it gets its one fix pass. After you declare that people rely on the project, a critic and its fix loop join and the most is twelve. A ticket judged again behind another merge takes one more, or two when its rebase conflicted or its check went red. A run over several tickets states its largest possible count before it starts.
-- **Your keystrokes.** Four or five questions at init, one setup command, up to six questions at adoption (nine on a repository that already has code), and on GitHub one merge of the adoption (on another forge, every merge until its merge job is written). After that: tickets, the agent-ready label, product questions, and the merges the checks leave to you.
+- **Your keystrokes.** Four or five questions at init, one setup command, up to seven questions at adoption (ten on a repository that already has code), and on GitHub one merge of the adoption (on another forge, every merge until its merge job is written). After that: tickets, the agent-ready label, product questions, and the merges the checks leave to you.
 
 ## How it works
 
@@ -196,6 +196,18 @@ justfile                     one entry point per tier and per gate
 .github/workflows/           the same entry points in CI, and the merge job
 ```
 
+## Which lane fits?
+
+You do not need the full unattended pipeline for every task. Pick the lane that fits what you are doing right now:
+
+| Need | Lane | What handles it |
+| --- | --- | --- |
+| Explore an idea or UI without gate friction | **Spike & Explore** | `mattpocock-skills:prototype` or `pstack:arena` in a throwaway directory (drop `.ratchet-ignore` to silence the session banner) |
+| Pair on one ticket or fix | **Interactive Build** | `pstack:poteto-mode` (reads `.agents/playbooks/ratchet.md` so it obeys Ratchet's guards, `mattpocock-skills:tdd`, and merge judge) |
+| Ship one or more ready tickets while away | **Unattended Pipeline** | `/ratchet:feature [ticket]` (preflight, isolated spec/implement/review roles, merge judge, single report) |
+| Diagnose a hard bug or performance regression | **Bug & Perf** | `mattpocock-skills:diagnosing-bugs` (and `pstack:benchmark-checklist` before trusting a speedup) |
+| Deepen modules, prune debt, or bind new checks | **Maintain & Harden** | `/mattpocock-skills:improve-codebase-architecture`, `/ratchet:prune`, `/ratchet:safeguard`, `pstack:correct` |
+
 ## Commands
 
 Each command is yours to type. Claude Code refuses them to an agent, so the order of work stays in your hands.
@@ -210,6 +222,7 @@ Each command is yours to type. Claude Code refuses them to an agent, so the orde
 | `/ratchet:safeguard [event]` | Sets up the safeguards the project now owes. With `deployed`, `irreplaceable-data` or `depended-on`, declares that event first. |
 | `/ratchet:architecture` | Reviews how the project is built when its shape changes, or lets you revisit the choice. |
 | `/ratchet:fill` | After an upgrade, writes what the new version needs that an agent can write from the repository alone. Asks you nothing. |
+| `/ratchet:prune` | Sweeps owed comment cleanups (`comments`) or stale docs and pages (`pages`) on a branch of its own. |
 | `/ratchet:audit` | Runs a read-only compliance audit across conformance, pin, hooks, settings, triggers, formal-model sync, owed debt, opt-ins, budgets, records, and binding honesty. |
 
 Agents load one more skill, `ratchet:method`, by themselves. It is the method in full.

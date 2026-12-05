@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import build_cache
+import companions
 import conformance
 import gatelib
 import justfile_text
@@ -379,6 +380,21 @@ def _v017_opt_ins(sandbox: Path, justfile: str) -> list[tuple[str, str]]:
                     f"delete {joined_helpers} and call Ratchet's built-in copies under"
                     ' `"$RATCHET_PLUGIN_DIR/scripts/"` (or `ratchet_run.py`'
                     " `with-pgroup` / `staged-router` / `mutation-plan`)"
+                ),
+            )
+        )
+    agents_md = gatelib.read_text(sandbox / "AGENTS.md") or ""
+    if "`pstack`" in agents_md and not (sandbox / ".agents/playbooks/ratchet.md").is_file():
+        poteto = companions.ref("poteto_mode")
+        tdd = companions.ref("tdd")
+        opt_ins.append(
+            (
+                "Aligned `poteto-mode` playbook (`.agents/playbooks/ratchet.md`)",
+                (
+                    "copy `skills/adopt/templates/.agents/playbooks/ratchet.md` into"
+                    f" `.agents/playbooks/ratchet.md` so paired `{poteto}`"
+                    f" builds follow Ratchet's branch, PR, `{tdd}`, architecture,"
+                    " and merge-judge rules without fighting guards"
                 ),
             )
         )

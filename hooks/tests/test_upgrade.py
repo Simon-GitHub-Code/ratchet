@@ -1502,6 +1502,15 @@ def test_v017_available_opt_ins_covers_all_five_recommendations(tmp_path: Path) 
     (repo / "tools/gates/with_pgroup.py").unlink()
     assert upgrade.available_opt_ins(repo) == ()
 
+    (repo / "AGENTS.md").write_text("- `pstack`\n", encoding="utf-8")
+    playbook_opt_ins = dict(upgrade.available_opt_ins(repo))
+    assert "Aligned `poteto-mode` playbook (`.agents/playbooks/ratchet.md`)" in playbook_opt_ins
+    (repo / ".agents/playbooks").mkdir(parents=True)
+    (repo / ".agents/playbooks/ratchet.md").write_text(
+        "---\nname: ratchet\n---\n", encoding="utf-8"
+    )
+    assert upgrade.available_opt_ins(repo) == ()
+
 
 def test_an_offered_finding_is_separated_from_owed_and_matches_conformance(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]

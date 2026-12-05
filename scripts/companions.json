@@ -97,6 +97,20 @@
     "fallback": "mattpocock-skills's bug-diagnosis skill",
     "signals": ["hard bugs", "diagnosis"]
   },
+  "prototype": {
+    "plugin": "mattpocock-skills",
+    "slug": "prototype",
+    "kind": "agent",
+    "fallback": "mattpocock-skills's throwaway prototype skill",
+    "signals": ["throwaway prototype", "design question"]
+  },
+  "improve_codebase_architecture": {
+    "plugin": "mattpocock-skills",
+    "slug": "improve-codebase-architecture",
+    "kind": "owner",
+    "fallback": "run mattpocock-skills's codebase architecture deepening skill",
+    "signals": ["deepening opportunities", "visual html report"]
+  },
   "pstack_setup": {
     "plugin": "pstack",
     "slug": "setup-pstack",
@@ -138,6 +152,27 @@
     "kind": "agent",
     "fallback": "pstack's statechart skill",
     "signals": ["tla+", "mermaid statechart"]
+  },
+  "arena": {
+    "plugin": "pstack",
+    "slug": "arena",
+    "kind": "agent",
+    "fallback": "pstack's parallel candidate bakeoff skill",
+    "signals": ["parallel candidates", "pick a base"]
+  },
+  "interrogate": {
+    "plugin": "pstack",
+    "slug": "interrogate",
+    "kind": "agent",
+    "fallback": "pstack's adversarial review skill",
+    "signals": ["adversarial review", "stress test"]
+  },
+  "correct": {
+    "plugin": "pstack",
+    "slug": "correct",
+    "kind": "agent",
+    "fallback": "pstack's mistake-prevention encoding skill",
+    "signals": ["mistakes agents keep repeating", "make each one impossible"]
   },
   "ui_design": {
     "plugin": "impeccable",

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     import feature_preflight as preflight
 
 QUEUE = "queue"
-SIZE, QUESTIONS, GUARD = "size", "questions", "guard"
+SIZE, QUESTIONS, GUARD, DESIGN = "size", "questions", "guard", "design"
 SPLIT = "split"
 ERRORED = "errored"
 REASON_ROW = re.compile(r"\s*(?:[-*]\s+)?`?([a-z][a-z-]*)`?\s*:")
@@ -142,6 +142,7 @@ def safeguarded(root: Path, note: dict[str, object]) -> bool:
 def holds_of(result: dict[str, object]) -> list[str]:
     found = [SIZE] if result.get("tooLarge") else []
     found += [QUESTIONS] if result.get("openQuestions") else []
+    found += [DESIGN] if result.get("designApprovalRequired") else []
     guarded = result.get("guardEdits") or result.get("disputes")
     return found + ([GUARD] if guarded else [])
 

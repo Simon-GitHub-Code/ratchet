@@ -34,7 +34,7 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
 - **Assume** `init.defaults`:
   - The repository name is the directory name, or the `gh repo view` name when `origin` exists.
   - The issue tracker is GitHub Issues when the repository has a GitHub remote or gets one from `init.online`, GitLab's likewise, and local markdown otherwise.
-  - pstack's models are the tiered mix at `medium` when `~/.claude/rules/pstack-models.md` is missing.
+  - pstack's models are the tiered mix at `medium` when the harness's pstack model rule file is missing (`~/.claude/rules/pstack-models.md` on Claude Code, `~/.gemini/config/pstack-models.md` on Antigravity).
   - A missing companion plugin is installed by the harness page's commands.
 - **Assume** `init.interface`: a web interface that works on a phone and a laptop, unless the purpose names something else (a native app, a command-line tool, a service with no screen) or the code has one already.
 
@@ -78,13 +78,13 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
 
    Skipped when the title and "What this is" have no angle-bracket placeholder. Done when neither has one and "Agent skills" holds the tracker line or the tracker setup's block.
 
-5. **Run the other plugins' setup once, from the answers already given.** Resolve a plugin's files at `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/`, with the marketplace and version from step 1. When in doubt, run `find ~/.claude/plugins/cache -path '*/<plugin>/*/SKILL.md'`.
+5. **Run the other plugins' setup once, from the answers already given.** Resolve a plugin's files from the active harness's plugin directory (on Claude Code, `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/`, or `find ~/.claude/plugins/cache -path '*/<plugin>/*/SKILL.md'`; on Antigravity, `~/.gemini/config/plugins/<plugin>/`).
    - **`mattpocock-skills`: not run here.** Its `setup-matt-pocock-skills` skill is user-invoked (`disable-model-invocation: true`). The Skill tool refuses it to an agent, and its author's rule is that no skill calls or imitates it. So the owner types `/mattpocock-skills:setup-matt-pocock-skills` after init, and the hand-over names it as the next command.
      - Skipped, and said so in the hand-over, when `docs/agents/issue-tracker.md` already exists.
      - Init creates the remote first (step 7), so that the labels that setup creates have somewhere to go.
-   - **`pstack`: skipped when `~/.claude/rules/pstack-models.md` exists.** Say so in the hand-over, since the owner may not remember writing it. Otherwise:
-     1. Read `<pstack>/docs/harness/claude-code.md` first. It maps the skill's Cursor names and says the rule is written to that path.
-     2. Follow `<pstack>/skills/setup-pstack/SKILL.md` with the budget answered as `medium` and the roles taken from the tiered mix: `haiku` for read-only exploration, `sonnet` for code-writing and investigation, `opus` for judgment, prose and synthesis, panels mixing `opus` and `sonnet`. Every model written must be one the Agent tool lists.
+   - **`pstack`: skipped when the harness's pstack model rule file exists** (`~/.claude/rules/pstack-models.md` on Claude Code, `~/.gemini/config/pstack-models.md` on Antigravity). Say so in the hand-over, since the owner may not remember writing it. Otherwise:
+     1. Read `<pstack>/docs/harness/<harness>.md` (when present) and `<pstack>/skills/setup-pstack/SKILL.md` to confirm the rule path and the models this harness exposes.
+     2. Follow `<pstack>/skills/setup-pstack/SKILL.md` with the budget answered as `medium` and a tiered mix from the models this harness exposes: fast/light for read-only exploration, mid-tier for code-writing and investigation, top-tier for judgment, prose, and synthesis, with panels mixing the top two tiers. Every model written must be one the harness's subagent tool accepts.
      3. Skip its two closing offers (a verification skill, a formal verification skill). `/ratchet:adopt` names them in the binding's formal group when the stack is known.
 
      The file is pstack's, not this plugin's. `init.defaults` assumes the mix, and the owner can ask any session to run pstack's model setup again at any time.

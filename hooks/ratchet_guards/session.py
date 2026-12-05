@@ -24,13 +24,13 @@ METHOD_SKILL = Path("skills/method/SKILL.md")
 STANCE_HEADING = "## The stance"
 SUBAGENT_EVENT = "SubagentStart"
 
+IGNORE_FILE = Path(".ratchet-ignore")
+
 NO_STANZA = (
-    "Ratchet: {root} names no method. No deterministic gate runs on code written here, and no "
-    "AGENTS.md says which plugins build it. Before building anything, ask the owner to run "
-    "/ratchet:init (AGENTS.md naming mattpocock-skills, pstack, impeccable and ratchet) and "
-    "/ratchet:adopt "
-    "(the gates). Both are owner-invoked; until then, say in your first reply that nothing checks "
-    "the code."
+    "Ratchet: {root} names no method. No Ratchet gates run here — explore or prototype freely "
+    "(`mattpocock-skills:prototype` / `pstack:arena`), or add `.ratchet-ignore` to quiet this "
+    "note; when ready to put this repository on the method, the owner can run /ratchet:init "
+    "and /ratchet:adopt."
 )
 NO_BINDING = (
     "Ratchet: {root} names the method in AGENTS.md but has no docs/process/binding.md, so no gate "
@@ -162,7 +162,7 @@ def check_push_note(root: Path) -> str:
 
 def message(cwd: Path, plugin_root: Path = PLUGIN_ROOT, run: Runner = run_route) -> str | None:
     root = repository_root(cwd)
-    if not (root / ".git").exists():
+    if not (root / ".git").exists() or (root / IGNORE_FILE).is_file():
         return None
     if not names_method(root):
         parts = [NO_STANZA.format(root=root)]

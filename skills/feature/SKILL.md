@@ -10,7 +10,7 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 
 Pick the mode from what the owner typed:
 
-- **A ticket**, `/ratchet:feature <ticket>`: a number on the tracker (`4` or `#4`) or the path of a local ticket file (`.scratch/<slug>/issues/02-<slug>.md`). Follow [One ticket](#one-ticket).
+- **A ticket**, `/ratchet:feature <ticket>`: a number on the tracker (`4` or `#4`) or the path of a local ticket file (`.scratch/<slug>/issues/02-<slug>.md`). Follow [One ticket](#one-ticket). (To pair on a single ticket instead of spawning the unattended pipeline, use `pstack:poteto-mode` in a repository carrying `.agents/playbooks/ratchet.md`.)
 - **No ticket**, `/ratchet:feature` or `/ratchet:feature all`: build every agent-ready ticket. Follow [the drain](#the-drain-every-agent-ready-ticket).
 
 ## Both modes
@@ -196,7 +196,7 @@ Run every command below from the repository's own checkout, on the default branc
    Done when the report is printed whole, with the `kept:` lines of parked tickets added.
 
 7. **The questions, then the route.**
-   - After the report, ask every parked ticket's open questions as `feature.open-question`, all in one message, as [Questions for the owner](#questions-for-the-owner) says. An answer written to a ticket releases it.
+   - After the report, ask every parked ticket's open questions as `feature.open-question`, all in one message, as [Questions for the owner](#questions-for-the-owner) says. Present any `design` hold (`designApprovalRequired`, when a spec spans multiple architectural parts or introduces a new seam) in the same hand-over for approval. An answer written to a ticket releases it.
    - **An answer released a ticket:** say so and run the drain again from step 1 in the same turn.
    - **Otherwise:** the last lines are the route. Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and print its lines as they are.
 
@@ -226,7 +226,7 @@ Both modes make these commits in this order ([pipeline.md](../method/pipeline.md
 
 ## The pull request
 
-With a forge, open the pull request with every section of the template filled.
+With a forge, open the pull request with every section of the template filled (follow `mattpocock-skills:pr` for the description shape: summary, motivation, verification, and risks).
 
 - **Conjecture:** each of the result's `assumptions` with its refuter.
 - **Guard paths:** each of its `dependencies` with its reason, beside the versions in `dependencyNotes`.

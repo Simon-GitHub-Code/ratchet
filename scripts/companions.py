@@ -37,6 +37,7 @@ class SkillMeta:
     slug: str
     description: str
     user_only: bool
+    group: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +111,7 @@ def plugin_root(
     return next((path for path in candidates if (path / "skills").is_dir()), None)
 
 
-def read_skill(path: Path) -> SkillMeta:
+def read_skill(path: Path, *, group: str = "") -> SkillMeta:
     with path.open(encoding="utf-8", errors="replace") as handle:
         head = handle.read(_HEADER_BYTES)
     matched = _FRONTMATTER.match(head)
@@ -124,7 +125,12 @@ def read_skill(path: Path) -> SkillMeta:
         slug=fields.get("name") or path.parent.name,
         description=fields.get("description", ""),
         user_only=fields.get("disable-model-invocation", "").lower() == "true",
+        group=group,
     )
+
+
+def _is_antigravity_root(root: Path) -> bool:
+    return ".gemini" in root.parts and "plugins" in root.parts
 
 
 def find_slug(root: Path, slug: str) -> SkillMeta | None:
@@ -135,19 +141,31 @@ def find_slug(root: Path, slug: str) -> SkillMeta | None:
     for child in sorted(skills_dir.iterdir()):
         nested = child / slug / "SKILL.md"
         if child.is_dir() and nested.is_file():
-            return read_skill(nested)
+            return read_skill(nested, group=child.name)
     return None
 
 
+NESTED_SKILL_PARTS = 3
+
+
 def scan_skills(root: Path) -> tuple[SkillMeta, ...]:
-    return tuple(read_skill(path) for path in sorted((root / "skills").rglob("SKILL.md")))
+    skills_dir = root / "skills"
+    found: list[SkillMeta] = []
+    for path in sorted(skills_dir.rglob("SKILL.md")):
+        rel = path.relative_to(skills_dir)
+        group = rel.parts[0] if len(rel.parts) >= NESTED_SKILL_PARTS else ""
+        found.append(read_skill(path, group=group))
+    return tuple(found)
 
 
-def _format(plugin: str, slug: str, kind: str) -> str:
-    return f"/{plugin}:{slug}" if kind == OWNER else f"{plugin}:{slug}"
+def _format(plugin: str, slug: str, kind: str, *, group: str = "", nested: bool = False) -> str:
+    if kind == OWNER:
+        return f"/{plugin}:{group}:{slug}" if nested and group else f"/{plugin}:{slug}"
+    return f"{plugin}:{slug}"
 
 
 def _match_renamed(role: Role, root: Path) -> Resolution:
+    nested = _is_antigravity_root(root)
     candidates = [
         skill
         for skill in scan_skills(root)
@@ -161,7 +179,7 @@ def _match_renamed(role: Role, root: Path) -> Resolution:
             plugin=role.plugin,
             slug=chosen.slug,
             kind=role.kind,
-            text=_format(role.plugin, chosen.slug, role.kind),
+            text=_format(role.plugin, chosen.slug, role.kind, group=chosen.group, nested=nested),
             drifted=True,
             note=f"{role.plugin}:{role.slug} missing; resolved to {role.plugin}:{chosen.slug}",
         )
@@ -201,7 +219,13 @@ def resolve(
             plugin=role.plugin,
             slug=direct.slug,
             kind=role.kind,
-            text=_format(role.plugin, direct.slug, role.kind),
+            text=_format(
+                role.plugin,
+                direct.slug,
+                role.kind,
+                group=direct.group,
+                nested=_is_antigravity_root(root),
+            ),
             drifted=bool(note),
             note=note,
         )
