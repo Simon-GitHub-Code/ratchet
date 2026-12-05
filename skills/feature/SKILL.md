@@ -196,7 +196,7 @@ Run every command below from the repository's own checkout, on the default branc
    Done when the report is printed whole, with the `kept:` lines of parked tickets added.
 
 7. **The questions, then the route.**
-   - After the report, ask every parked ticket's open questions as `feature.open-question`, and present any `design` hold (`designApprovalRequired`, when a spec spans multiple architectural parts or introduces a new seam) for approval, all in one message, as [Questions for the owner](#questions-for-the-owner) says. An answer written to a ticket releases it.
+   - After the report, ask every parked ticket's open questions as `feature.open-question`, all in one message, as [Questions for the owner](#questions-for-the-owner) says. Present any `design` hold (`designApprovalRequired`, when a spec spans multiple architectural parts or introduces a new seam) in the same hand-over for approval. An answer written to a ticket releases it.
    - **An answer released a ticket:** say so and run the drain again from step 1 in the same turn.
    - **Otherwise:** the last lines are the route. Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and print its lines as they are.
 
