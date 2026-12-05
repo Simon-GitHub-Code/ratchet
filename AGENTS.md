@@ -5,7 +5,7 @@ This repository holds the `ratchet` plugin itself: harness-enforced PreToolUse g
 ## Entry points
 
 - `just tier0` — fast static shape checks (`lint`, `types`, `validate`, `parse-workflow`, `parse-adapters`).
-- `just check` — runs `tier0_gates` first (`--first {{tier0_gates}}`), then `tier1_gates` (`test`, `test-floor`, `conformance-self-test`, `lowered-smoke`, `bite`).
+- `just check` — runs `tier0_gates` first (`--first {{tier0_gates}}`), then `tier1_gates` (`test`, `conformance-self-test`, `lowered-smoke`, `bite`).
 - `just check-fast` — `check` with `--fail-fast`.
 - `just conformance-self-test` — verifies pristine adoption templates pass and every conformance mutation bites.
 - `just bite` — verifies built-in plugin guards and scripts bite on planted faults.

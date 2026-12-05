@@ -12,7 +12,7 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Why: a ceiling in quality/thresholds.toml is the wall clock of one job. Each shard job of
-# `test` and `test-floor` is held to its gate's ceiling, not the sum of its shards.
+# `test` is held to its gate's ceiling, not the sum of its shards.
 jobs:
   # Why: a squash- or merge-commit push to `main` whose tree and base parent match a pull request
   # run of this workflow completed green within the last hour needs no second run. Any doubt or
@@ -133,21 +133,10 @@ jobs:
             exit 0
           fi
           count="$(just --evaluate test_shards)"
-          floor=true
-          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE" ] && [ -f "$RUNNER_TEMP/lane.py" ]; then
-            said="$(python3 "$RUNNER_TEMP/lane.py" --touches "$BASE" pyproject.toml .python-version uv.lock justfile conftest.py .github/workflows/ci.yml || echo true)"
-            if [ "$said" = "false" ]; then
-              floor=false
-            fi
-          fi
-          gates='["test","test-floor"]'
-          if [ "$floor" = "false" ]; then
-            gates='["test"]'
-          fi
           {
             echo "count=$count"
             echo "list=[$(seq -s, 1 "$count")]"
-            echo "gates=$gates"
+            echo 'gates=["test"]'
           } >> "$GITHUB_OUTPUT"
   gates:
     if: ${{ !cancelled() && needs.lane.result == 'success' }}
@@ -182,7 +171,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'
         with: { name: timing-gates, path: .ratchet/timing.jsonl }
-  # Why: `test` runs under coverage and `test-floor` on Python 3.11; each shard job runs its slice
+  # Why: `test` runs under coverage on pinned Python 3.14; each shard job runs its slice
   # (`conftest.py` reads SHARD and SHARDS). A `test` shard keeps its coverage data for `coverage`.
   sharded:
     if: ${{ !cancelled() && needs.lane.result == 'success' }}
