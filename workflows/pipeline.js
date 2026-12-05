@@ -48,10 +48,16 @@ let PARENT = REJUDGE && typeof REJUDGE.parent === 'string' ? REJUDGE.parent.trim
 let DEPLOYED = !REJUDGE || REJUDGE.deployed !== false
 let FLAG = flagOf(REJUDGE && REJUDGE.flag, DEPLOYED)
 const DEFAULT_COMPANIONS = {
-  tdd: 'mattpocock-skills:tdd',
-  codebase_design: 'mattpocock-skills:codebase-design',
-  code_review: 'mattpocock-skills:code-review',
-  ui_design: 'impeccable:impeccable',
+  tdd: '',
+  codebase_design: '',
+  code_review: '',
+  diagnosing_bugs: '',
+  architect: '',
+  blast_radius: '',
+  interrogate: '',
+  attack_the_premise: '',
+  benchmark_checklist: '',
+  ui_design: '',
 }
 let COMPANIONS = companionsOf(REJUDGE && REJUDGE.companions ? REJUDGE.companions : ARGS.companions)
 
@@ -59,9 +65,13 @@ function companionsOf(raw) {
   const out = { ...DEFAULT_COMPANIONS }
   if (!raw || typeof raw !== 'object') return out
   for (const key of Object.keys(DEFAULT_COMPANIONS)) {
-    if (typeof raw[key] === 'string' && raw[key].trim()) out[key] = raw[key].trim()
+    if (typeof raw[key] === 'string') out[key] = raw[key].trim()
   }
   return out
+}
+
+function companionStep(skill, withSkill, standalone) {
+  return skill ? withSkill(skill) : standalone
 }
 
 function flagOf(flag, deployed) {
@@ -1192,16 +1202,21 @@ function specPrompt(gaps = []) {
   return `${PREAMBLE}
 You are the SPEC agent for one feature of this repository.
 ${commonRules('spec')}
-Load the \`${COMPANIONS.tdd}\` skill: it says what a good test is and how the seams under
-test are chosen. The spec names those seams; the owner has agreed the approach through the
+${companionStep(
+  COMPANIONS.tdd,
+  skill => `Load the \`${skill}\` skill: it says what a good test is and how the seams under\ntest are chosen.`,
+  'Apply vertical-slice behavioral TDD: test observable behavior at clean module seams, never private internals.'
+)} The spec names those seams; the owner has agreed the approach through the
 ticket's \`## Conjecture\` section and the agent-ready label.
-Load the \`${COMPANIONS.codebase_design}\` skill too, and use its vocabulary (module,
-interface, depth, seam, adapter) for the Design section: where the feature lives, which seams
-it adds or changes, and deep modules over shallow wrappers.
+${companionStep(
+  COMPANIONS.codebase_design,
+  skill => `Load the \`${skill}\` skill too, and use its vocabulary (module,\ninterface, depth, seam, adapter) for the Design section: where the feature lives, which seams\nit adds or changes, and deep modules over shallow wrappers.`,
+  'Use deep-module design vocabulary (module, interface, depth, seam, adapter) for the Design section: where the feature lives, which seams it adds or changes, and deep modules over shallow wrappers.'
+)}${COMPANIONS.architect ? `\nUse \`${COMPANIONS.architect}\` to sketch types, signatures, and module boundaries before finalizing spec.md.` : ''}${COMPANIONS.blast_radius ? `\nWhen the ticket alters a shared seam or public contract, apply \`${COMPANIONS.blast_radius}\` to verify what callers outside the diff could break.` : ''}
 ${lastRunNote()}${amendNote(gaps)}
 Inputs you may read:
 - The ticket: ${ticketHint()}
-  Its sections are mattpocock-skills' (Parent, What to build, Acceptance criteria, Blocked by,
+  Its sections hold the ticket's structure (Parent, What to build, Acceptance criteria, Blocked by,
   or the spec's Problem Statement, Solution, User Stories, Implementation Decisions, Testing
   Decisions, Out of Scope) plus the method's
   \`## Conjecture\`: the approach the owner agreed, the observation that would refute it,
@@ -1326,8 +1341,11 @@ glossary \`edit = "append"\`: add the entry to GLOSSARY.md yourself before a tes
 word, in the format of the entries there (the bold term, one to three sentences, its
 \`_Avoid_\` list), and name it in spec.md. The hook lets the addition through; if it asks,
 the edit changed something that was there, and that is a guard edit. A missing
-DESIGN.md is not one: the surface is built against PRODUCT.md and impeccable's \`shape\`, and an
-agent runs \`impeccable document\` to write DESIGN.md after the merge. The owner lands the
+DESIGN.md is not one: ${companionStep(
+  COMPANIONS.ui_design,
+  skill => `the surface is built against PRODUCT.md with \`${skill}\` (\`shape\`), and an agent updates DESIGN.md after the merge.`,
+  'the surface is built against PRODUCT.md and DESIGN.md is recorded after the merge.'
+)} The owner lands the
 guard edits first and re-runs; it costs one agent instead of a whole run that ends in
 disputes. A dependency the feature needs is not a guard edit: name it, with its reason, in the
 spec's placement section and in \`dependencies\`, and add it with the stack's package manager
@@ -1411,9 +1429,15 @@ ${FORK_TEST}
 ${UNSTATED_RULE}
 ${DEPARTURE_RULE}
 
-Load the \`${COMPANIONS.tdd}\` skill and work its loop one slice at a time: run the listed
-tests, implement the smallest change that makes one pass, re-run, repeat. ${spec.programDesign && spec.programDesign.touchesFormalModel ? 'This feature touches a formal model or state-machine/concurrency/untrusted-input unit (`touchesFormalModel: true`, ADR 0111): work **model-first** — (1) write or update the formal model (states, enabled actions, transitions, invariants) and verify it with the model checker to zero counterexamples BEFORE writing or modifying production code; (2) implement the production code second to conform to the verified model; (3) write or extend the state-space conformance harness in `just formal` so it exercises the model\'s full bounded reachable state space (every reachable state and enabled transition) against the real implementation, asserting post-state and invariant equivalence on every step (falling back to high-budget seeded trace conformance only when full enumeration exceeds the gate\'s time budget, with the bound recorded). ' : ''}${spec.touchesUI ? 'This feature touches a user interface (`touchesUI: true`): ' : 'If the change touches a user interface, '}load \`${COMPANIONS.ui_design}\` as well: \`shape\` before you build the surface,
-\`polish\` before you return, and DESIGN.md is the standard you build to. Visually verify every new
+${companionStep(
+  COMPANIONS.tdd,
+  skill => `Load the \`${skill}\` skill and work its loop one slice at a time: run the listed\ntests, implement the smallest change that makes one pass, re-run, repeat.`,
+  'Work one vertical slice at a time (red-green-refactor): run the listed tests, implement the smallest change that makes one pass, re-run, repeat.'
+)} ${spec.programDesign && spec.programDesign.touchesFormalModel ? 'This feature touches a formal model or state-machine/concurrency/untrusted-input unit (`touchesFormalModel: true`, ADR 0111): work **model-first** — (1) write or update the formal model (states, enabled actions, transitions, invariants) and verify it with the model checker to zero counterexamples BEFORE writing or modifying production code; (2) implement the production code second to conform to the verified model; (3) write or extend the state-space conformance harness in `just formal` so it exercises the model\'s full bounded reachable state space (every reachable state and enabled transition) against the real implementation, asserting post-state and invariant equivalence on every step (falling back to high-budget seeded trace conformance only when full enumeration exceeds the gate\'s time budget, with the bound recorded). ' : ''}${spec.touchesUI ? 'This feature touches a user interface (`touchesUI: true`): ' : 'If the change touches a user interface, '}${companionStep(
+  COMPANIONS.ui_design,
+  skill => `load \`${skill}\` as well: \`shape\` before you build the surface,\n\`polish\` before you return, and DESIGN.md is the standard you build to.`,
+  'build to DESIGN.md (or PRODUCT.md when DESIGN.md does not yet exist) as the visual standard.'
+)} Visually verify every new
 or changed screen, route, component, and interactive state before returning: boot the live
 deliverable (via binding.md's \`start\` convenience entry point or the project's preview command),
 capture rendered screenshots to temporary scratch space (never commit scratch screenshots), inspect
@@ -1457,7 +1481,11 @@ Inputs you may read:
 - Tests a critic added, if any (some currently fail on purpose): ${JSON.stringify(testsAdded)}
 - AGENTS.md, GLOSSARY.md, docs/process/binding.md, docs/adr/, and the code under change
 
-Load the \`${COMPANIONS.tdd}\` skill and work one slice at a time. ${spec.touchesUI ? 'This feature touches a user interface (`touchesUI: true`): after your fix, re-boot the live deliverable, re-capture and visually inspect screenshots of the affected surfaces (in temp/scratch space, never committed), and return the updated proof in `visualVerification`.' : 'If your fix alters any user-facing UI, visually verify the rendered result by screenshot and return `visualVerification` with `applicable: true`; otherwise return `visualVerification` with `applicable: false` and empty fields.'}
+${companionStep(
+  COMPANIONS.tdd,
+  skill => `Load the \`${skill}\` skill and work one slice at a time.`,
+  'Work one vertical slice at a time (red-green-refactor).'
+)}${COMPANIONS.diagnosing_bugs ? ` Use \`${COMPANIONS.diagnosing_bugs}\` to isolate the root cause before editing.` : ''}${iteration >= 2 && COMPANIONS.attack_the_premise ? ` This is fix round ${iteration}: apply \`${COMPANIONS.attack_the_premise}\` — state and directly test the shared premise behind the failed fix before patching again.` : ''} ${spec.touchesUI ? 'This feature touches a user interface (`touchesUI: true`): after your fix, re-boot the live deliverable, re-capture and visually inspect screenshots of the affected surfaces (in temp/scratch space, never committed), and return the updated proof in `visualVerification`.' : 'If your fix alters any user-facing UI, visually verify the rendered result by screenshot and return `visualVerification` with `applicable: true`; otherwise return `visualVerification` with `applicable: false` and empty fields.'}
 
 Findings you MUST resolve (blocker, major, or a test the critic kept failing):
 ${JSON.stringify(blockingFindings, null, 2)}
@@ -1608,9 +1636,11 @@ Do all of the following and report evidence for each:
 5a. Non-negotiables and vocabulary: check every AGENTS.md non-negotiable holds in the change,
    the glossary's banned words are absent from new identifiers, and any generated contract
    artefact binding.md names matches the code that it describes.
-6. User interface: if the change touches one, load \`${COMPANIONS.ui_design}\` and run its \`audit\`
-   and \`critique\` on the surface; each finding they prove is a finding here, judged against
-   DESIGN.md.
+6. User interface: ${companionStep(
+  COMPANIONS.ui_design,
+  skill => `if the change touches one, load \`${skill}\` and run its \`audit\`\n   and \`critique\` on the surface; each finding they prove is a finding here, judged against\n   DESIGN.md.`,
+  'if the change touches one, audit and critique the rendered surface against DESIGN.md; each defect proven by a run or screenshot is a finding here.'
+)}${COMPANIONS.interrogate ? `\n6a. Adversarial review: apply \`${COMPANIONS.interrogate}\` — actively try to break the change and keep only findings proven by a run.` : ''}${COMPANIONS.blast_radius ? ` Check \`${COMPANIONS.blast_radius}\` beyond the diff for callers and invariants that could break.` : ''}${COMPANIONS.benchmark_checklist ? ` For any performance or budget claim, vet it against \`${COMPANIONS.benchmark_checklist}\`.` : ''}
 7. Guard paths: run \`guard-diff\` and put every guard path it lists in \`guardFilesChanged\`.
    Grade each by the Guard paths line of the severity list below; a finding on a changed
    guard path is titled "guard path changed: <path>", and the gate disputes are those under
@@ -1701,11 +1731,15 @@ ${outsideInputs(CRITIC)} are outside your inputs:
 judge the spec against the ticket, and the code against the spec and the standards.
 
 ${deployedNote()}${roleAssumptionsNote()}${movedNote()}
-Load the \`${COMPANIONS.code_review}\` skill and apply its two axes in-process, as both of
-its sub-agents (the pipeline fixes the agent count): the spec source is spec.md; the standards
-sources are AGENTS.md, the glossary, docs/adr/ and the binding, plus the skill's smell
-baseline as judgement calls. Load the \`${COMPANIONS.codebase_design}\` skill for axis F and
-use its vocabulary. Record every issue with axis, severity, location and evidence:
+${companionStep(
+  COMPANIONS.code_review,
+  skill => `Load the \`${skill}\` skill and apply its two axes in-process, as both of\nits sub-agents (the pipeline fixes the agent count): the spec source is spec.md; the standards\nsources are AGENTS.md, the glossary, docs/adr/ and the binding, plus the skill's smell\nbaseline as judgement calls.`,
+  'Apply both review axes in-process: Spec conformance against spec.md and Standards conformance against AGENTS.md, the glossary, docs/adr/, and the binding.'
+)} ${companionStep(
+  COMPANIONS.codebase_design,
+  skill => `Load the \`${skill}\` skill for axis F and\nuse its vocabulary.`,
+  'Use deep-module design vocabulary (module, interface, depth, seam, adapter) for axis F.'
+)} Record every issue with axis, severity, location and evidence:
 A. Spec conformance: does each Given/When/Then acceptance criterion have a test and an
    implementation that satisfies it? Any criterion silently narrowed? Any test weakened,
    skipped or deleted? Any behaviour added that the spec does not ask for? Hold each recorded

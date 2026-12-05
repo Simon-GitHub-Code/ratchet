@@ -3,182 +3,203 @@
     "plugin": "mattpocock-skills",
     "slug": "setup-matt-pocock-skills",
     "kind": "owner",
-    "fallback": "run mattpocock-skills's tracker setup",
+    "fallback": "write docs/agents/issue-tracker.md (or rerun /ratchet:init)",
     "signals": ["issue tracker", "triage label"]
   },
   "grill": {
     "plugin": "mattpocock-skills",
     "slug": "grill-with-docs",
     "kind": "owner",
-    "fallback": "run mattpocock-skills's grilling interview with docs",
+    "fallback": "write GLOSSARY.md and docs/design-brief.md",
     "signals": ["interview", "glossary"]
   },
   "to_spec": {
     "plugin": "mattpocock-skills",
     "slug": "to-spec",
     "kind": "owner",
-    "fallback": "turn the conversation into a spec with mattpocock-skills",
+    "fallback": "write a feature spec on the tracker or under .scratch/<feature>/spec.md",
     "signals": ["spec", "issue tracker"]
   },
   "to_tickets": {
     "plugin": "mattpocock-skills",
     "slug": "to-tickets",
     "kind": "owner",
-    "fallback": "split the spec into tickets with mattpocock-skills",
+    "fallback": "write tickets on the tracker or under .scratch/<feature>/issues/ with blocking edges",
     "signals": ["tickets", "blocking"]
   },
   "triage": {
     "plugin": "mattpocock-skills",
     "slug": "triage",
     "kind": "owner",
-    "fallback": "triage and label the ticket with mattpocock-skills",
+    "fallback": "apply the ready-for-agent label on the tracker or local ticket",
     "signals": ["triage", "agent-ready"]
   },
   "pr": {
     "plugin": "mattpocock-skills",
     "slug": "pr",
     "kind": "agent",
-    "fallback": "mattpocock-skills's pull-request body skill",
+    "fallback": "fill every section of the repository's pull-request template",
     "signals": ["pr body"]
   },
   "tdd": {
     "plugin": "mattpocock-skills",
     "slug": "tdd",
     "kind": "agent",
-    "fallback": "mattpocock-skills's test-driven development skill",
+    "fallback": "vertical-slice red-green-refactor: write one failing behavioral test first, implement the smallest passing change, then refactor",
     "signals": ["test-driven", "red-green-refactor"]
   },
   "codebase_design": {
     "plugin": "mattpocock-skills",
     "slug": "codebase-design",
     "kind": "agent",
-    "fallback": "mattpocock-skills's deep-module design skill",
+    "fallback": "design deep modules with clean seams, clear interfaces, and declared dependency direction",
     "signals": ["deep modules"]
   },
   "code_review": {
     "plugin": "mattpocock-skills",
     "slug": "code-review",
     "kind": "agent",
-    "fallback": "mattpocock-skills's code-review skill",
+    "fallback": "review the diff against Spec, Standards, Guard Paths, Ticket, Inputs, and Design",
     "signals": ["standards", "spec", "review"]
   },
   "domain_modeling": {
     "plugin": "mattpocock-skills",
     "slug": "domain-modeling",
     "kind": "agent",
-    "fallback": "mattpocock-skills's domain-modeling skill",
+    "fallback": "record domain terms and banned Avoid words in GLOSSARY.md",
     "signals": ["domain model", "glossary"]
   },
   "research": {
     "plugin": "mattpocock-skills",
     "slug": "research",
     "kind": "agent",
-    "fallback": "mattpocock-skills's research skill",
+    "fallback": "investigate primary sources and record findings",
     "signals": ["primary sources", "investigate"]
   },
   "retro": {
     "plugin": "mattpocock-skills",
     "slug": "retro",
     "kind": "owner",
-    "fallback": "run mattpocock-skills's retrospective skill",
+    "fallback": "review recurring mistakes and encode lasting checks",
     "signals": ["retrospective"]
   },
   "wayfinder": {
     "plugin": "mattpocock-skills",
     "slug": "wayfinder",
     "kind": "owner",
-    "fallback": "run mattpocock-skills's orientation skill",
+    "fallback": "map the effort and its decision records before splitting tickets",
     "signals": ["shared map", "decision tickets"]
   },
   "diagnosing_bugs": {
     "plugin": "mattpocock-skills",
     "slug": "diagnosing-bugs",
     "kind": "agent",
-    "fallback": "mattpocock-skills's bug-diagnosis skill",
+    "fallback": "reproduce the failure, form competing hypotheses, and isolate the root cause before editing",
     "signals": ["hard bugs", "diagnosis"]
   },
   "prototype": {
     "plugin": "mattpocock-skills",
     "slug": "prototype",
     "kind": "agent",
-    "fallback": "mattpocock-skills's throwaway prototype skill",
+    "fallback": "build a throwaway spike to answer the design question",
     "signals": ["throwaway prototype", "design question"]
   },
   "improve_codebase_architecture": {
     "plugin": "mattpocock-skills",
     "slug": "improve-codebase-architecture",
     "kind": "owner",
-    "fallback": "run mattpocock-skills's codebase architecture deepening skill",
+    "fallback": "identify shallow wrappers and deepen modules along clean seams",
     "signals": ["deepening opportunities", "visual html report"]
   },
   "pstack_setup": {
     "plugin": "pstack",
     "slug": "setup-pstack",
     "kind": "agent",
-    "fallback": "pstack's model setup skill",
+    "fallback": "configure subagent models for your harness",
     "signals": ["models pstack uses"]
   },
   "poteto_mode": {
     "plugin": "pstack",
     "slug": "poteto-mode",
     "kind": "agent",
-    "fallback": "pstack's build-mode skill",
+    "fallback": "pair on one ticket in this session while following docs/process/binding.md and the guards",
     "signals": ["poteto's agent style"]
+  },
+  "architect": {
+    "plugin": "pstack",
+    "slug": "architect",
+    "kind": "agent",
+    "fallback": "sketch types, signatures, and module structure before writing code",
+    "signals": ["sketch types", "module structure"]
+  },
+  "blast_radius": {
+    "plugin": "pstack",
+    "slug": "blast-radius",
+    "kind": "agent",
+    "fallback": "trace callers and invariants beyond the diff and prove safety by running real code",
+    "signals": ["beyond the diff", "running real code"]
+  },
+  "attack_the_premise": {
+    "plugin": "pstack",
+    "slug": "principle-attack-the-premise",
+    "kind": "agent",
+    "fallback": "write down and directly test the shared premise behind repeated failed fixes before patching again",
+    "signals": ["two or more fixes", "share one premise"]
   },
   "formal_create": {
     "plugin": "pstack",
     "slug": "create-formal-verification-skill",
     "kind": "agent",
-    "fallback": "pstack's formal-verification generator skill",
+    "fallback": "create a project-local formal verification model and conformance check",
     "signals": ["formally verifies", "project-local skill"]
   },
   "formal_maintain": {
     "plugin": "pstack",
     "slug": "maintain-formal-verification-skill",
     "kind": "agent",
-    "fallback": "pstack's formal-verification maintenance skill",
+    "fallback": "resync the formal model and conformance harness with the changed code",
     "signals": ["formal verification", "back in line"]
   },
   "benchmark_checklist": {
     "plugin": "pstack",
     "slug": "benchmark-checklist",
     "kind": "agent",
-    "fallback": "pstack's benchmark checklist skill",
+    "fallback": "verify limiter, limits, repeatability, and work performed before trusting any performance measurement",
     "signals": ["perf measurement"]
   },
   "statechart": {
     "plugin": "pstack",
     "slug": "statechart",
     "kind": "agent",
-    "fallback": "pstack's statechart skill",
+    "fallback": "check the state-machine model and trace shortest paths to invariant violations",
     "signals": ["tla+", "mermaid statechart"]
   },
   "arena": {
     "plugin": "pstack",
     "slug": "arena",
     "kind": "agent",
-    "fallback": "pstack's parallel candidate bakeoff skill",
+    "fallback": "compare two or three competing prototypes side by side before committing",
     "signals": ["parallel candidates", "pick a base"]
   },
   "interrogate": {
     "plugin": "pstack",
     "slug": "interrogate",
     "kind": "agent",
-    "fallback": "pstack's adversarial review skill",
+    "fallback": "adversarially try to break the change and keep only findings proven by a run",
     "signals": ["adversarial review", "stress test"]
   },
   "correct": {
     "plugin": "pstack",
     "slug": "correct",
     "kind": "agent",
-    "fallback": "pstack's mistake-prevention encoding skill",
+    "fallback": "encode recurring mistakes as architecture, types, lints, or tests proven to fail on the past bug",
     "signals": ["mistakes agents keep repeating", "make each one impossible"]
   },
   "ui_design": {
     "plugin": "impeccable",
     "slug": "impeccable",
     "kind": "agent",
-    "fallback": "impeccable's frontend design skill",
+    "fallback": "design and visually verify every user-facing surface against DESIGN.md",
     "signals": ["frontend", "design"]
   }
 }

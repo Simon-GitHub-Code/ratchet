@@ -40,9 +40,7 @@ def test_registry_matches_declared_companions_and_pipeline_defaults() -> None:
     matched = re.search(r"const DEFAULT_COMPANIONS = \{(.*?)\}", pipeline, re.DOTALL)
     assert matched is not None
     for name in companions.PIPELINE_ROLES:
-        role = all_roles[name]
-        expected = f"{role.plugin}:{role.slug}"
-        assert f"{name}: '{expected}'" in matched.group(1)
+        assert f"{name}: ''" in matched.group(1)
 
 
 def test_plugin_root_discovers_harnesses_and_picks_newest_claude_version(tmp_path: Path) -> None:
@@ -68,10 +66,13 @@ def test_plugin_root_discovers_harnesses_and_picks_newest_claude_version(tmp_pat
     assert companions.plugin_root("pstack", home=empty_cache) is None
 
 
-def test_resolve_uses_direct_slug_offline_default_and_detects_flag_drift(tmp_path: Path) -> None:
+def test_resolve_uses_direct_slug_standalone_fallback_and_detects_flag_drift(
+    tmp_path: Path,
+) -> None:
     offline = companions.resolve("to_spec", home=tmp_path)
-    assert offline.slug == "to-spec"
-    assert offline.text == "/mattpocock-skills:to-spec"
+    assert offline.slug is None
+    assert not offline.installed
+    assert offline.text == companions.roles()["to_spec"].fallback
     assert not offline.drifted
 
     plug = tmp_path / "mp"
@@ -129,7 +130,11 @@ def test_read_skill_handles_missing_frontmatter_and_pipeline_map(tmp_path: Path)
     assert meta == companions.SkillMeta("plain-skill", "", user_only=False)
     mapped = companions.pipeline_map(home=tmp_path)
     assert set(mapped) == set(companions.PIPELINE_ROLES)
-    assert mapped["tdd"] == "mattpocock-skills:tdd"
+    assert mapped["tdd"] == ""
+    plug = tmp_path / "mp"
+    write_skill(plug, "tdd", "test-driven red-green-refactor")
+    installed_map = companions.pipeline_map(home=tmp_path, overrides={"mattpocock-skills": plug})
+    assert installed_map["tdd"] == "mattpocock-skills:tdd"
 
 
 def test_cli_check_json_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -149,7 +154,7 @@ def test_cli_check_json_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture
 
     assert companions.main(["companions.py", "--json", "--home", str(tmp_path)]) == 0
     parsed = json.loads(capsys.readouterr().out)
-    assert parsed["to_spec"] == "/mattpocock-skills:to-spec"
+    assert parsed["to_spec"] == companions.roles()["to_spec"].fallback
 
     assert companions.main(["companions.py", "--plugin-dir", "bad-spec"]) == 2
     assert "expected NAME=PATH" in capsys.readouterr().err
@@ -215,7 +220,7 @@ def test_resolve_formats_antigravity_nested_owner_slugs_and_keeps_agent_flat(
     assert healed.text == "/mattpocock-skills:engineering:write-spec"
 
     claude_home = tmp_path / "claude"
-    claude_plug = claude_home / ".claude/plugins/cache/mp/mattpocock-skills/1.0.0"
+    claude_plug = claude_home / ".claude/plugins/cache/mattpocock/mattpocock-skills/1.0.0"
     write_skill(
         claude_plug,
         "to-spec",

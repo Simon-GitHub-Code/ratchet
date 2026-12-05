@@ -11,18 +11,8 @@
         "url": "https://github.com/Simon-GitHub-Code/ratchet.git",
         "ref": "v0.18.0"
       },
-      "description": "The Ratchet method: tiered deterministic gates with ceilings that only fall, guards, disputes, the four-role pipeline and the merge rule of critical rationalism; runs in Claude Code, Grok, Codex, Antigravity, pi and OpenCode; composes with mattpocock-skills, pstack and impeccable.",
-      "dependencies": [
-        "mattpocock-skills@mattpocock",
-        "pstack@pstack-claude",
-        "impeccable@impeccable"
-      ]
+      "description": "The Ratchet method: tiered deterministic gates with ceilings that only fall, guards, disputes, the four-role pipeline and the merge rule of critical rationalism; runs standalone in Claude Code, Grok, Codex, Antigravity, pi and OpenCode, and optionally composes with mattpocock-skills, pstack and impeccable."
     }
   ],
-  "allowCrossMarketplaceDependenciesOn": [
-    "mattpocock",
-    "pstack-claude",
-    "impeccable"
-  ],
-  "description": "The Ratchet method and the three plugins it composes with; install ratchet and its dependencies follow."
+  "description": "The Ratchet method: standalone deterministic quality gates and guards, with optional composition for mattpocock-skills, pstack and impeccable."
 }

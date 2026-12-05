@@ -34,8 +34,8 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
 - **Assume** `init.defaults`:
   - The repository name is the directory name, or the `gh repo view` name when `origin` exists.
   - The issue tracker is GitHub Issues when the repository has a GitHub remote or gets one from `init.online`, GitLab's likewise, and local markdown otherwise.
-  - pstack's models are the tiered mix at `medium` when the harness's pstack model rule file is missing (`~/.claude/rules/pstack-models.md` on Claude Code, `~/.gemini/config/pstack-models.md` on Antigravity).
-  - A missing companion plugin is installed by the harness page's commands.
+  - pstack's models are the tiered mix at `medium` when `pstack` is installed and the harness's pstack model rule file is missing (`~/.claude/rules/pstack-models.md` on Claude Code, `~/.gemini/config/pstack-models.md` on Antigravity).
+  - Optional companion plugins (`mattpocock-skills`, `pstack`, `impeccable`) are detected automatically when installed and never force-installed without asking.
 - **Assume** `init.interface`: a web interface that works on a phone and a laptop, unless the purpose names something else (a native app, a command-line tool, a service with no screen) or the code has one already.
 
 **The stack is not chosen here.** How it is built (what it is written in, where it runs, where its data is kept, its parts and the tools that check it) is offered to the owner at `/ratchet:adopt`, as whole systems to choose between, recommendation first. Init records only what the owner said about where it is used, and adoption drafts those options from it.
@@ -44,10 +44,9 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
 
 1. **Check the ground.**
    - Name the harness you run in and read its page, `${CLAUDE_PLUGIN_ROOT}/docs/harness/<harness>.md` (Claude Code, Grok, Codex, Antigravity, pi or OpenCode). It gives the command that lists installed plugins, the one that installs each of the four, and the names this skill uses mapped to that harness.
-   - List the plugins. Note each one's version and marketplace (`<plugin>@<marketplace>` in Claude Code) for step 5.
-   - When `mattpocock-skills`, `pstack` or `impeccable` is missing, install it without asking and say so in the hand-over: run the page's install commands, each in a Bash call of its own (`init.defaults` assumes it). Installing is allowed; removing is refused.
-   - A plugin the page says has no package for this harness is reported in the hand-over as missing, not installed another way.
-   - Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/companions.py" --check` and report any drifted or missing companion skill in the hand-over.
+   - List installed plugins and detect which optional companions (`mattpocock-skills`, `pstack`, `impeccable`) are present. Note each installed plugin's version and marketplace (`<plugin>@<marketplace>` in Claude Code) for step 5.
+   - Ratchet works standalone with zero companion plugins required: **never auto-install a missing optional companion plugin without asking**; report which optional companions are installed and which are not in the hand-over so the owner can add any of them later if desired.
+   - Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/companions.py" --check --root .` and report any drifted skill in an installed companion in the hand-over.
    - `gh auth status`, and `glab auth status` when `glab` exists, decide whether `init.online` is asked.
    - Look for code: a package manifest, a lockfile, source directories. None means greenfield, whose stack adoption asks.
    - Check git:
@@ -58,11 +57,11 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
 
    Done when the directory is the top level of a git repository, the four plugins are listed (or the hand-over will name the one missing) and each question that was asked is answered. A question that a record or a typed preference answers, or whose condition does not hold, is not asked.
 
-2. **Write `AGENTS.md`.** The template is `${CLAUDE_SKILL_DIR}/templates/AGENTS.md`. Its opening stanza names the four plugins.
-   - **No `AGENTS.md`:** copy the template to the repository root. If a `CLAUDE.md` with content exists, move that content under the stanza.
+2. **Write `AGENTS.md`.** The template is `${CLAUDE_SKILL_DIR}/templates/AGENTS.md`. Its opening stanza names `ratchet`. For each optional companion plugin installed in step 1 (`mattpocock-skills`, `pstack`, `impeccable`), add its plain bullet (`- \`<plugin>\``) directly above the `ratchet` bullet.
+   - **No `AGENTS.md`:** copy the template to the repository root (plus bullets for any installed optional companions). If a `CLAUDE.md` with content exists, move that content under the stanza.
    - **`AGENTS.md` exists without the stanza:** insert the template's opening stanza above its first heading and keep the rest.
 
-   Done, and skipped on a rerun, when `AGENTS.md` opens with the four-plugin stanza.
+   Done, and skipped on a rerun, when `AGENTS.md` opens with the method stanza (and plain bullets for any installed optional companions).
 
 3. **Link `CLAUDE.md` and extend `.gitignore`.**
    - Run `ln -s AGENTS.md CLAUDE.md` at the root, replacing a plain `CLAUDE.md` whose content step 2 moved. Skipped when `CLAUDE.md` is a symlink to `AGENTS.md`.
@@ -78,17 +77,18 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
 
    Skipped when the title and "What this is" have no angle-bracket placeholder. Done when neither has one and "Agent skills" holds the tracker line or the tracker setup's block.
 
-5. **Run the other plugins' setup once, from the answers already given.** Resolve a plugin's files from the active harness's plugin directory (on Claude Code, `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/`, or `find ~/.claude/plugins/cache -path '*/<plugin>/*/SKILL.md'`; on Antigravity, `~/.gemini/config/plugins/<plugin>/`).
-   - **`mattpocock-skills`: not run here.** Its `setup-matt-pocock-skills` skill is user-invoked (`disable-model-invocation: true`). The Skill tool refuses it to an agent, and its author's rule is that no skill calls or imitates it. So the owner types `/mattpocock-skills:setup-matt-pocock-skills` after init, and the hand-over names it as the next command.
+5. **Run setup for any installed optional companions, or write minimal standalone tracker config.** Resolve an installed plugin's files from the active harness's plugin directory (on Claude Code, `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/`, or `find ~/.claude/plugins/cache -path '*/<plugin>/*/SKILL.md'`; on Antigravity, `~/.gemini/config/plugins/<plugin>/`). Skip any companion that is not installed.
+   - **`mattpocock-skills`: not run here.** Its `setup-matt-pocock-skills` skill is user-invoked (`disable-model-invocation: true`). The Skill tool refuses it to an agent, and its author's rule is that no skill calls or imitates it. When `mattpocock-skills` is installed, the owner types `/mattpocock-skills:setup-matt-pocock-skills` after init, and the hand-over names it as the next command.
      - Skipped, and said so in the hand-over, when `docs/agents/issue-tracker.md` already exists.
-     - Init creates the remote first (step 7), so that the labels that setup creates have somewhere to go.
-   - **`pstack`: skipped when the harness's pstack model rule file exists** (`~/.claude/rules/pstack-models.md` on Claude Code, `~/.gemini/config/pstack-models.md` on Antigravity). Say so in the hand-over, since the owner may not remember writing it. Otherwise:
+     - When `mattpocock-skills` is **not** installed (standalone mode) and `docs/agents/issue-tracker.md` does not yet exist: write a minimal `docs/agents/issue-tracker.md` naming the tracker `init.defaults` settled (GitHub Issues, GitLab Issues, or local `.scratch/<feature>/issues/*.md`) and the default `ready-for-agent` label, so `/ratchet:adopt` runs immediately with no external plugins.
+     - Init creates the remote first (step 7), so that tracker labels have somewhere to go.
+   - **`pstack`: skipped when `pstack` is not installed or when the harness's pstack model rule file exists** (`~/.claude/rules/pstack-models.md` on Claude Code, `~/.gemini/config/pstack-models.md` on Antigravity). Say so in the hand-over, since the owner may not remember writing it. Otherwise:
      1. Read `<pstack>/docs/harness/<harness>.md` (when present) and `<pstack>/skills/setup-pstack/SKILL.md` to confirm the rule path and the models this harness exposes.
      2. Follow `<pstack>/skills/setup-pstack/SKILL.md` with the budget answered as `medium` and a tiered mix from the models this harness exposes: fast/light for read-only exploration, mid-tier for code-writing and investigation, top-tier for judgment, prose, and synthesis, with panels mixing the top two tiers. Every model written must be one the harness's subagent tool accepts.
      3. Skip its two closing offers (a verification skill, a formal verification skill). `/ratchet:adopt` names them in the binding's formal group when the stack is known.
 
      The file is pstack's, not this plugin's. `init.defaults` assumes the mix, and the owner can ask any session to run pstack's model setup again at any time.
-   - **`impeccable`: skipped when `PRODUCT.md` exists, or when `init.interface` is no user interface.** Otherwise invoke the `impeccable` skill with the argument `init` followed by the owner's answers: the purpose paragraph, the user and job, what makes it better, where it is used, the interface as assumed, and the sentence "the owner gave these answers this session; the platform is an assumption they can overturn, and the stack is not chosen yet: it is chosen with the owner at adoption; write PRODUCT.md from them, keep the owner's own words, and record no workflow default".
+   - **`impeccable`: skipped when `impeccable` is not installed, when `PRODUCT.md` exists, or when `init.interface` is no user interface.** Otherwise invoke the `impeccable` skill with the argument `init` followed by the owner's answers: the purpose paragraph, the user and job, what makes it better, where it is used, the interface as assumed, and the sentence "the owner gave these answers this session; the platform is an assumption they can overturn, and the stack is not chosen yet: it is chosen with the owner at adoption; write PRODUCT.md from them, keep the owner's own words, and record no workflow default".
      - Its Setup runs the `impeccable context` launcher from its `scripts/` folder before the init reference. Let it, and do not rerun it after `PRODUCT.md` is written.
      - A question it still asks is listed in the hand-over.
 

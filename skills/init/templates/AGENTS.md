@@ -1,10 +1,7 @@
 # <project>
 
-Four plugins build software here, and each owns one question. `CLAUDE.md` is a symlink to this file.
+This repository follows the Ratchet method. `CLAUDE.md` is a symlink to this file.
 
-- `mattpocock-skills`
-- `pstack`
-- `impeccable`
 - **What must be true before a merge?** `ratchet`: load the `ratchet:method` skill before any work. It is the contract this file assumes: tiered deterministic gates, a ratchet that only rises, guard paths the harness protects, disputes, records and the feature pipeline. Its route says which command the owner types next at every stage; `/ratchet:next` prints it. This file holds only what the method leaves to the project.
 
 ## Asking the owner
@@ -19,7 +16,7 @@ Assume, and list under **Assumed**, anything a later change reverses without los
 
 ## Agent skills
 
-<Written by `/mattpocock-skills:setup-matt-pocock-skills`, which the owner types after init: the issue tracker, the triage labels and the domain-doc layout, each pointing at its file under docs/agents/. It updates this section in place. Delete the section if that setup was declined.>
+<When `mattpocock-skills` is installed, `/mattpocock-skills:setup-matt-pocock-skills` writes the issue tracker, triage labels and domain-doc layout under `docs/agents/` and updates this section in place. In standalone Ratchet mode, `/ratchet:init` writes a minimal `docs/agents/issue-tracker.md` directly and uses `ready-for-agent` as the default label.>
 
 ## Read before any design work
 

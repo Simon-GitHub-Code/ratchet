@@ -101,10 +101,6 @@ FORMAL_KEPT = re.compile(r"kept on\s+`([^`\n]+)`", re.IGNORECASE)
 Runner = Callable[[Sequence[str]], str | None]
 
 PRODUCES = {
-    "ticket": (
-        f"{companions.ref('to_spec')}, {companions.ref('to_tickets')} or"
-        f" {companions.ref('triage')} writes the ticket on the tracker"
-    ),
     "open": "a closed ticket is done or rejected; pick an open one",
     "conjecture": (
         "the owner adds `## Conjecture` to the ticket, or to its parent spec:"
@@ -124,7 +120,6 @@ PRODUCES = {
         " the tracker, the original marked split (`/ratchet:feature`, step 4, `tooLarge`)"
     ),
     "split": "build the parts it was split into; nothing is left to do for the ticket itself",
-    "label": f"the owner applies the agent-ready label ({companions.ref('triage')}, or by hand)",
     "blocked": (
         "build the blocking tickets first; when the order no longer holds, the owner edits the"
         " ticket's Blocked by"
@@ -135,6 +130,26 @@ PRODUCES = {
     "clean": "commit or stash the working tree; the pipeline's agents leave their work uncommitted",
     "branch": "`git switch -c <branch> <base>`; the `/ratchet:feature` skill does this",
 }
+
+
+def produce_for(check: str) -> str:
+    if check == "ticket":
+        to_spec = companions.resolve("to_spec")
+        if to_spec.installed and to_spec.slug is not None:
+            return (
+                f"{to_spec.text}, {companions.ref('to_tickets')} or"
+                f" {companions.ref('triage')} writes the ticket on the tracker"
+            )
+        return (
+            "open an issue on the tracker or write a local ticket under"
+            " .scratch/<feature>/issues/<name>.md"
+        )
+    if check == "label":
+        triage = companions.resolve("triage")
+        if triage.installed and triage.slug is not None:
+            return f"the owner applies the agent-ready label ({triage.text}, or by hand)"
+        return "the owner applies the ready-for-agent label on the tracker or local ticket"
+    return PRODUCES[check]
 
 
 @dataclass(frozen=True)
@@ -219,7 +234,7 @@ class Failure:
     produce: str = ""
 
     def __post_init__(self) -> None:
-        self.produce = self.produce or PRODUCES[self.check]
+        self.produce = self.produce or produce_for(self.check)
 
 
 @dataclass

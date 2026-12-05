@@ -1230,7 +1230,23 @@ def test_a_promise_the_spec_role_will_not_build_is_its_question_never_a_silent_d
 
 
 def test_the_spec_role_designs_the_placement_and_the_review_judges_it_on_axis_f() -> None:
-    ran = _built(REVIEW)
+    standalone = _built(REVIEW)
+    assert "mattpocock-skills" not in _said(standalone["prompts"]["spec"])
+    assert "mattpocock-skills" not in _said(standalone["prompts"]["review"])
+    ran = _run(
+        {"ref": "4"},
+        preflight={
+            **YOUNG,
+            "companions": {
+                "codebase_design": "mattpocock-skills:codebase-design",
+                "code_review": "mattpocock-skills:code-review",
+                "tdd": "mattpocock-skills:tdd",
+            },
+        },
+        spec=SPECIFIED,
+        implement=IMPLEMENTED,
+        review=REVIEW,
+    )
     spec = _said(ran["prompts"]["spec"])
     assert "mattpocock-skills:codebase-design" in spec
     assert "Design: how the feature fits the project's architecture" in spec

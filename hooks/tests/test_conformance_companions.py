@@ -45,13 +45,14 @@ def shape(root: Path) -> list[conformance.Finding]:
     return list(conformance.check_companion_lines(root))
 
 
-def test_the_companions_are_the_marketplace_entrys_dependencies_but_ratchet() -> None:
+def test_the_companions_are_optional_in_the_registry_and_not_forced_in_marketplace() -> None:
     data = json.loads((PLUGIN_ROOT / ".claude-plugin/marketplace.json").read_text())
     [entry] = [plugin for plugin in data["plugins"] if plugin["name"] == "ratchet"]
-    declared = tuple(dependency.split("@")[0] for dependency in entry["dependencies"])
-    assert conformance.companions() == declared
+    assert "dependencies" not in entry
+    assert "allowCrossMarketplaceDependenciesOn" not in data
+    declared = conformance.companions()
     assert "ratchet" not in declared
-    assert declared
+    assert declared == ("mattpocock-skills", "pstack", "impeccable")
 
 
 def test_the_plain_form_is_green(repo: Path) -> None:
