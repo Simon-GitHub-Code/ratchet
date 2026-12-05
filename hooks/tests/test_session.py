@@ -54,9 +54,20 @@ def test_a_bare_repository_is_told_to_init_and_adopt(tmp_path: Path) -> None:
     line = session.message(root, plugin(tmp_path))
     assert line is not None
     assert line.startswith(f"Ratchet: {root} names no method.")
+    assert ".ratchet-ignore" in line
     assert "/ratchet:init" in line
     assert "/ratchet:adopt" in line
     assert "## The stance" not in line
+
+
+def test_a_ratchet_ignore_sentinel_silences_the_session_banner(tmp_path: Path) -> None:
+    bare = checkout(tmp_path / "bare", stanza=False, binding=False)
+    (bare / ".ratchet-ignore").write_text("", encoding="utf-8")
+    assert session.message(bare, plugin(tmp_path)) is None
+
+    adopted_root = checkout(tmp_path / "adopted", stanza=True, binding=True)
+    (adopted_root / ".ratchet-ignore").write_text("", encoding="utf-8")
+    assert session.message(adopted_root, plugin(tmp_path)) is None
 
 
 def test_a_stanza_without_a_binding_is_told_to_adopt(tmp_path: Path) -> None:

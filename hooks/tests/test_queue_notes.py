@@ -104,9 +104,11 @@ def test_a_pipeline_result_leaves_a_hold_of_each_kind_it_names() -> None:
     result: dict[str, object] = {
         "tooLarge": True,
         "openQuestions": ["which?"],
+        "designApprovalRequired": True,
         "guardEdits": [{"path": "justfile"}],
     }
-    assert holds_of(result) == ["size", "questions", "guard"]
+    assert holds_of(result) == ["size", "questions", "design", "guard"]
+    assert holds_of({"designApprovalRequired": True}) == ["design"]
     assert holds_of({"guardEdits": [{"path": "justfile"}]}) == ["guard"]
     assert holds_of({"openQuestions": ["which?"]}) == ["questions"]
     assert holds_of({}) == []

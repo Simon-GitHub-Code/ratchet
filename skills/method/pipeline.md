@@ -136,7 +136,7 @@ The script is a pure function of its arguments and the agents' structured result
    - A non-empty `guardEdits` stops the run the same way: criteria that need a guard path changed (an import contract, a shared test fixture, a row of the binding's Architecture table, the definition of a term the glossary already has) cannot be met by a run with no owner at the keyboard. The owner lands those edits first, or asks this session to make the guard edits and build the ticket while present and merges the change.
    - A word the glossary lacks is not a guard edit where the manifest marks the glossary `edit = "append"`: the spec role adds the term with its *Avoid* list, the guard lets an addition through, and the pull request lists it.
 2. **Ticket check.** A gap the check finds, a promise `dropped` or `bent` or an input case no criterion decides, goes back to the spec role, which amends `spec.md` once while no code exists, and the check reads it again. After that the run decides, and the script asks the owner nothing.
-   - **Risk-tiered Program Design checkpoint (ADR 0109):** once the spec passes Ticket Check, if `args.designApproved` is not true and the spec's `programDesign` triggers a high-leverage condition (`addsNewSeam`, `spansMultipleParts` or `layersTouched.length >= 2`, `touchesHighConsequenceCore`, or estimated product lines above the autonomous ceiling), the pipeline stops before `Implement` with `verdict: "blocked"` and `designApprovalRequired: true`, returning the plain-text `programDesign` card (file-tree diff, call-stack diff, key signatures) for fast review. Small, single-part contained slices auto-proceed without pausing. When the binding configures an optional `ui-preview` convenience entry point, pre-code visual mockups or diagrams may be pushed there for visual review.
+   - **Risk-tiered Program Design checkpoint (ADR 0109):** once the spec passes Ticket Check, if `args.designApproved` is not true and the spec's `programDesign` triggers a high-leverage condition (`addsNewSeam`, `spansMultipleParts`, `touchesHighConsequenceCore`, `touchesFormalModel`, or estimated product lines above the autonomous ceiling), the pipeline stops before `Implement` with `verdict: "blocked"` and `designApprovalRequired: true`, returning the plain-text `programDesign` card (file-tree diff, call-stack diff, key signatures) for fast review. Small, single-part contained slices auto-proceed without pausing. When the binding configures an optional `ui-preview` convenience entry point, pre-code visual mockups or diagrams may be pushed there for visual review.
    - **A promise still `dropped`** is kept from the ticket. The readings the script settles say, in the ticket's words, that the app does it. The implementer builds it with a test, and the review judges the build against it. It joins the `assumptions` as "the plan left this out, so it was built as your ticket says", which the owner overrules as he would any assumption. A ticket line about how the change is built, such as a tool to run, is kept the same way.
    - **A case still undecided** takes the safe answer the same way (an empty value: nothing is saved and nothing breaks; an oversized one: refused with a message, saving nothing and keeping what the user typed; a hostile one: kept as plain text that does nothing, shown as text and never run, followed or used as a path), and joins the `assumptions` under the input's plain name.
    - **A promise still read as `bent`** is a reading the two roles do not share. It joins the `assumptions` and holds nothing.
@@ -195,16 +195,16 @@ The owner's, for example: "When you paste a link you already saved, should it st
 
 ### The Spec role's copy
 
-The pipeline's Spec role reads the test from its prompt in `workflows/pipeline.js`, which a test holds to the text below. That copy is older and asks more than the rule in one place: it also sends a difference only in what the user sees, such as the expired-link page, to the owner. It never asks less. Bringing the prompt to the rule is a change to the pipeline of its own.
+The pipeline's Spec role reads the test from its prompt in `workflows/pipeline.js`, which a test holds to the text below.
 
-The test: describe the product to one of its users after each option, in the user's words and with no code in the sentence. When the two descriptions differ in what the user sees, what they can do, who may do it or what becomes of something that is theirs, the owner chooses. When the user could not tell which option was built, the agent chooses.
+The test: describe the product to one of its users after each option, in the user's words and with no code in the sentence. When the two descriptions differ in what the user can do, who may do it or what becomes of something that is theirs, the owner chooses. When the user could not tell which option was built, or a choice reverses cleanly later (order, wording, layout, timing), the agent chooses.
 
-- "Should an expired link show a page that says it expired, or send the visitor to the home page?" The visitor sees a different thing.
+- "When you paste a link you already marked read, should it come back as unread or stay read?" What becomes of their item.
 - "May anyone with the link close a poll, or only the person who made it?" Who may do it.
 - "When a voter answers twice, does the second answer replace the first or is it refused?" What becomes of their answer.
 - Which HTTP status answers a reserved code. No user's product changes with it.
 - Whether the expiry is checked in the store or in the route. The user cannot tell.
-- A limit the ticket leaves unstated where one value is plainly the safe one: take it, and the owner relaxes it in a later change.
+- A limit or reversible presentation choice (order, wording, layout) the ticket leaves unstated: take the plainly safe value, list it under Assumed, and the owner changes it in a later change.
 
 ## The orchestrator
 

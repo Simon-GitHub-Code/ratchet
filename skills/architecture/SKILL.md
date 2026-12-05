@@ -33,7 +33,7 @@ Skip a question whose choice the owner's words already make. Assume everything e
    Done when you can describe what is here as an option.
 
 2. **Draft and ask.**
-   - Draft the options and their tool sets as [architecture.md](../method/architecture.md) says. Look each tool up in its current documentation.
+   - Draft the options and their tool sets as [architecture.md](../method/architecture.md) says. Look each tool up in its current documentation. When two architectural options have no local precedent and real runtime trade-offs, run `pstack:arena` to spike competing prototypes before committing.
    - Ask the round above.
 
    Done when both questions are answered or left to you.
@@ -115,7 +115,7 @@ At most one message, and only when the review finds that the architecture should
 3. **Read the code as it now is.**
    - Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/triggers.py" --root . --count`.
    - For each owed trigger, open every instance and say which part it sits in, what it reaches and what reaches it.
-   - Use `mattpocock-skills:codebase-design` on the boundary the new kind sits at.
+   - Use `mattpocock-skills:codebase-design` on the boundary the new kind sits at, and the owner can run `/mattpocock-skills:improve-codebase-architecture` when the architecture holds but a module inside it needs deepening.
    - **For an event:** read what the event changes for the people it brings: who reaches the project and from where, what must survive, which surfaces are now promises.
    - Answer the question the catalogue gives the trigger, from the code and the records.
 

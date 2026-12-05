@@ -3105,3 +3105,17 @@ def test_program_design_gate_pauses_high_leverage_slices_and_proceeds_when_appro
     assert auto_blocked["result"]["verdict"] == "blocked"
     assert auto_blocked["result"]["designApprovalRequired"] is True
     assert any("autonomous ceiling" in r for r in auto_blocked["result"]["designApprovalReasons"])
+
+    routine_vertical = {
+        **SPECIFIED,
+        "layersTouched": ["domains/write", "runtime"],
+    }
+    routine_ok = _run(
+        {"ref": "4"},
+        preflight=YOUNG,
+        spec=routine_vertical,
+        implement=IMPLEMENTED,
+        review=REVIEW,
+    )
+    assert routine_ok["result"]["verdict"] == "approve"
+    assert routine_ok["result"].get("designApprovalRequired") is not True

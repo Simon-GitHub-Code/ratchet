@@ -243,21 +243,23 @@ It is an open question of kind \`irreversible\` when a wrong guess cannot be tak
 would lose or corrupt stored data, fix a public contract others will depend on, spend money, or
 weaken a security or privacy rule.
 
-It is an open question of kind \`direction\` when the options are different products. The
-test: describe the product to one of its users after each option, in the user's words and
-with no code in the sentence. When the two descriptions differ in what the user sees, what
-they can do, who may do it or what becomes of something that is theirs, the owner chooses.
-When the user could not tell which option was built, you choose. Three that are direction:
-- "Should an expired link show a page that says it expired, or send the visitor to the home
-  page?" The visitor sees a different thing.
+It is an open question of kind \`direction\` when the options are different products. The test:
+describe the product to one of its users after each option, in the user's words and with no code
+in the sentence. When the two descriptions differ in what the user can do, who may do it or what
+becomes of something that is theirs, the owner chooses.
+When the user could not tell which option was built, you choose. Assume and list reversible
+presentation choices (order, wording, layout, timing) rather than stopping the run. Three that are
+direction:
+- "When you paste a link you already marked read, should it come back as unread or stay read?"
+  What becomes of their item.
 - "May anyone with the link close a poll, or only the person who made it?" Who may do it.
 - "When a voter answers twice, does the second answer replace the first or is it refused?"
   What becomes of their answer.
 Three that are not, and are yours to assume:
 - Which HTTP status answers a reserved code. No user's product changes with it.
 - Whether the expiry is checked in the store or in the route. The user cannot tell.
-- A limit the ticket leaves unstated where one value is plainly the safe one: take it, and
-  the owner relaxes it in a later change.`
+- A limit or reversible presentation choice (order, wording, layout) the ticket leaves unstated:
+  take the plainly safe value, list it under Assumed, and the owner changes it in a later change.`
 
 const UNSTATED_RULE = `- A case you saw or measured where no record says which behaviour is right (the ticket, spec.md,
   AGENTS.md, the binding, a decision record, the glossary, the design brief, the guard manifest) is
@@ -1937,7 +1939,7 @@ function designApprovalReasons(spec) {
   const reasons = []
   if (design && design.addsNewSeam === true) reasons.push('adds a new seam')
   const layers = Array.isArray(spec && spec.layersTouched) ? spec.layersTouched.filter(Boolean) : []
-  if ((design && design.spansMultipleParts === true) || layers.length >= 2) {
+  if (design && design.spansMultipleParts === true) {
     reasons.push(`spans multiple architecture parts (${layers.join(', ') || 'declared'})`)
   }
   if (design && design.touchesHighConsequenceCore === true) reasons.push('touches high-consequence core')

@@ -173,3 +173,54 @@ def test_cli_check_json_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture
     ]
     assert companions.main(ok_args) == 0
     assert "companions: green" in capsys.readouterr().out
+
+
+def test_resolve_formats_antigravity_nested_owner_slugs_and_keeps_agent_flat(
+    tmp_path: Path,
+) -> None:
+    agy = tmp_path / ".gemini/config/plugins/mattpocock-skills"
+    write_skill(
+        agy,
+        "to-spec",
+        "Turn into a spec on the issue tracker",
+        category="engineering",
+        user_only=True,
+    )
+    write_skill(agy, "tdd", "test-driven red-green-refactor", category="engineering")
+    write_skill(agy, "triage", "triage and label agent-ready", user_only=True)
+
+    direct = companions.resolve("to_spec", home=tmp_path)
+    assert not direct.drifted
+    assert direct.text == "/mattpocock-skills:engineering:to-spec"
+
+    flat_owner = companions.resolve("triage", home=tmp_path)
+    assert not flat_owner.drifted
+    assert flat_owner.text == "/mattpocock-skills:triage"
+
+    agent_nested = companions.resolve("tdd", home=tmp_path)
+    assert not agent_nested.drifted
+    assert agent_nested.text == "mattpocock-skills:tdd"
+
+    renamed_home = tmp_path / "renamed"
+    agy_renamed = renamed_home / ".gemini/config/plugins/mattpocock-skills"
+    write_skill(
+        agy_renamed,
+        "write-spec",
+        "Turn the conversation into a spec on the project issue tracker.",
+        category="engineering",
+        user_only=True,
+    )
+    healed = companions.resolve("to_spec", home=renamed_home)
+    assert healed.drifted
+    assert healed.text == "/mattpocock-skills:engineering:write-spec"
+
+    claude_home = tmp_path / "claude"
+    claude_plug = claude_home / ".claude/plugins/cache/mp/mattpocock-skills/1.0.0"
+    write_skill(
+        claude_plug,
+        "to-spec",
+        "Turn into a spec on the issue tracker",
+        category="engineering",
+        user_only=True,
+    )
+    assert companions.resolve("to_spec", home=claude_home).text == "/mattpocock-skills:to-spec"

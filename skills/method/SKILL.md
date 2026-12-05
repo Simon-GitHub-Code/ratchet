@@ -11,10 +11,16 @@ Every change is a **conjecture** that **stands** only while no **criticism** of 
 
 Four plugins compose, and each owns one question.
 
-- `mattpocock-skills`: how the work is done. `tdd`, `codebase-design`, `domain-modeling`, `code-review`, `diagnosing-bugs`, `grilling`, `pr`, `research`.
-- `pstack`: in what style and with which levers. `poteto-mode`, `architect`, `interrogate`, `arena`, `correct`, the formal verification skills.
+- `mattpocock-skills`: how the work is done. `tdd`, `prototype`, `codebase-design`, `improve-codebase-architecture`, `domain-modeling`, `code-review`, `diagnosing-bugs`, `grilling`, `pr`, `research`.
+- `pstack`: in what style and with which levers. `poteto-mode`, `architect`, `interrogate`, `arena`, `benchmark-checklist`, `correct`, the formal verification skills.
 - `impeccable`: how anything a person sees is designed. Every user interface goes through it.
 - This method: what must be true before a merge, and which of those skills comes next at each stage (the **route**).
+
+### Precedence and composition
+
+- **Ratchet wins on merge safety.** Whenever a companion skill's default conflicts with Ratchet's guards, binding (`docs/process/binding.md`), or merge judge (for example rebasing onto `main`, force-pushing, merging behind the judge, deleting prose comments in a repo that forbids or requires specific comment rules, or editing guard paths on the default branch), Ratchet's rule wins.
+- **Paired builds use `.agents/playbooks/ratchet.md`.** Adopted repositories ship `.agents/playbooks/ratchet.md` (a native `pstack` `extends:` playbook) so `pstack:poteto-mode` runs as the paired Ratchet build lane with zero conflict against the guards or merge judge.
+- **`tdd` tie-breaker.** Both `mattpocock-skills` and `pstack` expose a `tdd` skill. Inside a Ratchet repository, always use `mattpocock-skills:tdd` (vertical-slice red-green-refactor), never pstack's `tdd` skill.
 
 ## Words
 
