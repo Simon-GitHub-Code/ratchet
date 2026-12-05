@@ -27,10 +27,9 @@ SUBAGENT_EVENT = "SubagentStart"
 IGNORE_FILE = Path(".ratchet-ignore")
 
 NO_STANZA = (
-    "Ratchet: {root} names no method. No Ratchet gates run here — explore or prototype freely "
-    "(`mattpocock-skills:prototype` / `pstack:arena`), or add `.ratchet-ignore` to quiet this "
-    "note; when ready to put this repository on the method, the owner can run /ratchet:init "
-    "and /ratchet:adopt."
+    "Ratchet: {root} names no method. No Ratchet gates run here — explore or prototype freely, "
+    "or add `.ratchet-ignore` to quiet this note; when ready to put this repository on the "
+    "method, the owner can run /ratchet:init and /ratchet:adopt."
 )
 NO_BINDING = (
     "Ratchet: {root} names the method in AGENTS.md but has no docs/process/binding.md, so no gate "

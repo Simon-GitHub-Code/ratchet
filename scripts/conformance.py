@@ -28,6 +28,7 @@ import change_size
 import changed_tests
 import ci_jobs
 import comments
+import companions as companion_registry
 import coverage_groups
 import documents
 import formal_model
@@ -463,7 +464,6 @@ INIT_TEMPLATES = TEMPLATES / "init/templates"
 AGENTS_TEMPLATE = INIT_TEMPLATES / "AGENTS.md"
 ASKING = "## Asking the owner"
 MOVED = "## Moved by the Ratchet upgrade"
-MARKETPLACE = Path(__file__).resolve().parents[1] / ".claude-plugin/marketplace.json"
 BOLD_NAME = re.compile(r"^- \*\*([^*]+)\*\*")
 BACKTICKED_WORD = re.compile(r"`([^`\s]+)`")
 ITEM_BREAK = re.compile(r"^(#|[-*+] |\d+[.)] |>|```|~~~|\||<|---|\*\*\*|___)")
@@ -713,9 +713,7 @@ def check_agent_instructions(root: Path) -> Iterable[Finding]:
 
 
 def companions() -> tuple[str, ...]:
-    declared = json.loads(MARKETPLACE.read_text(encoding="utf-8"))
-    (ratchet,) = (entry for entry in declared["plugins"] if entry["name"] == "ratchet")
-    return tuple(dependency.partition("@")[0] for dependency in ratchet["dependencies"])
+    return tuple(companion_registry.declared_plugins())
 
 
 def companion_of(line: str, names: Sequence[str]) -> str | None:
@@ -5677,8 +5675,9 @@ def artefact_mutations() -> list[Mutation]:
             "AGENTS.md with a companion line that says more than the plugin's name",
             rewrite(
                 "AGENTS.md",
-                plain_companion(companions()[0]),
-                f"- **A question?** `{companions()[0]}`: a rule",
+                "- **What must be true before a merge?**",
+                f"- **A question?** `{companions()[0]}`: a rule\n"
+                "- **What must be true before a merge?**",
                 count=1,
             ),
         ),

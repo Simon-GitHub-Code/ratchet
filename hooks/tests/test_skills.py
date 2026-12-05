@@ -205,9 +205,9 @@ def test_init_passes_the_owners_answers_to_the_setups() -> None:
     assert "follow it by hand" not in INIT
 
 
-def test_init_installs_a_missing_companion_plugin_without_asking() -> None:
+def test_init_never_force_installs_missing_optional_companions() -> None:
     step_1 = " ".join(INIT.split("1. **Check the ground.**", 1)[1].split("\n2. ", 1)[0].split())
-    assert "is missing, install it without asking and say so in the hand-over" in step_1
+    assert "never auto-install a missing optional companion plugin without asking" in step_1
 
 
 def test_init_leaves_the_agent_skills_block_to_the_tracker_setup() -> None:

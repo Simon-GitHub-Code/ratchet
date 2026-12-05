@@ -58,26 +58,46 @@ It is probably not for you if you want to review every change yourself, if you w
 
 ### 2. Install, in Claude Code
 
+Ratchet works **standalone** with zero required dependencies:
+
 ```bash
-claude plugin marketplace add mattpocock/skills
-claude plugin marketplace add michael-denyer/pstack-claude
-claude plugin marketplace add pbakaus/impeccable
 claude plugin marketplace add Simon-GitHub-Code/ratchet
 claude plugin install ratchet@ratchet
 ```
 
-The last line installs all four plugins: Ratchet declares the other three as dependencies. Ratchet installs from its latest release's tag, never from the default branch. For another harness, see [Harness support](#harness-support).
+Ratchet installs from its latest release's tag, never from the default branch. For another harness, see [Harness support](#harness-support).
+
+#### Optionally compose with companion plugins
+
+Ratchet has zero tight coupling to any other plugin, and auto-detects whichever optional companions you choose to install alongside it (0, 1, 2, or all 3):
+
+| Optional plugin | What it adds when installed |
+| --- | --- |
+| [`mattpocock-skills`](https://github.com/mattpocock/skills) | Discovery (`grill-with-docs`, `wayfinder`), spec/ticket slicing (`to-spec`, `to-tickets`, `triage`), vertical-slice `tdd`, deep-module design (`codebase-design`, `/mattpocock-skills:improve-codebase-architecture`), `diagnosing-bugs`, `prototype`, `pr`, and `retro`. |
+| [`pstack`](https://github.com/michael-denyer/pstack-claude) | Paired `poteto-mode` (automatically aligned to Ratchet's guards and merge judge via `.agents/playbooks/ratchet.md`), engineering principles (`principle-attack-the-premise`, etc.), `architect`, `blast-radius`, `arena`, `interrogate`, `benchmark-checklist`, `correct`, and TLA+ formal verification. |
+| [`impeccable`](https://github.com/pbakaus/impeccable) | Product and visual design (`PRODUCT.md`, `DESIGN.md`, `shape`, `audit`, `critique`, `polish`) for projects with a user interface. |
+
+To install the full composed stack alongside Ratchet:
+
+```bash
+claude plugin marketplace add mattpocock/skills
+claude plugin install mattpocock-skills@mattpocock
+claude plugin marketplace add michael-denyer/pstack-claude
+claude plugin install pstack@pstack-claude
+claude plugin marketplace add pbakaus/impeccable
+claude plugin install impeccable@impeccable
+```
 
 If an install or update fails with `Permission denied (publickey)`, the harness cloned over SSH on a machine with no SSH key. Run the same command with `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` in front of it, as the [plugin troubleshooting page](https://code.claude.com/docs/en/plugins/troubleshooting) says.
 
-### 3. Type four commands
+### 3. Type three commands (four with `mattpocock-skills`)
 
 Run these in your repository. It can be empty.
 
 | You type | What happens |
 | --- | --- |
-| `/ratchet:init` | Asks four or five questions about what you are making and who it is for. Writes `AGENTS.md`, makes the first commit and, if you say so, a private copy on GitHub. |
-| `/mattpocock-skills:setup-matt-pocock-skills` | Records where your tickets live and the labels they use. |
+| `/ratchet:init` | Asks four or five questions about what you are making and who it is for. Writes `AGENTS.md`, makes the first commit and, if you say so, a private copy on GitHub. In standalone mode it writes a minimal `docs/agents/issue-tracker.md` so you can go straight to `/ratchet:adopt`. |
+| `/mattpocock-skills:setup-matt-pocock-skills` *(only if `mattpocock-skills` is installed)* | Records where your tickets live, triage labels, and domain docs. |
 | `/ratchet:adopt` | Asks what you want to be able to do first, what can wait, and how it should be built: two or three whole designs, each with the tools that would check it. Then it sets up the first checks, shows each one fail on a planted mistake, and hands over one change. On GitHub it is a pull request you merge; with no remote, one command merges it once its checks pass. About 35 to 45 minutes on an empty repository, and over an hour when it first installs the language's tools or they are slow to set up. |
 | `/ratchet:next` | Prints the command to type next, why, and the step after it. |
 
@@ -138,7 +158,7 @@ Carrying on is free in both cases until a change adds another of the same kind.
 
 ## What it costs
 
-- **Four plugins.** Ratchet says what must be true before a merge. [`mattpocock-skills`](https://github.com/mattpocock/skills) says how the work is done, [`pstack`](https://github.com/michael-denyer/pstack-claude) in what style, and [`impeccable`](https://github.com/pbakaus/impeccable) how anything a person sees is designed.
+- **Standalone or composed.** Ratchet runs standalone with zero required dependencies. It optionally composes with any subset of [`mattpocock-skills`](https://github.com/mattpocock/skills) (how the work is done), [`pstack`](https://github.com/michael-denyer/pstack-claude) (style and specialist levers), and [`impeccable`](https://github.com/pbakaus/impeccable) (visual and product design), auto-detecting whichever ones are installed.
 - **Time at adoption.** Measured on empty repositories, one run at a time: 35 and 42 minutes where the language's tools were quick to install and run, 81 minutes where adoption first installed the language's tools, and still unfinished after 87 minutes where they were slowest to set up. A repository with code takes longer, because the safeguards its code already needs are set up at once.
 - **Agents.** A ticket built while you are away takes five agents, or seven when its plan is sent back once, or nine when the review also finds a blocker and it gets its one fix pass. After you declare that people rely on the project, a critic and its fix loop join and the most is twelve. A ticket judged again behind another merge takes one more, or two when its rebase conflicted or its check went red. A run over several tickets states its largest possible count before it starts.
 - **Your keystrokes.** Four or five questions at init, one setup command, up to seven questions at adoption (ten on a repository that already has code), and on GitHub one merge of the adoption (on another forge, every merge until its merge job is written). After that: tickets, the agent-ready label, product questions, and the merges the checks leave to you.

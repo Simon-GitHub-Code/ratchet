@@ -56,17 +56,29 @@ EXPIRE = (
 CHECK_FALLBACK = "the binding's `check` entry point"
 
 INIT = "/ratchet:init"
-TRACKER_SETUP = companions.ref("tracker_setup")
 ADOPT = "/ratchet:adopt"
+CONJECTURE = "/ratchet:conjecture"
+FEATURE = "/ratchet:feature"
+
+
+def pull_request_line() -> str:
+    res = companions.resolve("pr")
+    if res.installed and res.slug is not None:
+        return (
+            f"open the pull request (`{res.text}` fills the body); its merge job merges it"
+            " when the merge judge passes it, and comments why when the merge is yours"
+        )
+    return (
+        "open the pull request with every section of the repository's template filled; its merge"
+        " job merges it when the merge judge passes it, and comments why when the merge is yours"
+    )
+
+
+TRACKER_SETUP = companions.ref("tracker_setup")
 GRILL = companions.ref("grill")
 SPEC = companions.ref("to_spec")
 TICKETS = companions.ref("to_tickets")
-CONJECTURE = "/ratchet:conjecture"
-FEATURE = "/ratchet:feature"
-PULL_REQUEST = (
-    f"open the pull request (`{companions.ref('pr')}` fills the body); its merge job merges it"
-    " when the merge judge passes it, and comments why when the merge is yours"
-)
+PULL_REQUEST = pull_request_line()
 WAIT = "nothing: the merge job merges it once `ci` is green, or comments why the merge is yours"
 MERGE_FALLBACK = "the binding's `merge` entry point"
 NEXT = "/ratchet:next"
@@ -141,7 +153,7 @@ def observe(root: Path) -> Checkout | None:
 
 def review(checkout: Checkout) -> str:
     if checkout.forge:
-        return PULL_REQUEST
+        return pull_request_line()
     return (
         f"{merge_command(checkout.root, '<branch>')} merges it when the merge judge and `check`"
         f" pass it, and says why when the merge is yours (no forge; {CHANGES}/<branch>.md)"
@@ -263,11 +275,11 @@ def unsplit_spec(root: Path) -> Step | None:
                 return Step(
                     f"{CONJECTURE} {ref}",
                     f"{ref} has no tickets yet, and the spec {lacking}; its tickets inherit both",
-                    f"{TICKETS} {ref}, then {FEATURE} <ticket>",
+                    f"{companions.ref('to_tickets')} {ref}, then {FEATURE} <ticket>",
                     "specify",
                 )
             return Step(
-                f"{TICKETS} {ref}",
+                f"{companions.ref('to_tickets')} {ref}",
                 f"{ref} has no tickets yet",
                 f"{FEATURE} <ticket>",
                 "specify",
@@ -569,9 +581,9 @@ def ticket_step(root: Path, gh: preflight.Runner | None, checkout: Checkout) -> 
     tickets, local, offline_gh = fetched_ready(root, gh)
     if not tickets:
         return (triage_step(root) or unsplit_spec(root) if local else None) or Step(
-            SPEC,
+            companions.ref("to_spec"),
             _no_ticket_why(gh, checkout, local=local),
-            f"{TICKETS}, then {CONJECTURE} <ticket>",
+            f"{companions.ref('to_tickets')}, then {CONJECTURE} <ticket>",
             "specify",
         )
     done = finished(root, tickets, merged_features(root, checkout.default_branch))
@@ -580,9 +592,9 @@ def ticket_step(root: Path, gh: preflight.Runner | None, checkout: Checkout) -> 
     unblocked = [t for t in tickets if not preflight.open_blockers(t, root, offline_gh)]
     if not unblocked:
         return blocking(tickets, root, offline_gh) or Step(
-            SPEC,
+            companions.ref("to_spec"),
             "every agent-ready ticket names a blocker that cannot be found",
-            f"{TICKETS}, then {CONJECTURE} <ticket>",
+            f"{companions.ref('to_tickets')}, then {CONJECTURE} <ticket>",
             "specify",
         )
     runs = blocked_runs(root, checkout.default_branch, unblocked)
@@ -680,7 +692,7 @@ def pull_request_step(checkout: Checkout, gh: preflight.Runner | None) -> Step:
         )
     if gh is None:
         return Step(
-            PULL_REQUEST,
+            pull_request_line(),
             f"branch `{checkout.branch}` is clean; the forge was not checked offline, so run"
             f" `{NEXT}` to see whether a pull request is already open",
             WAIT,
@@ -698,38 +710,44 @@ def pull_request_step(checkout: Checkout, gh: preflight.Runner | None) -> Step:
         else f"branch `{checkout.branch}` is clean, and the forge could not be read (`gh` failed);"
         " check whether a pull request is already open"
     )
-    return Step(PULL_REQUEST, why, WAIT, "pull-request")
+    return Step(pull_request_line(), why, WAIT, "pull-request")
 
 
 def adoption_step(root: Path) -> Step | None:
     binding = root / BINDING
     if not binding.is_file():
-        return Step(ADOPT, f"{BINDING} is missing, so no gate is bound", GRILL, "adopt")
+        return Step(
+            ADOPT,
+            f"{BINDING} is missing, so no gate is bound",
+            companions.ref("grill"),
+            "adopt",
+        )
     if plugin_pin.pinned(binding.read_text(errors="replace")) is None:
         return Step(
             ADOPT,
             f"{BINDING} has no plugin pin, so an adoption stopped before it bound the gates;"
             " it resumes from the templates already copied, on its own branch if it has one",
-            GRILL,
+            companions.ref("grill"),
             "adopt",
         )
     return None
 
 
 def setup_step(root: Path) -> Step | None:
+    tracker_cmd = companions.ref("tracker_setup")
     if not names_method(root):
-        return Step(INIT, "AGENTS.md does not name the method", TRACKER_SETUP, "init")
+        return Step(INIT, "AGENTS.md does not name the method", tracker_cmd, "init")
     agents = root / "AGENTS.md"
     if agents.is_file() and PURPOSE_PLACEHOLDER in agents.read_text(errors="replace"):
         return Step(
             INIT,
             "AGENTS.md still holds the purpose placeholder, so init did not finish",
-            TRACKER_SETUP,
+            tracker_cmd,
             "init",
         )
     if not (root / TRACKER_RECORD).is_file():
         return Step(
-            TRACKER_SETUP,
+            tracker_cmd,
             f"{TRACKER_RECORD} is missing: no tracker, no labels (the setup is the owner's)",
             ADOPT,
             "tracker",
@@ -756,7 +774,7 @@ def dirty_step(checkout: Checkout) -> Step:
         listed = ", ".join(paths[:SHOWN]) + (f" and {more} more" if more > 0 else "")
         if checkout.forge:
             return Step(
-                f"commit them on a branch of their own, then {PULL_REQUEST}",
+                f"commit them on a branch of their own, then {pull_request_line()}",
                 f"the work tree of `{default}` holds records alone ({listed}); the merge judge"
                 " asks no verdict record of them",
                 WAIT,
@@ -910,7 +928,9 @@ def decide(root: Path, gh: preflight.Runner | None) -> Step:
 def _decide(root: Path, gh: preflight.Runner | None) -> Step:
     checkout = observe(root)
     if checkout is None:
-        return Step(INIT, f"{root} is not a git repository", TRACKER_SETUP, "init")
+        return Step(
+            INIT, f"{root} is not a git repository", companions.ref("tracker_setup"), "init"
+        )
     first = setup_step(root) or records_stopped(checkout)
     if first is not None:
         return first
@@ -923,7 +943,12 @@ def _decide(root: Path, gh: preflight.Runner | None) -> Step:
         return waiting
     missing = records_missing(root)
     step = expire_step(root) or (
-        Step(GRILL, missing, f"{SPEC}, then {TICKETS}", "records")
+        Step(
+            companions.ref("grill"),
+            missing,
+            f"{companions.ref('to_spec')}, then {companions.ref('to_tickets')}",
+            "records",
+        )
         if missing
         else ticket_step(root, gh, checkout)
     )

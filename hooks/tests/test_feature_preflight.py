@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-import companions
 import drain
 import feature_preflight as preflight
 import owed
@@ -106,7 +105,7 @@ def test_each_missing_piece_names_what_produces_it(tmp_path: Path) -> None:
     report = run(root, "4", gh_returning(issue(body="## What to build\n\nA thing.\n", labels=())))
     assert checks(report) == ["conjecture", "label"]
     assert "owner adds `## Conjecture`" in report.failures[0].produce
-    assert "triage" in report.failures[1].produce
+    assert report.failures[1].produce == preflight.produce_for("label")
     assert "labels: []" in report.failures[1].detail
     closed = run(root, "4", gh_returning(issue(state="CLOSED")))
     assert checks(closed) == ["open"]
@@ -435,7 +434,7 @@ def test_main_prints_json_and_the_verdict(
     out, err = capsys.readouterr()
     assert [f["check"] for f in json.loads(out)["failures"]] == ["ticket", "branch"]
     assert "preflight: ticket: 9: no such ticket" in err
-    assert f"produce: {companions.ref('to_spec')}" in err
+    assert f"produce: {preflight.produce_for('ticket')}" in err
     assert err.rstrip().endswith("preflight: red")
 
 

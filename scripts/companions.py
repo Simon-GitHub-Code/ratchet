@@ -5,6 +5,8 @@ import argparse
 import functools
 import json
 import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,10 +16,28 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 REGISTRY = Path(__file__).resolve().with_name("companions.json")
-MARKETPLACE = Path(__file__).resolve().parents[1] / ".claude-plugin/marketplace.json"
 OWNER = "owner"
 AGENT = "agent"
-PIPELINE_ROLES = ("tdd", "codebase_design", "code_review", "ui_design")
+OPTIONAL_PLUGINS: dict[str, str] = {
+    "mattpocock-skills": "mattpocock",
+    "pstack": "pstack-claude",
+    "impeccable": "impeccable",
+}
+PIPELINE_ROLES = (
+    "tdd",
+    "codebase_design",
+    "code_review",
+    "diagnosing_bugs",
+    "architect",
+    "blast_radius",
+    "interrogate",
+    "attack_the_premise",
+    "benchmark_checklist",
+    "ui_design",
+)
+NESTED_SKILL_PARTS = 3
+PLAYBOOK_PATH = Path(".agents/playbooks/ratchet.md")
+PLAYBOOK_CHECKER = Path("skills/poteto-mode/scripts/check-playbooks.mjs")
 _FRONTMATTER = re.compile(r"^---\s*\n(.*?)\n---", re.DOTALL)
 _HEADER_BYTES = 4096
 
@@ -49,17 +69,11 @@ class Resolution:
     text: str
     drifted: bool = False
     note: str = ""
+    installed: bool = True
 
 
-@functools.lru_cache(maxsize=1)
 def declared_plugins() -> dict[str, str]:
-    data = json.loads(MARKETPLACE.read_text(encoding="utf-8"))
-    found: dict[str, str] = {}
-    for entry in data.get("plugins", []):
-        for dep in entry.get("dependencies", []):
-            plugin, _, market = str(dep).partition("@")
-            found[plugin] = market
-    return found
+    return dict(OPTIONAL_PLUGINS)
 
 
 @functools.lru_cache(maxsize=1)
@@ -111,6 +125,16 @@ def plugin_root(
     return next((path for path in candidates if (path / "skills").is_dir()), None)
 
 
+def installed_plugins(
+    *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
+) -> frozenset[str]:
+    return frozenset(
+        plugin
+        for plugin in declared_plugins()
+        if plugin_root(plugin, home=home, overrides=overrides) is not None
+    )
+
+
 def read_skill(path: Path, *, group: str = "") -> SkillMeta:
     with path.open(encoding="utf-8", errors="replace") as handle:
         head = handle.read(_HEADER_BYTES)
@@ -143,9 +167,6 @@ def find_slug(root: Path, slug: str) -> SkillMeta | None:
         if child.is_dir() and nested.is_file():
             return read_skill(nested, group=child.name)
     return None
-
-
-NESTED_SKILL_PARTS = 3
 
 
 def scan_skills(root: Path) -> tuple[SkillMeta, ...]:
@@ -203,9 +224,10 @@ def resolve(
         return Resolution(
             role=role.name,
             plugin=role.plugin,
-            slug=role.slug,
+            slug=None,
             kind=role.kind,
-            text=_format(role.plugin, role.slug, role.kind),
+            text=role.fallback,
+            installed=False,
         )
     direct = find_slug(root, role.slug)
     if direct is not None:
@@ -241,7 +263,35 @@ def ref(
 def pipeline_map(
     *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
 ) -> dict[str, str]:
-    return {name: ref(name, home=home, overrides=overrides) for name in PIPELINE_ROLES}
+    found: dict[str, str] = {}
+    for name in PIPELINE_ROLES:
+        res = resolve(name, home=home, overrides=overrides)
+        found[name] = res.text if res.installed and res.slug is not None else ""
+    return found
+
+
+def check_playbooks(
+    root: Path, *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
+) -> str | None:
+    if not (root / PLAYBOOK_PATH).is_file():
+        return None
+    pstack_root = plugin_root("pstack", home=home, overrides=overrides)
+    if pstack_root is None:
+        return None
+    checker = pstack_root / PLAYBOOK_CHECKER
+    if not checker.is_file() or shutil.which("node") is None:
+        return None
+    proc = subprocess.run(
+        ["node", str(checker), str(root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return None
+    detail = (proc.stderr or proc.stdout).strip().splitlines()
+    summary = detail[0] if detail else f"exit {proc.returncode}"
+    return f"pstack playbook drift ({PLAYBOOK_PATH}): {summary}"
 
 
 def check_all(
@@ -249,12 +299,13 @@ def check_all(
     home: Path | None = None,
     overrides: Mapping[str, Path] | None = None,
     require_installed: bool = False,
+    root: Path | None = None,
 ) -> list[str]:
     problems: list[str] = []
     seen_missing: set[str] = set()
     for role in roles().values():
-        root = plugin_root(role.plugin, home=home, overrides=overrides)
-        if root is None:
+        plug_root = plugin_root(role.plugin, home=home, overrides=overrides)
+        if plug_root is None:
             if require_installed and role.plugin not in seen_missing:
                 seen_missing.add(role.plugin)
                 problems.append(f"{role.plugin}: plugin not installed")
@@ -262,6 +313,10 @@ def check_all(
         result = resolve(role.name, home=home, overrides=overrides)
         if result.drifted:
             problems.append(f"{role.name}: {result.note}")
+    if root is not None:
+        playbook_issue = check_playbooks(root, home=home, overrides=overrides)
+        if playbook_issue is not None:
+            problems.append(playbook_issue)
     return problems
 
 
@@ -282,6 +337,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--require-installed", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--home", type=Path)
+    parser.add_argument("--root", type=Path)
     parser.add_argument("--plugin-dir", action="append", default=[])
     options = parser.parse_args(argv[1:])
     try:
@@ -294,7 +350,10 @@ def main(argv: list[str]) -> int:
         print(json.dumps(resolved, indent=2, sort_keys=True))
         return 0
     problems = check_all(
-        home=options.home, overrides=overrides, require_installed=options.require_installed
+        home=options.home,
+        overrides=overrides,
+        require_installed=options.require_installed,
+        root=options.root,
     )
     for problem in problems:
         print(f"companions: {problem}")
