@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.17.2
+
+This patch release holds pull request #547: fixing `bite-all` shard-partition skew via a shared `.ratchet/bite-timing.jsonl` snapshot across shards, enabling git `-M` rename detection in `mutation_survivors.py --changed --ranges`, and adding a PreToolUse PR-title guard on `gh pr create` / `gh pr edit`.
+
+Upgrade from 0.17.1 as the README's Upgrading section says. These changes reach the project:
+
+- **Shared immutable `.ratchet/bite-timing.jsonl` across `bite-all` shards (#547).** `scripts/project_bite.py --merge-timing DIR --out FILE` merges per-shard timing artifacts into one shared snapshot, `skills/adopt/templates/.github/workflows/deep.yml` restores/uploads one shard-independent `bite-timing` artifact in `shape`, downloads it into every `bite-all` shard, and merges/saves it in `speaks`. `scripts/conformance.py` and `templates/justfile` auto-upgrade `--timing .ratchet/timing.jsonl` to `--timing .ratchet/bite-timing.jsonl` so every shard computes the exact same partition.
+- **Git rename detection (`-M`) in `mutation_survivors.py --changed --ranges` (#547).** Replaces `--no-renames` with `-M` so verbatim cross-crate file moves emit 0 changed ranges and edited moves emit only edited lines, avoiding full-crate mutant bursts on refactors.
+- **PreToolUse PR-title guard (`hooks/ratchet_guards/gh.py`, `verdict.py`) (#547).** Validates literal `--title` / `-t` flags on `gh pr create` and `gh pr edit` in repositories binding `commits` against `type(scope): summary`, `<= 72` characters, and no trailing full stop before PR creation.
+
 ## 0.17.1
 
 This patch release holds pull request #545: SessionStart and method guidance for `just check-push` on forge-backed repositories, a fast static `bites.toml` plantability check (`project_bite.py --check-plantable` / `ratchet_run.py bite-plantable`), and an actionable `origin/<default>` hint on `default-ref` guard denials.
