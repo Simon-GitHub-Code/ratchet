@@ -103,6 +103,13 @@ def test_the_rule_catalogue_is_pinned() -> None:
         ),
         "reset-main": ("DENY", "moves main back or sideways with a reset"),
         "default-ref": ("DENY", DEFAULT_REF_BECAUSE),
+        "pr-title": (
+            "DENY",
+            (
+                "sets a pull-request title that fails the `commits` gate (`type(scope): summary`, "
+                "at most 72 characters, no trailing full stop)"
+            ),
+        ),
         "amend-pushed": ("DENY", "amends a commit that is already pushed"),
         "rewrite-history": ("DENY", "rewrites history"),
         "unresolved-directory": (
@@ -197,6 +204,7 @@ def test_only_a_rule_with_a_way_out_of_its_own_points_somewhere_other_than_a_dis
         "unresolved-directory",
         "push-main",
         "default-ref",
+        "pr-title",
         "queue-final-check",
         "merge-pr",
         "merge-pr-unadopted",

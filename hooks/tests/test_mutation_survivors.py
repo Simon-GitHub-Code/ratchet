@@ -562,6 +562,40 @@ def test_changed_ranges_with_nothing_changed_prints_nothing(tmp_path: Path, caps
     assert capsys.readouterr().out == ""
 
 
+def test_changed_ranges_detects_renames_and_only_emits_edited_lines(
+    tmp_path: Path, capsys: Out
+) -> None:
+    root = repository(
+        tmp_path,
+        {
+            "crates/a/src/pure_move.rs": "fn a() -> i32 { 1 }\nfn b() -> i32 { 2 }\n",
+            "crates/a/src/edited_move.rs": (
+                "fn one() -> i32 { 1 }\n"
+                "fn two() -> i32 { 2 }\n"
+                "fn three() -> i32 { 3 }\n"
+                "fn four() -> i32 { 4 }\n"
+                "fn five() -> i32 { 5 }\n"
+            ),
+        },
+    )
+    branch(root, "refactor/move-crate")
+    (root / "crates/b/src").mkdir(parents=True)
+    (root / "crates/a/src/pure_move.rs").rename(root / "crates/b/src/pure_move.rs")
+    (root / "crates/a/src/edited_move.rs").unlink()
+    write(
+        root,
+        "crates/b/src/edited_move.rs",
+        "fn one() -> i32 { 1 }\n"
+        "fn two() -> i32 { 20 }\n"
+        "fn three() -> i32 { 3 }\n"
+        "fn four() -> i32 { 4 }\n"
+        "fn five() -> i32 { 5 }\n",
+    )
+    commit(root, "refactor(crates): move files")
+    assert run(root, "--tool", "cargo-mutants", "--changed", "--ranges", "--base", "main") == 0
+    assert capsys.readouterr().out == "crates/b/src/edited_move.rs:2-2\n"
+
+
 def test_ranges_without_changed_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         run(tmp_path, "--tool", "any-tool", "--ranges")

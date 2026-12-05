@@ -1085,8 +1085,18 @@ def test_deep_gains_shard_check_and_unsharded_bite_recipes_upgrade_via_auto_edit
             1,
         )
         .replace(
+            "      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+            "        with:\n"
+            "          path: .ratchet/bite-timing.jsonl\n"
+            "          key: bite-timing-${{ runner.os }}-${{ github.sha }}\n"
+            "          restore-keys: |\n"
+            "            bite-timing-${{ runner.os }}-\n"
+            "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\n"
+            "        with: { name: bite-timing, path: .ratchet/bite-timing.jsonl,"
+            " if-no-files-found: ignore }\n"
             '      - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py"'
-            ' --shard-check "${{ steps.shards.outputs.count }}"\n',
+            ' --shard-check "${{ steps.shards.outputs.count }}"'
+            " --timing .ratchet/bite-timing.jsonl\n",
             "",
         )
     )
@@ -1138,5 +1148,8 @@ def test_plugin_choice_and_bite_all_timing_upgrade_via_auto_edits(repo: Path) ->
     assert all(isinstance(f.fix, (conformance.Auto, conformance.Edit)) for f in found)
     assert settle(repo) == []
     assert text(repo, JUSTFILE) == before
+    legacy = before.replace(conformance.BITE_TIMING_FLAG, conformance.LEGACY_BITE_TIMING_FLAG)
+    assert legacy != before
+    assert conformance.with_bite_timing(legacy) == before
     assert conformance.with_bite_timing("other:\n    true\n") == "other:\n    true\n"
     assert list(conformance.check_bite_timing("other:\n    true\n")) == []

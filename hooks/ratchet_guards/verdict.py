@@ -117,6 +117,13 @@ RULES: dict[str, Rule] = {
         "Fetch instead (`git fetch origin <default>`) and work against `origin/<default>` "
         "without moving the local default branch.",
     ),
+    "pr-title": Rule(
+        Decision.DENY,
+        "sets a pull-request title that fails the `commits` gate (`type(scope): summary`, at most "
+        "72 characters, no trailing full stop)",
+        "Shorten or reformat `--title` to `type(scope): summary` (<= 72 chars, no trailing full "
+        "stop) and rerun `gh pr create`/`edit`.",
+    ),
     "amend-pushed": Rule(
         Decision.DENY, "amends a commit that is already pushed", WITHOUT_REWRITING
     ),

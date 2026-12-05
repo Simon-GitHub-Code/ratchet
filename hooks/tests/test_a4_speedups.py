@@ -9,8 +9,11 @@ import loop_budget
 import pages_lane
 import project_bite
 import runrecord
-from ratchet_guards import verdict
+from ratchet_guards import gh, verdict
+from ratchet_guards.context import Context
 from tests.repos import commit, git, repository, write
+from tests.support import MANIFEST as GUARD_MANIFEST
+from tests.support import ROOT, FakeFilesystem, make_guard
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -481,3 +484,59 @@ expect = "error"
     (repo / "a.py").write_text("y = 2\n", encoding="utf-8")
     assert project_bite.main(["project_bite.py", "--root", str(repo), "--check-plantable"]) == 1
     assert "cannot be planted" in capsys.readouterr().out
+
+
+def test_project_bite_merge_timing_and_gh_pr_title_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "missing-timings"
+    out = tmp_path / "merged" / "bite-timing.jsonl"
+    assert (
+        project_bite.main(["project_bite.py", "--merge-timing", str(missing), "--out", str(out)])
+        == 0
+    )
+    assert "no timing records" in capsys.readouterr().out
+    assert not out.exists()
+
+    shards = tmp_path / "timings"
+    (shards / "timing-bite-all-1").mkdir(parents=True)
+    (shards / "timing-bite-all-2").mkdir(parents=True)
+    (shards / "not-a-file.jsonl").mkdir()
+    (shards / "timing-bite-all-1" / "timing.jsonl").write_text(
+        '{"k":1}\n\n{"k":2}\n', encoding="utf-8"
+    )
+    (shards / "timing-bite-all-2" / "timing.jsonl").write_text(
+        '{"k":2}\n{"k":3}\n', encoding="utf-8"
+    )
+    assert (
+        project_bite.main(["project_bite.py", "--merge-timing", str(shards), "--out", str(out)])
+        == 0
+    )
+    assert "merged 3 timing records" in capsys.readouterr().out
+    assert out.read_text(encoding="utf-8").splitlines() == ['{"k":1}', '{"k":2}', '{"k":3}']
+
+    fs = FakeFilesystem(
+        manifest=GUARD_MANIFEST,
+        contents={str(ROOT / "docs/process/binding.md"): "| commits | `just commits` |\n"},
+    )
+    guard = make_guard(filesystem=fs)
+    ctx = Context(cwd=ROOT)
+    assert gh.check(["gh", "pr", "create", "--title", "feat(core): valid title"], ctx, guard) == []
+    assert gh.check(["gh", "pr", "create", "--title", "$PR_TITLE"], ctx, guard) == []
+    assert gh.check(["gh", "pr", "create", "--body", "no title flag"], ctx, guard) == []
+    assert gh.check(["gh", "pr", "create", "--title"], ctx, guard) == []
+
+    too_long = "feat(core): " + "x" * 65
+    v_long = gh.check(["gh", "pr", "create", "--title", too_long], ctx, guard)
+    assert [v.rule for v in v_long] == ["pr-title"]
+    assert "77 chars" in v_long[0].detail
+
+    v_fmt = gh.check(["gh", "pr", "edit", "12", "-t=Add feature"], ctx, guard)
+    assert [v.rule for v in v_fmt] == ["pr-title"]
+    assert "not `type(scope): summary`" in v_fmt[0].detail
+
+    v_dot = gh.check(["gh", "pr", "create", "-t", "fix(ci): drop trailing dot."], ctx, guard)
+    assert [v.rule for v in v_dot] == ["pr-title"]
+    assert "full stop" in v_dot[0].detail
+
+    assert "Shorten or reformat" in verdict.RULES["pr-title"].way_out
