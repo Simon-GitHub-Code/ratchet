@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.19.0
+
+This minor release holds pull request #551: standalone-first Ratchet with zero required dependencies and CI-proven, zero-tight-coupling optional composition across all eight subsets of `mattpocock-skills`, `pstack`, and `impeccable`.
+
+Upgrade from 0.18.0 as the README's Upgrading section says. These changes reach the project:
+
+- **Zero forced dependencies (`.claude-plugin/marketplace.json`, `.claude-plugin/plugin.json`) (#551).** Removes `"dependencies"` and `"allowCrossMarketplaceDependenciesOn"` from `marketplace.json` so installing `ratchet` installs Ratchet alone. Optional companion metadata now lives in `scripts/companions.py` (`OPTIONAL_PLUGINS`) and `scripts/companions.json`.
+- **Detection-driven companion resolution and standalone fallbacks (`scripts/companions.py`, `scripts/companions.json`) (#551).** Uninstalled companion plugins resolve to `installed=False, slug=None` with pure standalone fallback instructions naming zero external plugins, while installed companions resolve automatically. Adds `companions.installed_plugins()`, `companions.check_playbooks(root)` (validating `.agents/playbooks/ratchet.md` via `pstack`'s `check-playbooks.mjs` when `pstack` is installed, silent no-op standalone), and registers `pstack:architect`, `pstack:blast-radius`, and `pstack:principle-attack-the-premise`.
+- **Zero hardcoded companions in `workflows/pipeline.js` (#551).** Every `DEFAULT_COMPANIONS` slot defaults to `""` and enters purely through dependency injection from `feature_preflight.py`. Standalone runs execute with self-contained TDD, design, review, and visual verification rules and zero softening of any Ratchet gate or guard; composed runs automatically light up installed skills from `mattpocock-skills`, `pstack` (including `architect`, `blast-radius`, `interrogate`, `principle-attack-the-premise` on fix round 2+, and `benchmark-checklist`), and `impeccable`.
+- **Standalone-safe routing, preflight, session, conformance, templates, skills, and README (#551).** `scripts/route.py` and `scripts/feature_preflight.py` resolve companion references dynamically so standalone users never see uninstalled `/mattpocock-skills:...` commands; `skills/init/templates/AGENTS.md` and `0001-adopt-the-ratchet-method.md` default to standalone Ratchet; `/ratchet:init` never auto-installs missing companions unasked and writes a minimal `docs/agents/issue-tracker.md` in standalone mode; `README.md` leads with standalone Ratchet and documents optional composition with `mattpocock-skills`, `pstack`, and `impeccable`.
+- **8-subset composability matrix (`hooks/tests/test_composability.py`) (#551).** Mechanically verifies every subset of `{mattpocock-skills, pstack, impeccable}` in CI at 100% statement and branch coverage.
+
 ## 0.18.0
 
 This minor release holds pull request #549: first-class four-plugin composition via a native `pstack` playbook extension (`.agents/playbooks/ratchet.md`), Antigravity nested companion slash-command slugs, a zero-friction `Spike and explore` lane with `.ratchet-ignore`, narrowed pipeline pauses (`FORK_TEST` and `designApprovalReasons`), and harness-aware setup guidance.
