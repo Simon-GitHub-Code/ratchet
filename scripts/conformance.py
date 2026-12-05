@@ -3044,8 +3044,11 @@ def with_deep_bite_timing(name: str) -> gatelib.Want:
                 new_lines.append(updated_line)
             updated = "\n".join(new_lines) + sep + rest
         updated = with_deep_tier2_guard(updated)
-        if speaks_anchor in updated and DEEP_BITE_TIMING_MARKER not in updated:
-            updated = updated.replace(speaks_anchor, speaks_steps + speaks_anchor, 1)
+        if DEEP_BITE_TIMING_MARKER not in updated:
+            if speaks_anchor in updated:
+                updated = updated.replace(speaks_anchor, speaks_steps + speaks_anchor, 1)
+            else:
+                updated = with_deep_speaks(name)(updated)
         return updated.replace("\n", eol)
 
     return want
@@ -3259,8 +3262,6 @@ def tier_step_findings(root: Path, path: Path, content: str) -> Iterable[Finding
             does = "check bite slice partitioning in the shape job, as the template does"
             yield Finding(name, problem, Edit(does, with_deep_shard_check(path.name), Agent()))
         elif marker == DEEP_BITE_TIMING_MARKER:
-            if DEEP_SHARD_CHECK_MARKER not in content or DEEP_SPEAKS_MARKER not in content:
-                continue
             does = "share merged bite-all timings across shards in deep.yml, as the template does"
             yield Finding(name, problem, Edit(does, with_deep_bite_timing(path.name), Agent()))
         elif marker == DEEP_SPEAKS_MARKER:
