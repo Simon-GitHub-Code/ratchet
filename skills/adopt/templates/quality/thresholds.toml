@@ -1,6 +1,6 @@
 [ceilings.change]
-product_files = 25
-product_files_hard = 60
-product_lines = 1000
-product_lines_hard = 2500
-test_lines = 5000
+product_files = 40
+product_files_hard = 80
+product_lines = 2500
+product_lines_hard = 5000
+test_lines = 10000

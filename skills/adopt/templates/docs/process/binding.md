@@ -338,7 +338,7 @@ Where expect tests keep recorded outputs (files or inline snapshots) beside the 
 
 ## Limits
 
-<The ceilings the gates hold, per path group where they differ: function-level complexity and length (cognitive and cyclomatic complexity, nesting depth, function length) paired with a generous runaway per-file length guard (recommended soft warning ~600 lines, hard ceiling ~1,000 lines, rather than a tight 400-line cliff; ADR 0108); change size per pull request; performance (latency, allocation, bundle size); load (the arrival rate the `load` gate drives, the percentile latency and the error rate it must hold, the concurrency and seconds of the `load-smoke`). Split complex functions rather than raising complexity limits, and prefer cohesive deep modules over shallow spillover files.>
+<The ceilings the gates hold, per path group where they differ: strict function-level complexity and nesting depth (cognitive and cyclomatic complexity, nesting depth) paired with generous runaway product function (~100–120 lines) and product per-file (~1,200–1,500 lines) length guards, exempting test functions and test files from line-count cliffs (ADR 0108, ADR 0120); change size per pull request; performance (latency, allocation, bundle size); load (the arrival rate the `load` gate drives, the percentile latency and the error rate it must hold, the concurrency and seconds of the `load-smoke`). Split complex functions rather than raising complexity limits, and prefer cohesive deep modules over shallow spillover files.>
 
 ## Telemetry
 

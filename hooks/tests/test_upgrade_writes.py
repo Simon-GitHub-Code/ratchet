@@ -148,19 +148,19 @@ def test_a_speed_section_that_lists_nothing_gains_the_shard_count_below_its_text
 THRESHOLDS = "quality/thresholds.toml"
 LIVE_CEILING = (
     "[ceilings.change]\n"
-    "product_files = 25\n"
-    "product_files_hard = 60\n"
-    "product_lines = 1000\n"
-    "product_lines_hard = 2500\n"
-    "test_lines = 5000\n"
+    "product_files = 40\n"
+    "product_files_hard = 80\n"
+    "product_lines = 2500\n"
+    "product_lines_hard = 5000\n"
+    "test_lines = 10000\n"
 )
 COMMENTED_CEILING = (
     "# [ceilings.change]\n"
-    "# product_files = 25\n"
-    "# product_files_hard = 60\n"
-    "# product_lines = 1000\n"
-    "# product_lines_hard = 2500\n"
-    "# test_lines = 5000\n"
+    "# product_files = 40\n"
+    "# product_files_hard = 80\n"
+    "# product_lines = 2500\n"
+    "# product_lines_hard = 5000\n"
+    "# test_lines = 10000\n"
 )
 OLDER_CEILING = "[ceilings.change]\nfiles = 40\nlines = 1500\n"
 
@@ -209,7 +209,7 @@ def test_the_older_change_ceiling_moves_to_product_keys_at_the_same_values(repo:
     [found] = [f for f in conformance.findings(repo) if "ceilings.change" in f.problem]
     assert isinstance(found.fix, conformance.Auto)
     assert settle(repo) == []
-    assert "[ceilings.change]\nproduct_files = 12\nproduct_lines = 700\ntest_lines = 5000\n" in (
+    assert "[ceilings.change]\nproduct_files = 12\nproduct_lines = 700\ntest_lines = 10000\n" in (
         text(repo, THRESHOLDS)
     )
 
