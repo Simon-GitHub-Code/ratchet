@@ -180,8 +180,12 @@ DECLARED_AGENTS = json.loads(
 
 @pytest.mark.parametrize(
     ("life", "role"),
-    [("", "young"), (LIFE_DEPENDED_ON, "dependedOn")],
-    ids=["young", "depended-on"],
+    [
+        ("", "young"),
+        (LIFE_DEPENDED_ON, "dependedOn"),
+        ("\n- Stakes: high-consequence\n", "dependedOn"),
+    ],
+    ids=["young", "depended-on", "high-consequence"],
 )
 def test_the_agents_a_plan_counts_are_the_ones_the_workflow_declares(
     tmp_path: Path, life: str, role: str

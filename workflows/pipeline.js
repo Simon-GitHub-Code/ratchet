@@ -1,13 +1,13 @@
 export const meta = {
   name: 'pipeline',
-  description: 'Build one feature from an agent-ready ticket with the Ratchet method: preflight -> spec -> ticket check (one amend of the spec when it finds a gap) -> implement -> adversarial critique -> fix loop (up to two rounds when the project is depended-on, one pass on a review blocker before that) -> independent review',
+  description: 'Build one feature from an agent-ready ticket with the Ratchet method: preflight -> spec -> ticket check (one amend of the spec when it finds a gap) -> implement -> adversarial critique -> fix loop (up to two rounds when the project is depended-on or high-consequence, one pass on a review blocker before that) -> independent review',
   whenToUse: 'Run by the /ratchet:feature skill with args { ref, branch, base?, root?, preflight?, namedGates?, ticketFindings?, designApproved? } after its own preflight is green; not by hand. ticketFindings are the last run\'s, when its review found the build lost a promise of the ticket. designApproved is true once the owner has approved a high-leverage ticket\'s Program Design card (ADR 0109). With args.rejudge = { slug, specPath, conflicts?, checkRed?, dependencies?, namedGates?, assumptions?, settled?, parent?, deployed?, flag? } it judges again a branch that was brought up to date behind another merge: Reconcile when the rebase conflicted or check went red, then Review. Never commits, pushes or opens a PR; the orchestrator does that after reading the result.',
   phases: [
     { title: 'Preflight', detail: 'scripts/feature_preflight.py on the ticket: open, `## Conjecture` stated, agent-ready label, clean tree; stops with verdict "blocked" naming what produces each missing piece' },
     { title: 'Spec', detail: 'ticket -> docs/features/<slug>/spec.md + failing tests; stops with verdict "blocked" if the ticket leaves open questions' },
     { title: 'Ticket check', detail: 'one agent reads only the ticket and spec.md: each promise covered, dropped, bent or assumed, each input case decided or not; a gap goes back to the spec role once; a promise the amend still leaves out is built as the ticket says it, and an input case still undecided with the safe answer, each listed with what the run decided; no question to the owner comes from the check' },
     { title: 'Implement', detail: 'make the new tests pass test-first with tdd; check green' },
-    { title: 'Critique', detail: 'only when the preflight says critic: true (the binding declares depended-on): one adversary with the rule of evidence: properties, edge cases, mutation, fuzz, fitness sabotage as binding.md names them' },
+    { title: 'Critique', detail: 'only when the preflight says critic: true (the binding declares depended-on or Stakes: high-consequence): one adversary with the rule of evidence: properties, edge cases, mutation, fuzz, fitness sabotage, and the 5-class Cross-Boundary Interaction Rubric as binding.md and pipeline.md name them' },
     { title: 'Fix', detail: 'only with the Critique: fresh implementer per blocker/major round (max 2), re-critique after each' },
     { title: 'Reconcile', detail: 'rejudge only: the rebase onto the moved default branch finished and check green again' },
     { title: 'Review', detail: 'independent code-review of the diff on the spec, standards, guard, ticket and input axes; the script forces the verdict from the evidence' },
@@ -982,7 +982,7 @@ const PREFLIGHT_SCHEMA = {
     branch: { type: 'string', description: 'the "branch" field' },
     base: { type: 'string', description: 'the "base" field: the default branch the feature branches from' },
     label: { type: 'string', description: 'the "label" field: the agent-ready label as this tracker spells it' },
-    critic: { type: 'boolean', description: 'the "critic" field: whether the project is depended-on, so the critique and fix phases run' },
+    critic: { type: 'boolean', description: 'the "critic" field: whether the project is depended-on or high-consequence, so the critique and fix phases run' },
     critic_reason: { type: 'string', description: 'the "critic_reason" field, verbatim' },
     parent: { type: ['string', 'null'], description: 'the "parent" field: the record the ticket inherits from, or null' },
     deployed: { type: 'boolean', description: 'the "deployed" field: whether the binding\'s life events say the project is deployed' },
@@ -1636,6 +1636,20 @@ Do all of the following and report evidence for each:
 5a. Non-negotiables and vocabulary: check every AGENTS.md non-negotiable holds in the change,
    the glossary's banned words are absent from new identifiers, and any generated contract
    artefact binding.md names matches the code that it describes.
+5b. Cross-Boundary Interaction Rubric (ADR 0121): actively probe all five failure classes that
+   pass 100% coverage and mutation testing because they arise from missing code or cross-boundary
+   interactions, and report any proven defect as a finding:
+   - Combined fault modes in one payload/request (parse errors paired with semantic or reference
+     errors in the same payload, verifying atomic rejection and full error reporting).
+   - Temporal and bitemporal monotonicity and omitted predicates (intra-day \`asOf\` cutoffs,
+     row-level versus request-level timestamps, omitted filter predicates).
+   - Multi-transaction and cross-boundary atomicity (failure in transaction 2 or 3 must not
+     leave transaction 1 committed orphans).
+   - Object-level and sub-tenant scope on every write AND nested references (not just top-level
+     tenant RLS).
+   - Live execution of every touched acceptance or qualification spec (\`.feature\` / BDD step
+     definitions must actually run live via \`tests-changed\` or the suite runner; never accept a
+     static regex or parity linter as proof a modified scenario passes).
 6. User interface: ${companionStep(
   COMPANIONS.ui_design,
   skill => `if the change touches one, load \`${skill}\` and run its \`audit\`\n   and \`critique\` on the surface; each finding they prove is a finding here, judged against\n   DESIGN.md.`,
@@ -1766,6 +1780,13 @@ B. Standards conformance:
      or a personal identifier
 ${flagRule().review}
    - Assumptions: each one spec.md lists is what the tests and the code actually do
+   - Cross-Boundary Interaction Rubric (ADR 0121): verify the change against all five classes
+     that slip past coverage and mutation (combined parse + semantic/reference fault modes in one
+     payload, temporal/bitemporal monotonicity and omitted intra-day or row-level predicates,
+     multi-transaction atomicity with zero committed orphans on downstream failure, object-level
+     and sub-tenant scope on every write and nested reference beyond top-level tenant RLS, and
+     live execution of every touched acceptance or qualification spec rather than static regex
+     or parity checks alone)
    - Does this change make a decision with lasting consequences (new storage, new external
      dependency, new layer, a changed rule that versions over time)? If so set adrSuggested.
 C. Guard paths: run \`guard-diff\` and list every guard path it prints in \`guardChanges\`,
