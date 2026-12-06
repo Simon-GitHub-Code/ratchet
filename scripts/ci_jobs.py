@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING
 import application_types
 import budget
 import build_cache
+import change_size
+import changed_tests
 import gatelib
 import justfile_text
 import markdown_text
@@ -64,6 +66,10 @@ SCRIPT = "ci_jobs.py"
 ROUTE = 'just ci-job "${{ matrix.gate }}"'
 RECIPE = "ci-job"
 BITES_PER_SHARD = 4
+MUTATION_CHANGED = "mutation-changed"
+STABILITY_CHANGED = "test-stability-changed"
+MUTATION_LINES_PER_SHARD = 25
+STABILITY_FILES_PER_SHARD = 2
 FAST_FIRST = frozenset(
     {
         "change-size",
@@ -393,6 +399,27 @@ def bite_shards(root: Path, *, max_shards: int, base: str) -> int:
     return min(max_shards, (units + BITES_PER_SHARD - 1) // BITES_PER_SHARD)
 
 
+def mutation_shards(root: Path, *, max_shards: int, base: str) -> int:
+    size = change_size.measure(root, base)
+    if size.product_files == 0:
+        return 1
+    line_shards = (size.product_lines + MUTATION_LINES_PER_SHARD - 1) // MUTATION_LINES_PER_SHARD
+    return min(max_shards, max(size.product_files, line_shards))
+
+
+def stability_shards(root: Path, *, max_shards: int, base: str) -> int:
+    binding = gatelib.read_text(root / gatelib.BINDING)
+    patterns, _ = change_size.test_paths(binding)
+    if patterns is None:
+        return max_shards
+    changed = sum(
+        1 for path in changed_tests.changed_files(root, base) if gatelib.matches(path, patterns)
+    )
+    if changed == 0:
+        return 1
+    return min(max_shards, (changed + STABILITY_FILES_PER_SHARD - 1) // STABILITY_FILES_PER_SHARD)
+
+
 def long_matrix(root: Path, long: Sequence[str], *, count: int) -> list[dict[str, object]]:
     if not long:
         return []
@@ -408,6 +435,10 @@ def long_matrix(root: Path, long: Sequence[str], *, count: int) -> list[dict[str
             shards = 1
         elif base is not None and gate == budget.PROOF:
             shards = bite_shards(root, max_shards=count, base=base)
+        elif base is not None and gate == MUTATION_CHANGED:
+            shards = mutation_shards(root, max_shards=count, base=base)
+        elif base is not None and gate == STABILITY_CHANGED:
+            shards = stability_shards(root, max_shards=count, base=base)
         else:
             shards = count
         entries.extend({"gate": gate, "shard": s, "shards": shards} for s in range(1, shards + 1))
