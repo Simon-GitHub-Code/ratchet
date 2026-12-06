@@ -647,3 +647,136 @@ def test_fault_hints_keep_alone_weight_and_reserve_shard_one_overhead() -> None:
 
     single = project_bite.slice_tasks(tasks, project_bite.Shard(1, 1), fault_hints=fault_hints)
     assert len(single) == len(tasks)
+
+
+def test_lanes_export_lane_index_setup_jobs_and_per_lane_build_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "lane.log"
+    monkeypatch.setenv("LANE_LOG", str(log))
+    monkeypatch.setenv("RATCHET_JOBS", "8")
+    monkeypatch.setattr(project_bite.os, "cpu_count", lambda: 8)
+    gate_body = (
+        'printf "gate %s %s %s %s\\n"'
+        ' "${RATCHET_BITE_LANE:-u}" "${RATCHET_JOBS:-u}"'
+        ' "${CACHE_DIR:-u}" "${SLOT:-u}" >> "$LANE_LOG"\n' + LINT
+    )
+    registry = (
+        'setup = ["sh -c \'printf \\"setup %s %s %s %s\\\\n\\"'
+        ' \\"${RATCHET_BITE_LANE:-u}\\" \\"${RATCHET_JOBS:-u}\\"'
+        ' \\"${CACHE_DIR:-u}\\" \\"${SLOT:-u}\\" >> \\"$LANE_LOG\\"\'"]\n'
+        + bite_toml("alpha", "a", path="src/a.txt")
+        + bite_toml("beta", "b", path="src/b.txt")
+    )
+    table = TABLE + row("alpha") + row("beta")
+    speed = (
+        "- Build: gate `alpha`; caches `out`; cold 20s; warm 2s;"
+        " reuse shared `CACHE_DIR=.cache/lane-{lane}`; env `SLOT=s-{lane}`\n"
+    )
+    repo = repository(
+        tmp_path / "repo",
+        {
+            "docs/process/binding.md": f"# Binding\n\n## Gates\n\n{table}\n## Speed\n\n{speed}",
+            "gate": (
+                f'#!/bin/sh\ncase "$1" in\nalpha)\n{gate_body}\n;;\nbeta)\n{gate_body}\n;;\nesac\n'
+            ),
+            "src/code.txt": "clean\n",
+            "quality/bites.toml": registry,
+        },
+    )
+    assert project_bite.main(["project_bite.py", "--root", str(repo), "--jobs", "2"]) == 0
+    lines = log.read_text(encoding="utf-8").splitlines()
+    setup_rows = [line.split() for line in lines if line.startswith("setup ")]
+    gate_rows = [line.split() for line in lines if line.startswith("gate ")]
+    assert {parts[1] for parts in setup_rows} == {"0", "1"}
+    assert {parts[2] for parts in setup_rows} == {"4"}
+    for _, lane_str, _, cache_dir, slot in setup_rows + gate_rows:
+        assert cache_dir == str((repo / f".cache/lane-{lane_str}").resolve())
+        assert slot == f"s-{lane_str}"
+
+
+def test_bite_reads_scopes_tool_config_changes_and_validates_registry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty_reads = bite_toml("lint", "bad") + "reads = []\n"
+    _, problems = project_bite.read_registry(empty_reads)
+    assert problems == ["bite 1 (lint): 'reads' names no path"]
+
+    non_str_reads = bite_toml("lint", "bad") + "reads = [1]\n"
+    _, bad_problems = project_bite.read_registry(non_str_reads)
+    assert bad_problems == ["bite 1 (lint): 'reads' is a list of non-empty strings"]
+
+    manifest = (
+        '[[group]]\nname = "tool-config"\nreason = "Tool configs."\n'
+        'paths = ["package.json", "Cargo.toml"]\n'
+        '[[group]]\nname = "gate-commands"\nreason = "Gate runner."\npaths = ["gate"]\n'
+    )
+    reads_section = "\n## What each gate reads\n\n- lint: `package.json`, `Cargo.toml`\n"
+    table = TABLE + row("lint")
+    binding = f"# Binding\n\n## Gates\n\n{table}\n## Speed\n\n| a | b |\n{reads_section}"
+    registry = (
+        bite_toml("lint", "web", path="src/web.txt")
+        + 'reads = ["package.json"]\n'
+        + bite_toml("lint", "rust", path="src/rust.txt")
+        + 'reads = ["Cargo.toml"]\n'
+        + bite_toml("lint", "shared", path="src/shared.txt")
+    )
+    repo = repository(
+        tmp_path / "repo",
+        {
+            "docs/process/binding.md": binding,
+            "guards/manifest.toml": manifest,
+            "gate": f'#!/bin/sh\ncase "$1" in\nlint)\n{LINT}\n;;\nesac\n',
+            "package.json": "{}\n",
+            "Cargo.toml": "[workspace]\n",
+            "src/code.txt": "clean\n",
+            "quality/bites.toml": registry,
+        },
+    )
+    branch(repo, "web-only")
+    write(repo, "package.json", '{"name":"x"}\n')
+    commit(repo, "chore: bump web")
+    capsys.readouterr()
+    assert run_bite(repo, "--changed") == 0
+    assert proved_faults(capsys.readouterr().out) == [("lint", "web"), ("lint", "shared")]
+
+    write(repo, "src/rust.txt", "clean\n")
+    commit(repo, "chore: touch rust fault target")
+    capsys.readouterr()
+    assert run_bite(repo, "--changed") == 0
+    assert sorted(proved_faults(capsys.readouterr().out)) == [
+        ("lint", "rust"),
+        ("lint", "shared"),
+        ("lint", "web"),
+    ]
+
+    rust_only_repo = repository(
+        tmp_path / "rust-only",
+        {
+            "docs/process/binding.md": binding,
+            "guards/manifest.toml": manifest,
+            "gate": f'#!/bin/sh\ncase "$1" in\nlint)\n{LINT}\n;;\nesac\n',
+            "package.json": "{}\n",
+            "Cargo.toml": "[workspace]\n",
+            "src/code.txt": "clean\n",
+            "quality/bites.toml": bite_toml("lint", "rust", path="src/rust.txt")
+            + 'reads = ["Cargo.toml"]\n',
+        },
+    )
+    branch(rust_only_repo, "npm-change")
+    write(rust_only_repo, "package.json", '{"name":"y"}\n')
+    commit(rust_only_repo, "chore: npm only")
+    assert project_bite.changed_gates(rust_only_repo) == frozenset()
+    capsys.readouterr()
+    assert run_bite(rust_only_repo, "--changed") == 0
+    assert "nothing to prove" in capsys.readouterr().out
+
+    write(
+        rust_only_repo,
+        "docs/process/binding.md",
+        binding.replace("| a tool |", "| a better tool |"),
+    )
+    commit(rust_only_repo, "chore: change gate row")
+    capsys.readouterr()
+    assert run_bite(rust_only_repo, "--changed") == 0
+    assert proved_faults(capsys.readouterr().out) == [("lint", "rust")]
