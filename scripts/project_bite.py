@@ -2515,14 +2515,13 @@ def changed_tasks(
     )
     causes = could_affect(root, base, touched)
     chosen = targeted(rows, causes)
-    selected = [(row, found) for row in chosen if (found := chosen_bites(row, bites, causes))]
     lines = explain(rows, causes) + deferred(rows, causes, planted)
-    if not selected:
+    if not chosen:
         nothing = "bite: green: the change affects no gate of tiers 0 and 1; nothing to prove"
         print("\n".join([*lines, nothing]))
         return 0
     print("\n".join(lines))
-    return selected, forced(causes)
+    return [(row, chosen_bites(row, bites, causes)) for row in chosen], forced(causes)
 
 
 def fault_tasks(selected: Sequence[Task], only: Sequence[str]) -> list[Task]:
