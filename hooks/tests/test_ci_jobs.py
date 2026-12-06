@@ -1868,16 +1868,11 @@ def test_long_matrix_sizes_bite_and_sharded_gates_from_the_change(
     plain.mkdir()
     assert len(ci_jobs.long_matrix(plain, ["bite"], count=4)) == 4
 
-    assert (
-        len(
-            [
-                e
-                for e in ci_jobs.long_matrix(repo, ["mutation-changed", "bite"], count=8)
-                if e["gate"] == "mutation-changed"
-            ]
-        )
-        == 8
-    )
+    assert [
+        e
+        for e in ci_jobs.long_matrix(repo, ["mutation-changed", "bite"], count=8)
+        if e["gate"] == "mutation-changed"
+    ] == [{"gate": "mutation-changed", "shard": 1, "shards": 1}]
     assert [
         e
         for e in ci_jobs.long_matrix(repo, ["mutation-changed", "bite"], count=8)
@@ -1895,7 +1890,12 @@ def test_long_matrix_sizes_bite_and_sharded_gates_from_the_change(
     assert [e for e in entries if e["gate"] == "bite"] == [
         {"gate": "bite", "shard": 1, "shards": 1}
     ]
-    assert len([e for e in entries if e["gate"] == "mutation-changed"]) == 8
+    assert [e for e in entries if e["gate"] == "mutation-changed"] == [
+        {"gate": "mutation-changed", "shard": 1, "shards": 1}
+    ]
+
+    repos.write(repo, "src/app.py", "".join(f"x_{i} = {i}\n" for i in range(60)))
+    assert len(ci_jobs.long_matrix(repo, ["mutation-changed"], count=8)) == 3
 
     repos.write(repo, "cfg/deep.toml", "a = 2\n")
     assert ci_jobs.bite_shards(repo, max_shards=8, base=repos.git(repo, "rev-parse", "main")) == 1
@@ -1908,3 +1908,56 @@ def test_long_matrix_sizes_bite_and_sharded_gates_from_the_change(
 
     repos.write(repo, "quality/bites.toml", "not valid = [\n")
     assert ci_jobs.bite_shards(repo, max_shards=8, base=repos.git(repo, "rev-parse", "main")) == 8
+
+
+def test_long_matrix_sizes_mutation_and_stability_shards_from_changed_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.delenv("RATCHET_BITING", raising=False)
+    monkeypatch.delenv("RATCHET_FULL", raising=False)
+    repo = repos.repository(tmp_path / "repo")
+    no_test_paths = "# Binding\n\n## Speed\n\n- Shards: 8\n"
+    repos.write(repo, "docs/process/binding.md", no_test_paths)
+    repos.write(repo, "src/a.py", "a = 1\n")
+    repos.commit(repo, "chore: adopt")
+    repos.branch(repo, "feat/dyn")
+    base = repos.git(repo, "rev-parse", "main")
+
+    assert ci_jobs.stability_shards(repo, max_shards=8, base=base) == 8
+    assert len(ci_jobs.long_matrix(repo, ["test-stability-changed"], count=8)) == 8
+
+    with_test_paths = no_test_paths + "\n## Test paths\n\n- Tests: `tests/**`\n"
+    repos.write(repo, "docs/process/binding.md", with_test_paths)
+    repos.commit(repo, "chore: add test paths")
+    repos.branch(repo, "feat/sized")
+    base2 = repos.git(repo, "rev-parse", "feat/dyn")
+
+    assert ci_jobs.stability_shards(repo, max_shards=8, base=base2) == 1
+    assert ci_jobs.mutation_shards(repo, max_shards=8, base=base2) == 1
+
+    repos.write(repo, "tests/test_one.py", "def test_a(): pass\n")
+    repos.commit(repo, "test: add one test")
+    assert ci_jobs.stability_shards(repo, max_shards=8, base=base2) == 1
+    assert ci_jobs.mutation_shards(repo, max_shards=8, base=base2) == 1
+    assert ci_jobs.long_matrix(
+        repo, ["mutation-changed", "test-stability-changed", "other"], count=8
+    ) == [
+        {"gate": "mutation-changed", "shard": 1, "shards": 1},
+        {"gate": "test-stability-changed", "shard": 1, "shards": 1},
+        *[{"gate": "other", "shard": s, "shards": 8} for s in range(1, 9)],
+    ]
+
+    for i in range(4):
+        repos.write(repo, f"tests/test_extra_{i}.py", f"def test_{i}(): pass\n")
+    repos.commit(repo, "test: add four more tests")
+    assert ci_jobs.stability_shards(repo, max_shards=8, base=base2) == 3
+
+    for i in range(3):
+        repos.write(repo, f"src/mod_{i}.py", f"x = {i}\n")
+    repos.commit(repo, "feat: add three small product files")
+    assert ci_jobs.mutation_shards(repo, max_shards=8, base=base2) == 3
+
+    repos.write(repo, "src/mod_0.py", "".join(f"line_{i} = {i}\n" for i in range(250)))
+    repos.commit(repo, "feat: add large product diff")
+    assert ci_jobs.mutation_shards(repo, max_shards=8, base=base2) == 8

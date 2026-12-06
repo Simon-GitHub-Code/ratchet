@@ -2854,9 +2854,11 @@ def with_deep_merge(name: str) -> gatelib.Want:
                 "      github.event.workflow_run.event == 'pull_request'\n"
                 "      && github.event.workflow_run.conclusion == 'success'\n"
                 "      && github.event.workflow_run.path == '.github/workflows/ci.yml'\n"
-                "      && github.event.workflow_run.head_repository.full_name == github.repository"
+                "      && github.event.workflow_run.head_repository.full_name"
+                " == github.repository\n"
+                "    runs-on: ubuntu-latest"
             ),
-            template[template.index("    if: >-\n") : template.index("\n    runs-on:")],
+            template[template.index("    if: >-\n") : template.index("\n    timeout-minutes:")],
         ),
         (
             (
@@ -2990,7 +2992,9 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
             and stripped[index + 1].lstrip().startswith("- ")
         )
     ]
-    old_shape = "\n".join(kept) + "\n"
+    old_shape = ("\n".join(kept) + "\n").replace(
+        "    runs-on: ubuntu-slim\n", "    runs-on: ubuntu-latest\n", 1
+    )
     legacy_shape = old_shape.replace(NEW_DEEP_SHARDS_STEP, LEGACY_DEEP_SHARDS_STEP, 1)
 
     def want(current: str | None) -> str:
@@ -3329,10 +3333,14 @@ def regroup_hunks() -> tuple[Hunk, ...]:
     )
     proven_at = lines.index("  proven:")
     tier0_at = lines.index("  tier0:")
-    tier0_runs_at = lines.index("    runs-on: ubuntu-latest", tier0_at)
+    tier0_runs_at = next(
+        i for i in range(tier0_at, len(lines)) if lines[i].startswith("    runs-on:")
+    )
     timing_at = next(i for i in range(tier0_at, len(lines)) if "timing-tier0" in lines[i])
     shape_at = lines.index("  shape:")
-    shape_runs_at = lines.index("    runs-on: ubuntu-latest", shape_at)
+    shape_runs_at = next(
+        i for i in range(shape_at, len(lines)) if lines[i].startswith("    runs-on:")
+    )
     cache_uses = "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6"
     cache_path = ("          path: |", "            .cache")
     cache_path_with_timing = (*cache_path, f"            {TIMING_LOG}")
@@ -3405,8 +3413,8 @@ def regroup_hunks() -> tuple[Hunk, ...]:
         ),
         (
             "the `shape:` guard",
-            ("  shape:",),
-            tuple(lines[shape_at:shape_runs_at]),
+            ("  shape:", "    runs-on: ubuntu-latest"),
+            tuple(lines[shape_at : shape_runs_at + 1]),
         ),
         ("the `actions/cache` step ids", (cache_uses,), (cache_uses, "        id: cache")),
         ("the timing log cache path", cache_path, cache_path_with_timing),
