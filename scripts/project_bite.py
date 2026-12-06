@@ -70,6 +70,7 @@ IDENTITY = ("-c", "user.name=bite", "-c", "user.email=bite@example.invalid")
 COMMIT = (*IDENTITY, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m")
 BITING = "RATCHET_BITING"
 JOBS = "RATCHET_JOBS"
+LANE = "RATCHET_BITE_LANE"
 SNAPSHOT = ".git/bite-index"
 MAX_LINK_HOPS = 40
 EXCLUDE = ".git/info/exclude"
@@ -680,6 +681,7 @@ class Bite:
     alone: bool = False
     stage: bool = False
     weight: int | None = None
+    reads: tuple[str, ...] = ()
 
     @property
     def narrowed(self) -> bool:
@@ -805,6 +807,7 @@ def read_bite(table: dict[str, object]) -> Bite:
         "whole",
         "alone",
         "weight",
+        "reads",
         *KINDS,
     }
     unknown = sorted(set(table) - keys)
@@ -818,6 +821,10 @@ def read_bite(table: dict[str, object]) -> Bite:
         raise ValueError(message)
     alone = flag_bool(table, "alone")
     weight = flag_weight(table)
+    reads = strings(table, "reads")
+    if "reads" in table and not reads:
+        message = "'reads' names no path"
+        raise ValueError(message)
     bite = Bite(
         gate=text(table, "gate"),
         name=text(table, "name"),
@@ -830,6 +837,7 @@ def read_bite(table: dict[str, object]) -> Bite:
         alone=alone,
         stage=stage,
         weight=weight,
+        reads=reads,
     )
     if bite.narrowed and bite.whole:
         message = "a bite narrows its gate with 'args' or says in 'whole' why it cannot, not both"
@@ -1142,11 +1150,12 @@ class Run(NamedTuple):
 
 
 class Shell:
-    def __init__(self) -> None:
+    def __init__(self, *, setup_jobs: int = 0) -> None:
         self.lock = threading.Lock()
         self.live: set[subprocess.Popen[bytes]] = set()
         self.stopped = False
         self.expected_by_tree: dict[str, tuple[tuple[str, str, str, bytes], ...]] = {}
+        self.setup_jobs = setup_jobs
 
     def run(
         self,
@@ -1414,7 +1423,7 @@ class Copy:
             self.path,
             limit,
             jobs=jobs,
-            extra_env=dict(self.env) if self.env else None,
+            extra_env=dict(self.env),
         )
         self.restore()
         return result
@@ -1635,14 +1644,16 @@ def build_copy(root: Path, tree: Tree, *, registry: Registry, shell: Shell, lane
         carry(root / path, copy / path)
     for path in registry.include:
         carry_included(root, copy, path)
-    seeded = build_cache.seed_from_binding(root, copy)
-    extra_env = seeded.env if seeded is not None else {}
+    seeded = build_cache.seed_from_binding(root, copy, lane=lane)
+    extra_env = {**(seeded.env if seeded is not None else {}), LANE: str(lane)}
     for name in gatelib.default_branches(copy):
         ref = f"refs/remotes/{name}" if name.startswith("origin/") else f"refs/heads/{name}"
         if run_git(tree, "rev-parse", "-q", "--verify", ref).returncode == 0:
             git_in(tree, "update-ref", ref, head)
     for command in registry.setup:
-        result = shell.run(shlex.split(command), copy, GATE_LIMIT, extra_env=extra_env or None)
+        result = shell.run(
+            shlex.split(command), copy, GATE_LIMIT, jobs=shell.setup_jobs, extra_env=extra_env
+        )
         if result.code != 0:
             how = "timed out" if result.timed_out else f"exited {result.code}"
             message = f"setup `{command}` {how} in the scratch copy\n{tail(result.output)}"
@@ -1970,6 +1981,7 @@ def execute_lanes(plan: Proof, *, limit: float) -> list[Outcome]:
     limited = [(replace(row, limit=limit), bites) for row, bites in plan.tasks]
     kept = schedule_of(plan.root, [row.gate for row, _ in limited])
     cap = gatelib.default_jobs(plan.root)
+    told = max(1, min(cap, (os.cpu_count() or 1) // plan.lanes))
     stamp: dict[str, object] = {
         **runrecord.stamp(plan.root),
         **({"forced": plan.forced_by.metadata()} if plan.forced_by is not None else {}),
@@ -1986,11 +1998,11 @@ def execute_lanes(plan: Proof, *, limit: float) -> list[Outcome]:
         ),
         kept=kept,
         ready=threading.Condition(),
-        shell=Shell(),
+        shell=Shell(setup_jobs=told),
         printing=threading.Lock(),
         stamp=stamp,
         cap=cap,
-        told=max(1, min(cap, (os.cpu_count() or 1) // plan.lanes)),
+        told=told,
         prefer_clean=plan.lanes > 1,
     )
     with (
@@ -2094,6 +2106,7 @@ class Cause(NamedTuple):
     why: str
     bite: str | None = None
     forced: Forced | None = None
+    path: str = ""
 
 
 class Target(NamedTuple):
@@ -2361,7 +2374,7 @@ def unnamed_causes(root: Path, path: str, group: str) -> list[Cause]:
             why = f"{path} changed, and `{row.gate}` has no bullet under {READS}"
             causes.append(Cause(row.gate, why))
         elif any(reading(path, entry) for entry in entries):
-            causes.append(Cause(row.gate, f"{path} changed, and `{row.gate}` reads it"))
+            causes.append(Cause(row.gate, f"{path} changed, and `{row.gate}` reads it", path=path))
     return causes
 
 
@@ -2415,12 +2428,22 @@ def targeted(rows: Sequence[Row], causes: Sequence[Cause]) -> list[Row]:
     return [row for row in pull_request_gates(rows) if row.gate in named]
 
 
+def bite_matches_paths(bite: Bite, paths: Sequence[str]) -> bool:
+    return not bite.reads or any(reading(path, entry) for path in paths for entry in bite.reads)
+
+
 def chosen_bites(row: Row, bites: Sequence[Bite], causes: Sequence[Cause]) -> list[Bite]:
     gate_bites = [bite for bite in bites if bite.gate == row.gate]
-    if forced(causes) or any(cause.bite is None for cause in causes if cause.gate == row.gate):
+    gate_causes = [cause for cause in causes if cause.gate == row.gate]
+    if forced(causes) or any(cause.bite is None and not cause.path for cause in gate_causes):
         return gate_bites
-    names = {cause.bite for cause in causes if cause.gate == row.gate}
-    return [bite for bite in gate_bites if bite.name in names]
+    paths = [cause.path for cause in gate_causes if cause.bite is None and cause.path]
+    names = {cause.bite for cause in gate_causes if cause.bite is not None}
+    return [
+        bite
+        for bite in gate_bites
+        if bite.name in names or (paths and bite_matches_paths(bite, paths))
+    ]
 
 
 def explain(rows: Sequence[Row], causes: Sequence[Cause]) -> list[str]:

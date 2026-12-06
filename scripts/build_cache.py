@@ -335,13 +335,17 @@ def _common_checkout(source: Path) -> Path | None:
     return parent if parent != source.resolve() else None
 
 
-def seed_worktree(source: Path, dest: Path, spec: BuildSpec) -> SeedResult:
-    extra_env = dict(spec.env)
+def _expand_lane(value: str, lane: int) -> str:
+    return value.replace("{lane}", str(lane))
+
+
+def seed_worktree(source: Path, dest: Path, spec: BuildSpec, *, lane: int = 0) -> SeedResult:
+    extra_env = {name: _expand_lane(value, lane) for name, value in spec.env}
     if spec.reuse.kind is ReuseKind.NONE:
         return SeedResult(kind=ReuseKind.NONE, env=extra_env)
     fallback = _common_checkout(source)
     if spec.reuse.kind is ReuseKind.SHARED:
-        raw = Path(spec.reuse.env_dir).expanduser()
+        raw = Path(_expand_lane(spec.reuse.env_dir, lane)).expanduser()
         resolved = (raw if raw.is_absolute() else (fallback or source) / raw).resolve()
         resolved.mkdir(parents=True, exist_ok=True)
         return SeedResult(
@@ -367,14 +371,14 @@ def seed_worktree(source: Path, dest: Path, spec: BuildSpec) -> SeedResult:
     )
 
 
-def seed_from_binding(source: Path, dest: Path) -> SeedResult | None:
+def seed_from_binding(source: Path, dest: Path, *, lane: int = 0) -> SeedResult | None:
     text = gatelib.read_text(source / gatelib.BINDING)
     if text is None:
         return None
     spec = parse_build_spec(text)
     if spec is None:
         return None
-    return seed_worktree(source, dest, spec)
+    return seed_worktree(source, dest, spec, lane=lane)
 
 
 def _is_excluded(rel: str, cache_paths: tuple[str, ...]) -> bool:

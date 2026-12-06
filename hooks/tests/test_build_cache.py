@@ -696,3 +696,26 @@ def test_parse_rejects_malformed_env_clauses(line: str, expected: str) -> None:
     errors = build_cache.validate_build_spec(speed_doc(line))
     assert any(expected in error for error in errors), errors
     assert build_cache.parse_build_spec(speed_doc(line)) is None
+
+
+def test_seed_expands_lane_placeholder_in_shared_and_env(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    dest = tmp_path / "dst"
+    source.mkdir()
+    dest.mkdir()
+    binding = source / "docs/process/binding.md"
+    binding.parent.mkdir(parents=True)
+    binding.write_text(
+        speed_doc(
+            "- Build: gate `build`; caches `target`; cold 30s; warm 3s;"
+            " reuse shared `CACHE_DIR=.cache/lane-{lane}`; env `SLOT=lane-{lane}`"
+        ),
+        encoding="utf-8",
+    )
+    seeded = build_cache.seed_from_binding(source, dest, lane=2)
+    expected_dir = (source / ".cache/lane-2").resolve()
+    assert expected_dir.is_dir()
+    assert seeded == build_cache.SeedResult(
+        kind=build_cache.ReuseKind.SHARED,
+        env={"SLOT": "lane-2", "CACHE_DIR": str(expected_dir)},
+    )
