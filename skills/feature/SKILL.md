@@ -45,7 +45,7 @@ Pick the mode from what the owner typed:
    args: { "ref": "<ticket>", "branch": "<branch>", "base": "<base>", "preflight": "${CLAUDE_PLUGIN_ROOT}/scripts/feature_preflight.py", "namedGates": <the preflight's named_gates> }
    ```
 
-   The run is the one [pipeline.md](../method/pipeline.md) describes.
+   The run is the one [pipeline.md](../method/pipeline.md) describes. The critic runs whenever `- Life events:` declares `depended-on` or `- Stakes:` declares `high-consequence`, and both `critic` and `review` apply the 5-class [Cross-Boundary Interaction Rubric](../method/pipeline.md#cross-boundary-interaction-rubric) (combined fault modes in one payload, temporal/bitemporal monotonicity and omitted predicates, multi-transaction atomicity, object-level/sub-tenant scope on writes and nested references, and live execution of every touched acceptance/qualification spec; ADR 0121).
 
    **The publish check, each time the run returns or errors,** before anything is committed and before a resume: write the run's result, as JSON, to `<the report file of step 2>.result.json`, then run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/publish_check.py" <the report file of step 2> --root .` in one Bash call. A run that errored has no result: write none and add `--before-resume`.
    - **Exit 0:** nothing moved. Go on.

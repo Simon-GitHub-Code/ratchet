@@ -71,7 +71,7 @@ Done when every listed test passes and `check` exits 0, or the test that cannot 
 
 ### Critic
 
-The critic runs only once the binding's `- Life events:` line declares `depended-on`. Before that people outside do not rely on the project, and an adversary on every ticket costs more than what it would find: a ticket is built by spec, the ticket check, implement and review. The merge rule is unchanged. A finding the review opens is still open, and the review still judges the spec's tests and the change against the records.
+The critic runs once the binding's `- Life events:` line declares `depended-on` **or** its `- Stakes:` line declares `high-consequence` (ADR 0121). Before either holds, people outside do not rely on a standard-stakes project and an adversary on every ticket costs more than what it would find: a ticket is built by spec, the ticket check, implement and review. The merge rule is unchanged. A finding the review opens is still open, and the review still judges the spec's tests and the change against the records.
 
 - **Works with:** the method's rule of evidence, as the one adversary; `impeccable` `audit` and `critique` for any user interface. The run's agent count is fixed, so the critic works in-process and loads nothing that spawns agents.
 - **Sees:** the spec, its tests, the changed files, the fitness tests, the fuzz harness.
@@ -81,6 +81,7 @@ The critic runs only once the binding's `- Life events:` line declares `depended
   - changed-code mutation run, or "not applicable" and why where the binding names no mutation gate;
   - fuzzing run, or "not applicable" and why where the binding names no fuzz harness;
   - every new entry point attacked and overloaded, its telemetry read for a secret, its flag flipped;
+  - the 5-class [Cross-Boundary Interaction Rubric](#cross-boundary-interaction-rubric) probed for defects that pass 100% coverage and mutation testing because they arise from omitted code or cross-boundary interactions (ADR 0121);
   - the fitness tests sabotaged in a scratch copy and seen to bite;
   - vocabulary and contracts checked;
   - `guard-diff` run.
@@ -89,6 +90,16 @@ The critic runs only once the binding's `- Life events:` line declares `depended
 
 Done when every attack above is done, every finding carries the command and output that proves it, and `attempted` lists every command run, so "nothing found" refutes only the attempts that would have hit.
 
+### Cross-Boundary Interaction Rubric
+
+Coverage and mutation testing only judge lines and branches that exist. Both `critic` and `review` check every change against these five interaction classes (ADR 0121):
+
+1. **Combined fault modes in one payload/request:** send parse/shape errors alongside semantic or reference errors in the same payload to verify atomic rejection and complete error reporting rather than early-exit or partial-validation leaks.
+2. **Temporal / bitemporal monotonicity and omitted predicates:** test intra-day `asOf` cutoffs, row-level versus request-level timestamps, and boundary ordering so omitted time or filter predicates cannot hide behind single-day fixtures.
+3. **Multi-transaction / cross-boundary atomicity:** inject failures in downstream transactions (Tx 2 / Tx 3) and prove Tx 1 leaves zero committed orphans across storage or service boundaries.
+4. **Object-level / sub-tenant scope on every write AND nested references:** verify ownership and authorization on every mutated record and nested foreign-key reference, not just top-level tenant RLS.
+5. **Live execution of every touched acceptance/qualification spec:** confirm modified `.feature` / BDD acceptance or qualification scenarios actually execute live through `just tests-changed` or the suite runner; never accept static regex or parity linters as proof a new or changed scenario passes.
+
 ### Review
 
 - **Works with:** `mattpocock-skills:code-review`, its Spec and Standards axes and smell baseline; `mattpocock-skills:codebase-design` for the design axis.
@@ -96,7 +107,7 @@ Done when every attack above is done, every finding carries the command and outp
 - **Never sees:** the implementer's notes, the critic's findings.
 - **Judges:**
   - axis A, the spec: criteria narrowed, tests weakened, behaviour added; holds each recorded output added-by-recording or altered (from `recordedOutputs` and `scripts/expect_outputs.py`) to a justifying spec criterion, grading one with no justifying criterion as a `blocker`; once `depended-on` is declared, altering an existing recorded output sends the merge to the owner (`expect-output`), like `unflagged` for new surface;
-  - axis B, the standards, the telemetry and the flag among them;
+  - axis B, the standards, the telemetry, the flag, and the 5-class [Cross-Boundary Interaction Rubric](#cross-boundary-interaction-rubric) (ADR 0121) among them;
   - axis C, guard paths;
   - axis D, the ticket, and axis E, the inputs: starting from the readings the ticket check settled, and not arguing them again, whether the change as built still keeps each promise and decides each input case as `spec.md` states, or as the settled reading states where the run kept the promise from the ticket or assumed the case;
   - axis F, the design, with `mattpocock-skills:codebase-design`'s vocabulary: the change against the architecture ADR, the declared layers, and the spec's `programDesign` (a layer, acyclicity, or composition-root rule violated, a module that bypasses a declared seam, logic in the wrong layer, a new dependency direction, a shallow wrapper or spillover file, an architecture decision the spec did not raise, or a silent departure from the approved file-tree/call-stack/signature shape).
@@ -145,14 +156,14 @@ The script is a pure function of its arguments and the agents' structured result
    - **A `bent` or `assumed` reading at either role** joins the `assumptions`, which the pull request lists for the owner to overrule. It holds no merge.
 3. **Implement.** The change-size gate counts added hand-written product code and tests apart: the binding's `## Test paths` section names tests and optional `- Generated:` files (whole-file `## Recorded outputs` and Markdown docs are excluded automatically), and each side has a ceiling (ADR 0045, ADR 0104). The script reads the gate's numbers after the spec, after the implementation, after each fix round and after the Reconcile of a judge-again.
    - Product lines over the hard ceiling (`product_lines_hard` when declared, otherwise `product_lines`) stop the run as `blocked`, too large. Changes between `product_lines` and `product_lines_hard` finish the run with a warning and route to `merge: owner` (`size`). Nothing still to come adds much product code, so there is no margin.
-   - Test lines over two thirds of the test ceiling stop it while the critic's tests are still to come, and over the whole ceiling before the project is `depended-on`.
+   - Test lines over two thirds of the test ceiling stop it while the critic's tests are still to come, and over the whole ceiling when the critic does not run (standard stakes before `depended-on`).
    - The spec stage also adds up the whole change before it returns (product: the lines measured, the implementation, the records; tests: the lines measured and the critic's). When either sum passes its ceiling, it stops as `blocked`, too large, with a proposed split.
    - A fix round or a Reconcile over the product ceiling (or the whole test ceiling, the critic's tests being in by then) stops the run the same way, as `tooLarge` with the stage `fix round N` or `the reconcile`, before the re-critique or the review. The drain splits it as for any other too-large stop.
-4. **Critique,** once the project is `depended-on`; skipped before.
-5. **Fix loop,** once the project is `depended-on`. While a blocker or major finding remains that no kept passing test resolves, or a test the critic kept is failing (whatever the finding's severity), up to two rounds: a *fresh* fix agent (it has not seen the previous implementer's reasoning), then re-critique, each finding saying by `carries` which earlier finding it still is, plus a search for new breakage.
+4. **Critique,** once the project declares `depended-on` or `Stakes: high-consequence` (ADR 0121); skipped before.
+5. **Fix loop,** once the project declares `depended-on` or `Stakes: high-consequence`. While a blocker or major finding remains that no kept passing test resolves, or a test the critic kept is failing (whatever the finding's severity), up to two rounds: a *fresh* fix agent (it has not seen the previous implementer's reasoning), then re-critique, each finding saying by `carries` which earlier finding it still is, plus a search for new breakage.
    - A blocker or major carries `breaks`: the record it breaks and the sentence it quotes. The role runs `scripts/quotes.py` over its findings and returns the output. A finding whose quote the output does not show found is no finding: the script moves it to `unstated`, and no fix round starts for it.
    - A finding that is carried into the next critique and is still owed after the round it was owed in starts no further round: the run ends there, refused with it unresolved, and the review does not run. A new blocker or major still gets the second round.
-6. **Review.** Before the project is `depended-on`, a review that lists fixable blockers, whatever its verdict says, gets one fix pass: the same fresh fix agent, given those issues, then the review again. A fixable blocker is a blocker or major issue in the change itself; not a promise of the ticket the change lost, not a question for the owner, not a too-large stop. If the second review approves, the run goes on as approved. If it still refuses, the ticket is parked as before.
+6. **Review.** When the critic does not run (standard stakes before `depended-on`), a review that lists fixable blockers, whatever its verdict says, gets one fix pass: the same fresh fix agent, given those issues, then the review again. A fixable blocker is a blocker or major issue in the change itself; not a promise of the ticket the change lost, not a question for the owner, not a too-large stop. If the second review approves, the run goes on as approved. If it still refuses, the ticket is parked as before.
    - A review with any `dropped` promise or undecided case gets no fix pass at all, even beside fixable blockers.
    - A `dropped` promise or an undecided case at the review, and a `bent` or `assumed` reading at either role, follow the rules under step 2.
 7. **Forced verdict.** The script forces `request_changes`, and `verdictForcedBy` says which, when:
@@ -169,7 +180,7 @@ The script is a pure function of its arguments and the agents' structured result
    - A case it gives the owner stops the run `blocked` after the role that returned it, with the question in `openQuestions`. The builders also return `departures`: a departure from a criterion of `spec.md` stops the run the same way, and a departure from an assumption goes through the fork test and, where the role has the choice, is the amended assumption.
    - The work of a blocked run is set aside, as a stash by `/ratchet:feature` and as a file under the git directory by the drain, and the ticket is built again from the preflight once the owner has answered.
 
-**Agents.** Each role is one agent. The ticket check adds two when it finds a gap (the amend and the second read), the fix loop two per round (the fix pass on a young project's review is one such round, which re-reviews instead of re-critiquing), and a change judged again behind another merge two more (reconcile and review). `AGENTS_AT_MOST` in the script holds the most a run spawns before and after `depended-on`.
+**Agents.** Each role is one agent. The ticket check adds two when it finds a gap (the amend and the second read), the fix loop two per round (the fix pass on a young standard-stakes project's review is one such round, which re-reviews instead of re-critiquing), and a change judged again behind another merge two more (reconcile and review). `AGENTS_AT_MOST` in the script holds the most a run spawns with and without the critic (`depended-on` or `high-consequence`).
 
 - Agents leave every change uncommitted. The orchestrator commits and publishes.
 - An agent blocked by a guard path writes a dispute and returns it. A guard path an open dispute in the change names is not a finding of the critic or the review, so the verdict stands on the rest (ADR 0067).

@@ -791,14 +791,24 @@ def check_life_events(report: Report, root: Path) -> None:
             f" read: it takes `none`, or one or more of {spelled} joined by commas",
         )
     report.deployed = DEPLOYED_EVENT in declared
-    report.critic = CRITIC_EVENT in declared
-    report.critic_reason = (
-        f"the binding declares `{CRITIC_EVENT}`: others rely on it, so the change is attacked"
-        " before review"
-        if report.critic
-        else f"the binding declares no `{CRITIC_EVENT}` life event: nobody relies on it yet, so"
-        " the change goes spec, ticket check, implement, review"
-    )
+    depended_on = CRITIC_EVENT in declared
+    high_consequence = application_types.stakes_of(text) == application_types.HIGH_CONSEQUENCE
+    report.critic = depended_on or high_consequence
+    if depended_on:
+        report.critic_reason = (
+            f"the binding declares `{CRITIC_EVENT}`: others rely on it, so the change is attacked"
+            " before review"
+        )
+    elif high_consequence:
+        report.critic_reason = (
+            f"the binding declares `- Stakes: {application_types.HIGH_CONSEQUENCE}`: high-stakes"
+            " correctness applies before others rely on it, so the change is attacked before review"
+        )
+    else:
+        report.critic_reason = (
+            f"the binding declares no `{CRITIC_EVENT}` life event and standard stakes: nobody"
+            " relies on it yet, so the change goes spec, ticket check, implement, review"
+        )
 
 
 def check_hooks(report: Report, root: Path) -> None:

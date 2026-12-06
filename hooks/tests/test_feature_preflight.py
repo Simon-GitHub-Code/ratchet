@@ -1148,21 +1148,45 @@ def test_a_part_that_names_no_parent_is_told_to_add_its_tickets_parent_line(
         assert report.failures[0].detail.startswith("21: `## Operability` lacks `Flag:`"), name
 
 
-def test_the_critic_runs_only_for_a_project_that_is_depended_on(tmp_path: Path) -> None:
+def test_the_critic_runs_for_depended_on_or_high_consequence_projects(tmp_path: Path) -> None:
     gh = gh_returning(issue(body=BODY, labels=("ready-for-agent",)))
     asked = adopted(
         tmp_path / "asked", "library", BODY, extra=events("deployed, depended-on"), gh=gh
     )
     assert asked.critic
     assert "`depended-on`: others rely on it" in asked.critic_reason
-    for name, named in (("none", "none"), ("deployed", "deployed")):
-        report = adopted(tmp_path / name, "library", BODY, extra=events(named), gh=gh)
+    high_only = adopted(
+        tmp_path / "high-only",
+        "library",
+        BODY,
+        extra=("- Life events: none\n- Stakes: high-consequence\n", ""),
+        gh=gh,
+    )
+    assert high_only.critic
+    assert "`- Stakes: high-consequence`" in high_only.critic_reason
+    high_both = adopted(
+        tmp_path / "high-both",
+        "library",
+        BODY,
+        extra=("- Life events: depended-on\n- Stakes: `high-consequence`\n", ""),
+        gh=gh,
+    )
+    assert high_both.critic
+    assert "`depended-on`: others rely on it" in high_both.critic_reason
+    for name, extra in (
+        ("none", events("none")),
+        ("deployed", events("deployed")),
+        ("standard", ("- Life events: none\n- Stakes: standard\n", "")),
+    ):
+        report = adopted(tmp_path / name, "library", BODY, extra=extra, gh=gh)
         assert not report.critic
-        assert "declares no `depended-on` life event" in report.critic_reason
+        assert "declares no `depended-on` life event and standard stakes" in report.critic_reason
     assert adopted(tmp_path / "unlined", "library", BODY, extra=("", ""), gh=gh).critic
     bare = run(repository(tmp_path / "bare"), "4", gh)
     assert not bare.critic
+    assert "declares no `depended-on` life event and standard stakes" in bare.critic_reason
     assert json.loads(json.dumps(asdict(asked)))["critic"] is True
+    assert json.loads(json.dumps(asdict(high_only)))["critic"] is True
 
 
 class Opened:

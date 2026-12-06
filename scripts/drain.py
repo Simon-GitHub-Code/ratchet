@@ -865,8 +865,11 @@ def ordered(entries: list[Entry]) -> list[Entry]:
 
 def pipeline_agents(root: Path) -> int:
     binding = gatelib.read_text(root / gatelib.BINDING) or ""
-    depended_on = preflight.CRITIC_EVENT in application_types.life_events(binding)
-    return PIPELINE_AGENTS if depended_on else YOUNG_PIPELINE_AGENTS
+    runs_critic = (
+        preflight.CRITIC_EVENT in application_types.life_events(binding)
+        or application_types.stakes_of(binding) == application_types.HIGH_CONSEQUENCE
+    )
+    return PIPELINE_AGENTS if runs_critic else YOUNG_PIPELINE_AGENTS
 
 
 def plan(drain: Drain) -> Plan:
