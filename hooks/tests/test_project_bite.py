@@ -5175,3 +5175,90 @@ def test_editing_a_file_named_in_bite_args_triggers_only_that_bite(
             bite="narrowed",
         ),
     ]
+
+
+def test_tail_preserves_short_output_and_plain_long_tail() -> None:
+    assert project_bite.tail("") == ""
+    short = [f"line {i}" for i in range(project_bite.TAIL)]
+    assert project_bite.tail("\n".join(short)) == "\n".join(short)
+
+    plain = [f"frame {i}" for i in range(project_bite.TAIL + 10)]
+    assert project_bite.tail("\n".join(plain)) == "\n".join(plain[-project_bite.TAIL :])
+
+
+def test_tail_surfaces_earlier_failure_hint_above_the_tail_window() -> None:
+    lines = [
+        "running 1 test",
+        "thread 'worker' panicked at crates/support/src/lib.rs:42:9:",
+        "read_dir /tmp/ratchet-bite-old/copy-0/db/migrations: No such file or directory",
+        "note: run with RUST_BACKTRACE=1",
+        *[f"  {i}: std::panicking::frame_{i}" for i in range(10)],
+        *[f"banner {i}" for i in range(project_bite.TAIL)],
+    ]
+    preview = project_bite.tail("\n".join(lines)).splitlines()
+    assert preview == [
+        "thread 'worker' panicked at crates/support/src/lib.rs:42:9:",
+        "read_dir /tmp/ratchet-bite-old/copy-0/db/migrations: No such file or directory",
+        "note: run with RUST_BACKTRACE=1",
+        "...",
+        *[f"banner {i}" for i in range(project_bite.TAIL)],
+    ]
+
+    adjacent = [
+        "setup ok",
+        "error[E0425]: cannot find value `x`",
+        "  --> src/lib.rs:3:5",
+        *[f"tail {i}" for i in range(project_bite.TAIL)],
+    ]
+    assert project_bite.tail("\n".join(adjacent)).splitlines() == [
+        "error[E0425]: cannot find value `x`",
+        "  --> src/lib.rs:3:5",
+        *[f"tail {i}" for i in range(project_bite.TAIL)],
+    ]
+
+
+def test_tail_does_not_duplicate_hint_already_inside_tail_window() -> None:
+    lines = [
+        *[f"setup {i}" for i in range(6)],
+        "FAIL tests/test_mod.py::test_case",
+        "AssertionError: expected 1",
+        *[f"summary {i}" for i in range(project_bite.TAIL - 2)],
+    ]
+    assert project_bite.tail("\n".join(lines)).splitlines() == lines[-project_bite.TAIL :]
+
+
+def test_red_before_and_other_reason_previews_keep_earlier_panic_lines(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = (
+        "echo \"thread 'main' panicked at src/lib.rs:10:5:\"\n"
+        'echo "missing migrations directory"\n'
+        'echo "stack backtrace:"\n'
+        'i=0; while [ "$i" -lt 20 ]; do echo "  frame $i"; i=$((i + 1)); done\n'
+        "exit 1"
+    )
+    root = project(tmp_path / "repo", {"formal": body}, bite("formal", "model drift"))
+    assert prove(root) == 1
+    out = shown(capsys)
+    assert "RED BEFORE THE FAULT" in out
+    assert "thread 'main' panicked at src/lib.rs:10:5:" in out
+    assert "missing migrations directory" in out
+    assert "..." in out
+    assert "  frame 19" in out
+
+    planted = (
+        "if grep -rl planted src >/dev/null 2>&1; then\n"
+        "  echo \"thread 'main' panicked at src/model.rs:7:3:\"\n"
+        '  echo "unexpected panic detail"\n'
+        '  i=0; while [ "$i" -lt 20 ]; do echo "  bt $i"; i=$((i + 1)); done\n'
+        "  exit 1\n"
+        "fi"
+    )
+    other = project(tmp_path / "other", {"formal": planted}, bite("formal", "model drift"))
+    assert prove(other) == 1
+    out_other = shown(capsys)
+    assert "RED FOR ANOTHER REASON" in out_other
+    assert "thread 'main' panicked at src/model.rs:7:3:" in out_other
+    assert "unexpected panic detail" in out_other
+    assert "..." in out_other
+    assert "  bt 19" in out_other

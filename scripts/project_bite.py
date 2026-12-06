@@ -94,6 +94,8 @@ UNSUPPORTED = (
     " neither written nor put back"
 )
 TAIL = 15
+HINT_LINES = 3
+FAILURE_HINT = re.compile(r"(panicked at|error(?:\[[^\]]+\])?:|\bFAIL\b|AssertionError|Traceback)")
 MAX_LANES = 4
 GATE_ROW_CELLS = 5
 GATE_LIMIT = 900.0
@@ -1323,7 +1325,17 @@ class Outcome:
 
 
 def tail(output: str) -> str:
-    return "\n".join(output.splitlines()[-TAIL:])
+    lines = output.splitlines()
+    if len(lines) <= TAIL:
+        return "\n".join(lines)
+    head = lines[:-TAIL]
+    rest = lines[-TAIL:]
+    first = next((i for i, line in enumerate(head) if FAILURE_HINT.search(line)), None)
+    if first is None:
+        return "\n".join(rest)
+    snippet = head[first : first + HINT_LINES]
+    gap = ["..."] if first + HINT_LINES < len(head) else []
+    return "\n".join([*snippet, *gap, *rest])
 
 
 def before_verdict(before: Run) -> Verdict:
