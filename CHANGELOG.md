@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.1
+
+This patch release holds pull requests #559 and #560: dynamic CI shard sizing for `mutation-changed` and `test-stability-changed`, `ubuntu-slim` orchestration runners, and per-lane bite cache/jobs propagation with polyglot `reads` scoping.
+
+Upgrade from 0.20.0 as the README's Upgrading section says. These changes reach the project:
+
+- **Dynamic CI shard sizing for changed gates and `ubuntu-slim` orchestration (#560).** `scripts/ci_jobs.py` now scales `tier1_long_matrix` shard counts dynamically for `mutation-changed` (`min(max_shards, max(product_files, ceil(product_lines / 25)))`, minimum 1) and `test-stability-changed` (`min(max_shards, ceil(changed_test_files / 2))` from `## Test paths`, minimum 1) instead of falling through to full `- Shards: N` on small diffs. Workflow templates (`ci.yml`, `deep.yml`, `merge.yml`) switch lightweight orchestration jobs (`proven`, `shape`, `loop`, `speaks`, `merge`) from `ubuntu-latest` to `ubuntu-slim`, and `scripts/conformance.py` preserves clean auto-upgrades from legacy `0.9.2` and `0.13.x` templates.
+- **Per-lane bite `RATCHET_JOBS`/`RATCHET_BITE_LANE`, `{lane}` cache expansion, and `reads = [...]` scoping (#559).** `scripts/project_bite.py` passes each lane's core budget (`RATCHET_JOBS`) into `registry.setup` via `Shell(setup_jobs=told)`, exports `RATCHET_BITE_LANE=<0..N-1>` into setup and gate runs, supports `{lane}` expansion in `scripts/build_cache.py` `shared` and `env` clauses for lane-isolated build caches (such as Cargo `target` / `sccache`), and adds optional per-`[[bite]]` `reads = [...]` globs so polyglot `--changed` bite runs only execute faults whose files overlap the diff.
+
 ## 0.20.0
 
 This minor release holds pull requests #553, #554, #555, and #556: deep verification proofs, three new Tier 2 storage/resource/query-plan gates, and a stdlib TCP fault-injection proxy (ADR 0118); single-Python (`3.14`) test runs with static `3.11` floor checks (ADR 0119); `pstack` playbook velocity caps; preflight branch-ticket mismatch protection; and five fleet-proven sharding, guard, upgrade, and diagnostic fixes.
