@@ -2992,10 +2992,9 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
             and stripped[index + 1].lstrip().startswith("- ")
         )
     ]
-    old_shape = ("\n".join(kept) + "\n").replace(
-        "    runs-on: ubuntu-slim\n", "    runs-on: ubuntu-latest\n", 1
-    )
-    legacy_shape = old_shape.replace(NEW_DEEP_SHARDS_STEP, LEGACY_DEEP_SHARDS_STEP, 1)
+    old_shape = "\n".join(kept) + "\n"
+    prior_shape = old_shape.replace("    runs-on: ubuntu-slim\n", "    runs-on: ubuntu-latest\n", 1)
+    legacy_shape = prior_shape.replace(NEW_DEEP_SHARDS_STEP, LEGACY_DEEP_SHARDS_STEP, 1)
 
     def want(current: str | None) -> str:
         text = current or ""
@@ -3006,7 +3005,7 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
             return text
         ref = next(iter(refs))
         after = new_shape.replace(PLUGIN_CHECKOUT_PLACEHOLDER, ref)
-        for candidate in (old_shape, legacy_shape):
+        for candidate in (old_shape, prior_shape, legacy_shape):
             before = candidate.replace(PLUGIN_CHECKOUT_PLACEHOLDER, ref)
             if body.count(before) == 1:
                 updated = body.replace(before, after, 1)
