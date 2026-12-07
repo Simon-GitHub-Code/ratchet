@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.22.0
+
+This minor release holds pull request #569 (ADR 0123): mandatory `## Off-CI suites` and a structural shared-CI workload boundary that keeps scale benchmarks, wall-clock SLA tests, soak/stress suites, and hardware-dependent workloads out of shared CI runners while keeping them first-class one-command `justfile` recipes.
+
+Upgrade from 0.21.0 as the README's Upgrading section says. These changes reach the project:
+
+- **Off-CI suites and shared-CI workload boundary (#569, ADR 0123).** Adds `scripts/off_ci.py` and makes `## Off-CI suites` a mandatory section of `docs/process/binding.md` (`Suite | Entry point | Why off-CI | Excluded from CI by`, or `none: <reason>`), auto-inserted on upgrade by `scripts/upgrade.py --apply`. `scripts/conformance.py` verifies every declared off-CI `just <recipe>` exists in `justfile`, never appears in any CI tier list (`tier0_gates`, `tier1_gates`, `tier2_gates`, `push_gates`, `tier1_sharded`, `tier2_sharded`), is never reached by `tier0`/`tier1`/`tier2`, and is never invoked in `ci.yml` or `deep.yml`. Moves hardware-dependent `performance budget` (`just perf`) and `load` (`just load`) to Tier `off-ci` by default (requiring an explicit `- Benchmark runner:` in `## Speed` to bind them in Tier 2), skips `off-ci` gates during `bite-all` in `scripts/project_bite.py` while keeping `--gate <name>` runnable on demand, explicitly rejects hard per-test duration cliffs to avoid test-splitting golf, and adds CI-workload fitness checks to `skills/method/tiers.md`, `skills/conjecture/SKILL.md`, `skills/feature/SKILL.md`, `skills/method/pipeline.md`, and `workflows/pipeline.js`.
+
 ## 0.21.0
 
 This minor release holds pull requests #562, #566, and #567 (ADRs 0120, 0121, and 0122): complexity-first limits and runaway change-size ceilings that stop line golfing; `high-consequence` critic promotion, live acceptance-spec execution, and a 5-class Cross-Boundary Interaction Rubric; and formal-model anti-rot discipline, a standalone Lean 4 theorem-prover lane, and panic-preserving bite failure previews.
