@@ -57,6 +57,7 @@ GATE_GROUPS = ("tool-config", "gate-commands", "fitness", "gate-tools", "formal"
 GATE_PATHS = (str(REGISTRY), f"{PATCHES}**", str(gatelib.BINDING))
 PULL_REQUEST_TIERS = ("0", "1")
 DEEP_TIER = "2"
+OFF_CI_TIER = "off-ci"
 TIER2_WEIGHT = 2
 WHOLE_WEIGHT = 8
 UNNARROWED_WEIGHT = 2
@@ -2429,6 +2430,10 @@ def pull_request_gates(rows: Sequence[Row]) -> list[Row]:
     return [row for row in rows if row.tier in PULL_REQUEST_TIERS]
 
 
+def ci_gates(rows: Sequence[Row]) -> list[Row]:
+    return [row for row in rows if row.tier != OFF_CI_TIER]
+
+
 def forced(causes: Sequence[Cause]) -> Forced | None:
     return next((cause.forced for cause in causes if cause.forced is not None), None)
 
@@ -2910,7 +2915,13 @@ def _dispatch_bites(
 ) -> int:
     selected: list[Task] = [
         (row, [bite for bite in registry.bites if bite.gate == row.gate])
-        for row in (pull_request_gates(rows) if options.pull_request_gates else rows)
+        for row in (
+            pull_request_gates(rows)
+            if options.pull_request_gates
+            else rows
+            if options.gate
+            else ci_gates(rows)
+        )
     ]
     forced_by: Forced | None = None
     if options.changed:

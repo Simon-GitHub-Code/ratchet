@@ -117,7 +117,11 @@ def test_the_three_edits_together_leave_conformance_owing_nothing_for_the_gate(
     upgrade.main(["upgrade.py", "--root", str(root), "--apply"])
     assert owing(root) == []
     found = [str(f) for f in conformance.findings(root)]
-    mine = [line for line in found if "tests-changed" in line or "suites" in line]
+    mine = [
+        line
+        for line in found
+        if "tests-changed" in line or ("suites" in line and "Off-CI suites" not in line)
+    ]
     assert mine == [BITE_OWED]
     registry = root / "quality/bites.toml"
     registry.write_text(registry.read_text(encoding="utf-8") + BITE, encoding="utf-8")

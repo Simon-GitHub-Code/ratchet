@@ -121,7 +121,7 @@ tier0_tree_gates := "fmt-check lint types imports deadcode lint-workflows secret
 tier0_staged_gates := "fmt-check lint types imports deadcode lint-workflows secrets flags pins limits markers-staged prose snapshots-check ratchet-lowered suppressions-staged comments"
 tier0_gates := tier0_tree_gates + " commits"
 tier1_gates := "test coverage diff-coverage test-counts tests-changed test-stability-changed mutation-changed contracts-check audit duplication build smoke telemetry flag-states load-smoke bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults config-refusal graceful-stop"
-tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers perf dast pentest load telemetry-e2e flags-expired a11y storage-faults resource-bounds query-plans formal bite-all"
+tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers dast pentest telemetry-e2e flags-expired a11y storage-faults resource-bounds query-plans formal bite-all"
 push_gates := "tests-changed build contracts-check change-size guard-diff settings-check conformance triggers incidents"
 
 tier1_sharded := "test mutation-changed bite"
@@ -139,7 +139,7 @@ jobs := env_var_or_default("RATCHET_JOBS", if configured_jobs == "" { num_cpus()
 configured_hook_jobs := `git config --get ratchet.hook-jobs 2>/dev/null || true`
 hook_jobs := env_var_or_default("RATCHET_HOOK_JOBS", if configured_hook_jobs == "" { num_cpus() } else { configured_hook_jobs })
 
-alone := "--alone perf load mutation test-stability"
+alone := "--alone mutation test-stability"
 
 parallel := plugin_py + ' "' + ratchet_plugin + '/scripts/parallel.py" --runner "' + just_executable() + '" --report .ratchet/timing.jsonl --jobs ' + jobs + ' ' + alone
 hook_parallel := plugin_py + ' "' + ratchet_plugin + '/scripts/parallel.py" --runner "' + just_executable() + '" --report .ratchet/timing.jsonl --jobs ' + hook_jobs + ' ' + alone

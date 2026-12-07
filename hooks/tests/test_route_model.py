@@ -1680,6 +1680,7 @@ def test_the_real_upgrade_owes_more_than_the_model_and_leaves_a_faithful_adoptio
         "doors",
         "glossary",
         "manifest",
+        "off_ci_suites",
         "operability",
         "quality",
         "shared_reports",
