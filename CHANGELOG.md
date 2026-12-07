@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.23.0
+
+This minor release holds pull request #571: diff-only gate scanning (`suppressions`, `markers`, `triggers`, `prose`), fast `content_id` and bounded `.ratchet/timing.jsonl` reads/trimming with exported `RATCHET_PYC_PREFIX`, Tier-1 `check-push` test coverage with local report reuse and conformance checks, and instruction-path guard parity plus optional mutation shard caps.
+
+Upgrade from 0.22.0 as the README's Upgrading section says. These changes reach the project:
+
+- **Diff-only scanning in `suppressions`, `markers`, `triggers`, and `prose` (#571).** Batches ERE validation in `scripts/suppressions.py` and `scripts/markers.py` into a single `git grep` check cached across `now`/`then`, restricts `rises`/`--staged`/`never` scanning to changed paths, and batches git blob reads via `gatelib.show_many` (`git cat-file --batch`) while scoping `scripts/triggers.py` and `scripts/prose.py` to changed paths against `base`.
+- **Fast `content_id`, bounded timing reads, and exported `RATCHET_PYC_PREFIX` (#571).** `scripts/runrecord.py` computes byte-identical `content_id(root)` from `git ls-files -s -z` plus dirty/untracked files instead of hashing every tracked file in Python, adds 1 MiB tail-window reads and atomic symlink-safe `trim()` (2 MiB -> 1 MiB) wired into `scripts/parallel.py` and `scripts/loop_budget.py`, and exports `RATCHET_PYC_PREFIX` once in the template `justfile` (allowed by `scripts/conformance.py`) so child `just` recipes skip repeated `python3 -I` spawns.
+- **Tier-1 `check-push` coverage, shared-part impact conformance, and opt-in local report reuse (#571).** `scripts/changed_tests.py` adds `--include-tier1` and `RATCHET_CHECK_PUSH=1` (wired in the template `justfile` and `hooks/ratchet_guards/session.py`) so `check-push` runs changed Tier-1 tests alongside Tier-2 suites. `scripts/conformance.py` checks that `check-push` covers Tier-1 tests when both Tier-1 and Tier-2 suites exist and that `### Impact triggers` is not `none:` when `## Architecture` declares shared parts. `scripts/report.py` adds opt-in `--reuse-tree` for local reuse of green shared reports matching `content_id` (disabled under `CI` and `RATCHET_BITING`).
+- **Instruction-path guards for `.gemini` and `.agents/playbooks`, plus optional mutation shard cap (#571).** `hooks/ratchet_guards/early.py` guards `.gemini` (respecting `worktrees`) and `.agents/playbooks` alongside `.claude`. `scripts/ci_jobs.py` adds an optional `- Mutation shards: N` bullet under `## Speed` to cap `mutation-changed` matrix shards independently of `- Shards: N`.
+
 ## 0.22.0
 
 This minor release holds pull request #569 (ADR 0123): mandatory `## Off-CI suites` and a structural shared-CI workload boundary that keeps scale benchmarks, wall-clock SLA tests, soak/stress suites, and hardware-dependent workloads out of shared CI runners while keeping them first-class one-command `justfile` recipes.
