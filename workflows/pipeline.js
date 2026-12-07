@@ -1650,6 +1650,11 @@ Do all of the following and report evidence for each:
    - Live execution of every touched acceptance or qualification spec (\`.feature\` / BDD step
      definitions must actually run live via \`tests-changed\` or the suite runner; never accept a
      static regex or parity linter as proof a modified scenario passes).
+   - CI-workload fitness (ADR 0123): flag any production-volume fixture (such as 100k-row
+     datasets), wall-clock latency/throughput SLA assertion (\`elapsed < Ns\`, p95/p99
+     ceilings), or release-mode benchmark smuggled into a Tier 1 or Tier 2 CI suite instead
+     of \`## Off-CI suites\`; require a small-scale parameterized CI seam proof plus an off-CI
+     \`just\` recipe.
 6. User interface: ${companionStep(
   COMPANIONS.ui_design,
   skill => `if the change touches one, load \`${skill}\` and run its \`audit\`\n   and \`critique\` on the surface; each finding they prove is a finding here, judged against\n   DESIGN.md.`,
@@ -1786,7 +1791,9 @@ ${flagRule().review}
      multi-transaction atomicity with zero committed orphans on downstream failure, object-level
      and sub-tenant scope on every write and nested reference beyond top-level tenant RLS, and
      live execution of every touched acceptance or qualification spec rather than static regex
-     or parity checks alone)
+     or parity checks alone), plus CI-workload fitness (ADR 0123: flag production-volume
+     fixtures, wall-clock latency/throughput SLA assertions, or release-mode benchmarks
+     placed inside CI Tier 1/Tier 2 suites instead of \`## Off-CI suites\`)
    - Does this change make a decision with lasting consequences (new storage, new external
      dependency, new layer, a changed rule that versions over time)? If so set adrSuggested.
 C. Guard paths: run \`guard-diff\` and list every guard path it prints in \`guardChanges\`,

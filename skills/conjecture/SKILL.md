@@ -89,7 +89,7 @@ Write a ticket's `## Conjecture`, `## Size` and `## Operability` from what the o
      - the conjecture adds behaviour a user could meet, so a fix, a refactoring or a change with nothing to turn off is not asked, and its line says `none` and why;
      - no line under `## Answers` on the ticket or its parent answers it.
    - `- Signal:` the span, metric or log that shows it working.
-   - `- Load:` the route or input the load gates gain.
+   - `- Load:` the route or input the load gates gain. When a ticket carries a production-volume, scale, or wall-clock latency/throughput acceptance criterion (such as 100k rows under N seconds), split its verification explicitly into (a) small-scale parameterized correctness/seam tests plus deterministic proxies (batch/query counts, `EXPLAIN` plans) in Tier 1 CI, and (b) a release-mode recipe registered in `## Off-CI suites` (`just bench`, `just scale`, `just perf`, or `just load`) run on dedicated hardware per `pstack:benchmark-checklist` — never place scale benchmarks or wall-clock SLA assertions inside Tier 1/Tier 2 CI suites (ADR 0123).
    - `- Security:` the surface it adds: routes, inputs, who may call.
    - When the binding declares `- Stakes: high-consequence`, also write:
      - `- Determinism:` the inputs that govern the output (clock, snapshot, seed) and how replay reproduces it (or `none` and why).

@@ -37,6 +37,7 @@ import hooks_installed
 import installs
 import justfile_text
 import markdown_text
+import off_ci
 import owed
 import pins
 import plugin_pin
@@ -1905,6 +1906,98 @@ def shared_report_recipes(justfile: str, shared: report.Report) -> Iterable[Find
                     f" ({', '.join(named)}) other than as the --path argument of {report.SCRIPT}:"
                     f" {line.strip()}"
                 )
+
+
+def check_off_ci_suites(root: Path) -> Iterable[Finding]:
+    text = read(root / BINDING_PATH)
+    if text is None:
+        return
+    declared, problems = off_ci.parse(text)
+    if declared is None and problems and problems[0] == f"has no '{off_ci.SECTION}' section":
+        problem = (
+            f"{problems[0]}; add the template's section naming off-CI suites (scale benchmarks,"
+            " wall-clock SLAs, soak/hardware suites) or `none: <reason>` (ADR 0123)"
+        )
+        yield missing_section(
+            BINDING_PATH, problem, off_ci.SECTION, template_text=template_binding()
+        )
+    else:
+        for problem in problems:
+            yield agent(f"{BINDING_PATH}: {problem}")
+    for problem in off_ci.benchmark_runner_problems(text):
+        yield agent(f"{BINDING_PATH}: {problem}")
+    justfile = read_justfile(root)
+    yield from off_ci_suite_findings(root, justfile, declared or [])
+    yield from hardware_timed_findings(text, justfile)
+
+
+def off_ci_suite_findings(
+    root: Path, justfile: str | None, found: Sequence[off_ci.Suite]
+) -> Iterable[Finding]:
+    if not found:
+        return
+    if justfile is not None:
+        yield from _off_ci_justfile_findings(justfile, found)
+    yield from _off_ci_workflow_findings(root, found)
+
+
+def _off_ci_justfile_findings(justfile: str, found: Sequence[off_ci.Suite]) -> Iterable[Finding]:
+    ci_lists = {var: set(justfile_text.ordered(justfile, var) or ()) for var in off_ci.CI_TIER_VARS}
+    ci_reached = {tier: justfile_text.reaches(justfile, tier) for tier in off_ci.CI_TIER_RECIPES}
+    for suite in found:
+        if not justfile_text.defines_recipe(justfile, suite.recipe):
+            yield agent(
+                f"justfile: off-CI suite '{suite.name}' names `{suite.command}`,"
+                f" but recipe `{suite.recipe}` is not defined (ADR 0123)"
+            )
+        for var, listed in ci_lists.items():
+            if suite.recipe in listed:
+                yield agent(
+                    f"justfile: off-CI suite '{suite.name}' (`{suite.recipe}`) must not"
+                    f" appear in CI gate list `{var}` (ADR 0123)"
+                )
+        for tier, reached in ci_reached.items():
+            if suite.recipe in reached:
+                yield agent(
+                    f"justfile: off-CI suite '{suite.name}' (`{suite.recipe}`) must not"
+                    f" be reached by CI tier `{tier}` (ADR 0123)"
+                )
+
+
+def _off_ci_workflow_findings(root: Path, found: Sequence[off_ci.Suite]) -> Iterable[Finding]:
+    workflows = {wf: read(root / WORKFLOWS / wf) for wf in off_ci.CI_WORKFLOWS}
+    for suite in found:
+        for wf, content in workflows.items():
+            if content is not None and off_ci.workflow_invokes(content, suite.recipe):
+                yield agent(
+                    f"{WORKFLOWS / wf}: invokes off-CI suite '{suite.name}' (`{suite.recipe}`);"
+                    " off-CI suites must never run in shared CI workflows (ADR 0123)"
+                )
+
+
+def hardware_timed_findings(binding: str, justfile: str | None) -> Iterable[Finding]:
+    dedicated = off_ci.benchmark_runner(binding)
+    ci_tier2 = (
+        set(justfile_text.ordered(justfile, "tier2_gates") or ())
+        | set(justfile_text.ordered(justfile, "tier2_sharded") or ())
+        if justfile is not None
+        else set()
+    )
+    for row in project_bite.gate_rows(binding):
+        if row.gate not in off_ci.HARDWARE_TIMED:
+            continue
+        if row.bound and row.tier == "2" and dedicated is None:
+            yield agent(
+                f"{BINDING_PATH}: hardware-dependent gate '{row.question}' (`{row.gate}`) is"
+                f" bound in tier 2 without a dedicated `- {off_ci.BENCHMARK_RUNNER}:` in"
+                f" '{SPEED_SECTION}'; move its Tier to `{off_ci.OFF_CI_TIER}` and register it in"
+                f" '{off_ci.SECTION}', or declare `- {off_ci.BENCHMARK_RUNNER}:` (ADR 0123)"
+            )
+        if row.tier == off_ci.OFF_CI_TIER and row.gate in ci_tier2:
+            yield agent(
+                f"justfile: gate `{row.gate}` has Tier `{off_ci.OFF_CI_TIER}` in `{BINDING_PATH}`"
+                " and must not appear in `tier2_gates` or `tier2_sharded` (ADR 0123)"
+            )
 
 
 def check_changed_tests(root: Path) -> Iterable[Finding]:
@@ -4729,7 +4822,13 @@ def check_runner(root: Path) -> Iterable[Finding]:
     yield from check_first_tier0(justfile)
     yield from check_bite_timing(justfile)
     code = justfile_text.code_of(justfile)
-    gates = answered_gates(read(root / BINDING_PATH) or "")
+    binding_text = read(root / BINDING_PATH) or ""
+    gates = answered_gates(binding_text)
+    tier2_timed = {
+        row.gate
+        for row in project_bite.gate_rows(binding_text)
+        if row.gate in TIMED and row.tier == "2" and row.gate in gates
+    }
     if gates & OVER_THE_CHANGE and "changed.py" not in code:
         yield Finding(
             "justfile",
@@ -4749,7 +4848,7 @@ def check_runner(root: Path) -> Iterable[Finding]:
             " and the bite copies at once; use the template's `jobs` variable",
             Agent(start=template_definition("jobs")),
         )
-    if gates & TIMED and "parallel.py" in code and "--alone" not in code:
+    if tier2_timed and "parallel.py" in code and "--alone" not in code:
         yield Finding(
             "justfile",
             "nothing runs `perf` and `load` alone, so other gates disturb the time they judge;"
@@ -5151,7 +5250,7 @@ def bite_shard_check(root: Path) -> Iterable[Finding]:
     registry, problems = project_bite.read_registry(source)
     if problems or not registry.bites:
         return
-    rows = project_bite.gate_rows(binding)
+    rows = project_bite.ci_gates(project_bite.gate_rows(binding))
     selected = [(row, [bite for bite in registry.bites if bite.gate == row.gate]) for row in rows]
     tasks = project_bite.fault_tasks(selected, ())
     if not tasks:
@@ -5280,6 +5379,7 @@ CHECKS: tuple[Check, ...] = (
     check_speed,
     check_incremental,
     check_shared_reports,
+    check_off_ci_suites,
     check_changed_tests,
     check_manifest,
     check_default_branch,
@@ -5484,7 +5584,59 @@ def mutations() -> list[Mutation]:
         *architecture_mutations(),
         *comments_mutations(),
         *documents_mutations(),
+        *off_ci_mutations(),
         *timeout_mutations(),
+    ]
+
+
+def off_ci_mutations() -> list[Mutation]:
+    def perf_in_tier2_without_runner(root: Path) -> None:
+        path = root / BINDING_PATH
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                "| performance budget | a tool | off-ci |",
+                "| performance budget | a tool | 2 |",
+            ),
+            encoding="utf-8",
+        )
+
+    def off_ci_in_tier2_gates(root: Path) -> None:
+        path = root / "justfile"
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'tier2_gates := "mutation ', 'tier2_gates := "perf mutation '
+            ),
+            encoding="utf-8",
+        )
+
+    def suite_smuggled_into_tier1(root: Path) -> None:
+        binding = root / BINDING_PATH
+        binding.write_text(
+            binding.read_text(encoding="utf-8").replace(
+                SELF_TEST_OFF_CI,
+                "| scale | `just bench` | 100k rows require release mode on real hardware"
+                " | excluded via runner --ignored flag |",
+            ),
+            encoding="utf-8",
+        )
+        jf = root / "justfile"
+        updated = jf.read_text(encoding="utf-8").replace(
+            'tier1_gates := "test ', 'tier1_gates := "bench test '
+        )
+        jf.write_text(updated + "\nbench:\n    true\n", encoding="utf-8")
+
+    return [
+        ("binding without an Off-CI suites section", rebind(off_ci.SECTION, "## Extra suites")),
+        (
+            "Off-CI suites row left as the template wrote it",
+            rebind(
+                SELF_TEST_OFF_CI,
+                "| <suite name> | <`just <recipe>`> | <why> | <excluded> |",
+            ),
+        ),
+        ("perf bound in tier 2 without Benchmark runner", perf_in_tier2_without_runner),
+        ("off-ci perf listed in justfile tier2_gates", off_ci_in_tier2_gates),
+        ("declared off-CI suite smuggled into tier1_gates", suite_smuggled_into_tier1),
     ]
 
 
@@ -5637,6 +5789,17 @@ def trigger_mutations() -> list[Mutation]:
     ]
 
 
+def untimed_perf_load(root: Path) -> None:
+    rebind("| performance budget | a tool | off-ci |", "| performance budget | a tool | 2 |")(root)
+    runner_placeholder = (
+        f"- {off_ci.BENCHMARK_RUNNER}: <dedicated hardware runner if `perf` or `load`"
+        " runs in tier 2, or `none: <reason>`; leave this placeholder while `perf` and"
+        " `load` stay in `## Off-CI suites`>"
+    )
+    rebind(runner_placeholder, f"- {off_ci.BENCHMARK_RUNNER}: dedicated-4vcpu")(root)
+    rewrite("justfile", 'alone := "--alone mutation test-stability"', 'alone := ""')(root)
+
+
 def upgrade_mutations() -> list[Mutation]:
     return [
         ("AGENTS.md without the Asking the owner section", rewrite("AGENTS.md", ASKING, "## Ask")),
@@ -5695,12 +5858,7 @@ def upgrade_mutations() -> list[Mutation]:
             "justfile capping the gates at once by another variable",
             rewrite("justfile", '"RATCHET_JOBS"', '"JOBS"'),
         ),
-        (
-            "justfile timing perf and load beside other gates",
-            rewrite(
-                "justfile", 'alone := "--alone perf load mutation test-stability"', 'alone := ""'
-            ),
-        ),
+        ("justfile timing perf and load beside other gates", untimed_perf_load),
         (
             "justfile booting the route gates with the defaults only",
             rewrite("justfile", "flags.py --temporary on", "every flag on"),
@@ -6440,7 +6598,8 @@ TEST_PATHS_PLACEHOLDER = re.compile(r"^- Tests: <[^\n]*>$", re.MULTILINE)
 TRIGGERS_PLACEHOLDER = re.compile(r"^\| <kind> \|[^\n]*$", re.MULTILINE)
 INCREMENTAL_PLACEHOLDER = re.compile(r'"bind: the mutation tool\'s option[^"]*"')
 SPEED_PLACEHOLDER = re.compile(
-    r"^(- (?!Local caches|Build|Model:|Mirrors:|Synced:|Generated:)[A-Z][a-z ]+: )<[^\n]*>$",
+    r"^(- (?!Local caches|Build|Benchmark runner|Model:|Mirrors:|Synced:|Generated:)"
+    r"[A-Z][a-z ]+: )<[^\n]*>$",
     re.MULTILINE,
 )
 INSTALL_PLACEHOLDER = re.compile(r"^- Install: <[^\n]*>$", re.MULTILINE)
@@ -6464,6 +6623,8 @@ PUBLISHED_PLACEHOLDER = re.compile(r"^- Published interface: <[^\n]*>$", re.MULT
 COMPOSITION_ROOT_PLACEHOLDER = re.compile(r"^- Composition root: <[^\n]*>$", re.MULTILINE)
 REPORTS_PLACEHOLDER = re.compile(r"^\| `suite` \|[^\n]*$", re.MULTILINE)
 SELF_TEST_REPORTS = "| none: the self-test shares no report | none | none | none | none |"
+OFF_CI_PLACEHOLDER = re.compile(r"^\| <suite name> \| <`just <recipe>`>[^\n]*$", re.MULTILINE)
+SELF_TEST_OFF_CI = "| none: the self-test has no off-CI suites | none | none | none |"
 SUITES_PLACEHOLDER = re.compile(r"^\| <suite name> \|[^\n]*$", re.MULTILINE)
 SELF_TEST_SUITES = "| none: the self-test has no tests | none | none | none |"
 LATER_SETUP_PLACEHOLDER = re.compile(rf"^[^\n]*{SUITE_SETUP_MARKER}[^\n]*\n", re.MULTILINE)
@@ -6528,6 +6689,7 @@ def fill_binding(text: str) -> str:
     text = SIGNS_PLACEHOLDER.sub(r"| \1 | none: the self-test has no such file |", text)
     text = PINS_PLACEHOLDER.sub(SELF_TEST_PINS, text)
     text = REPORTS_PLACEHOLDER.sub(SELF_TEST_REPORTS, text)
+    text = OFF_CI_PLACEHOLDER.sub(SELF_TEST_OFF_CI, text)
     text = SUITES_PLACEHOLDER.sub(SELF_TEST_SUITES, text)
     text = EMPTY_TOOL_CELL.sub(r"\1 a tool |", text)
     return SPEED_PLACEHOLDER.sub(r"\1stated for this stack", text)

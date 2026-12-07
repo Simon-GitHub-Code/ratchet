@@ -167,10 +167,10 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | suite order-independent and repeatable | | 2 | | `just test-stability` |
 | reproducible build | | 2 | | `just reproducible` |
 | race and memory detectors | | 2 | | `just sanitizers` |
-| performance budget | | 2 | the Limits section below | `just perf` |
+| performance budget | | off-ci | the Limits section below | `just perf` |
 | dynamic security scan | | 2 | | `just dast` |
 | active security scan | | 2 | | `just pentest` |
-| load | | 2 | the Limits section below | `just load` |
+| load | | off-ci | the Limits section below | `just load` |
 | telemetry arrives | `ratchet` plugin `scripts/telemetry_sink.py` around `with_service.py` | 2 | the Telemetry section below | `just telemetry-e2e` |
 | no flag past its removal date | `ratchet` plugin `scripts/flags.py --expired` | 2 | `flags.toml` | `just flags-expired` |
 | accessibility | | 2 | | `just a11y` |
@@ -368,6 +368,7 @@ The `justfile`'s `serial` and `alone` variables say which gates never run at onc
 - Incremental: <the mutation tool's incremental mode: the option that has a local run reuse the last run's results and test only the mutants whose code or tests changed, which the `justfile`'s `mutation_incremental` holds and CI leaves out; or `none: <reason>` where the tool has none>
 - Affected only: <what a pull request does not run: the changed-code gates, the later-tier suites past the test files the change adds or edits (`tests-changed` runs those, and `test-stability-changed` shuffles changed test files), the path filters, the affected-only tool of a monorepo; the default branch runs everything; optional `- Pages lane: none: <reason>` or `- Pages exclude: <globs>` bullets control the fail-closed pages lane (ADR 0103)>
 - Ceilings: <`quality/thresholds.toml` `[ceilings.seconds]`, per-gate ceilings set by `just budget <gate> --set` from five or more green runs (up to the last ten) at 1.25 times the slowest run rounded up and only lowered since, reporting before tier 2 and blocking only in tier 2; the seconds one gate may take before it is sharded>
+- Benchmark runner: <dedicated hardware runner if `perf` or `load` runs in tier 2, or `none: <reason>`; leave this placeholder while `perf` and `load` stay in `## Off-CI suites`>
 
 ## Shared reports
 
@@ -376,6 +377,14 @@ A report that more than one gate reads is produced once for each run (ADR 0071).
 | Report | Producer | Paths | Readers | Judged by |
 | --- | --- | --- | --- | --- |
 | `suite` | `just suite-report` | <`path` of the coverage report, Cobertura or LCOV>, <`path` of the test results, JUnit XML> | `just test`, `just coverage`, `just diff-coverage`, `just test-counts` | `just test` |
+
+## Off-CI suites
+
+Automated suites served through the task runner that must never run inside shared CI workflows (`ci.yml` or `deep.yml`, ADR 0123): production-volume and scale benchmarks, wall-clock latency or throughput SLAs (`just perf`, `just load`), soak, stress, or chaos tests, and dedicated-hardware or live external suites. Every row names a recipe defined in the `justfile` (so it stays one-command runnable locally or on dedicated hardware), why shared CI runners cannot judge it, and how the CI test runner excludes it (such as `#[ignore]`, a separate directory, or a runner marker). `conformance` fails if any listed recipe appears in a CI tier list or workflow. A repository with no off-CI suites yet writes one row, `none: <reason>`, in `Suite`.
+
+| Suite | Entry point | Why off-CI | Excluded from CI by |
+| --- | --- | --- | --- |
+| <suite name> | <`just <recipe>`> | <why shared CI runners cannot judge it> | <how CI test discovery excludes it> |
 
 ## Weekly and advisory
 

@@ -232,6 +232,7 @@ With a forge, open the pull request with every section of the template filled (f
 - **Guard paths:** each of its `dependencies` with its reason, beside the versions in `dependencyNotes`.
 - **Decisions:** every addition in `recordNotes`. Name a new term by its name only: a glossary's _Avoid_ words quoted there fail the prose gate.
 - **Evidence (UI changes):** when `touchesUI` is true, include the visually inspected surfaces, defects fixed, and any preview reference from `visualVerification` (plus run the binding's optional `ui-preview` convenience when configured; ADR 0105, ADR 0109).
+- **Evidence (scale or latency criteria):** when a ticket carries a production-volume, scale, or wall-clock latency/throughput criterion, record the release-mode off-CI command from `## Off-CI suites` (`just bench`, `just scale`, `just perf`, or `just load`) and its `pstack:benchmark-checklist`-verified measurement here rather than placing scale fixtures or wall-clock SLA assertions inside Tier 1/Tier 2 CI suites (ADR 0123).
 
 When the critic did not run, the pull request says so and why, from the result's `critic`, in both modes.
 

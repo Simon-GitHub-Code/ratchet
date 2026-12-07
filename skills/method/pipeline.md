@@ -99,6 +99,7 @@ Coverage and mutation testing only judge lines and branches that exist. Both `cr
 3. **Multi-transaction / cross-boundary atomicity:** inject failures in downstream transactions (Tx 2 / Tx 3) and prove Tx 1 leaves zero committed orphans across storage or service boundaries.
 4. **Object-level / sub-tenant scope on every write AND nested references:** verify ownership and authorization on every mutated record and nested foreign-key reference, not just top-level tenant RLS.
 5. **Live execution of every touched acceptance/qualification spec:** confirm modified `.feature` / BDD acceptance or qualification scenarios actually execute live through `just tests-changed` or the suite runner; never accept static regex or parity linters as proof a new or changed scenario passes.
+6. **CI-workload fitness (ADR 0123):** flag any production-volume fixture (such as 100k-row uploads or multi-gigabyte datasets), wall-clock latency/throughput SLA assertion (`Instant::now() < Ns`, p95/p99 timing assertions), or release-mode benchmark placed inside a CI `tier1`/`tier2` suite instead of `## Off-CI suites`; require splitting into a small-scale parameterized CI seam proof plus a dedicated off-CI `just` recipe.
 
 ### Review
 
