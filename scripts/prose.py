@@ -123,6 +123,27 @@ def renames(root: Path, base: str) -> dict[str, str]:
     return moved
 
 
+def _collect_hits(
+    root: Path,
+    paths: list[str],
+    *,
+    found: re.Pattern[str],
+    words: dict[str, str],
+    moved: dict[str, str],
+) -> list[tuple[str, list[Hit]]]:
+    scanned: list[tuple[str, list[Hit]]] = []
+    for path in paths:
+        if not is_scanned(path):
+            continue
+        text = gatelib.read_text(root / path)
+        if text is None:
+            continue
+        now = scan(path, text, found=found, words=words)
+        if now:
+            scanned.append((moved.get(path, path), now))
+    return scanned
+
+
 def problems(root: Path, base: str | None = None) -> list[str]:
     glossary = gatelib.read_text(root / GLOSSARY)
     if glossary is None:
@@ -131,19 +152,19 @@ def problems(root: Path, base: str | None = None) -> list[str]:
     found = pattern(words)
     if found is None:
         return []
-    moved = renames(root, base) if base is not None else {}
+    paths = gatelib.changed_paths(root, base) if base is not None else gatelib.tracked_paths(root)
+    moved = renames(root, base) if base is not None and paths else {}
+    scanned = _collect_hits(root, paths, found=found, words=words, moved=moved)
+    prior = (
+        gatelib.show_many(root, base, (old for old, _ in scanned))
+        if base is not None and scanned
+        else {}
+    )
     hits: list[Hit] = []
-    for path in gatelib.tracked_paths(root):
-        if not is_scanned(path):
-            continue
-        text = gatelib.read_text(root / path)
-        if text is None:
-            continue
-        now = scan(path, text, found=found, words=words)
-        old_path = moved.get(path, path)
-        before = gatelib.show(root, base, old_path) if base is not None and now else None
+    for old_path, now in scanned:
         earlier = Counter(
-            hit.word.lower() for hit in scan(old_path, before or "", found=found, words=words)
+            hit.word.lower()
+            for hit in scan(old_path, prior.get(old_path) or "", found=found, words=words)
         )
         current = Counter(hit.word.lower() for hit in now)
         hits += [hit for hit in now if current[hit.word.lower()] > earlier[hit.word.lower()]]

@@ -400,7 +400,7 @@ MARKETPLACE_FALLBACK = ".claude/plugins/marketplaces/ratchet"
 PLUGIN_LINE = re.compile(
     r"^(?:(?:plugin_(?:choice|pyc)[ \t]*:=[ \t]*```(?s:.*?)```"
     r"|(?:export[ \t]+)?(?:RATCHET_PLUGIN_(?:DIR|REFUSAL|CHECKED)|PYTHONPYCACHEPREFIX"
-    r"|PYTHONDONTWRITEBYTECODE|RATCHET_PYC_(?:NOTE|SAID)|plugin_tree|plugin_pyc_ok|pyc_said"
+    r"|PYTHONDONTWRITEBYTECODE|RATCHET_PYC_(?:NOTE|SAID|PREFIX)|plugin_tree|plugin_pyc_ok|pyc_said"
     r"|plugin_py)[ \t]*:=.*)\n)*"
     rf"{PLUGIN_VARIABLE}[ \t]*:=.*$",
     re.MULTILINE,
@@ -2032,6 +2032,8 @@ def check_changed_tests(root: Path) -> Iterable[Finding]:
             yield replace(agent(f"{BINDING_PATH}: {problem}"), stops=CHANGED_TESTS_STOPS)
     yield from clashing_suites(root, found or [])
     yield from later_tier_setup(root, text, found or [])
+    yield from check_push_tier1_coverage(justfile, text, found or [])
+    yield from check_shared_part_impacts(text, found or [])
 
 
 def unfolded(failures: Iterable[str], dropped: dict[str, str], binding: str) -> Iterable[str]:
@@ -2106,6 +2108,73 @@ def later_tier_setup(root: Path, binding: str, found: list[suites.Suite]) -> Ite
             " steps under `if: matrix.gate == 'tests-changed'`, as `deep.yml` sets up the whole"
             f" suite, and give `tests-changed` a job of its own in the justfile's `{ci_jobs.JOBS}`,"
             " since a job of several gates skips a step set up for one"
+        )
+
+
+def check_push_tier1_coverage(
+    justfile: str | None, binding: str, found: list[suites.Suite]
+) -> Iterable[Finding]:
+    if justfile is None or not found or not justfile_text.defines_recipe(justfile, "check-push"):
+        return
+    if "tests-changed" not in justfile_text.listed(justfile, "push_gates"):
+        return
+    rows = project_bite.gate_rows(binding)
+    has_tier1 = any(not changed_tests.later(rows, suite) for suite in found)
+    has_later = any(changed_tests.later(rows, suite) for suite in found)
+    if not (has_tier1 and has_later):
+        return
+    code = justfile_text.code_of("\n".join(justfile_text.definition(justfile, "check-push")))
+    tests_code = justfile_text.code_of(
+        "\n".join(justfile_text.definition(justfile, "tests-changed"))
+    )
+    if changed_tests.CHECK_PUSH_ENV in code or "--include-tier1" in tests_code:
+        return
+    yield Finding(
+        "justfile",
+        "`check-push` runs `tests-changed` without Tier-1 coverage while Tier-2 suites exist,"
+        " so `changed_tests.py` silently drops Tier-1 suites; set"
+        f" `{changed_tests.CHECK_PUSH_ENV}=1` in `check-push` (or pass `--include-tier1`)",
+        Agent(start=template_definition("check-push")),
+        stops=CHANGED_TESTS_STOPS,
+    )
+
+
+def shared_architecture_parts(binding: str) -> list[str]:
+    table = markdown_text.table(binding, architecture.SECTION)
+    if table is None or table.header != architecture.COLUMNS:
+        return []
+    dependents: dict[str, set[str]] = {}
+    for name, _, uses in table.rows:
+        for dep in (item.strip().strip("`") for item in uses.split(",")):
+            if dep and dep != architecture.NOTHING and not dep.startswith(architecture.PLACEHOLDER):
+                dependents.setdefault(dep, set()).add(name)
+    return sorted(part for part, users in dependents.items() if len(users) >= MIN_SHARED_USERS)
+
+
+MIN_SHARED_USERS = 2
+
+
+def check_shared_part_impacts(binding: str, found: list[suites.Suite]) -> Iterable[Finding]:
+    if not found:
+        return
+    impact_tbl = suites.impact_table(binding)
+    if impact_tbl is None:
+        return
+    impacts, problems = suites.parse_impacts(binding, found)
+    if problems or impacts:
+        return
+    says_none = any(
+        row[0].strip("` ").lower().startswith(suites.NONE_PREFIX) for row in impact_tbl.rows
+    )
+    shared = shared_architecture_parts(binding)
+    if says_none and shared:
+        yield Finding(
+            BINDING_PATH,
+            "'### Impact triggers' says none while '## Architecture' declares shared part(s)"
+            f" ({', '.join(shared)}); add impact trigger rows mapping shared sources to the"
+            " suites that verify them",
+            Agent(),
+            stops=CHANGED_TESTS_STOPS,
         )
 
 

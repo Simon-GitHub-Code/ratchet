@@ -122,7 +122,29 @@ def held(record: Path) -> tuple[str, str, int] | None:
         return None
 
 
-def obtain(root: Path, report: Report) -> tuple[int, Path]:
+def _reuse_disabled() -> bool:
+    return bool(os.environ.get("CI") or os.environ.get("RATCHET_BITING"))
+
+
+def _can_reuse(
+    root: Path,
+    report: Report,
+    stored: tuple[str, str, int] | None,
+    *,
+    content: str,
+    reuse_tree: bool,
+) -> bool:
+    return (
+        reuse_tree
+        and not _reuse_disabled()
+        and stored is not None
+        and stored[1] == content
+        and stored[2] == 0
+        and all((root / path).exists() for path in report.paths)
+    )
+
+
+def obtain(root: Path, report: Report, *, reuse_tree: bool = False) -> tuple[int, Path]:
     shard = os.environ.get("SHARD", "1")
     shards = os.environ.get("SHARDS", "1")
     folder = root / FOLDER
@@ -137,6 +159,8 @@ def obtain(root: Path, report: Report) -> tuple[int, Path]:
         stored = held(record)
         if run and stored and stored[:2] == (run, content):
             return stored[2], log
+        if _can_reuse(root, report, stored, content=content, reuse_tree=reuse_tree):
+            return 0, log
         if run and stored and stored[0] == run:
             print(
                 f"report {report.name}: produced again, because the tree's content changed since"
@@ -202,13 +226,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--reader", required=True)
     parser.add_argument("--path")
     parser.add_argument("--root", type=Path, default=Path())
+    parser.add_argument("--reuse-tree", action="store_true")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     report, refused = choose(root, args)
     if report is None:
         return refused
     wanted = report.paths if args.path is None else (args.path,)
-    status, log = obtain(root, report)
+    status, log = obtain(root, report, reuse_tree=args.reuse_tree)
     if status:
         judge = recipe_of(report.judge)
         if args.reader == judge:

@@ -59,6 +59,7 @@ SPEED = "## Speed"
 THRESHOLDS = Path("quality/thresholds.toml")
 WORKFLOW = Path(".github/workflows/ci.yml")
 SHARDS = re.compile(r"^- Shards: *([1-9][0-9]*) *$", re.MULTILINE)
+MUTATION_SHARDS = re.compile(r"^- Mutation shards: *([1-9][0-9]*) *$", re.MULTILINE)
 QUOTED_WORD = re.compile(r"""["']([\w-]+)["']""")
 GROUP = re.compile(r"([A-Za-z_][\w-]*)=([\w-]+(?:,[\w-]+)*)")
 WAITS = (application_types.NONE, application_types.LATER)
@@ -351,6 +352,11 @@ def shard_count(binding: str) -> int | None:
     return int(found.group(1)) if found else None
 
 
+def mutation_shard_cap(binding: str, default: int) -> int:
+    found = MUTATION_SHARDS.search(markdown_text.section(binding, SPEED))
+    return int(found.group(1)) if found else default
+
+
 def facts(root: Path) -> Facts:
     binding = gatelib.read_text(root / gatelib.BINDING) or ""
     try:
@@ -429,18 +435,20 @@ def long_matrix(root: Path, long: Sequence[str], *, count: int) -> list[dict[str
         if base is not None
         else set()
     )
+    binding = gatelib.read_text(root / gatelib.BINDING) or ""
     entries: list[dict[str, object]] = []
     for gate in long:
-        if count <= 1 or gate in skipped:
+        cap = mutation_shard_cap(binding, count) if gate == MUTATION_CHANGED else count
+        if cap <= 1 or gate in skipped:
             shards = 1
         elif base is not None and gate == budget.PROOF:
-            shards = bite_shards(root, max_shards=count, base=base)
+            shards = bite_shards(root, max_shards=cap, base=base)
         elif base is not None and gate == MUTATION_CHANGED:
-            shards = mutation_shards(root, max_shards=count, base=base)
+            shards = mutation_shards(root, max_shards=cap, base=base)
         elif base is not None and gate == STABILITY_CHANGED:
-            shards = stability_shards(root, max_shards=count, base=base)
+            shards = stability_shards(root, max_shards=cap, base=base)
         else:
-            shards = count
+            shards = cap
         entries.extend({"gate": gate, "shard": s, "shards": shards} for s in range(1, shards + 1))
     return entries
 

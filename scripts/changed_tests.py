@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import project_bite
 import suites
 
 ALL = "all"
+CHECK_PUSH_ENV = "RATCHET_CHECK_PUSH"
 TIER_ZERO_ONE = ("0", "1")
 
 
@@ -122,6 +124,7 @@ def refuse(problems: list[str]) -> int:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="changed_tests.py")
     parser.add_argument("everything", nargs="?", choices=[ALL])
+    parser.add_argument("--include-tier1", action="store_true")
     parser.add_argument("--root", type=Path, default=Path())
     parser.add_argument("--base")
     options = parser.parse_args(argv[1:])
@@ -138,7 +141,12 @@ def main(argv: list[str]) -> int:
         print("changed_tests: green: there is no commit to compare the tree with; nothing is run")
         return 0
     rows = project_bite.gate_rows(binding or "")
-    scoped = in_scope(rows, every, everything=options.everything == ALL)
+    everything = (
+        options.everything == ALL
+        or options.include_tier1
+        or bool(os.environ.get(CHECK_PUSH_ENV, "").strip())
+    )
+    scoped = in_scope(rows, every, everything=everything)
     changed = changed_files(root, base)
     by_suite, clashes = sort(changed, scoped, every)
     tracked = tracked_files(root) if impacts else []

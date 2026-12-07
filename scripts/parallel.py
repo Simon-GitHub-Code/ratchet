@@ -1008,7 +1008,7 @@ def slower_than_usual(scheduler: Scheduler, wall: float, *, gates: list[str]) ->
     monitor = scheduler.monitor.result()
     if not monitor.machine_read or not math.isfinite(monitor.m) or monitor.m >= machine.NOISE_FLOOR:
         return None
-    records = list(runrecord.read(scheduler.report_to))
+    records = list(runrecord.read(scheduler.report_to, window=WINDOW))
     gate_set = frozenset(gates)
     current_run = os.environ.get(runrecord.RUN) or runrecord.NO_RUN
     qualifying = qualifying_tiers(records, gate_set=gate_set, current_run=current_run)
@@ -1095,7 +1095,7 @@ def closing(scheduler: Scheduler, wall: float) -> list[str]:
 def has_prior_green(report_to: Path, gate: str, tree: str | None) -> bool:
     if not tree or tree == runrecord.NO_TREE:
         return False
-    for rec in runrecord.read(report_to):
+    for rec in runrecord.read(report_to, window=WINDOW):
         if "kind" in rec or rec.get("tree") != tree:
             continue
         if rec.get("status") not in ("green", "unbounded") or rec.get("exit", 0) != 0:
@@ -1204,6 +1204,7 @@ def record(
         runrecord.append(scheduler.report_to, found, root=scheduler.root)
     if cold is not None:
         append_cold_build(scheduler.report_to, cold, stamp, root=scheduler.root)
+    runrecord.trim(scheduler.report_to)
 
 
 def verdict(scheduler: Scheduler, problems: list[str], *, exit_code: int = 1) -> str:

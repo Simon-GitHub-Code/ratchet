@@ -118,6 +118,21 @@ def test_all_runs_every_suite_s_changed_files(tmp_path: Path, just: Path) -> Non
     assert calls(just) == ["test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"]
 
 
+def test_include_tier1_flag_and_check_push_env_keep_tier1_suites(
+    tmp_path: Path, just: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = project(tmp_path, UNIT, E2E)
+    write(root, "tests/unit/a_test.txt", "edited\n")
+    write(root, "tests/e2e/b_test.txt", "edited\n")
+    commit(root, "feat(core): tests")
+    assert run(root, "--include-tier1") == 0
+    assert calls(just) == ["test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"]
+    just.unlink()
+    monkeypatch.setenv(changed_tests.CHECK_PUSH_ENV, "1")
+    assert run(root) == 0
+    assert calls(just) == ["test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"]
+
+
 def test_a_deleted_file_is_not_run(tmp_path: Path, just: Path, capsys: Out) -> None:
     root = project(tmp_path, UNIT)
     git(root, "rm", "-q", "tests/unit/a_test.txt")

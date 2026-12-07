@@ -453,3 +453,38 @@ def test_a_json_module_at_the_project_root_never_runs_in_an_inline_gate_call(
     (root / "json.py").write_text(f"open({str(flag)!r}, 'w').close()\n", encoding="utf-8")
     just(root, "guard-diff", plugin=copy, env={"TMPDIR": str(tmp_path)})
     assert not flag.exists()
+
+
+def test_pyc_prefix_env_skips_rechecking_private_cache_in_child_just(tmp_path: Path) -> None:
+    copy = release_copy(tmp_path / "copy")
+    pinned = raw_tree_id(copy, tmp_path)
+    temporary = tmp_path / "tmp"
+    temporary.mkdir()
+    folder = temporary / f"ratchet-pyc-{os.getuid()}"
+    folder.mkdir(mode=0o700)
+    fakes = tmp_path / "fakes"
+    fakes.mkdir()
+    real = subprocess.run(
+        ["python3", "-c", "import sys; print(sys.executable)"],  # noqa: S607 # -- PATH
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    marker = tmp_path / "checked-privately"
+    python = fakes / "python3"
+    python.write_text(
+        f'#!/bin/bash\nin=$(cat)\ncase "$in" in *getpwuid*) touch "{marker}";; esac\n'
+        f'printf "%s" "$in" | exec {real} "$@"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    root = project(tmp_path / "repo", copy, pinned)
+    path = f"{fakes}{os.pathsep}{os.environ['PATH']}"
+    done = just(
+        root,
+        "plugin-pin",
+        plugin=copy,
+        env={"TMPDIR": str(temporary), "PATH": path, "RATCHET_PYC_PREFIX": f"O{folder}"},
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not marker.exists()

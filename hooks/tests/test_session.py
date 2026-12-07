@@ -537,4 +537,5 @@ def test_check_push_note_surfaces_only_on_forge_repos_defining_check_push(tmp_pa
     )
     note = session.check_push_note(root)
     assert "Fast local loop (ADR 0113)" in note
+    assert "changed Tier-1 and Tier-2 tests" in note
     assert "`just check-push`" in (session.message(root, plugin(tmp_path)) or "")

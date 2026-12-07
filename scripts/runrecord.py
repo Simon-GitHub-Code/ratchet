@@ -9,10 +9,11 @@ import math
 import os
 import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 import gatelib
 import markdown_text
@@ -37,6 +38,10 @@ SPEED = "## Speed"
 CACHE = "Cache"
 LOCAL_CACHES = "Local caches"
 LINE = 2**20
+TAIL_WINDOW = 2**20
+MAX_BYTES = 2 * 2**20
+KEEP_BYTES = 2**20
+INDEX_MODES = frozenset({"100644", "100755", "120000"})
 FOLDER = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 READ = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 APPEND = os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
@@ -59,28 +64,53 @@ REFUSED = {
 UNRECORDED: set[tuple[Path, str]] = set()
 
 
-def content_id(root: Path) -> str:
-    listed = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        capture_output=True,
-        check=True,
+def _file_entry(root: Path, name: str) -> tuple[bytes, bytes] | None:
+    path = root / name
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(mode):
+        return b"120000", plugin_pin.object_id(b"blob", os.fsencode(path.readlink()))
+    if stat.S_ISREG(mode):
+        kind = b"100755" if mode & stat.S_IXUSR else b"100644"
+        return kind, plugin_pin.object_id(b"blob", path.read_bytes())
+    return None
+
+
+def _git_stdout(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, check=True
     ).stdout.decode()
+
+
+def content_id(root: Path) -> str:
+    staged = _git_stdout(root, "ls-files", "-s", "-z")
+    dirty = _git_stdout(root, "-c", "core.fileMode=true", "diff-files", "--name-only", "-z")
+    others = _git_stdout(root, "ls-files", "-z", "--others", "--exclude-standard")
+    disk_paths = {
+        name
+        for name in (dirty + others).split("\0")
+        if name and Path(name).parts[0] != gatelib.STATE.name
+    }
+    entries: dict[str, tuple[bytes, bytes]] = {}
+    for record in staged.split("\0"):
+        if not record:
+            continue
+        meta, name = record.split("\t", 1)
+        if name in disk_paths or Path(name).parts[0] == gatelib.STATE.name:
+            continue
+        mode, oid, _ = meta.split(" ", 2)
+        if mode in INDEX_MODES:
+            entries[name] = (mode.encode(), bytes.fromhex(oid))
+    for name in disk_paths:
+        entry = _file_entry(root, name)
+        if entry is not None:
+            entries[name] = entry
     digest = hashlib.sha1(usedforsecurity=False)
-    for name in sorted(set(listed.split("\0")) - {""}):
-        if Path(name).parts[0] == gatelib.STATE.name:
-            continue
-        path = root / name
-        try:
-            mode = path.lstat().st_mode
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(mode):
-            kind, body = b"120000", os.fsencode(path.readlink())
-        elif stat.S_ISREG(mode):
-            kind, body = (b"100755" if mode & stat.S_IXUSR else b"100644"), path.read_bytes()
-        else:
-            continue
-        digest.update(kind + b" " + os.fsencode(name) + b"\0" + plugin_pin.object_id(b"blob", body))
+    for name in sorted(entries):
+        kind, oid_bytes = entries[name]
+        digest.update(kind + b" " + os.fsencode(name) + b"\0" + oid_bytes)
     return digest.hexdigest()
 
 
@@ -144,19 +174,50 @@ def append(path: Path, record: dict[str, object], *, root: Path, who: str = "rat
     return why is None
 
 
-def lines(path: Path) -> Iterator[bytes]:
+def _skip_line(handle: BinaryIO) -> None:
+    while (rest := handle.readline(LINE)) and not rest.endswith(b"\n"):
+        pass
+
+
+def lines(path: Path, *, window: int | None = None) -> Iterator[bytes]:
     try:
         with os.fdopen(os.open(path, READ), "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
                 return
+            if window is not None and info.st_size > window:
+                handle.seek(info.st_size - window)
+                _skip_line(handle)
             while line := handle.readline(LINE):
                 if kept(line):
                     yield line
                 elif not line.endswith(b"\n"):
-                    while (rest := handle.readline(LINE)) and not rest.endswith(b"\n"):
-                        pass
+                    _skip_line(handle)
     except OSError:
         return
+
+
+def trim(path: Path, *, max_bytes: int = MAX_BYTES, keep_bytes: int = KEEP_BYTES) -> bool:
+    temp: Path | None = None
+    try:
+        with os.fdopen(os.open(path, READ | os.O_NOFOLLOW), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= max_bytes:
+                return False
+            start = max(0, info.st_size - keep_bytes)
+            handle.seek(start)
+            tail = handle.read()
+        kept_tail = tail.partition(b"\n")[2] if start else tail
+        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        temp = Path(name)
+        with os.fdopen(fd, "wb") as out:
+            out.write(kept_tail)
+        temp.replace(path)
+    except OSError:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+        return False
+    return True
 
 
 def finite(value: object) -> bool:
@@ -174,8 +235,8 @@ def well_formed(record: dict[str, object]) -> bool:
     )
 
 
-def read(path: Path) -> Iterator[dict[str, object]]:
-    for line in lines(path):
+def read(path: Path, *, window: int | None = None) -> Iterator[dict[str, object]]:
+    for line in lines(path, window=window):
         try:
             record = json.loads(line.decode("utf-8", errors="replace"))
         except (ValueError, RecursionError):

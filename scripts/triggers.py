@@ -105,23 +105,47 @@ def file_text(root: Path, ref: str | None, path: str) -> str:
         return ""
 
 
+def _texts(root: Path, ref: str | None, paths: Sequence[str]) -> dict[str, str]:
+    if not paths:
+        return {}
+    if ref is not None:
+        loaded = gatelib.show_many(root, ref, paths)
+        return {path: loaded.get(path) or "" for path in paths}
+    return {path: file_text(root, None, path) for path in paths}
+
+
+def _scan_paths(
+    root: Path, kinds: Mapping[str, Kind], paths: Sequence[str], *, ref: str | None = None
+) -> dict[str, list[str]]:
+    matched = {name: [p for p in paths if kind.finds(p)] for name, kind in kinds.items()}
+    needed = list(
+        dict.fromkeys(
+            path
+            for name, kind in kinds.items()
+            if kind.pattern is not None
+            for path in matched[name]
+        )
+    )
+    contents = _texts(root, ref, needed)
+    found: dict[str, list[str]] = {}
+    for name, kind in kinds.items():
+        if kind.pattern is None:
+            found[name] = matched[name]
+            continue
+        found[name] = [
+            f"{path}:{n}"
+            for path in matched[name]
+            for n, line in enumerate(contents[path].splitlines(), 1)
+            if kind.pattern.search(line)
+        ]
+    return found
+
+
 def instances(
     root: Path, ref: str | None = None, kinds: Mapping[str, Kind] | None = None
 ) -> dict[str, list[str]]:
     described = parse(binding_at(root, ref))[0] if kinds is None else kinds
-    paths = gatelib.tracked_paths(root, ref)
-    found: dict[str, list[str]] = {}
-    for name, kind in described.items():
-        found[name] = []
-        for path in (p for p in paths if kind.finds(p)):
-            if kind.pattern is None:
-                found[name].append(path)
-                continue
-            lines = file_text(root, ref, path).splitlines()
-            found[name] += [
-                f"{path}:{n}" for n, line in enumerate(lines, 1) if kind.pattern.search(line)
-            ]
-    return found
+    return _scan_paths(root, described, gatelib.tracked_paths(root, ref), ref=ref)
 
 
 def held_before(root: Path, base: str, kind: Kind) -> str | None:
@@ -232,9 +256,10 @@ def reviews_at(root: Path, ref: str | None) -> list[Review]:
     else:
         listed = gatelib.git(root, "grep", "-l", "-E", REVIEW_LINE.pattern, ref, "--", ADRS)
         paths = [line.removeprefix(f"{ref}:") for line in (listed or "").splitlines()]
+    contents = _texts(root, ref, paths)
     found = []
     for path in paths:
-        review = review_of(path, file_text(root, ref, path))
+        review = review_of(path, contents[path])
         if review is not None:
             found.append(review)
     return found
@@ -372,7 +397,29 @@ def names(rows: Sequence[Owed]) -> str:
     return ", ".join(row.question for row in rows)
 
 
+def _judge_instances(
+    root: Path, base: str, kinds: Mapping[str, Kind]
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    changed = set(gatelib.changed_paths(root, base))
+    base_all = gatelib.tracked_paths(root, base)
+    head_all = gatelib.tracked_paths(root, None)
+    delta_base = _scan_paths(root, kinds, [p for p in base_all if p in changed], ref=base)
+    delta_head = _scan_paths(root, kinds, [p for p in head_all if p in changed])
+    grown = {
+        name: kind for name, kind in kinds.items() if len(delta_head[name]) > len(delta_base[name])
+    }
+    steady = _scan_paths(root, grown, [p for p in base_all if p not in changed]) if grown else {}
+    at_base = {name: steady.get(name, []) + delta_base[name] for name in kinds}
+    at_head = {name: steady.get(name, []) + delta_head[name] for name in kinds}
+    return at_base, at_head
+
+
 def judge(root: Path, base: str) -> tuple[list[str], list[str]]:
+    with gatelib.cached_git():
+        return _judge(root, base)
+
+
+def _judge(root: Path, base: str) -> tuple[list[str], list[str]]:
     before = binding_at(root, base)
     kinds, _ = parse(before)
     bound_at_head = {
@@ -380,7 +427,7 @@ def judge(root: Path, base: str) -> tuple[list[str], list[str]]:
         for row in project_bite.gate_rows(binding_at(root, None))
         if later_trigger(row.tool) is None
     }
-    at_base, at_head = instances(root, base, kinds), instances(root, None, kinds)
+    at_base, at_head = _judge_instances(root, base, kinds)
     owing = [
         row
         for row in owed_rows(
