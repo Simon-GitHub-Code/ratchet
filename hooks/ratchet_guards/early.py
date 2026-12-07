@@ -3,6 +3,8 @@ from pathlib import PurePosixPath
 
 INSTRUCTION_NAMES = frozenset({"claude.md", "claude.local.md", "agents.md", "gemini.md"})
 INSTRUCTION_DIRECTORY = ".claude"
+INSTRUCTION_DIRECTORIES = frozenset({INSTRUCTION_DIRECTORY, ".gemini"})
+INSTRUCTION_SUBDIRECTORIES = ((".agents", "playbooks"),)
 WORKTREES = "worktrees"
 WORKFLOWS = (".github", "workflows")
 LOG_NAME = "ratchet-guard-events.jsonl"
@@ -17,14 +19,21 @@ class Kind(Enum):
 
 
 def is_instruction(relative: str) -> bool:
-    parts = [part.lower() for part in PurePosixPath(relative).parts]
+    parts = tuple(part.lower() for part in PurePosixPath(relative).parts)
     if not parts:
         return False
     below = (
-        part == INSTRUCTION_DIRECTORY and parts[index + 1] != WORKTREES
+        part in INSTRUCTION_DIRECTORIES and parts[index + 1] != WORKTREES
         for index, part in enumerate(parts[:-1])
     )
-    return parts[-1] in {*INSTRUCTION_NAMES, INSTRUCTION_DIRECTORY} or any(below)
+    in_subdir = (
+        parts[index : index + len(prefix)] == prefix
+        for prefix in INSTRUCTION_SUBDIRECTORIES
+        for index in range(len(parts) - len(prefix) + 1)
+    )
+    return (
+        parts[-1] in {*INSTRUCTION_NAMES, *INSTRUCTION_DIRECTORIES} or any(below) or any(in_subdir)
+    )
 
 
 def kind_of(relative: str) -> Kind | None:

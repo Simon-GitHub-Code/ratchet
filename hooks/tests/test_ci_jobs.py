@@ -1961,3 +1961,11 @@ def test_long_matrix_sizes_mutation_and_stability_shards_from_changed_files(
     repos.write(repo, "src/mod_0.py", "".join(f"line_{i} = {i}\n" for i in range(250)))
     repos.commit(repo, "feat: add large product diff")
     assert ci_jobs.mutation_shards(repo, max_shards=8, base=base2) == 8
+
+    with_hint = with_test_paths.replace("- Shards: 8\n", "- Shards: 4\n- Mutation shards: 10\n")
+    repos.write(repo, "docs/process/binding.md", with_hint)
+    assert ci_jobs.mutation_shard_cap(with_hint, 4) == 10
+    assert ci_jobs.mutation_shard_cap(with_test_paths, 4) == 4
+    matrix = ci_jobs.long_matrix(repo, ["mutation-changed", "other"], count=4)
+    assert [entry["shards"] for entry in matrix if entry["gate"] == "mutation-changed"] == [10] * 10
+    assert [entry["shards"] for entry in matrix if entry["gate"] == "other"] == [4] * 4

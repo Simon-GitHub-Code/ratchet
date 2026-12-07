@@ -17,6 +17,9 @@ NAMES = [
     ".claude/skills/y/SKILL.md",
     ".claude/rules/style.md",
     ".claude/agents/critic.md",
+    ".gemini/skills/y/SKILL.md",
+    ".gemini/rules/style.md",
+    ".agents/playbooks/ratchet.md",
 ]
 DEPTHS = ["", ".scratch/feature/", "src/x/", "a/b/c/d/"]
 NESTED = DEPTHS[1:]
@@ -68,6 +71,9 @@ def test_an_instruction_file_is_one_at_any_depth(name: str, depth: str) -> None:
         "src/.github/workflows/ci.yml",
         ".claude/worktrees",
         ".claude/worktrees/stale/src/app.py",
+        ".gemini/worktrees/stale/src/app.py",
+        ".agents/notes.md",
+        "src/playbooks/ratchet.md",
     ],
 )
 def test_other_files_wait_for_the_merge(path: str) -> None:
@@ -123,6 +129,10 @@ def test_a_glob_in_a_program_that_writes_is_no_instruction_file_it_names() -> No
     [
         (".claude", Kind.INSTRUCTIONS),
         ("sub/.Claude", Kind.INSTRUCTIONS),
+        (".gemini", Kind.INSTRUCTIONS),
+        ("sub/.Gemini", Kind.INSTRUCTIONS),
+        (".agents/playbooks", Kind.INSTRUCTIONS),
+        ("sub/.Agents/Playbooks", Kind.INSTRUCTIONS),
         (".github/workflows", Kind.WORKFLOW),
         (".github", Kind.WORKFLOW),
         (".GitHub", Kind.WORKFLOW),
@@ -136,6 +146,8 @@ def test_a_directory_that_acts_is_one_itself(path: str, kind: Kind) -> None:
     ("command", "sentence", "path"),
     [
         ("mkdir -p sub && mv notes sub/.claude", INSTRUCTIONS, "sub/.claude"),
+        ("mkdir -p sub && mv notes sub/.gemini", INSTRUCTIONS, "sub/.gemini"),
+        ("mkdir -p .agents && mv notes .agents/playbooks", INSTRUCTIONS, ".agents/playbooks"),
         ("mv drafts .github/workflows", WORKFLOW, ".github/workflows"),
         ("mv drafts .github", WORKFLOW, ".github"),
         ("rm -rf .github", WORKFLOW, ".github"),
