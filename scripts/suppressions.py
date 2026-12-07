@@ -48,16 +48,23 @@ class Spec:
 
 
 @functools.lru_cache(maxsize=256)
-def valid(pattern: str) -> bool:
+def _valid_all(patterns: tuple[str, ...]) -> bool:
+    if not patterns:
+        return True
+    args = [item for pattern in patterns for item in ("-e", pattern)]
     with tempfile.TemporaryDirectory(prefix="ratchet-pattern-") as scratch:
         (Path(scratch) / "empty").touch()
         done = subprocess.run(
-            ["git", "grep", "--no-index", "-E", "-q", "-e", pattern, "--", "empty"],
+            ["git", "grep", "--no-index", "-E", "-q", *args, "--", "empty"],
             capture_output=True,
             check=False,
             cwd=scratch,
         )
     return done.returncode in {0, 1}
+
+
+def valid(pattern: str) -> bool:
+    return _valid_all((pattern,))
 
 
 def _pattern(cell: str) -> str:
@@ -66,15 +73,22 @@ def _pattern(cell: str) -> str:
 
 
 def _kinds(rows: tuple[tuple[str, ...], ...], problems: list[str]) -> tuple[Kind, ...]:
+    parsed = [(label.strip("` "), cell, _pattern(cell), rule) for label, cell, rule in rows]
+    patterns = tuple(
+        dict.fromkeys(
+            pattern
+            for name, cell, pattern, _ in parsed
+            if not name.startswith("<") and not cell.startswith("<") and pattern
+        )
+    )
+    all_ok = _valid_all(patterns)
     found: dict[str, Kind] = {}
-    for label, cell, rule in rows:
-        name = label.strip("` ")
-        pattern = _pattern(cell)
+    for name, cell, pattern, rule in parsed:
         if name.startswith("<") or cell.startswith("<"):
             problems.append(f"the kind '{name}' is still the template's placeholder row")
         elif name in found:
             problems.append(f"the kind '{name}' is listed twice")
-        elif not pattern or not valid(pattern):
+        elif not pattern or (not all_ok and not valid(pattern)):
             problems.append(f"the kind '{name}' needs one backticked extended regex as Pattern")
         elif rule.strip("` ") not in RULES:
             problems.append(
@@ -165,14 +179,64 @@ def counts(
     }
 
 
-def counts_staged(
-    root: Path, kinds: tuple[Kind, ...], paths: Sequence[str], *, ref: str | None = None
-) -> dict[str, int]:
-    return {
-        k.name: grep_count_paths(root, k.pattern, paths, ref=ref, word=False)
-        for k in kinds
-        if k.rule == RISES
+def _worktree_diff_paths(root: Path, base: str, *, in_tree: bool) -> list[str]:
+    filter_flag = "--diff-filter=d" if in_tree else "--diff-filter=a"
+    diff_args = ("diff", "--name-only", "--no-renames", filter_flag, "-z", base)
+    out = gatelib.git(root, *diff_args) or ""
+    paths = [p for p in out.split("\0") if p and p != BINDING]
+    if in_tree:
+        untracked = gatelib.git(
+            root, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/"
+        )
+        paths = sorted(
+            {
+                *paths,
+                *(p for p in (untracked or "").split("\0") if p and p != BINDING),
+            }
+        )
+    return paths
+
+
+def _matching_paths(
+    root: Path, kinds: tuple[Kind, ...], paths: Sequence[str], *, staged: bool
+) -> list[str]:
+    target = "--cached" if staged else "--untracked"
+    patterns = [item for kind in kinds for item in ("-e", kind.pattern)]
+    args = ["--literal-pathspecs", "grep", target, "-I", "-l", "-z", "-E", *patterns]
+    matched: list[str] = []
+    for start in range(0, len(paths), CHUNK):
+        out = gatelib.git_strict(root, *args, "--", *paths[start : start + CHUNK])
+        if out:
+            matched.extend(p for p in out.split("\0") if p)
+    return matched
+
+
+@dataclass(frozen=True)
+class _DiffScope:
+    base: str
+    base_paths: Sequence[str]
+    after_paths: Sequence[str]
+    staged: bool
+
+
+def _risen_in_paths(root: Path, kinds: tuple[Kind, ...], scope: _DiffScope) -> list[str]:
+    rises = tuple(k for k in kinds if k.rule == RISES)
+    if not rises or not scope.after_paths:
+        return []
+    matched = _matching_paths(root, rises, scope.after_paths, staged=scope.staged)
+    if not matched:
+        return []
+    after_ref = "" if scope.staged else None
+    after = {
+        k.name: grep_count_paths(root, k.pattern, matched, ref=after_ref, word=False) for k in rises
     }
+    present = {name: count for name, count in after.items() if count > 0}
+    before = {
+        k.name: grep_count_paths(root, k.pattern, scope.base_paths, ref=scope.base, word=False)
+        for k in rises
+        if k.name in present
+    }
+    return risen(before, present)
 
 
 def risen(before: dict[str, int], after: dict[str, int]) -> list[str]:
@@ -183,18 +247,44 @@ def risen(before: dict[str, int], after: dict[str, int]) -> list[str]:
     ]
 
 
-def focused(root: Path, kinds: tuple[Kind, ...], *, excludes: Sequence[str] = ()) -> list[str]:
-    scope = [".", f":(exclude){BINDING}", *(f":(glob,exclude){glob}" for glob in excludes)]
+def _focused_paths(
+    root: Path, kinds: tuple[Kind, ...], paths: Sequence[str], *, staged: bool
+) -> list[str]:
+    if not kinds or not paths:
+        return []
+    targets = _matching_paths(root, kinds, paths, staged=staged) if len(kinds) > 1 else paths
+    if not targets:
+        return []
+    mode = "--cached" if staged else "--untracked"
     found: list[str] = []
     for kind in kinds:
-        if kind.rule == NEVER:
+        for start in range(0, len(targets), CHUNK):
             out = gatelib.git(
                 root,
-                *("grep", "-I", "-n", "-E", "--untracked", "-e", kind.pattern),
-                *("--", *scope),
+                *("--literal-pathspecs", "grep", mode, "-I", "-n", "-E", "-e", kind.pattern),
+                *("--", *targets[start : start + CHUNK]),
             )
             found += [f"{kind.name} at {line}" for line in (out or "").splitlines()]
     return found
+
+
+def focused(root: Path, kinds: tuple[Kind, ...], *, excludes: Sequence[str] = ()) -> list[str]:
+    never = tuple(kind for kind in kinds if kind.rule == NEVER)
+    if not never:
+        return []
+    scope = [".", f":(exclude){BINDING}", *(f":(glob,exclude){glob}" for glob in excludes)]
+    if len(never) > 1:
+        patterns = [item for kind in never for item in ("-e", kind.pattern)]
+        hit = gatelib.git_strict(
+            root, *("grep", "-I", "-l", "-z", "-E", "--untracked", *patterns), *("--", *scope)
+        )
+        matched = [p for p in (hit or "").split("\0") if p]
+        return _focused_paths(root, never, matched, staged=False)
+    kind = never[0]
+    out = gatelib.git(
+        root, *("grep", "-I", "-n", "-E", "--untracked", "-e", kind.pattern), *("--", *scope)
+    )
+    return [f"{kind.name} at {line}" for line in (out or "").splitlines()]
 
 
 def _filter_paths(paths: Sequence[str], excludes: Sequence[str]) -> list[str]:
@@ -205,18 +295,7 @@ def _filter_paths(paths: Sequence[str], excludes: Sequence[str]) -> list[str]:
 
 
 def focused_staged(root: Path, kinds: tuple[Kind, ...], paths: Sequence[str]) -> list[str]:
-    if not paths:
-        return []
-    found: list[str] = []
-    for kind in kinds:
-        for start in range(0, len(paths), CHUNK):
-            out = gatelib.git(
-                root,
-                *("--literal-pathspecs", "grep", "--cached", "-I", "-n", "-E", "-e", kind.pattern),
-                *("--", *paths[start : start + CHUNK]),
-            )
-            found += [f"{kind.name} at {line}" for line in (out or "").splitlines()]
-    return found
+    return _focused_paths(root, kinds, paths, staged=True)
 
 
 def main(argv: list[str]) -> int:
@@ -257,14 +336,14 @@ def main(argv: list[str]) -> int:
         base_paths = _filter_paths(
             diff_paths(root, base, in_index=False, outside=BINDING), excludes
         )
-        problems += risen(
-            counts_staged(root, then.kinds, base_paths, ref=base),
-            counts_staged(root, then.kinds, index_paths),
+        problems += _risen_in_paths(
+            root, then.kinds, _DiffScope(base, base_paths, index_paths, staged=True)
         )
     else:
-        problems += risen(
-            counts(root, base, then.kinds, excludes=excludes),
-            counts(root, None, then.kinds, excludes=excludes),
+        base_paths = _filter_paths(_worktree_diff_paths(root, base, in_tree=False), excludes)
+        tree_paths = _filter_paths(_worktree_diff_paths(root, base, in_tree=True), excludes)
+        problems += _risen_in_paths(
+            root, then.kinds, _DiffScope(base, base_paths, tree_paths, staged=False)
         )
     return gatelib.report("suppressions", problems, base)
 

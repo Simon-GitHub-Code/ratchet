@@ -68,13 +68,13 @@ def grep_count_paths(
     pattern: str,
     paths: Sequence[str],
     *,
-    ref: str | None = None,
+    ref: str | None = "",
     word: bool = True,
 ) -> int:
     if not paths:
         return 0
-    target = ["--cached"] if ref is None else []
-    tail = [ref] if ref is not None else []
+    target = ["--cached"] if ref == "" else ["--untracked"] if ref is None else []
+    tail = [ref] if ref else []
     args = [
         "--literal-pathspecs",
         "grep",

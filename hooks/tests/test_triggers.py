@@ -453,3 +453,39 @@ def test_the_log_of_names_splits_a_rename_so_a_move_out_of_a_path_shows_its_old_
     moved = commit(root, "refactor: move the module out of src")
     names = dict(triggers.touched(root, "HEAD"))[moved].split("\n")
     assert sorted(name for name in names if name) == ["lib/a.py", "src/a.py"]
+
+
+def test_judge_scans_only_changed_paths_and_batches_git_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Out
+) -> None:
+    root = project(
+        tmp_path,
+        {"src/a.py": CALL, "src/b.py": "x = 1\n", "src/c.py": "y = 2\n"},
+        LATER_CALL,
+    )
+    read_paths: list[str] = []
+    real_file_text = triggers.file_text
+    real_show = triggers.gatelib.show
+    show_calls: list[str] = []
+
+    def tracked_text(repo_root: Path, ref: str | None, path: str) -> str:
+        read_paths.append(path)
+        return real_file_text(repo_root, ref, path)
+
+    def tracked_show(repo_root: Path, ref: str, path: str) -> str | None:
+        show_calls.append(path)
+        return real_show(repo_root, ref, path)
+
+    monkeypatch.setattr(triggers, "file_text", tracked_text)
+    monkeypatch.setattr(triggers.gatelib, "show", tracked_show)
+    write(root, "src/c.py", "y = 3\n")
+    assert run(root) == 0
+    assert read_paths == ["src/c.py"]
+    assert set(show_calls) == {"docs/process/binding.md"}
+    read_paths.clear()
+    show_calls.clear()
+    write(root, "src/c.py", CALL)
+    assert run(root) == 1
+    assert "while the base already held 1" in capsys.readouterr().out
+    assert "src/a.py" in read_paths
+    assert set(show_calls) == {"docs/process/binding.md"}

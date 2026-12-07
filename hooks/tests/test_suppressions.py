@@ -455,3 +455,80 @@ def test_conformance_flags_a_malformed_suppressions_exclude(repo: Path) -> None:
     assert anchor in text
     path.write_text(text.replace(anchor, anchor + "\n- Exclude: `**`\n", 1), encoding="utf-8")
     assert any("specific relative glob" in p for p in found(repo))
+
+
+def test_counts_honors_excludes_and_focused_handles_zero_or_multiple_never_kinds(
+    tmp_path: Path, capsys: Out
+) -> None:
+    extra = BINDING.replace(
+        "| focus | `ONLY-THIS` | never |\n",
+        "| focus | `ONLY-THIS` | never |\n| second | `STOP-HERE` | never |\n",
+    )
+    root = repository(
+        tmp_path,
+        {"docs/process/binding.md": extra, "a.txt": "SILENCE-IT\n", "skip.g.dart": "SILENCE-IT\n"},
+    )
+    commit(root, "feat(core): second")
+    branch(root)
+    spec = parsed(extra)
+    assert suppressions.counts(root, None, spec.kinds, excludes=("*.g.dart",)) == {
+        "silence": 1,
+        "quiet": 0,
+    }
+    assert suppressions.focused(root, tuple(k for k in spec.kinds if k.rule != "never")) == []
+    assert suppressions.focused(root, spec.kinds) == []
+    write(root, "b.txt", "plain\n")
+    git(root, "add", "b.txt")
+    assert run_staged(root) == 0
+    capsys.readouterr()
+    write(root, "b.txt", "STOP-HERE\n")
+    assert run(root) == 1
+    assert "second at b.txt:1:STOP-HERE" in capsys.readouterr().out
+
+
+def test_worktree_diff_only_skips_unchanged_files_and_offsets_deletions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Out
+) -> None:
+    root = project(tmp_path, {"keep.txt": "SILENCE-IT\n", "drop.txt": "SILENCE-IT\n"})
+    calls: list[tuple[str, ...]] = []
+    real_git = suppressions.gatelib.git
+
+    def tracked_git(repo_root: Path, *args: str, errors: str | None = None) -> str | None:
+        calls.append(args)
+        return real_git(repo_root, *args, errors=errors)
+
+    monkeypatch.setattr(suppressions.gatelib, "git", tracked_git)
+    assert run(root) == 0
+    assert not any("grep" in args and "-c" in args for args in calls)
+    calls.clear()
+    write(root, "clean.txt", "nothing here\n")
+    assert run(root) == 0
+    assert not any("grep" in args and "-c" in args for args in calls)
+    (root / "drop.txt").unlink()
+    write(root, "clean.txt", "SILENCE-IT\n")
+    assert run(root) == 0
+    capsys.readouterr()
+    write(root, "clean.txt", "SILENCE-IT\nSILENCE-IT\n")
+    assert run(root) == 1
+    assert "silence: rose from 1 to 2" in capsys.readouterr().out
+
+
+def test_parse_batches_pattern_validation_with_one_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
+    suppressions._valid_all.cache_clear()  # noqa: SLF001 # -- reset cache for call-count check
+    calls: list[list[str]] = []
+    real_run = suppressions.subprocess.run
+
+    def tracked_run(cmd: list[str], *args: object, **kwargs: object) -> object:
+        calls.append(cmd)
+        return real_run(cmd, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(suppressions.subprocess, "run", tracked_run)
+    assert parsed().problems == ()
+    assert len(calls) == 1
+    empty_table = (
+        BINDING.replace("| silence | `SILENCE-IT\\b` | rises |\n", "")
+        .replace("| quiet | `QUIET\\|HUSH` | rises |\n", "")
+        .replace("| focus | `ONLY-THIS` | never |\n", "")
+    )
+    assert suppressions.parse(empty_table) is not None
+    assert len(calls) == 1

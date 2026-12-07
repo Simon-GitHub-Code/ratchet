@@ -242,6 +242,34 @@ def test_prose_judges_the_change_not_the_history(tmp_path: Path, capsys: Out) ->
     assert run(prose, root) == 1, "a new file has no earlier uses to keep"
 
 
+def test_prose_with_base_only_reads_changed_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = repository(
+        tmp_path,
+        {"GLOSSARY.md": GLOSSARY, "docs/unchanged.md": "The client.\n", "docs/edit.md": "Ok.\n"},
+    )
+    commit(root, "docs(core): seed")
+    branch(root)
+    base = git(root, "rev-parse", "HEAD")
+    read_names: list[str] = []
+    real_read = prose.gatelib.read_text
+
+    def tracked_read(path: Path) -> str | None:
+        read_names.append(path.name)
+        return real_read(path)
+
+    monkeypatch.setattr(prose.gatelib, "read_text", tracked_read)
+    assert prose.problems(root, base) == []
+    assert read_names == ["GLOSSARY.md"]
+    read_names.clear()
+    write(root, "docs/edit.md", "Another client.\n")
+    assert prose.problems(root, base) == [
+        "docs/edit.md:1: 'client' is on the Avoid list of 'Customer'"
+    ]
+    assert "unchanged.md" not in read_names
+
+
 NOTE = (
     "A note about the ordering system.\nThe client.\nMore text so a rename keeps its similarity.\n"
 )
