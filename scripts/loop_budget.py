@@ -332,7 +332,9 @@ def forced_from_records(
 def read_forced(root: Path, report: Path | None, *, run: str, tree: str) -> Forced | None:
     if report is None:
         return None
-    return forced_from_records(root, list(runrecord.read(report)), run=run, tree=tree)
+    return forced_from_records(
+        root, list(runrecord.read(report, window=runrecord.TAIL_WINDOW)), run=run, tree=tree
+    )
 
 
 def has_deep_hold(root: Path) -> bool:
@@ -643,7 +645,9 @@ def evaluate_run(
     gates: Sequence[GateTime] = (),
     options: EvalOptions | None = None,
 ) -> Result:
-    records = list(runrecord.read(report)) if report is not None else []
+    records = (
+        list(runrecord.read(report, window=runrecord.TAIL_WINDOW)) if report is not None else []
+    )
     return _evaluate_with(
         root,
         reading=reading,

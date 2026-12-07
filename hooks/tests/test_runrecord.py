@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import json
 import os
@@ -757,3 +758,73 @@ def test_facts_counts_producer_and_gate_records_per_real_run_and_tracks_latest(
     assert runrecord.COLD_BUILD == "cold-build"
     assert runrecord.ci_cache_paths("## Speed\n\n- Cache: none: no cache\n") == []
     assert all(run_id != runrecord.NO_RUN for run_id, _ in facts.producer_counts)
+
+
+def test_content_id_skips_clean_tracked_files_and_gitlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = repos.repository(
+        tmp_path, {"clean.txt": "hello\n", "dirty.txt": "before\n", ".ratchet/keep.txt": "x\n"}
+    )
+    sub = repos.repository(root / "submod", {"a.txt": "1\n"})
+    sub_head = repos.git(sub, "rev-parse", "HEAD")
+    repos.git(
+        root,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        sub_head,
+        "submod",
+    )
+    repos.write(root, "dirty.txt", "after\n")
+    repos.write(root, "untracked.txt", "new\n")
+    repos.write(root, ".ratchet/temp.txt", "ignored\n")
+    read_names: list[str] = []
+    real_entry = runrecord._file_entry  # noqa: SLF001 # -- verify clean files skip disk reads
+
+    def tracked_entry(repo_root: Path, name: str) -> tuple[bytes, bytes] | None:
+        read_names.append(name)
+        return real_entry(repo_root, name)
+
+    monkeypatch.setattr(runrecord, "_file_entry", tracked_entry)
+    first = runrecord.content_id(root)
+    assert set(read_names) == {"dirty.txt", "untracked.txt"}
+    assert first == runrecord.content_id(root)
+    repos.write(root, "clean.txt", "changed\n")
+    assert runrecord.content_id(root) != first
+
+
+def test_read_window_and_trim_bound_timing_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / runrecord.TIMING
+    assert runrecord.trim(path) is False
+    path.parent.mkdir()
+    os.mkfifo(tmp_path / "pipe")
+    assert runrecord.trim(tmp_path / "pipe") is False
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(path)
+    assert runrecord.trim(link) is False
+    rows = [{"key": f"g{i}", "seconds": float(i), "status": "green"} for i in range(40)]
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    assert list(runrecord.read(path, window=100_000)) == rows
+    tail = list(runrecord.read(path, window=300))
+    assert 0 < len(tail) < len(rows)
+    assert tail == rows[-len(tail) :]
+    assert runrecord.trim(path, max_bytes=100_000, keep_bytes=300) is False
+    real_replace = Path.replace
+
+    def fail_replace(_self: Path, _target: Path) -> Path:
+        raise OSError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    assert runrecord.trim(path, max_bytes=100, keep_bytes=300) is False
+    assert [p.name for p in path.parent.iterdir()] == ["timing.jsonl"]
+    monkeypatch.setattr(Path, "replace", real_replace)
+    assert runrecord.trim(path, max_bytes=100, keep_bytes=100_000) is True
+    assert list(runrecord.read(path)) == rows
+    assert runrecord.trim(path, max_bytes=100, keep_bytes=300) is True
+    trimmed = list(runrecord.read(path))
+    assert 0 < len(trimmed) < len(rows)
+    assert trimmed == rows[-len(trimmed) :]

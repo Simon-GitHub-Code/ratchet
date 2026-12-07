@@ -53,6 +53,7 @@ plugin_choice := ```
 plugin_tree := replace_regex(plugin_choice, '(?s)^R.*|^D([0-9a-f]{40}) .*', '$1')
 plugin_pyc := ```
     d=${TMPDIR:-/tmp}/ratchet-pyc-$(id -u)
+    if [ "${RATCHET_PYC_PREFIX:-}" = "O$d" ]; then printf '%s' "$RATCHET_PYC_PREFIX"; exit 0; fi
     mkdir -m 700 -- "$d" 2>/dev/null || true
     privately() {
       python3 -I - "$1" 2>/dev/null <<-'PY'
@@ -75,6 +76,7 @@ plugin_pyc := ```
     printf 'Rplugin: compiled files are not cached, since %s is %s, so every plugin script compiles from source on each start; remove %s and the next run makes a private one' "$d" "$why" "$d"
 ```
 plugin_pyc_ok := if plugin_tree == "" { "" } else { replace_regex(plugin_pyc, '(?s)^R.*|^O', '') }
+export RATCHET_PYC_PREFIX := if plugin_pyc_ok == "" { "" } else { "O" + plugin_pyc_ok }
 pyc_said := env_var_or_default("RATCHET_PYC_SAID", "")
 export RATCHET_PYC_SAID := "1"
 export RATCHET_PYC_NOTE := if plugin_tree == "" { "" } else if pyc_said != "" { "" } else { replace_regex(plugin_pyc, '(?s)^O.*|^R', '') }

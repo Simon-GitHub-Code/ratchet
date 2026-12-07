@@ -400,7 +400,7 @@ MARKETPLACE_FALLBACK = ".claude/plugins/marketplaces/ratchet"
 PLUGIN_LINE = re.compile(
     r"^(?:(?:plugin_(?:choice|pyc)[ \t]*:=[ \t]*```(?s:.*?)```"
     r"|(?:export[ \t]+)?(?:RATCHET_PLUGIN_(?:DIR|REFUSAL|CHECKED)|PYTHONPYCACHEPREFIX"
-    r"|PYTHONDONTWRITEBYTECODE|RATCHET_PYC_(?:NOTE|SAID)|plugin_tree|plugin_pyc_ok|pyc_said"
+    r"|PYTHONDONTWRITEBYTECODE|RATCHET_PYC_(?:NOTE|SAID|PREFIX)|plugin_tree|plugin_pyc_ok|pyc_said"
     r"|plugin_py)[ \t]*:=.*)\n)*"
     rf"{PLUGIN_VARIABLE}[ \t]*:=.*$",
     re.MULTILINE,
