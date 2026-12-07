@@ -323,3 +323,49 @@ def test_impact_triggers_passes_when_absent_placeholder_none_or_valid_and_reject
     )
     (repo / BINDING).write_text(without_impacts, encoding="utf-8")
     assert red(repo) == []
+
+
+def test_check_push_tier1_coverage_bites_without_env_or_flag(repo: Path) -> None:
+    suites_row(repo, UNIT, E2E)
+    replace("justfile", "RATCHET_CHECK_PUSH=1 ", "")(repo)
+    findings = [f for f in conformance.findings(repo) if f.rule == "changed_tests"]
+    assert any("silently drops Tier-1 suites" in f.problem for f in findings)
+
+    replace("justfile", 'changed_tests.py" --base', 'changed_tests.py" --include-tier1 --base')(
+        repo
+    )
+    findings = [f for f in conformance.findings(repo) if f.rule == "changed_tests"]
+    assert not any("silently drops Tier-1 suites" in f.problem for f in findings)
+
+    replace("justfile", 'changed_tests.py" --include-tier1 --base', 'changed_tests.py" --base')(
+        repo
+    )
+    replace("justfile", 'push_gates := "tests-changed ', 'push_gates := "')(repo)
+    findings = [f for f in conformance.findings(repo) if f.rule == "changed_tests"]
+    assert not any("silently drops Tier-1 suites" in f.problem for f in findings)
+
+
+def test_impact_triggers_bites_when_none_with_shared_architecture_part(repo: Path) -> None:
+    suites_row(repo, UNIT)
+    replace(
+        BINDING,
+        conformance.SELF_TEST_PARTS,
+        "| contracts | `src/contracts/**` | nothing |\n"
+        "| api | `src/api/**` | contracts |\n"
+        "| web | `src/web/**` | contracts |",
+    )(repo)
+    replace(
+        BINDING,
+        IMPACT_PLACEHOLDER,
+        "| none: no shared layout files cross suites | none | none |",
+    )(repo)
+    findings = [f for f in conformance.findings(repo) if f.rule == "changed_tests"]
+    assert any("declares shared part(s) (contracts)" in f.problem for f in findings)
+
+    replace(
+        BINDING,
+        "| none: no shared layout files cross suites | none | none |",
+        "| `src/contracts/**` | unit | `tests/unit/**` |",
+    )(repo)
+    assert red(repo) == []
+    assert conformance.shared_architecture_parts("# Binding\n") == []

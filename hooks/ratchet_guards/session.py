@@ -154,9 +154,9 @@ def check_push_note(root: Path) -> str:
         return ""
     return (
         "Fast local loop (ADR 0113): this forge-backed repository defines `just check-push`. "
-        "Run `just check-push` (which runs `tier0` and `conformance`) before pushing, and let "
-        "forge CI run sharded `mutation-changed`, `bite`, and `test-stability-changed` in "
-        "parallel instead of duplicating them locally."
+        "Run `just check-push` (which runs `tier0`, changed Tier-1 and Tier-2 tests, and "
+        "`conformance`) before pushing, and let forge CI run sharded `mutation-changed`, "
+        "`bite`, and `test-stability-changed` in parallel instead of duplicating them locally."
     )
 
 

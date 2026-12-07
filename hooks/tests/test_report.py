@@ -143,6 +143,44 @@ def test_with_no_run_id_every_ask_produces_the_report(work: Path) -> None:
     assert runs(work) == 2
 
 
+def ask_reuse(root: Path, name: str = "suite", reader: str = "test") -> int:
+    return report.main([name, "--reader", reader, "--root", str(root), "--reuse-tree"])
+
+
+def test_reuse_tree_reuses_green_report_across_runs_locally_and_never_in_ci_or_bite(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("RATCHET_BITING", raising=False)
+    monkeypatch.setenv(report.RUN, "run-1")
+    assert ask_reuse(work) == 0
+    assert runs(work) == 1
+    monkeypatch.setenv(report.RUN, "run-2")
+    assert ask_reuse(work) == 0
+    assert runs(work) == 1
+    monkeypatch.delenv(report.RUN, raising=False)
+    assert ask_reuse(work) == 0
+    assert runs(work) == 1
+    monkeypatch.setenv("CI", "true")
+    assert ask_reuse(work) == 0
+    assert runs(work) == 2
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("RATCHET_BITING", "1")
+    assert ask_reuse(work) == 0
+    assert runs(work) == 3
+    monkeypatch.delenv("RATCHET_BITING", raising=False)
+    (work / "out.txt").unlink()
+    assert ask_reuse(work) == 0
+    assert runs(work) == 4
+    monkeypatch.setenv("STATUS", "1")
+    (work / "src.txt").write_text("changed\n", encoding="utf-8")
+    assert ask_reuse(work) == 1
+    assert runs(work) == 5
+    monkeypatch.delenv("STATUS", raising=False)
+    assert ask_reuse(work) == 0
+    assert runs(work) == 6
+
+
 def test_a_failed_producers_exit_status_reaches_every_reader(
     work: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:

@@ -198,7 +198,7 @@ check-fast: plugin-pin
     {{parallel}} --budget loop --fail-fast --first {{tier0_gates}} {{serial0}} {{serial1}} -- {{tier0_gates}} {{tier1_gates}}
 
 check-push: plugin-pin
-    {{parallel}} --partial --first {{tier0_gates}} {{serial0}} -- {{tier0_gates}} {{push_gates}}
+    RATCHET_CHECK_PUSH=1 {{parallel}} --partial --first {{tier0_gates}} {{serial0}} -- {{tier0_gates}} {{push_gates}}
 
 check-deep: plugin-pin
     {{parallel}} --first {{tier0_gates}} {{serial0}} {{serial1}} {{serial2}} -- {{tier0_gates}} {{tier1_gates}} {{tier2_gates}}
