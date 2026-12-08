@@ -1641,6 +1641,20 @@ def make_copy(root: Path, copy: Path, *, registry: Registry, shell: Shell, lane:
         raise
 
 
+def commit_dirty_base(tree: Tree, head: str) -> str:
+    head_tree = git_in(tree, "rev-parse", "HEAD^{tree}")
+    base_index = tree.path / ".git/bite-base-index"
+    git_in(tree, "read-tree", "HEAD", index=base_index)
+    git_in(tree, "add", "-A", "--", ".", index=base_index)
+    work_tree = git_in(tree, "write-tree", index=base_index)
+    base_index.unlink(missing_ok=True)
+    if work_tree == head_tree:
+        return head
+    next_head = git_in(tree, *IDENTITY, "commit-tree", work_tree, "-p", head, "-m", "bite base")
+    git_in(tree, "update-ref", "--no-deref", "HEAD", next_head)
+    return next_head
+
+
 def build_copy(root: Path, tree: Tree, *, registry: Registry, shell: Shell, lane: int = 0) -> Copy:
     copy = tree.path
     alternates = f"{git_path(root, 'objects')}\n"
@@ -1655,6 +1669,7 @@ def build_copy(root: Path, tree: Tree, *, registry: Registry, shell: Shell, lane
         carry(git_path(root, name), copy / ".git" / name)
     for path in visible(root):
         carry(root / path, copy / path)
+    head = commit_dirty_base(tree, head)
     for path in registry.include:
         carry_included(root, copy, path)
     seeded = build_cache.seed_from_binding(root, copy, lane=lane)

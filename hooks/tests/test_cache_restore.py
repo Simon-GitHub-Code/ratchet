@@ -254,3 +254,30 @@ def test_cold_cache_miss_records_miss_and_does_not_fail_conformance(
     )
     assert capsys.readouterr().out == "ratchet-cache: restored 2 bytes (.cache)\n"
     assert list(conformance.check_cache_restored(root)) == []
+
+
+def test_same_run_sibling_zero_restore_does_not_clobber_non_empty_restore(
+    tmp_path: Path,
+) -> None:
+    root = repos.repository(tmp_path, {str(gatelib.BINDING): CACHE_BINDING})
+    timing = root / runrecord.TIMING
+    timing.parent.mkdir(exist_ok=True)
+    non_empty = {"kind": runrecord.CACHE_RESTORE, "run": "run-1", "paths": [".cache"], "bytes": 64}
+    zero_same = {"kind": runrecord.CACHE_RESTORE, "run": "run-1", "paths": [".cache"], "bytes": 0}
+    zero_next = {"kind": runrecord.CACHE_RESTORE, "run": "run-2", "paths": [".cache"], "bytes": 0}
+    timing.write_text(
+        "\n".join([json.dumps(non_empty), json.dumps(zero_same)]) + "\n", encoding="utf-8"
+    )
+    assert list(conformance.check_cache_restored(root)) == []
+    timing.write_text(
+        "\n".join([json.dumps(zero_same), json.dumps(non_empty)]) + "\n", encoding="utf-8"
+    )
+    assert list(conformance.check_cache_restored(root)) == []
+    timing.write_text(
+        "\n".join([json.dumps(non_empty), json.dumps(zero_same), json.dumps(zero_next)]) + "\n",
+        encoding="utf-8",
+    )
+    [found] = list(conformance.check_cache_restored(root))
+    assert "0 bytes" in found.problem
+    assert isinstance(found.fix, conformance.Agent)
+    assert "cache_restore.py" in found.fix.then[0]

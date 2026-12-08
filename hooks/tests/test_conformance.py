@@ -2732,3 +2732,101 @@ def test_sharded_recipe_findings_branches(tmp_path: Path) -> None:
     assert len(findings) == 2, findings
     assert any("`bad-reader`" in m for m in findings)
     assert any("`plain-unsharded`" in m for m in findings)
+
+
+def test_run_id_cache_key_findings_flags_heavy_caches_and_allows_ratchet_timing(
+    tmp_path: Path,
+) -> None:
+    wf = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf.parent.mkdir(parents=True)
+    content = (
+        "name: ci\non: push\njobs:\n"
+        "  heavy:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - run: echo hi\n"
+        "      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with:\n"
+        "          path: .deps\n"
+        "          key: deps-${{ runner.os }}-${{ github.run_id }}\n"
+        "      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with:\n"
+        "          path: .ratchet/timing.jsonl\n"
+        "          key: loop-${{ runner.os }}-${{ github.run_id }}\n"
+        "      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with:\n"
+        "          path: |\n"
+        "            .ratchet/timing.jsonl\n"
+        "            .ratchet/bite-timing.jsonl\n"
+        "          key: timing-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}\n"
+        "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with:\n"
+        "          path: .build\n"
+        "          key: ok-run-${{ runner.os }}-${{ github.run_id }}\n"
+        "      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with:\n"
+        "          path: .deps\n"
+        "          key: deps-${{ runner.os }}-${{ github.run_id }}\n"
+        "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with:\n"
+        "          path: |\n"
+        "            .build\n"
+        "            .ratchet/timing.jsonl\n"
+        "          key: both-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}\n"
+        "      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with: { path: .tools, key: tools-${{ runner.os }}-${{ github.run_id }} }\n"
+        "      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with:\n"
+        "          key: nopath-${{ runner.os }}-${{ github.run_id }}\n"
+    )
+    findings = [f.problem for f in conformance.run_id_cache_key_findings(tmp_path, wf, content)]
+    assert len(findings) == 4, findings
+    assert any("deps-" in m for m in findings)
+    assert any("both-" in m for m in findings)
+    assert any("tools-" in m for m in findings)
+    assert any("nopath-" in m for m in findings)
+    assert conformance.step_cache_paths(["- uses: actions/cache/save@v6"]) == []
+    assert (
+        conformance.step_cache_paths(["- uses: actions/cache/save@v6", "  with:", "    path: ''"])
+        == []
+    )
+
+
+def test_immutable_exact_cache_is_allowed_without_per_run_or_matrix_keys(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf.parent.mkdir(parents=True)
+    content = (
+        "name: ci\non: push\njobs:\n"
+        "  gates:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        gate: [a, b]\n"
+        "    steps:\n"
+        "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with:\n"
+        "          path: ~/.local/bin\n"
+        "          key: tools-${{ runner.os }}-v1\n"
+        "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\n"
+        "        with: { path: ~/.cache/x, key: exact-${{ runner.os }}-v2 }\n"
+    )
+    assert list(conformance.bare_cache_finding(tmp_path, wf, content)) == []
+    assert list(conformance.matrix_cache_finding(tmp_path, wf, content)) == []
+    assert conformance.step_has_restore_keys(["uses: actions/cache@v6"]) is False
+    assert (
+        conformance.step_has_restore_keys(
+            ["uses: actions/cache@v6", "with: { key: k, restore-keys: p- }"]
+        )
+        is True
+    )
+    assert conformance.is_immutable_exact_cache(["run: echo ok"]) is False
+    assert (
+        conformance.is_immutable_exact_cache(
+            ["uses: actions/cache/save@v6", "with:", "  key: tools-${{ runner.os }}-v1"]
+        )
+        is False
+    )
+    assert (
+        conformance.is_immutable_exact_cache(
+            ["- uses: actions/cache@v6", "  with:", "    key: tools-${{ github.sha }}"]
+        )
+        is False
+    )

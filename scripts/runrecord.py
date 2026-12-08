@@ -251,6 +251,7 @@ class Facts:
     missing: list[object] | None = None
     faults: dict[tuple[object, object], tuple[float, bool]] = field(default_factory=dict)
     restored: dict[tuple[str, ...], int] = field(default_factory=dict)
+    restored_runs: dict[tuple[str, ...], str] = field(default_factory=dict)
     producer_counts: dict[tuple[str, str], int] = field(default_factory=dict)
     latest_producer_run: dict[str, str] = field(default_factory=dict)
 
@@ -279,7 +280,17 @@ def record_restore(record: dict[str, object], found: Facts) -> None:
         and all(isinstance(item, str) for item in raw_paths)
         and not (size == 0 and record.get("miss") is True)
     ):
-        found.restored[tuple(raw_paths)] = size
+        key = tuple(raw_paths)
+        run_id = record.get("run")
+        if isinstance(run_id, str) and run_id and run_id != NO_RUN:
+            if found.restored_runs.get(key) == run_id:
+                found.restored[key] = max(found.restored[key], size)
+            else:
+                found.restored_runs[key] = run_id
+                found.restored[key] = size
+        else:
+            found.restored_runs.pop(key, None)
+            found.restored[key] = size
 
 
 def record_producer(record: dict[str, object], found: Facts) -> None:

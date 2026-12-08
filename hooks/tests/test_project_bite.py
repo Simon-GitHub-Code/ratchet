@@ -5262,3 +5262,29 @@ def test_red_before_and_other_reason_previews_keep_earlier_panic_lines(
     assert "unexpected panic detail" in out_other
     assert "..." in out_other
     assert "  bt 19" in out_other
+
+
+def test_dirty_working_tree_additions_become_scratch_base_for_relative_bites(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gate_body = (
+        "head_cnt=$(ls tests/*.txt 2>/dev/null | wc -l)\n"
+        "base_cnt=$(git ls-tree -r --name-only origin/main -- tests | grep -c '\\.txt$' || true)\n"
+        'if [ "$head_cnt" -lt "$base_cnt" ]; then echo "below base count"; exit 1; fi'
+    )
+    bite_toml = (
+        "[[bite]]\n"
+        'gate = "test-counts"\n'
+        'name = "deleted test file lowers count"\n'
+        'expect = "below base count"\n'
+        'remove = ["tests/a.txt"]\n'
+    )
+    root = project(tmp_path / "repo", {"test-counts": gate_body}, bite_toml)
+    (root / "tests").mkdir(exist_ok=True)
+    (root / "tests/a.txt").write_text("a\n", encoding="utf-8")
+    commit(root, "add initial test file")
+    git(root, "update-ref", "refs/remotes/origin/main", git(root, "rev-parse", "HEAD"))
+    (root / "tests/b.txt").write_text("b\n", encoding="utf-8")
+    (root / "tests/c.txt").write_text("c\n", encoding="utf-8")
+    assert prove(root) == 0
+    assert "test-counts: deleted test file lowers count: bites" in shown(capsys)
