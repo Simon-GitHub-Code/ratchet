@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.26.0
+
+This minor release holds pull request #582: `--head` branch SHA resolution and Antigravity `fullyIdle: false` background-task awareness in `hooks/ratchet_guards/ci_watch.py`, plus full `.github/workflows/*.{yml,yaml}` plugin-pin enforcement and automatic upgrade rewriting in `scripts/conformance.py`.
+
+Upgrade from 0.25.0 as the README's Upgrading section says. These changes reach the project:
+
+- **All-workflow plugin-pin conformance and upgrades (`scripts/conformance.py`, #582).** `check_plugin_pin` now walks every `.github/workflows/*.yml` and `*.yaml` file via `workflow_names(root)` instead of only `ci.yml`, `deep.yml`, `merge.yml`, and `weekly.yml`, so custom project workflows that check out Ratchet (such as `release.yml`) are held to `docs/process/binding.md` by `just conformance` and rewritten automatically by `scripts/upgrade.py --apply`.
+- **Explicit `--head` SHA resolution in `hooks/ratchet_guards/ci_watch.py` (#582).** When `gh pr create -H/--head <branch>` is run from a checkout on another branch (for example `main` after pushing from a linked worktree), `_resolve_sha` resolves `<branch>^{commit}` (falling back to `refs/remotes/origin/<branch>^{commit}`, then `HEAD`) so CI watch tracks the PR's actual head commit.
+- **Background-task awareness in Antigravity `Stop` hook (`hooks/ratchet_guards/ci_watch.py`, #582).** Allows turn yield when Antigravity reports `"fullyIdle": false` (e.g., while `scripts/watch_ci.py` is already running as an async background task), preventing wasted continuation prompts while still enforcing CI completion once `fullyIdle` becomes `true`.
+
 ## 0.25.0
 
 This minor release holds pull request #580: harness-enforced PR CI watching via `PostToolUse` and `Stop` hooks (`hooks/ci_watch.py` and `hooks/ratchet_guards/ci_watch.py`, wired in `hooks/hooks.json`), a zero-dependency forge CI watcher (`scripts/watch_ci.py`), and explicit CI-watch requirements in `skills/method/SKILL.md`.
