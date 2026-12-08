@@ -121,6 +121,40 @@ def test_a_workflow_is_held_to_the_pin_only_where_it_runs_the_plugin(repo: Path)
     assert red(repo) == [f"{deep}: {elsewhere}"]
 
 
+def test_custom_workflows_checking_out_ratchet_are_held_to_the_pin(
+    repo: Path, tmp_path: Path
+) -> None:
+    pinned, stale = "0" * 40, "1" * 40
+    release = ".github/workflows/release.yml"
+    docs = ".github/workflows/docs.yaml"
+    write(docs, "name: docs\non: push\njobs:\n  docs:\n    runs-on: ubuntu-latest\n")(repo)
+    assert red(repo) == []
+    write(
+        release,
+        "name: release\nconcurrency:\n  group: release\njobs:\n  pack:\n    steps:\n"
+        "      - uses: actions/checkout@v5\n"
+        "        with:\n"
+        "          repository: Simon-GitHub-Code/ratchet\n"
+        f'          ref: "{stale}"\n'
+        "      - uses: actions/cache@v4\n",
+    )(repo)
+    elsewhere = f"checks the plugin out at '{stale}', not the commit the binding pins ({pinned})"
+    assert red(repo) == [f"{release}: {elsewhere}"]
+    findings = list(conformance.check_plugin_pin(repo))
+    release_finding = next(f for f in findings if f.path == release)
+    assert isinstance(release_finding.fix, conformance.Edit)
+    updated = release_finding.fix.want((repo / release).read_text(encoding="utf-8"))
+    assert updated is not None
+    assert f'ref: "{pinned}"' in updated
+    (repo / release).write_text(updated, encoding="utf-8")
+    assert red(repo) == []
+    assert conformance.workflow_names(tmp_path) == (
+        *conformance.TIER_WORKFLOWS,
+        conformance.MERGE_WORKFLOW,
+        conformance.WEEKLY_WORKFLOW,
+    )
+
+
 NAMED = "- Commit hooks: `.pre-commit-config.yaml`"
 LEFTHOOK = (
     "pre-commit:\n  commands:\n    tree: {run: just pre-commit}\n"

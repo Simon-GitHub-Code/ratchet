@@ -3903,6 +3903,22 @@ def check_weekly_workflow(root: Path) -> Iterable[Finding]:
     return forge_workflow(root, WEEKLY_WORKFLOW, unmet=unmet, shape=WEEKLY_SHAPE)
 
 
+def workflow_names(root: Path) -> tuple[str, ...]:
+    standard = (*TIER_WORKFLOWS, MERGE_WORKFLOW, WEEKLY_WORKFLOW)
+    directory = root / WORKFLOWS
+    if not directory.is_dir():
+        return standard
+    extras = sorted(
+        {
+            path.name
+            for pattern in ("*.yml", "*.yaml")
+            for path in directory.glob(pattern)
+            if path.is_file() and path.name not in standard
+        }
+    )
+    return (*standard, *extras)
+
+
 def check_plugin_pin(root: Path) -> Iterable[Finding]:
     binding = read(root / BINDING_PATH)
     if binding is None:
@@ -3942,7 +3958,7 @@ def check_plugin_pin(root: Path) -> Iterable[Finding]:
     yield from check_plugin_uses(root)
     if pin is None:
         return
-    for name in (*TIER_WORKFLOWS, MERGE_WORKFLOW, WEEKLY_WORKFLOW):
+    for name in workflow_names(root):
         text = read(root / WORKFLOWS / name) or ""
         refs = plugin_pin.refs(text)
         if not refs and "RATCHET_PLUGIN" in text:
