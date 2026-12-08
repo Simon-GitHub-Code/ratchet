@@ -2086,3 +2086,31 @@ def test_stability_shards_matches_between_full_and_sparse_checkouts(tmp_path: Pa
     git(sparse, "checkout", "feat/sparse")
     assert ci_jobs.stability_shards(repo, max_shards=12, base=base) == 4
     assert ci_jobs.stability_shards(sparse, max_shards=12, base=base) == 4
+
+
+def test_mutation_sharding_file_caps_shards_at_changed_product_files(tmp_path: Path) -> None:
+    repo = repos.repository(
+        tmp_path / "repo",
+        {
+            "docs/process/binding.md": (
+                "# Binding\n\n## Test paths\n\n- Tests: `tests/**`\n\n## Speed\n\n"
+                "- Shards: 12\n"
+                "- Mutation sharding: file\n"
+            ),
+            "src/a.py": "x = 1\n",
+            "src/b.py": "y = 1\n",
+        },
+    )
+    base = repos.git(repo, "rev-parse", "HEAD")
+    repos.branch(repo, "feat/big-two-files")
+    repos.write(repo, "src/a.py", "\n".join(f"a{i} = {i}" for i in range(100)) + "\n")
+    repos.write(repo, "src/b.py", "\n".join(f"b{i} = {i}" for i in range(100)) + "\n")
+    repos.commit(repo, "feat: add 200 lines across 2 files")
+    assert ci_jobs.mutation_shards(repo, max_shards=12, base=base) == 2
+
+    repos.write(
+        repo,
+        "docs/process/binding.md",
+        "# Binding\n\n## Test paths\n\n- Tests: `tests/**`\n\n## Speed\n\n- Shards: 12\n",
+    )
+    assert ci_jobs.mutation_shards(repo, max_shards=12, base=base) == 8

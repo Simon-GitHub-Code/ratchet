@@ -60,6 +60,7 @@ WORKFLOW = Path(".github/workflows/ci.yml")
 SHARDS = re.compile(r"^- Shards: *([1-9][0-9]*) *$", re.MULTILINE)
 BITE_SHARDS = re.compile(r"^- Bite shards: *([1-9][0-9]*) *$", re.MULTILINE)
 MUTATION_SHARDS = re.compile(r"^- Mutation shards: *([1-9][0-9]*) *$", re.MULTILINE)
+MUTATION_SHARDING = re.compile(r"^- Mutation sharding: *(file|mutant) *$", re.MULTILINE)
 STABILITY_SHARDS = re.compile(r"^- Stability shards: *([1-9][0-9]*) *$", re.MULTILINE)
 QUOTED_WORD = re.compile(r"""["']([\w-]+)["']""")
 GROUP = re.compile(r"([A-Za-z_][\w-]*)=([\w-]+(?:,[\w-]+)*)")
@@ -423,10 +424,18 @@ def bite_shards(root: Path, *, max_shards: int, base: str) -> int:
     return min(max_shards, (units + BITES_PER_SHARD - 1) // BITES_PER_SHARD)
 
 
+def mutation_sharding_mode(binding: str) -> str:
+    found = MUTATION_SHARDING.search(markdown_text.section(binding, SPEED))
+    return found.group(1) if found else "mutant"
+
+
 def mutation_shards(root: Path, *, max_shards: int, base: str) -> int:
     size = change_size.measure(root, base)
     if size.product_files == 0:
         return 1
+    binding = gatelib.read_text(root / gatelib.BINDING) or ""
+    if mutation_sharding_mode(binding) == "file":
+        return min(max_shards, size.product_files)
     line_shards = (size.product_lines + MUTATION_LINES_PER_SHARD - 1) // MUTATION_LINES_PER_SHARD
     return min(max_shards, max(size.product_files, line_shards))
 

@@ -376,6 +376,7 @@ CACHE_USES = "uses: actions/cache"
 CACHE_KEY = re.compile(r"^(?P<head>\s*key:\s*)(?P<value>.*?)(?P<note>\s+#.*)?$")
 CACHE_ACTION = re.compile(r"^actions/cache(?:/(?:restore|save))?@\S+$")
 CACHE_RESTORE_PREFIX = "actions/cache/restore@"
+CACHE_SAVE_PREFIX = "actions/cache/save@"
 FLOW_MATRIX = re.compile(r"\bmatrix\s*:")
 GHA_EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 MATRIX_TARGET = r"matrix\s*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[\s*['\"][^'\"]+['\"]\s*\])"
@@ -2326,6 +2327,7 @@ def workflow_speed_findings(root: Path, path: Path) -> Iterable[Finding]:
             yield from timing_cache_findings(root, path, content)
     yield from bare_cache_finding(root, path, content)
     yield from matrix_cache_finding(root, path, content)
+    yield from run_id_cache_key_findings(root, path, content)
     if path.name in TIER_WORKFLOWS and SHARD_MATRIX not in content:
         yield agent(
             f"{path.relative_to(root)}: no long gate runs over the binding's shard count "
@@ -2543,6 +2545,74 @@ def is_single_leg_matrix_if(cond: str | None) -> bool:
     return False
 
 
+def step_cache_paths(step_lines: list[str]) -> list[str]:
+    with_sec = mapping_section(step_lines, "with")
+    if with_sec is None:
+        return []
+    with_inline, with_body = with_sec
+    if with_inline.startswith("{"):
+        raw = flow_value(with_inline, "path")
+        return [unquote_yaml(raw)] if raw else []
+    path_sec = mapping_section(with_body, "path")
+    if path_sec is None:
+        return []
+    path_inline, path_body = path_sec
+    if path_inline in MULTILINE_KEY:
+        return [entry for line in path_body if (entry := strip_yaml_comment(line).strip())]
+    val = unquote_yaml(path_inline)
+    return [val] if val else []
+
+
+def run_id_cache_key_findings(root: Path, path: Path, content: str) -> Iterable[Finding]:
+    rel = str(path.relative_to(root))
+    for job, job_lines in workflow_job_blocks(content):
+        steps = mapping_section(job_lines, "steps")
+        for step_lines in step_items(steps[1] if steps else []):
+            uses = step_field(step_lines, "uses")
+            if uses is None or uses.startswith(CACHE_RESTORE_PREFIX):
+                continue
+            is_cache, key = step_cache_key(step_lines)
+            if not is_cache or key is None or "github.run_id" not in key:
+                continue
+            if "github.sha" not in key and not uses.startswith(CACHE_SAVE_PREFIX):
+                continue
+            paths = step_cache_paths(step_lines)
+            if paths and all(entry.startswith(".ratchet/") for entry in paths):
+                continue
+            yield agent(
+                f"{rel}: job `{job}` uses `github.run_id` in cache key `{key}` outside"
+                " `.ratchet/`, which writes a new archive on every run and exhausts the forge"
+                " cache quota; key shared caches on inputs (or a UTC day) plus"
+                " `-${{ github.sha }}` with `actions/cache/restore` and miss-only"
+                " `actions/cache/save`"
+            )
+
+
+def step_has_restore_keys(step_lines: list[str]) -> bool:
+    with_sec = mapping_section(step_lines, "with")
+    if with_sec is None:
+        return False
+    with_inline, with_body = with_sec
+    if with_inline.startswith("{"):
+        return flow_value(with_inline, "restore-keys") is not None
+    return mapping_section(with_body, "restore-keys") is not None
+
+
+def is_immutable_exact_cache(step_lines: list[str]) -> bool:
+    uses = step_field(step_lines, "uses")
+    if uses is None or uses.startswith((CACHE_RESTORE_PREFIX, CACHE_SAVE_PREFIX)):
+        return False
+    is_cache, key = step_cache_key(step_lines)
+    if (
+        not is_cache
+        or key is None
+        or "${{" not in key
+        or any(part in key for part in PER_RUN_PARTS)
+    ):
+        return False
+    return not step_has_restore_keys(step_lines)
+
+
 def matrix_cache_finding(root: Path, path: Path, content: str) -> Iterable[Finding]:
     rel = str(path.relative_to(root))
     for job, job_lines in workflow_job_blocks(content):
@@ -2555,6 +2625,8 @@ def matrix_cache_finding(root: Path, path: Path, content: str) -> Iterable[Findi
             if uses is not None and uses.startswith(CACHE_RESTORE_PREFIX):
                 continue
             if is_single_leg_matrix_if(step_field(step_lines, "if")):
+                continue
+            if is_immutable_exact_cache(step_lines):
                 continue
             is_cache, key = step_cache_key(step_lines)
             if is_cache and (key is None or not has_matrix_expr(key)):
@@ -2593,13 +2665,33 @@ def bare_cache_finding(root: Path, path: Path, content: str) -> Iterable[Finding
 def cache_key_lines(lines: list[str]) -> list[tuple[int, re.Match[str]]]:
     found: list[tuple[int, re.Match[str]]] = []
     cache = False
+    save_only = False
+    has_restore = False
+    pending: tuple[int, re.Match[str]] | None = None
+
+    def flush() -> None:
+        if pending is not None and (save_only or has_restore):
+            found.append(pending)
+
     for index, line in enumerate(lines):
         if line.lstrip().startswith(("- ", "-\t")) and CACHE_USES not in line:
+            flush()
             cache = False
+            save_only = False
+            has_restore = False
+            pending = None
         if CACHE_USES in line:
+            flush()
             cache = CACHE_RESTORE_PREFIX not in line
-        elif cache and (match := CACHE_KEY.match(line)):
-            found.append((index, match))
+            save_only = CACHE_SAVE_PREFIX in line
+            has_restore = False
+            pending = None
+        elif cache:
+            if (match := CACHE_KEY.match(line)) is not None:
+                pending = (index, match)
+            elif line.lstrip().startswith("restore-keys:"):
+                has_restore = True
+    flush()
     return found
 
 
@@ -5187,8 +5279,9 @@ def check_cache_restored(root: Path) -> Iterable[Finding]:
                 " restored 0 bytes",
                 then=(
                     (
-                        "check the workflow's cache path and restore-keys, or take the path off"
-                        " the Cache line if CI does not cache it"
+                        "check the workflow's cache path and restore-keys, pass only that job's own"
+                        " cache paths to cache_restore.py when a split job caches a subset of"
+                        " Cache, or take the path off the Cache line if CI does not cache it"
                     ),
                 ),
             )
@@ -6129,6 +6222,15 @@ def speed_mutations() -> list[Mutation]:
         (
             "CI workflow whose matrix job cache key names no matrix value",
             rewrite(ci, "-${{ matrix.gate }}-", "-", count=1),
+        ),
+        (
+            "CI workflow whose non-.ratchet cache key combines github.sha and github.run_id",
+            rewrite(
+                ci,
+                "-${{ github.sha }}",
+                "-${{ github.sha }}-${{ github.run_id }}",
+                count=1,
+            ),
         ),
         ("CI workflow without a shard matrix", rewrite(ci, SHARD_MATRIX, "matrix.part")),
         ("CI that reads no job list for tier 1", rewrite(ci, JOB_LIST_SHAPE[0], "jobs.py")),
