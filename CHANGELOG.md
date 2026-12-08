@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.25.0
+
+This minor release holds pull request #580: harness-enforced PR CI watching via `PostToolUse` and `Stop` hooks (`hooks/ci_watch.py` and `hooks/ratchet_guards/ci_watch.py`, wired in `hooks/hooks.json`), a zero-dependency forge CI watcher (`scripts/watch_ci.py`), and explicit CI-watch requirements in `skills/method/SKILL.md`.
+
+Upgrade from 0.24.0 as the README's Upgrading section says. These changes reach the project:
+
+- **Harness-enforced PR CI watching (`hooks/ci_watch.py`, `hooks/ratchet_guards/ci_watch.py`, `hooks/hooks.json`, #580).** Adds `PostToolUse` and `Stop` lifecycle hooks for Claude Code and Antigravity (via `agy plugin import claude`) so agents cannot fire-and-forget non-draft pull requests: `PostToolUse` records `{branch, sha, repo, root, created_at}` in `<git-common-dir>/ratchet-ci-watch.json` after any successful non-draft `gh pr create` or `git push` to a branch with an open non-draft PR (skipping `--draft`, default branches, failed commands, and `.ratchet-ignore` repositories); `Stop` queries `gh run list --branch <branch> --commit <sha>` (never `gh pr checks`), blocks turn end while runs are registering or in progress (capped at 3 prompts per SHA), blocks once per failed SHA with the exact `gh run view <id> --log-failed` command so the agent fixes and pushes or reports the external blocker/dispute, clears the watch when green, and fails open offline or on non-`NO_TOOL_CALL` termination.
+- **Zero-dependency forge CI watcher `scripts/watch_ci.py` (#580).** Ships a stdlib-only helper (`--branch`, `--sha`, `--repo`, `--wait`, `--poll`, `--log-lines`) that waits for forge workflow registration, watches every active run for `HEAD` via `gh run list` and `gh run watch`, prints concise per-workflow conclusions, and dumps `--log-failed` tails on failure.
+- **Method stance and hand-over update (`skills/method/SKILL.md`, #580).** Updates `## The stance` (injected at `SessionStart` across all harnesses) and `### A change` to require watching the forge CI run for `HEAD` to completion after opening or updating a non-draft pull request.
+
 ## 0.24.0
 
 This minor release holds pull request #578 (closing #577): a generic stack-agnostic local gate cache (`scripts/gate_cache.py`), input-scoped `--reuse-tree` and explicit `LOCK_UN` daemon-flock cleanup in `scripts/report.py`, faster template `justfile` plugin lookup and lazy `git config` job checks, a fix for prose-punctuation and string-delimiter `.` false positives in `hooks/ratchet_guards/interpreters.py`, `SIGTERM` partial-output flushing in `scripts/parallel.py`, new upgrade opt-in prompts in `scripts/upgrade.py`, and stack-neutral local-speed guidance across `skills/method/tiers.md` and `skills/safeguard/SKILL.md`.
