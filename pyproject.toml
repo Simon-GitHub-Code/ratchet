@@ -57,6 +57,9 @@ ignore = [
 "hooks/guard.py" = [
     "INP001",
 ]
+"hooks/ci_watch.py" = [
+    "INP001",
+]
 "hooks/session.py" = [
     "INP001",
     "T201",
