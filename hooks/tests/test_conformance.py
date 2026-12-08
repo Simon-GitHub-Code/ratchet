@@ -2376,6 +2376,33 @@ def test_sharded_bite_recipes_must_pass_shard_and_deep_must_cover_all_slices(
     assert any("no `tier2-long` job runs each slice" in line for line in red(repo))
     (repo / deep).write_text(original_deep, encoding="utf-8")
 
+    matrix_deep = (
+        original_deep.replace(
+            "      tier2_long: ${{ steps.shards.outputs.tier2_long }}\n",
+            "      tier2_long: ${{ steps.shards.outputs.tier2_long }}\n"
+            "      tier2_long_matrix: ${{ steps.shards.outputs.tier2_long_matrix }}\n",
+            1,
+        )
+        .replace(
+            "        gate: ${{ fromJSON(needs.shape.outputs.tier2_long) }}\n"
+            "        shard: ${{ fromJSON(needs.shape.outputs.shards) }}\n",
+            "        include: ${{ fromJSON(needs.shape.outputs.tier2_long_matrix) }}\n",
+            1,
+        )
+        .replace(
+            "          SHARDS: ${{ needs.shape.outputs.count }}\n",
+            "          SHARDS: ${{ matrix.shards }}\n",
+            1,
+        )
+    )
+    (repo / deep).write_text(matrix_deep, encoding="utf-8")
+    assert red(repo) == []
+    (repo / deep).write_text(
+        matrix_deep.replace("SHARDS: ${{ matrix.shards }}", "OTHER: 1"), encoding="utf-8"
+    )
+    assert any("does not cover every slice" in line for line in red(repo))
+    (repo / deep).write_text(original_deep, encoding="utf-8")
+
     monkeypatch.setattr(conformance.project_bite, "slice_tasks", lambda _tasks, _shard: [])
     assert any("shard check for 1 shards failed" in line for line in red(repo))
 

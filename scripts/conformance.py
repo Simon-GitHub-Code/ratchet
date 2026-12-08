@@ -154,6 +154,11 @@ DEEP_SLICE_REQUIREMENTS = (
     ("SHARD: ${{ matrix.shard }}", "passes `SHARD` to each slice"),
     ("SHARDS: ${{ needs.shape.outputs.count }}", "passes `SHARDS` to each slice"),
 )
+DEEP_MATRIX_SLICE_REQUIREMENTS = (
+    ("needs.shape.outputs.tier2_long_matrix", "runs the gates of `tier2_sharded`"),
+    ("SHARD: ${{ matrix.shard }}", "passes `SHARD` to each slice"),
+    ("SHARDS: ${{ matrix.shards }}", "passes `SHARDS` to each slice"),
+)
 SHARD_FLAG = re.compile(
     r"""--shard(?:=|[ \t]+)(?:"""
     r"""["']?\$\{SHARD:-1\}/\$\{SHARDS:-1\}["']?"""
@@ -2345,7 +2350,12 @@ def deep_shard_findings(root: Path, path: Path, content: str) -> Iterable[Findin
             )
         return
     body = "\n".join(tier2_long)
-    missing = [why for marker, why in DEEP_SLICE_REQUIREMENTS if marker not in body]
+    requirements = (
+        DEEP_MATRIX_SLICE_REQUIREMENTS
+        if "needs.shape.outputs.tier2_long_matrix" in body
+        else DEEP_SLICE_REQUIREMENTS
+    )
+    missing = [why for marker, why in requirements if marker not in body]
     if missing:
         yield agent(f"{rel}: job `tier2-long` does not cover every slice ({', '.join(missing)})")
 

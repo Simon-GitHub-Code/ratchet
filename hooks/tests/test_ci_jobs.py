@@ -1969,3 +1969,120 @@ def test_long_matrix_sizes_mutation_and_stability_shards_from_changed_files(
     matrix = ci_jobs.long_matrix(repo, ["mutation-changed", "other"], count=4)
     assert [entry["shards"] for entry in matrix if entry["gate"] == "mutation-changed"] == [10] * 10
     assert [entry["shards"] for entry in matrix if entry["gate"] == "other"] == [4] * 4
+
+
+def test_per_gate_shard_caps_and_tier2_long_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    monkeypatch.delenv("RATCHET_BITING", raising=False)
+    monkeypatch.delenv("RATCHET_FULL", raising=False)
+    binding = (
+        "# Binding\n\n## Gates\n\n"
+        "| Question | Tool | Tier | Threshold source | Entry point |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| lint | `ruff` | 0 | | `just lint` |\n"
+        "| mutation | `mutmut` | 2 | | `just mutation` |\n"
+        "| test-stability | `pytest` | 2 | | `just test-stability` |\n"
+        "| bite-all | `bite` | 2 | | `just bite-all` |\n\n"
+        "## What each gate reads\n\n- lint: `cfg/lint.toml`\n\n"
+        "## Test paths\n\n- Tests: `tests/**`\n\n"
+        "## Speed\n\n- Shards: 12\n- Bite shards: 2\n- Mutation shards: 5\n- Stability shards: 3\n"
+    )
+    manifest = '[[group]]\nname = "tool-config"\nreason = "Tool configs"\npaths = ["cfg/**"]\n'
+    bites = "".join(
+        f'[[bite]]\ngate = "lint"\nname = "f{i}"\nexpect = "E"\n'
+        f'write = {{ path = "src/f{i}.py", content = "x" }}\n'
+        for i in range(12)
+    )
+    repo = repos.repository(
+        tmp_path / "origin",
+        {
+            "docs/process/binding.md": binding,
+            "guards/manifest.toml": manifest,
+            "quality/bites.toml": bites,
+            "cfg/lint.toml": "a = 1\n",
+            "src/app.py": "x = 1\n",
+            "justfile": (
+                'tier2_gates := "mutation test-stability bite-all flags-expired"\n'
+                'tier2_sharded := "mutation test-stability bite-all"\n'
+                'tier2_jobs := "mutation test-stability bite-all rest"\n'
+            ),
+        },
+    )
+    base = repos.git(repo, "rev-parse", "HEAD")
+    repos.branch(repo, "feat/caps")
+    repos.write(repo, "cfg/lint.toml", "a = 2\n")
+    for i in range(8):
+        repos.write(repo, f"tests/test_s_{i}.py", f"def test_{i}(): pass\n")
+    repos.commit(repo, "feat: touch lint config and tests")
+
+    assert [
+        ci_jobs.gate_shard_cap(binding, gate, 12)
+        for gate in (
+            "bite",
+            "bite-all",
+            "mutation-changed",
+            "mutation",
+            "test-stability-changed",
+            "test-stability",
+            "other",
+        )
+    ] == [2, 2, 5, 5, 3, 3, 12]
+
+    t1_matrix = ci_jobs.long_matrix(
+        repo, ["bite", "test-stability-changed", "other"], count=12, base=base
+    )
+    assert [e["shards"] for e in t1_matrix if e["gate"] == "bite"] == [2] * 2
+    assert [e["shards"] for e in t1_matrix if e["gate"] == "test-stability-changed"] == [3] * 3
+    assert [e["shards"] for e in t1_matrix if e["gate"] == "other"] == [12] * 12
+
+    out_jobs = tmp_path / "t2-jobs.out"
+    assert ci_jobs.shape_tier2(repo, out_jobs) == 0
+    jobs_outputs = dict(
+        line.split("=", 1) for line in out_jobs.read_text(encoding="utf-8").splitlines()
+    )
+    assert jobs_outputs["count"] == "12"
+    assert json.loads(jobs_outputs["tier2_long"]) == ["mutation", "test-stability", "bite-all"]
+    t2_matrix = json.loads(jobs_outputs["tier2_long_matrix"])
+    assert [e["shards"] for e in t2_matrix if e["gate"] == "mutation"] == [5] * 5
+    assert [e["shards"] for e in t2_matrix if e["gate"] == "test-stability"] == [3] * 3
+    assert [e["shards"] for e in t2_matrix if e["gate"] == "bite-all"] == [2] * 2
+
+    repos.write(
+        repo,
+        "justfile",
+        'tier2_gates := "mutation test-stability bite-all flags-expired"\n'
+        'tier2_sharded := "mutation test-stability bite-all"\n',
+    )
+    out_legacy = tmp_path / "t2-legacy.out"
+    assert ci_jobs.shape_tier2(repo, out_legacy) == 0
+    legacy_outputs = dict(
+        line.split("=", 1) for line in out_legacy.read_text(encoding="utf-8").splitlines()
+    )
+    assert json.loads(legacy_outputs["tier2_long_matrix"]) == t2_matrix
+
+
+def test_stability_shards_matches_between_full_and_sparse_checkouts(tmp_path: Path) -> None:
+    repo = repos.repository(
+        tmp_path / "origin",
+        {
+            "docs/process/binding.md": (
+                "# Binding\n\n## Test paths\n\n- Tests: `tests/**`\n\n## Speed\n\n- Shards: 12\n"
+            ),
+            "justfile": 'tier1_gates := "test"\n',
+        },
+    )
+    base = repos.git(repo, "rev-parse", "HEAD")
+    repos.branch(repo, "feat/sparse")
+    for i in range(8):
+        repos.write(repo, f"tests/test_s_{i}.py", f"def test_{i}(): pass\n")
+    repos.commit(repo, "test: add eight tests")
+
+    sparse = tmp_path / "sparse"
+    git(tmp_path, "clone", "--no-checkout", str(repo), str(sparse))
+    git(sparse, "sparse-checkout", "init", "--no-cone")
+    git(sparse, "sparse-checkout", "set", "justfile", "docs/process/binding.md")
+    git(sparse, "checkout", "feat/sparse")
+    assert ci_jobs.stability_shards(repo, max_shards=12, base=base) == 4
+    assert ci_jobs.stability_shards(sparse, max_shards=12, base=base) == 4

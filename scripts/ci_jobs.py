@@ -38,7 +38,6 @@ import application_types
 import budget
 import build_cache
 import change_size
-import changed_tests
 import gatelib
 import justfile_text
 import markdown_text
@@ -59,7 +58,9 @@ SPEED = "## Speed"
 THRESHOLDS = Path("quality/thresholds.toml")
 WORKFLOW = Path(".github/workflows/ci.yml")
 SHARDS = re.compile(r"^- Shards: *([1-9][0-9]*) *$", re.MULTILINE)
+BITE_SHARDS = re.compile(r"^- Bite shards: *([1-9][0-9]*) *$", re.MULTILINE)
 MUTATION_SHARDS = re.compile(r"^- Mutation shards: *([1-9][0-9]*) *$", re.MULTILINE)
+STABILITY_SHARDS = re.compile(r"^- Stability shards: *([1-9][0-9]*) *$", re.MULTILINE)
 QUOTED_WORD = re.compile(r"""["']([\w-]+)["']""")
 GROUP = re.compile(r"([A-Za-z_][\w-]*)=([\w-]+(?:,[\w-]+)*)")
 WAITS = (application_types.NONE, application_types.LATER)
@@ -68,7 +69,17 @@ ROUTE = 'just ci-job "${{ matrix.gate }}"'
 RECIPE = "ci-job"
 BITES_PER_SHARD = 4
 MUTATION_CHANGED = "mutation-changed"
+MUTATION_FULL = "mutation"
 STABILITY_CHANGED = "test-stability-changed"
+STABILITY_FULL = "test-stability"
+GATE_SHARD_CAPS: dict[str, re.Pattern[str]] = {
+    budget.PROOF: BITE_SHARDS,
+    budget.FULL_PROOF: BITE_SHARDS,
+    MUTATION_CHANGED: MUTATION_SHARDS,
+    MUTATION_FULL: MUTATION_SHARDS,
+    STABILITY_CHANGED: STABILITY_SHARDS,
+    STABILITY_FULL: STABILITY_SHARDS,
+}
 MUTATION_LINES_PER_SHARD = 25
 STABILITY_FILES_PER_SHARD = 2
 FAST_FIRST = frozenset(
@@ -352,9 +363,16 @@ def shard_count(binding: str) -> int | None:
     return int(found.group(1)) if found else None
 
 
-def mutation_shard_cap(binding: str, default: int) -> int:
-    found = MUTATION_SHARDS.search(markdown_text.section(binding, SPEED))
+def gate_shard_cap(binding: str, gate: str, default: int) -> int:
+    pattern = GATE_SHARD_CAPS.get(gate)
+    if pattern is None:
+        return default
+    found = pattern.search(markdown_text.section(binding, SPEED))
     return int(found.group(1)) if found else default
+
+
+def mutation_shard_cap(binding: str, default: int) -> int:
+    return gate_shard_cap(binding, MUTATION_CHANGED, default)
 
 
 def facts(root: Path) -> Facts:
@@ -413,42 +431,63 @@ def mutation_shards(root: Path, *, max_shards: int, base: str) -> int:
     return min(max_shards, max(size.product_files, line_shards))
 
 
+def changed_non_deleted(root: Path, base: str) -> list[str]:
+    tracked = (
+        gatelib.git(root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", base)
+        or ""
+    )
+    untracked = gatelib.git(root, "ls-files", "-z", "--others", "--exclude-standard") or ""
+    return sorted({name for name in f"{tracked}\0{untracked}".split("\0") if name})
+
+
 def stability_shards(root: Path, *, max_shards: int, base: str) -> int:
     binding = gatelib.read_text(root / gatelib.BINDING)
     patterns, _ = change_size.test_paths(binding)
     if patterns is None:
         return max_shards
-    changed = sum(
-        1 for path in changed_tests.changed_files(root, base) if gatelib.matches(path, patterns)
-    )
+    changed = sum(1 for path in changed_non_deleted(root, base) if gatelib.matches(path, patterns))
     if changed == 0:
         return 1
     return min(max_shards, (changed + STABILITY_FILES_PER_SHARD - 1) // STABILITY_FILES_PER_SHARD)
 
 
-def long_matrix(root: Path, long: Sequence[str], *, count: int) -> list[dict[str, object]]:
+def long_matrix(
+    root: Path,
+    long: Sequence[str],
+    *,
+    count: int,
+    base: str | None = None,
+) -> list[dict[str, object]]:
     if not long:
         return []
-    base = gatelib.base_commit(root)
+    resolved_base = gatelib.base_commit(root) if base is None else base
     skipped = (
         set(pages_lane.filter_gates(list(long), pages_lane.classify(root, list(long)))[1])
-        if base is not None
+        if base is None and resolved_base is not None
         else set()
     )
     binding = gatelib.read_text(root / gatelib.BINDING) or ""
     entries: list[dict[str, object]] = []
     for gate in long:
-        cap = mutation_shard_cap(binding, count) if gate == MUTATION_CHANGED else count
+        cap = gate_shard_cap(binding, gate, count)
         if cap <= 1 or gate in skipped:
             shards = 1
-        elif base is not None and gate == budget.PROOF:
-            shards = bite_shards(root, max_shards=cap, base=base)
-        elif base is not None and gate == MUTATION_CHANGED:
-            shards = mutation_shards(root, max_shards=cap, base=base)
-        elif base is not None and gate == STABILITY_CHANGED:
-            shards = stability_shards(root, max_shards=cap, base=base)
+        elif resolved_base is not None and gate == budget.PROOF:
+            shards = bite_shards(root, max_shards=cap, base=resolved_base)
+        elif resolved_base is not None and gate == MUTATION_CHANGED:
+            shards = mutation_shards(root, max_shards=cap, base=resolved_base)
+        elif resolved_base is not None and gate == STABILITY_CHANGED:
+            shards = stability_shards(root, max_shards=cap, base=resolved_base)
         else:
             shards = cap
+        entries.extend({"gate": gate, "shard": s, "shards": shards} for s in range(1, shards + 1))
+    return entries
+
+
+def deep_long_matrix(binding: str, long: Sequence[str], *, count: int) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    for gate in long:
+        shards = gate_shard_cap(binding, gate, count)
         entries.extend({"gate": gate, "shard": s, "shards": shards} for s in range(1, shards + 1))
     return entries
 
@@ -459,7 +498,7 @@ class Shape:
     tier: str
     short: list[str]
     long: list[str]
-    matrix: list[dict[str, object]] | None = None
+    matrix: list[dict[str, object]] = field(default_factory=list)
 
 
 def emit_shape(output: Path, shaped: Shape) -> int:
@@ -468,12 +507,52 @@ def emit_shape(output: Path, shaped: Shape) -> int:
         "list": json.dumps(list(range(1, shaped.count + 1)), separators=(",", ":")),
         shaped.tier: json.dumps(shaped.short, separators=(",", ":")),
         f"{shaped.tier}_long": json.dumps(shaped.long, separators=(",", ":")),
+        f"{shaped.tier}_long_matrix": json.dumps(shaped.matrix, separators=(",", ":")),
     }
-    if shaped.matrix is not None:
-        lines[f"{shaped.tier}_long_matrix"] = json.dumps(shaped.matrix, separators=(",", ":"))
     with output.open("a", encoding="utf-8") as handle:
         handle.writelines(f"{key}={value}\n" for key, value in lines.items())
     return 0
+
+
+def _filter_shape(
+    shaped: Shape,
+    decision: pages_lane.Decision,
+    *,
+    filter_fn: Callable[[Sequence[str], pages_lane.Decision], tuple[list[str], list[str]]],
+    summary_fn: Callable[[pages_lane.Decision, Sequence[str]], str],
+    jobs: Mapping[str, tuple[str, ...]] | None = None,
+) -> Shape:
+    if not decision.active:
+        return shaped
+    kept_short: list[str] = []
+    skipped: list[str] = []
+    for name in shaped.short:
+        gates = jobs[name] if jobs and name in jobs else (name,)
+        kept_gates, skipped_gates = filter_fn(gates, decision)
+        if kept_gates:
+            kept_short.append(name)
+        else:
+            skipped.extend(skipped_gates)
+    kept_long, skipped_long = filter_fn(shaped.long, decision)
+    skipped.extend(skipped_long)
+    if skipped:
+        say(summary_fn(decision, skipped))
+    return Shape(shaped.count, shaped.tier, kept_short, kept_long, shaped.matrix)
+
+
+def filter_tier1_shape(
+    root: Path,
+    shaped: Shape,
+    *,
+    jobs: Mapping[str, tuple[str, ...]] | None = None,
+) -> Shape:
+    return _filter_shape(
+        shaped,
+        pages_lane.classify(root),
+        filter_fn=pages_lane.filter_gates,
+        summary_fn=pages_lane.summary,
+        jobs=jobs,
+    )
 
 
 def filter_deep_shape(
@@ -483,23 +562,13 @@ def filter_deep_shape(
     previous_deep: str,
     jobs: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Shape:
-    decision = pages_lane.classify_deep_push(root, previous_deep=previous_deep)
-    if not decision.active:
-        return shaped
-    kept_short: list[str] = []
-    skipped: list[str] = []
-    for name in shaped.short:
-        gates = jobs[name] if jobs and name in jobs else (name,)
-        kept_gates, skipped_gates = pages_lane.filter_deep_gates(gates, decision)
-        if kept_gates:
-            kept_short.append(name)
-        else:
-            skipped.extend(skipped_gates)
-    kept_long, skipped_long = pages_lane.filter_deep_gates(shaped.long, decision)
-    skipped.extend(skipped_long)
-    if skipped:
-        say(pages_lane.deep_summary(decision, skipped))
-    return Shape(shaped.count, shaped.tier, kept_short, kept_long, shaped.matrix)
+    return _filter_shape(
+        shaped,
+        pages_lane.classify_deep_push(root, previous_deep=previous_deep),
+        filter_fn=pages_lane.filter_deep_gates,
+        summary_fn=pages_lane.deep_summary,
+        jobs=jobs,
+    )
 
 
 def shape_planned(
@@ -529,12 +598,15 @@ def shape_planned(
         say(idle_line(plan.idle))
     long = [job.name for job in plan.jobs if job.alone and job.name in found.sharded]
     short = [job.name for job in plan.jobs if job.name not in long]
-    matrix = long_matrix(root, long, count=count) if tier == "tier1" else None
-    shaped = Shape(count, tier, short, long, matrix)
-    if tier == "tier2":
-        by_name = {job.name: job.gates for job in plan.jobs}
+    by_name = {job.name: job.gates for job in plan.jobs}
+    shaped = Shape(count, tier, short, long)
+    if tier == "tier1":
+        shaped = filter_tier1_shape(root, shaped, jobs=by_name)
+        matrix = long_matrix(root, shaped.long, count=count)
+    else:
         shaped = filter_deep_shape(root, shaped, previous_deep=previous_deep, jobs=by_name)
-    return emit_shape(output, shaped)
+        matrix = deep_long_matrix(binding, shaped.long, count=count)
+    return emit_shape(output, Shape(shaped.count, shaped.tier, shaped.short, shaped.long, matrix))
 
 
 def shape(root: Path, output: Path) -> int:
@@ -579,7 +651,8 @@ def shape_tier2(root: Path, output: Path, *, previous_deep: str = "none") -> int
     shaped = filter_deep_shape(
         root, Shape(count, "tier2", short, long), previous_deep=previous_deep
     )
-    return emit_shape(output, shaped)
+    matrix = deep_long_matrix(binding, shaped.long, count=count)
+    return emit_shape(output, Shape(shaped.count, shaped.tier, shaped.short, shaped.long, matrix))
 
 
 def write_group_log(path: Path | None, job: str, gates: tuple[str, ...]) -> None:

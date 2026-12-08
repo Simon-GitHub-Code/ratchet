@@ -339,3 +339,61 @@ def test_already_proven_records_pages_lane_and_refuses_push_skip(
     now = already_proven.parse_instant("2026-11-27T19:05:00Z")
     assert now is not None
     assert already_proven.verify_run_and_proven(opts, head, now) == "PR ran in pages lane"
+
+
+def test_ci_jobs_shape_filters_tier1_jobs_and_matrix_on_pages_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("RATCHET_BITING", raising=False)
+    monkeypatch.delenv("RATCHET_FULL", raising=False)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    root = repository(
+        tmp_path / "repo",
+        {
+            "docs/process/binding.md": BINDING.replace("- Shards: 1\n", "- Shards: 4\n"),
+            "guards/manifest.toml": MANIFEST,
+            "docs/design-brief.md": "# Brief\n",
+            "justfile": (
+                'tier1_gates := "test coverage smoke tests-changed mutation-changed'
+                ' test-stability-changed bite conformance"\n'
+                'tier1_sharded := "mutation-changed test-stability-changed bite"\n'
+                'tier1_jobs := "suite=test,coverage safeguards=smoke tests-changed'
+                ' mutation-changed test-stability-changed bite rest"\n'
+            ),
+        },
+    )
+    branch(root, "docs/pages-shape")
+    write(root, "docs/design-brief.md", "# Brief v2\n")
+
+    out_pages = tmp_path / "pages.out"
+    assert ci_jobs.main(["ci_jobs.py", "--root", str(root), "--output", str(out_pages)]) == 0
+    stdout = capsys.readouterr().out
+    assert "pages-lane: pages-only change (1 file);" in stdout
+    pages_outputs = dict(
+        line.split("=", 1) for line in out_pages.read_text(encoding="utf-8").splitlines()
+    )
+    assert json.loads(pages_outputs["tier1"]) == ["rest"]
+    assert json.loads(pages_outputs["tier1_long"]) == ["bite"]
+    assert json.loads(pages_outputs["tier1_long_matrix"]) == [
+        {"gate": "bite", "shard": 1, "shards": 1}
+    ]
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    out_push = tmp_path / "push.out"
+    assert ci_jobs.main(["ci_jobs.py", "--root", str(root), "--output", str(out_push)]) == 0
+    assert capsys.readouterr().out == ""
+    push_outputs = dict(
+        line.split("=", 1) for line in out_push.read_text(encoding="utf-8").splitlines()
+    )
+    assert json.loads(push_outputs["tier1"]) == ["suite", "safeguards", "tests-changed", "rest"]
+    assert json.loads(push_outputs["tier1_long"]) == [
+        "mutation-changed",
+        "test-stability-changed",
+        "bite",
+    ]
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    direct = ci_jobs.filter_tier1_shape(root, ci_jobs.Shape(4, "tier1", ["conformance"], ["bite"]))
+    assert direct.short == ["conformance"]
+    assert direct.long == ["bite"]
+    assert capsys.readouterr().out == ""
