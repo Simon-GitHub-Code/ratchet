@@ -300,7 +300,7 @@ def read_thresholds(root: Path) -> tuple[str, str]:
     return text, ""
 
 
-def expected_tier1_jobs(root: Path) -> tuple[dict[str, int], set[str]] | str:
+def expected_tier1_jobs(root: Path, *, base: str) -> tuple[dict[str, int], set[str]] | str:
     if not (root / "justfile").is_file():
         return {}, set()
     justfile = schedule.justfile(root)
@@ -316,9 +316,12 @@ def expected_tier1_jobs(root: Path) -> tuple[dict[str, int], set[str]] | str:
     if count is None:
         return "binding has no valid - Shards: N line"
     plan = ci_jobs.planned(ci_jobs.resolved(found), ci_jobs.waiting(binding, justfile))
-    expected = {
-        job.name: count if (job.alone and job.name in found.sharded) else 1 for job in plan.jobs
+    long = [job.name for job in plan.jobs if job.alone and job.name in found.sharded]
+    long_shards = {
+        cast("str", entry["gate"]): cast("int", entry["shards"])
+        for entry in ci_jobs.long_matrix(root, long, count=count, base=base)
     }
+    expected = {job.name: long_shards.get(job.name, 1) for job in plan.jobs}
     groups = {job.name for job in plan.jobs if not job.alone}
     return expected, groups
 
@@ -488,8 +491,8 @@ def verify_run_and_proven(options: argparse.Namespace, head: MergeHead, now: dat
     return cast("int", run_obj["id"])
 
 
-def verify_timings_match(root: Path, timings_dir: Path, *, run_id: str) -> str:
-    planned = expected_tier1_jobs(root)
+def verify_timings_match(root: Path, timings_dir: Path, *, run_id: str, base: str) -> str:
+    planned = expected_tier1_jobs(root, base=base)
     if isinstance(planned, str):
         return planned
     expected, planned_groups = planned
@@ -520,7 +523,9 @@ def judge_skip(options: argparse.Namespace) -> tuple[bool, str]:
     run_id = verify_run_and_proven(options, head, now)
     if isinstance(run_id, str):
         return False, run_id
-    if err := verify_timings_match(Path(options.root), Path(options.timings), run_id=str(run_id)):
+    if err := verify_timings_match(
+        Path(options.root), Path(options.timings), run_id=str(run_id), base=head.base
+    ):
         return False, err
     return (
         True,

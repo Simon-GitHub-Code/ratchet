@@ -885,3 +885,111 @@ def test_judge_scopes_cached_timings_to_candidate_run_id(
         ],
     )
     assert_judge_refuses(env_cur_red, capsys)
+
+
+def test_judge_matches_dynamically_sized_and_capped_sharded_jobs_tamper_resistantly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    root = tmp_path / "repo"
+    repository(root)
+    write(
+        root,
+        "justfile",
+        'tier1_gates := "test bite mutation-changed test-stability-changed coverage"\n'
+        'tier1_sharded := "test bite mutation-changed test-stability-changed"\n'
+        'tier1_jobs := "test bite mutation-changed test-stability-changed rest"\n',
+    )
+    write(
+        root,
+        "docs/process/binding.md",
+        "# Binding\n\n## Gates\n\n"
+        "| Question | Tool | Tier | Threshold source | Entry point |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| lint | `ruff` | 0 | | `just lint` |\n\n"
+        "## What each gate reads\n\n- lint: `cfg/lint.toml`\n\n"
+        "## Test paths\n\n- Tests: `tests/**`\n\n"
+        "## Speed\n\n- Shards: 8\n- Bite shards: 2\n- Mutation shards: 2\n- Stability shards: 2\n",
+    )
+    write(
+        root,
+        "guards/manifest.toml",
+        '[[group]]\nname = "tool-config"\nreason = "Tool configs"\npaths = ["cfg/**"]\n',
+    )
+    write(
+        root,
+        "quality/bites.toml",
+        "".join(
+            f'[[bite]]\ngate = "lint"\nname = "f{i}"\nexpect = "E"\n'
+            f'write = {{ path = "src/f{i}.py", content = "x" }}\n'
+            for i in range(6)
+        ),
+    )
+    write(root, "quality/thresholds.toml", "[ceilings.seconds]\ntier0 = 60\ntier1 = 900\n")
+    write(root, "cfg/lint.toml", "a = 1\n")
+    write(root, "src/app.py", "x = 1\n")
+    git(root, "add", "-A")
+    base_sha = commit(root, "chore(ci): configure dynamic sharded gates")
+
+    git(root, "switch", "-q", "-c", "feat")
+    write(root, "cfg/lint.toml", "a = 2\n")
+    write(root, "src/app.py", "".join(f"x_{i} = {i}\n" for i in range(80)))
+    for i in range(6):
+        write(root, f"tests/test_dyn_{i}.py", f"def test_{i}(): pass\n")
+    head_sha = commit(root, "feat(app): touch gate config, product, and tests")
+    git(root, "switch", "-q", "main")
+    git(root, "merge", "--no-ff", "--no-commit", "feat")
+    git(root, "commit", "-q", "-m", "feat(app): merge feat")
+    tree_sha = git(root, "rev-parse", "HEAD^{tree}")
+
+    run_file = tmp_path / "run.json"
+    proven_file = tmp_path / "proven.json"
+    timings_dir = tmp_path / "timings"
+    out_file = tmp_path / "out.txt"
+    run_file.write_text(json.dumps(make_run(head_sha)), encoding="utf-8")
+    proven_file.write_text(
+        json.dumps({"schema": 1, "base": base_sha, "head": head_sha, "tree": tree_sha}),
+        encoding="utf-8",
+    )
+    write_jsonl(
+        timings_dir / "timing-tier0" / "timing.jsonl",
+        [{"key": "tier0", "seconds": 2.0, "status": "green", "exit": 0}],
+    )
+    write_jsonl(
+        timings_dir / "timing-rest" / "timing.jsonl",
+        [
+            {"key": "coverage", "seconds": 2.0, "status": "unbounded", "exit": 0},
+            {"kind": "group", "job": "rest", "gates": ["coverage"]},
+            {"key": "rest", "seconds": 2.5, "status": "unbounded", "exit": 0},
+        ],
+    )
+    for shard in range(1, 9):
+        write_jsonl(
+            timings_dir / f"timing-test-{shard}" / "timing.jsonl",
+            [{"key": "test", "seconds": 5.0, "status": "green", "exit": 0}],
+        )
+    for gate in ("bite", "mutation-changed", "test-stability-changed"):
+        for shard in range(1, 3):
+            write_jsonl(
+                timings_dir / f"timing-{gate}-{shard}" / "timing.jsonl",
+                [{"key": gate, "seconds": 5.0, "status": "green", "exit": 0}],
+            )
+
+    env = JudgeEnv(
+        root,
+        {"base": base_sha, "head": head_sha, "tree": tree_sha},
+        run_file,
+        proven_file,
+        timings_dir,
+        out_file,
+    )
+    assert run_judge(env) == 0
+    assert "already_proven: skip:" in capsys.readouterr().out
+    assert read_outputs(out_file) == {"skip": "true"}
+
+    for gate in ("bite", "mutation-changed", "test-stability-changed"):
+        victim = timings_dir / f"timing-{gate}-2" / "timing.jsonl"
+        backup = victim.read_text(encoding="utf-8")
+        victim.unlink()
+        assert_judge_refuses(env, capsys)
+        victim.write_text(backup, encoding="utf-8")
