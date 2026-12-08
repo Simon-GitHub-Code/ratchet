@@ -428,6 +428,16 @@ def _block_response(reason: str, *, antigravity: bool) -> str:
     return json.dumps({"decision": decision, "reason": reason})
 
 
+def _resolve_sha(root: Path, explicit_branch: str, env: Env) -> str:
+    if explicit_branch:
+        ref = explicit_branch.split(":", 1)[-1]
+        for candidate in (f"{ref}^{{commit}}", f"refs/remotes/origin/{ref}^{{commit}}"):
+            resolved = _git_output(root, ["rev-parse", "--verify", candidate], env)
+            if resolved:
+                return resolved
+    return _git_output(root, ["rev-parse", "HEAD"], env) or ""
+
+
 def _record_watch(
     trigger: Trigger,
     payload: Mapping[str, object],
@@ -441,7 +451,7 @@ def _record_watch(
     branch = trigger.branch or (
         _git_output(target_root, ["rev-parse", "--abbrev-ref", "HEAD"], env) or ""
     )
-    sha = _git_output(target_root, ["rev-parse", "HEAD"], env) or ""
+    sha = _resolve_sha(target_root, trigger.branch, env)
     if not branch or branch == "HEAD" or branch in MAIN_BRANCHES or not sha:
         return
     state_dir = _common_dir(cwd, env) or _common_dir(target_root, env)
@@ -562,10 +572,16 @@ def _evaluate_stop(
     return None, None
 
 
+def _skip_antigravity_stop(payload: Mapping[str, object]) -> bool:
+    if payload.get("fullyIdle") is False:
+        return True
+    termination = payload.get("terminationReason")
+    return isinstance(termination, str) and termination not in STOP_TERMINATION_OK
+
+
 def handle_stop(payload: Mapping[str, object], cwd: Path, env: Env) -> str:
     antigravity = _is_antigravity(payload)
-    termination = payload.get("terminationReason")
-    if antigravity and isinstance(termination, str) and termination not in STOP_TERMINATION_OK:
+    if antigravity and _skip_antigravity_stop(payload):
         return _allow_response(antigravity=True)
     state_dir = _common_dir(cwd, env)
     if state_dir is None:

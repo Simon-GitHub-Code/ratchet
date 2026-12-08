@@ -1599,6 +1599,33 @@ def test_an_offered_finding_is_separated_from_owed_and_matches_conformance(
     ) in checked
 
 
+def test_upgrade_rewrites_ratchet_refs_in_custom_project_workflows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = fixture("0.9.2", tmp_path)
+    stale = "1" * 40
+    release = root / ".github/workflows/release.yml"
+    release.write_text(
+        "name: release\njobs:\n  pack:\n    steps:\n"
+        "      - uses: actions/checkout@v5\n"
+        "        with:\n"
+        "          repository: Simon-GitHub-Code/ratchet\n"
+        f'          ref: "{stale}"\n'
+        "          path: ratchet\n",
+        encoding="utf-8",
+    )
+    repos.git(root, "add", ".github/workflows/release.yml")
+    repos.git(root, "commit", "-q", "-m", "chore: add custom release workflow")
+    repos.branch(root, "upgrade")
+    capsys.readouterr()
+    assert upgrade.main(["upgrade.py", "--root", str(root), "--apply"]) == 0
+    pinned = plugin_pin.commit_of(plugin_pin.PLUGIN)
+    assert pinned is not None
+    updated = release.read_text(encoding="utf-8")
+    assert stale not in updated
+    assert f'ref: "{pinned}"' in updated
+
+
 def test_a_repository_with_only_an_offered_finding_reports_zero_owed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

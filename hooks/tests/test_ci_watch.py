@@ -577,3 +577,134 @@ def test_main_dispatch_and_shim_entrypoint(
         check=True,
     )
     assert completed.stdout.strip() == "{}"
+
+
+def test_post_tool_resolves_sha_from_explicit_head_branch_over_checked_out_head(
+    tmp_path: Path,
+) -> None:
+    root, git_dir = _git_repo(tmp_path, name="worktree-head", branch="main")
+    state_path = git_dir / ci_watch.STATE_NAME
+
+    def runner(argv: Sequence[str], _cwd: Path, _timeout: float) -> tuple[int, str]:
+        if "--git-common-dir" in argv:
+            return 0, f"{git_dir}\n"
+        if "--verify" in argv:
+            ref = argv[-1]
+            if ref == "feat/local^{commit}":
+                return 0, "aaaa1111\n"
+            if ref == "refs/remotes/origin/feat/remote^{commit}":
+                return 0, "bbbb2222\n"
+            return 1, ""
+        if argv[-1] == "HEAD":
+            return 0, "99990000\n"
+        return 0, "main\n"
+
+    env = Env(run=runner, clock=lambda: 1000.0, plugin_root=PLUGIN_ROOT)
+    ci_watch.handle_post_tool(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c-local",
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "gh pr create --base main --head feat/local --title t"},
+            },
+        },
+        root,
+        env,
+    )
+    ci_watch.handle_post_tool(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c-remote",
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "gh pr create --head owner:feat/remote --title t"},
+            },
+        },
+        root,
+        env,
+    )
+    ci_watch.handle_post_tool(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c-fallback",
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "gh pr create --head feat/missing --title t"},
+            },
+        },
+        root,
+        env,
+    )
+    loaded = ci_watch.load_watches(state_path, 1000.0)
+    assert loaded["c-local"].sha == "aaaa1111"
+    assert loaded["c-remote"].sha == "bbbb2222"
+    assert loaded["c-fallback"].sha == "99990000"
+
+
+def test_stop_allows_antigravity_turn_yield_while_background_tasks_are_active(
+    tmp_path: Path,
+) -> None:
+    root, git_dir = _git_repo(tmp_path, name="bg-watch")
+    state_path = git_dir / ci_watch.STATE_NAME
+    gh_calls: list[list[str]] = []
+
+    def runner(argv: Sequence[str], _cwd: Path, _timeout: float) -> tuple[int, str]:
+        if "--git-common-dir" in argv:
+            return 0, f"{git_dir}\n"
+        if argv[:3] == ["gh", "run", "list"]:
+            gh_calls.append(list(argv))
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 888,
+                            "workflowName": "ci",
+                            "status": "in_progress",
+                            "conclusion": "",
+                        }
+                    ]
+                ),
+            )
+        return 0, "feat/x\n"
+
+    env = Env(run=runner, clock=lambda: 1000.0, plugin_root=PLUGIN_ROOT)
+    ci_watch.save_watches(
+        state_path,
+        {
+            "c-bg": WatchEntry(
+                branch="feat/x", sha="abcdef12", repo="", root=str(root), created_at=1000.0
+            )
+        },
+    )
+    assert (
+        ci_watch.handle_stop(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "c-bg",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": False,
+            },
+            root,
+            env,
+        )
+        == "{}"
+    )
+    assert gh_calls == []
+    assert ci_watch.load_watches(state_path, 1000.0)["c-bg"].in_progress_prompts == 0
+
+    blocked = json.loads(
+        ci_watch.handle_stop(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "c-bg",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            },
+            root,
+            env,
+        )
+    )
+    assert blocked["decision"] == "continue"
+    assert "#888" in blocked["reason"]
