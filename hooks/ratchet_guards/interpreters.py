@@ -20,6 +20,11 @@ _LITERAL = re.compile(
     re.DOTALL,
 )
 _WORD = re.compile(r"""[^\s'"`<>|;&(),=]+""")
+_DOT_STR_BEFORE = re.compile(
+    r"\.\s*(?:split|rsplit|partition|rpartition|startswith|endswith|"
+    r"strip|lstrip|rstrip|count|find|rfind|index|rindex|replace)\s*\(\s*$"
+)
+_DOT_STR_AFTER = re.compile(r"^\s*\.\s*join\s*\(")
 _ARGS_OPTION = re.compile(r"\{\s*args\s*:")
 _ARGV = re.compile(
     r"""(['"])(?:[^'"\n]*/)?git\1(?P<rest>(?:\s*,\s*(?:\{\s*args\s*:\s*)?\[?\s*"""
@@ -209,11 +214,29 @@ def invocation(head: str, args: Sequence[str]) -> Invocation | None:
     return Invocation(head, interpreter, tuple(walk.programs), walk.reads_stdin(), walk.in_place)
 
 
+def _dot_is_string_op(program: str, start: int, end: int) -> bool:
+    return bool(_DOT_STR_BEFORE.search(program[:start]) or _DOT_STR_AFTER.match(program[end:]))
+
+
+def _literal_words(text: str) -> list[str]:
+    words: list[str] = []
+    for match in _WORD.finditer(text):
+        word = match.group(0)
+        if not word.strip("/"):
+            continue
+        if word == "." and match.start() > 0 and not text[match.start() - 1].isspace():
+            continue
+        words.append(word)
+    return words
+
+
 def named_paths(program: str) -> list[str]:
     found: list[str] = []
     for literal in _LITERAL.finditer(program):
         text = next(group for group in literal.groups() if group is not None)
-        found += [text, *(word for word in _WORD.findall(text) if word.strip("/"))]
+        if text == "." and _dot_is_string_op(program, literal.start(), literal.end()):
+            continue
+        found += [text, *_literal_words(text)]
     return list(dict.fromkeys(word for word in found if word))
 
 

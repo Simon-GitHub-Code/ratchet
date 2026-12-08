@@ -1204,6 +1204,32 @@ def test_collect_takes_two_arguments_and_stop_running_skips_nonpositive_pid(
     assert log.closed
 
 
+def test_sigterm_flushes_buffered_output_of_running_gates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    held = tmp_path / "held"
+    noisy = (
+        "import os, pathlib, sys, time; "
+        "print('partial diagnostic line', flush=True); "
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
+        "time.sleep(60)"
+    )
+    script = Path(parallel.__file__).resolve()
+    process = subprocess.Popen(  # noqa: S603 # -- a fixed argv, no shell
+        [sys.executable, str(script), "--", gate(noisy, held)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    pid = pid_of(held)
+    process.send_signal(signal.SIGTERM)
+    out, _ = process.communicate(timeout=30)
+    assert process.returncode == 128 + signal.SIGTERM
+    assert "(stopped after " in out
+    assert "partial diagnostic line" in out
+    assert gone(pid)
+    capsys.readouterr()
+
+
 def test_budget_loop_judges_within_over_and_not_judged_as_the_last_line(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
