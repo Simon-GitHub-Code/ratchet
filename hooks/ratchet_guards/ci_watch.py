@@ -413,7 +413,7 @@ def _list_runs(entry: WatchEntry, fallback_cwd: Path, env: Env) -> list[CiRun] |
 
 def _watch_command(entry: WatchEntry, plugin_root: Path) -> str:
     script = plugin_root / "scripts/watch_ci.py"
-    parts = [f'python3 "{script}"', f"--branch {entry.branch}", f"--sha {entry.sha}"]
+    parts = [f'python3 -E -s "{script}"', f"--branch {entry.branch}", f"--sha {entry.sha}"]
     if entry.repo:
         parts.append(f"--repo {entry.repo}")
     return " ".join(parts)
