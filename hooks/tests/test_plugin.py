@@ -367,6 +367,28 @@ def test_hooks_json_registers_the_shim_for_edits_and_bash() -> None:
     }
 
 
+def test_hooks_json_registers_the_ci_watch_shim_for_post_tool_and_stop() -> None:
+    registered = json.loads((PLUGIN_ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))
+    [post_entry] = registered["hooks"]["PostToolUse"]
+    assert post_entry["matcher"] == "Bash|run_terminal_command"
+    assert post_entry["hooks"] == [
+        {
+            "type": "command",
+            "command": 'python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/ci_watch.py"',
+            "timeout": 10,
+        }
+    ]
+    [stop_entry] = registered["hooks"]["Stop"]
+    assert "matcher" not in stop_entry
+    assert stop_entry["hooks"] == [
+        {
+            "type": "command",
+            "command": 'python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/ci_watch.py"',
+            "timeout": 15,
+        }
+    ]
+
+
 def _shim() -> ModuleType:
     spec = importlib.util.spec_from_file_location("guard_shim", PLUGIN_ROOT / "hooks/guard.py")
     assert spec is not None
