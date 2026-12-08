@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import gate_cache
 import gatelib
 import markdown_text
 import runrecord
@@ -114,10 +115,15 @@ def producers(binding: str) -> list[tuple[str, str]]:
     ]
 
 
-def held(record: Path) -> tuple[str, str, int] | None:
+def held(record: Path) -> tuple[str, str, int, str] | None:
     try:
         found = json.loads(record.read_text(encoding="utf-8"))
-        return str(found["run"]), str(found["content"]), int(found["status"])
+        return (
+            str(found["run"]),
+            str(found["content"]),
+            int(found["status"]),
+            str(found.get("scope", "")),
+        )
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -129,22 +135,24 @@ def _reuse_disabled() -> bool:
 def _can_reuse(
     root: Path,
     report: Report,
-    stored: tuple[str, str, int] | None,
+    stored: tuple[str, str, int, str] | None,
     *,
     content: str,
-    reuse_tree: bool,
+    scope: str,
 ) -> bool:
-    return (
-        reuse_tree
-        and not _reuse_disabled()
-        and stored is not None
-        and stored[1] == content
-        and stored[2] == 0
-        and all((root / path).exists() for path in report.paths)
-    )
+    if _reuse_disabled() or stored is None or stored[2] != 0:
+        return False
+    matched = stored[3] == scope if scope else stored[1] == content
+    return matched and all((root / path).exists() for path in report.paths)
 
 
-def obtain(root: Path, report: Report, *, reuse_tree: bool = False) -> tuple[int, Path]:
+def obtain(
+    root: Path,
+    report: Report,
+    *,
+    reuse_tree: bool = False,
+    inputs: list[str] | None = None,
+) -> tuple[int, Path]:
     shard = os.environ.get("SHARD", "1")
     shards = os.environ.get("SHARDS", "1")
     folder = root / FOLDER
@@ -152,47 +160,52 @@ def obtain(root: Path, report: Report, *, reuse_tree: bool = False) -> tuple[int
     key = f"{report.name}-{shard}of{shards}"
     with (folder / f"{key}.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        run = os.environ.get(RUN, "")
-        content = content_id(root)
-        record = folder / f"{key}.json"
-        log = folder / f"{key}.log"
-        stored = held(record)
-        if run and stored and stored[:2] == (run, content):
-            return stored[2], log
-        if _can_reuse(root, report, stored, content=content, reuse_tree=reuse_tree):
-            return 0, log
-        if run and stored and stored[0] == run:
-            print(
-                f"report {report.name}: produced again, because the tree's content changed since"
-                " this run produced it",
-                file=sys.stderr,
-            )
-        record.unlink(missing_ok=True)
-        with log.open("wb") as output:
-            status = subprocess.run(
-                shlex.split(report.producer),
-                cwd=root,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                pass_fds=(lock.fileno(),),
-                check=False,
-            ).returncode
-        record.write_text(
-            json.dumps({"run": run, "content": content, "status": status}), encoding="utf-8"
-        )
-        if run:
-            runrecord.append(
-                root / runrecord.TIMING,
-                {
-                    "kind": runrecord.PRODUCER,
-                    "report": report.name,
-                    "producer": recipe_of(report.producer),
-                    **runrecord.stamp(root, content),
-                },
-                root=root,
-                who="report",
-            )
-        return status, log
+        try:
+            run = os.environ.get(RUN, "")
+            content = content_id(root)
+            scope = gate_cache.inputs_digest(root, inputs)[0] if (reuse_tree and inputs) else ""
+            record = folder / f"{key}.json"
+            log = folder / f"{key}.log"
+            stored = held(record)
+            if run and stored and stored[:2] == (run, content):
+                return stored[2], log
+            if reuse_tree and _can_reuse(root, report, stored, content=content, scope=scope):
+                return 0, log
+            if run and stored and stored[0] == run:
+                print(
+                    f"report {report.name}: produced again, because the tree's content changed"
+                    " since this run produced it",
+                    file=sys.stderr,
+                )
+            record.unlink(missing_ok=True)
+            with log.open("wb") as output:
+                status = subprocess.run(
+                    shlex.split(report.producer),
+                    cwd=root,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    pass_fds=(lock.fileno(),),
+                    check=False,
+                ).returncode
+            payload: dict[str, object] = {"run": run, "content": content, "status": status}
+            if scope:
+                payload["scope"] = scope
+            record.write_text(json.dumps(payload), encoding="utf-8")
+            if run:
+                runrecord.append(
+                    root / runrecord.TIMING,
+                    {
+                        "kind": runrecord.PRODUCER,
+                        "report": report.name,
+                        "producer": recipe_of(report.producer),
+                        **runrecord.stamp(root, content),
+                    },
+                    root=root,
+                    who="report",
+                )
+            return status, log
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def choose(root: Path, args: argparse.Namespace) -> tuple[Report | None, int]:
@@ -227,13 +240,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--path")
     parser.add_argument("--root", type=Path, default=Path())
     parser.add_argument("--reuse-tree", action="store_true")
+    parser.add_argument("--input", dest="inputs", action="append", default=[])
     args = parser.parse_args(argv)
     root = args.root.resolve()
     report, refused = choose(root, args)
     if report is None:
         return refused
     wanted = report.paths if args.path is None else (args.path,)
-    status, log = obtain(root, report, reuse_tree=args.reuse_tree)
+    status, log = obtain(root, report, reuse_tree=args.reuse_tree, inputs=args.inputs)
     if status:
         judge = recipe_of(report.judge)
         if args.reader == judge:

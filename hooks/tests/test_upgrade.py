@@ -1431,6 +1431,13 @@ def test_an_upgrade_renders_opt_ins_before_summary_without_altering_plain_or_owe
             'coverage_groups.py" --report "$report"',
             'coverage_groups.py" --report "$report" --check-unrecorded',
         )
+        .replace(
+            'scripts/report.py" suite',
+            'scripts/report.py" suite --reuse-tree',
+        )
+        + "\ncached:\n"
+        '    {{plugin_py}} "{{ratchet_plugin}}/scripts/gate_cache.py" --key k -- true\n'
+        '    {{plugin_py}} "{{ratchet_plugin}}/scripts/junit_slice.py" --report a.xml --match x\n'
     )
     (root / "justfile").write_text(
         ratchet_run.simplify_justfile(configured_justfile)[0], encoding="utf-8"
@@ -1497,6 +1504,8 @@ def test_v017_available_opt_ins_covers_all_five_recommendations(tmp_path: Path) 
             'tier0_gates := "commits"\n'
             "check-push: plugin-pin\n    just tier0\n"
             'commits: _plugin\n    {{plugin_py}} "{{ratchet_plugin}}/scripts/commits.py"\n'
+            'cached: _plugin\n    {{plugin_py}} "{{ratchet_plugin}}/scripts/gate_cache.py"'
+            " --key k -- true\n"
         )[0],
         encoding="utf-8",
     )
@@ -1510,6 +1519,39 @@ def test_v017_available_opt_ins_covers_all_five_recommendations(tmp_path: Path) 
     (repo / ".agents/playbooks").mkdir(parents=True)
     (repo / ".agents/playbooks/ratchet.md").write_text(
         "---\nname: ratchet\n---\n", encoding="utf-8"
+    )
+    assert upgrade.available_opt_ins(repo) == ()
+
+
+def test_v023_available_opt_ins_surfaces_report_reuse_gate_cache_and_junit_slice(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "docs/process").mkdir(parents=True)
+    (repo / BINDING).write_text(
+        "# Binding\n\n## Shared reports\n\n| Report | Producer | Paths | Readers | Judged by |\n",
+        encoding="utf-8",
+    )
+    (repo / "justfile").write_text(
+        'tier0_gates := "lint"\n'
+        "check-push: plugin-pin\n    just tier0\n"
+        "test:\n"
+        '    python3 "$RATCHET_PLUGIN_DIR/scripts/report.py" suite --reader test\n',
+        encoding="utf-8",
+    )
+    found = dict(upgrade.available_opt_ins(repo))
+    assert "Local shared-report reuse (`report.py --reuse-tree`)" in found
+    assert "Content-addressed local gate cache (`scripts/gate_cache.py`)" in found
+    assert "Shared JUnit safeguard slicing (`scripts/junit_slice.py`)" in found
+
+    (repo / "justfile").write_text(
+        'tier0_gates := "lint"\n'
+        "check-push: plugin-pin\n    just tier0\n"
+        "test:\n"
+        '    python3 "$RATCHET_PLUGIN_DIR/scripts/report.py" suite --reader test --reuse-tree\n'
+        '    python3 "$RATCHET_PLUGIN_DIR/scripts/junit_slice.py" --report a.xml --match x\n'
+        '    python3 "$RATCHET_PLUGIN_DIR/scripts/gate_cache.py" --key lint -- true\n',
+        encoding="utf-8",
     )
     assert upgrade.available_opt_ins(repo) == ()
 

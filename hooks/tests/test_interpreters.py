@@ -488,3 +488,30 @@ def test_glob_characters_in_an_inline_program_do_not_match_guard_paths() -> None
     assert rules(lost, on_main) == []
     assert rules("python3 -c \"open('DESIGN.md', 'w').write('.x > * {')\"", on_main) == [P]
     assert rules("python3 -c \"import os; s = 'a * b'; os.unlink('LOCKED.md')\"", on_branch) == [W]
+
+
+def test_prose_punctuation_and_string_delimiter_dots_do_not_match_manifest_root() -> None:
+    files = (*FakeFilesystem().files, "/repo/DESIGN.md", "/repo/LOCKED.md", "/repo/.git/HEAD")
+    filesystem = FakeFilesystem(manifest=MANIFEST, files=files)
+    on_branch = make_guard(manifest=MANIFEST, filesystem=filesystem)
+    prose_unlink = (
+        "python3 - <<'PY'\n"
+        "import os\n"
+        'text = """Updated (`foo`) and `bar`."""\n'
+        "os.unlink('/tmp/notes.md')\n"
+        "PY"
+    )
+    assert rules(prose_unlink, on_branch) == []
+    split_unlink = (
+        "python3 - <<'PY'\n"
+        "import os\n"
+        "name = 'a.b.c'.split('.')[-1]\n"
+        "joined = '.'.join(['a', name])\n"
+        "os.unlink('/tmp/' + joined)\n"
+        "PY"
+    )
+    assert rules(split_unlink, on_branch) == []
+    assert rules("python3 -c \"import shutil; shutil.rmtree('.')\"", on_branch) != []
+    assert rules("python3 -c \"import os; os.remove('.')\"", on_branch) != []
+    assert "." in interpreters.named_paths("os.system('rm -rf .')")
+    assert "." not in interpreters.named_paths('s = "done (`x`)."')

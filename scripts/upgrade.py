@@ -458,7 +458,54 @@ def available_opt_ins(sandbox: Path) -> tuple[tuple[str, str], ...]:
             )
         )
     opt_ins.extend(_v017_opt_ins(sandbox, justfile))
+    opt_ins.extend(_v023_opt_ins(binding, justfile))
     return tuple(opt_ins)
+
+
+def _v023_opt_ins(binding: str, justfile: str) -> list[tuple[str, str]]:
+    opt_ins: list[tuple[str, str]] = []
+    code = justfile_text.code_of(justfile)
+    if "scripts/report.py" in code and "--reuse-tree" not in code:
+        opt_ins.append(
+            (
+                "Local shared-report reuse (`report.py --reuse-tree`)",
+                (
+                    "pass `--reuse-tree` (and optional `--input <path[:.ext,...]>` specs for"
+                    " multi-stack repos) to `scripts/report.py` readers so unchanged standalone"
+                    " local gate runs skip re-running shared producers (auto-bypassed in CI and"
+                    " `RATCHET_BITING`)"
+                ),
+            )
+        )
+    if "scripts/gate_cache.py" not in code and justfile_text.defines_variable(
+        justfile, "tier0_gates"
+    ):
+        opt_ins.append(
+            (
+                "Content-addressed local gate cache (`scripts/gate_cache.py`)",
+                (
+                    "wrap slow whole-tree local gates with `scripts/gate_cache.py --key <gate>"
+                    " --input <path[:.ext,...]> -- <cmd>` (auto-bypassed in CI; stays active"
+                    " under `RATCHET_BITING` so `just bite` proves input completeness)"
+                ),
+            )
+        )
+    if (
+        "scripts/report.py" in code
+        and "scripts/junit_slice.py" not in code
+        and "## Shared reports" in binding
+    ):
+        opt_ins.append(
+            (
+                "Shared JUnit safeguard slicing (`scripts/junit_slice.py`)",
+                (
+                    "read safeguard gate verdicts directly from the shared `suite` JUnit XML"
+                    " report with `scripts/junit_slice.py --report <xml> --match <prefix>`"
+                    " (keeping direct narrow execution when explicit paths are passed for bites)"
+                ),
+            )
+        )
+    return opt_ins
 
 
 def typed_findings(found: list[Finding], owed_ids: set[int]) -> list[AgentFinding | OwnerFinding]:

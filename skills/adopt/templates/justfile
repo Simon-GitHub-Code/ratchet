@@ -35,12 +35,16 @@ plugin_choice := ```
     if [ "$have" = "$want" ]; then printf 'D%s %s' "$want" "$rec"; exit 0; fi
     if [ "$file" = 1 ]; then
       safe_ver=; case "$want_ver" in ""|.|..|*/*) ;; *) safe_ver=$want_ver ;; esac
-      for root in "${rec%/*}" "${RATCHET_VERSIONS_DIR:-${HOME:+${HOME}/.ratchet/versions}}" "${CLAUDE_CONFIG_DIR:+${CLAUDE_CONFIG_DIR}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.claude/plugins/cache/ratchet/ratchet}" "${CODEX_HOME:+${CODEX_HOME}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.codex/plugins/cache/ratchet/ratchet}"; do
-        [ -n "$root" ] && [ -d "$root" ] || continue
-        if [ -n "$safe_ver" ]; then
+      roots=("${rec%/*}" "${RATCHET_VERSIONS_DIR:-${HOME:+${HOME}/.ratchet/versions}}" "${CLAUDE_CONFIG_DIR:+${CLAUDE_CONFIG_DIR}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.claude/plugins/cache/ratchet/ratchet}" "${CODEX_HOME:+${CODEX_HOME}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.codex/plugins/cache/ratchet/ratchet}")
+      if [ -n "$safe_ver" ]; then
+        for root in "${roots[@]}"; do
+          [ -n "$root" ] && [ -d "$root" ] || continue
           direct="$root/$safe_ver"
           [ "$direct" != "$rec" ] && [ -f "$direct/.claude-plugin/plugin.json" ] && [ "$(treeof "$direct" || true)" = "$want" ] && { printf 'D%s %s' "$want" "$direct"; exit 0; }
-        fi
+        done
+      fi
+      for root in "${roots[@]}"; do
+        [ -n "$root" ] && [ -d "$root" ] || continue
         for sibling in "$root"/*/; do
           sibling=${sibling%/}
           [ "$sibling" != "$rec" ] && [ "$sibling" != "$root/$safe_ver" ] && [ -f "$sibling/.claude-plugin/plugin.json" ] && [ "$(treeof "$sibling" || true)" = "$want" ] && { printf 'D%s %s' "$want" "$sibling"; exit 0; }
@@ -135,11 +139,12 @@ serial0 := ""
 serial1 := "--serial coverage mutation-changed"
 serial2 := ""
 
-configured_jobs := `git config --get ratchet.jobs 2>/dev/null || true`
+configured_jobs := if env_var_or_default("RATCHET_JOBS", "__UNSET__") != "__UNSET__" { "" } else { `git config --get ratchet.jobs 2>/dev/null || true` }
 jobs := env_var_or_default("RATCHET_JOBS", if configured_jobs == "" { num_cpus() } else { configured_jobs })
 
-configured_hook_jobs := `git config --get ratchet.hook-jobs 2>/dev/null || true`
-hook_jobs := env_var_or_default("RATCHET_HOOK_JOBS", if configured_hook_jobs == "" { num_cpus() } else { configured_hook_jobs })
+configured_hook_jobs := if env_var_or_default("RATCHET_HOOK_JOBS", "__UNSET__") != "__UNSET__" { "" } else { `git config --get ratchet.hook-jobs 2>/dev/null || true` }
+export RATCHET_HOOK_JOBS := env_var_or_default("RATCHET_HOOK_JOBS", if configured_hook_jobs == "" { num_cpus() } else { configured_hook_jobs })
+hook_jobs := RATCHET_HOOK_JOBS
 
 alone := "--alone mutation test-stability"
 

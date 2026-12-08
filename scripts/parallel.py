@@ -573,7 +573,7 @@ class Scheduler:
                     if self.halted:
                         self.stop_running()
             except BaseException:
-                self.stop_running()
+                self.stop_running(flush_output=True)
                 raise
 
     def not_started(self) -> list[str]:
@@ -704,7 +704,7 @@ class Scheduler:
         if self.fail_fast and not result.green:
             self.halted = True
 
-    def stop_running(self) -> None:
+    def stop_running(self, *, flush_output: bool = False) -> None:
         gates = list(self.live.values())
         self.live.clear()
         for gate in gates:
@@ -715,6 +715,13 @@ class Scheduler:
             if gate.process.pid > 0:
                 gatelib.stop_group(gate.process)
             self.monitor.unregister(gate.process.pid)
+            if flush_output:
+                gate.log.seek(0)
+                partial = gate.log.read().decode("utf-8", errors="replace").rstrip("\n")
+                if partial:
+                    elapsed = time.monotonic() - gate.started
+                    say(f"==> {gate.name} (stopped after {elapsed:.1f}s) <==")
+                    say(partial)
             gate.log.close()
             self.stopped.append(gate.name)
 

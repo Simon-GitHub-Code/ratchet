@@ -1,5 +1,7 @@
+import contextlib
 import fcntl
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -465,3 +467,62 @@ def test_obtain_records_producer_run_only_when_executed_in_a_real_run(
     assert records[0]["producer"] == "suite-report"
     assert records[0]["run"] == "run-rec"
     assert records[0]["tree"] == report.content_id(work)
+
+
+def test_obtain_unlocks_flock_even_when_producer_spawns_detached_daemon(
+    work: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    daemon_pid = tmp_path / "daemon.pid"
+    fake_just = work.parent / "tools" / "just"
+    fake_just.write_text(
+        "#!/bin/sh\n"
+        f"python3 -c 'import pathlib, subprocess; "
+        f'p = subprocess.Popen(["sleep", "30"], start_new_session=True, close_fds=False); '
+        f"pathlib.Path({str(daemon_pid)!r}).write_text(str(p.pid))'\n"
+        "echo built > out.txt\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(report.RUN, "run-daemon")
+    try:
+        assert ask(work) == 0
+        with (work / report.FOLDER / "suite-1of1.lock").open("w") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+    finally:
+        if daemon_pid.is_file():
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(daemon_pid.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+def test_reuse_tree_with_inputs_reuses_across_unrelated_edits_and_reruns_on_scoped_edit(
+    work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(report.RUN, raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("RATCHET_BITING", raising=False)
+    (work / "src").mkdir()
+    (work / "src/a.txt").write_text("one\n", encoding="utf-8")
+    (work / "docs.md").write_text("doc1\n", encoding="utf-8")
+    argv = [
+        "suite",
+        "--reader",
+        "test",
+        "--root",
+        str(work),
+        "--reuse-tree",
+        "--input",
+        "src:.txt",
+    ]
+    assert report.main(argv) == 0
+    capsys.readouterr()
+    assert runs(work) == 1
+
+    (work / "docs.md").write_text("doc2\n", encoding="utf-8")
+    assert report.main(argv) == 0
+    capsys.readouterr()
+    assert runs(work) == 1
+
+    (work / "src/a.txt").write_text("two\n", encoding="utf-8")
+    assert report.main(argv) == 0
+    capsys.readouterr()
+    assert runs(work) == 2
