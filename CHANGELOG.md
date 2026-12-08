@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.23.1
+
+This patch release holds pull request #574: dynamic shard matching in `already_proven.py` so default-branch push CI skips reliably after green pull requests, tier-1 `pages` lane filtering in `ci_jobs.py` so non-code pull requests do not spin up skipped code runners, and per-gate shard caps plus `tier2_long_matrix` support.
+
+Upgrade from 0.23.0 as the README's Upgrading section says. These changes reach the project:
+
+- **Dynamic shard matching in `scripts/already_proven.py` (#574).** Computes expected shard counts for `tier1_sharded` jobs directly from the verified merge base and checked-out tree via `ci_jobs.long_matrix(root, long, count=count, base=base)` instead of hardcoding `- Shards: N`, and fixes `ci_jobs.stability_shards` to inspect git diff rather than filesystem existence so sparse-checkout `shape` and full-checkout `proven` agree.
+- **Tier-1 `pages` lane filtering in `scripts/ci_jobs.py` (#574).** Adds `filter_tier1_shape` in `shape_planned` so pull requests classified in the `pages` lane omit tier-1 short and long jobs whose gates are all skipped, while keeping `already_proven.py` refusing to skip default-branch push CI for `pages`-lane pull requests.
+- **Per-gate shard caps and `tier2_long_matrix` (#574).** Adds `- Bite shards: N`, `- Mutation shards: N`, and `- Stability shards: N` under `## Speed`, emits `tier2_long_matrix` in `shape_tier2`, and updates `scripts/conformance.py` so `deep.yml` workflows opting into `tier2_long_matrix` pass conformance alongside existing `shards` + `count` workflows.
+
 ## 0.23.0
 
 This minor release holds pull request #571: diff-only gate scanning (`suppressions`, `markers`, `triggers`, `prose`), fast `content_id` and bounded `.ratchet/timing.jsonl` reads/trimming with exported `RATCHET_PYC_PREFIX`, Tier-1 `check-push` test coverage with local report reuse and conformance checks, and instruction-path guard parity plus optional mutation shard caps.
