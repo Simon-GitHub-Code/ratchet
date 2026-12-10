@@ -247,6 +247,8 @@ class Report:
     start: publish_check.Start | None = None
     named_gates: list[NamedGate] = field(default_factory=list)
     companions: dict[str, str] = field(default_factory=companions.pipeline_map)
+    worker_preamble: str = ""
+    role_skills: dict[str, list[str]] = field(default_factory=dict)
 
     def fail(self, check: str, detail: str, produce: str = "") -> None:
         self.ok = False
@@ -789,7 +791,14 @@ def check_hooks(report: Report, root: Path) -> None:
 
 
 def preflight(ref: str, root: Path, *, base: str, branch: str | None, gh: Runner) -> Report:
-    report = Report(ref=ref, base=base, label=ready_label(root))
+    report = Report(
+        ref=ref,
+        base=base,
+        label=ready_label(root),
+        companions=companions.pipeline_map(root=root),
+        worker_preamble=companions.worker_preamble(root=root),
+        role_skills=companions.stage_roles(root=root),
+    )
     ticket = fetch(ref, root, gh)
     if ticket is None:
         report.fail("ticket", f"{ref}: no such ticket (a number on the tracker, or a file path)")

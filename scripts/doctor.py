@@ -317,23 +317,55 @@ def check_hook_latency(
     return CheckResult("hook-latency", "pass", ", ".join(details), tuple(details))
 
 
+def _companion_config_details(cfg: companions.CompanionConfig) -> list[str]:
+    details: list[str] = []
+    if cfg.user_config is not None:
+        details.append(f"user config: {cfg.user_config}")
+    if cfg.repo_config is not None:
+        details.append(f"repo config: {cfg.repo_config}")
+    if cfg.preamble_lines:
+        details.append(f"worker preamble: {len(cfg.preamble_lines)} line(s)")
+    if cfg.roles:
+        active = ", ".join(
+            f"{role}={','.join(skills)}" for role, skills in sorted(cfg.roles.items())
+        )
+        details.append(f"role hooks: {active}")
+    return details
+
+
 def check_companions(root: Path, *, home: Path | None = None) -> CheckResult:
     installed = sorted(companions.installed_plugins(home=home))
+    discovered = companions.discover_plugins(home=home)
+    detected = sorted(set(installed) | set(discovered))
     problems = companions.check_all(home=home, root=root)
+    cfg = companions.resolve_config(root=root, home=home)
+    advisories = [f"advisory: {note}" for note in cfg.warnings]
+    details = [*problems, *_companion_config_details(cfg), *advisories]
     if problems:
         return CheckResult(
             "companions",
             "warn",
             f"{len(problems)} companion drift/health issue(s)",
-            tuple(problems),
+            tuple(details),
             f"python3 -E -s {PLUGIN_ROOT / 'scripts/companions.py'} --check --root {root}",
         )
-    if installed:
+    if advisories:
+        target = cfg.user_config if cfg.user_config is not None else cfg.repo_config
         return CheckResult(
             "companions",
-            "pass",
-            f"healthy ({', '.join(installed)})",
+            "warn",
+            f"{len(advisories)} companion config advisory note(s)",
+            tuple(details),
+            f"update {target}",
         )
+    action = ""
+    if discovered and cfg.user_config is None:
+        snippet = companions.discover_snippet(home=home)
+        details.append(f"opt-in ~/.ratchet/config.toml snippet:\n{snippet.rstrip()}")
+        action = f"python3 -E -s {PLUGIN_ROOT / 'scripts/companions.py'} --discover"
+    if detected or cfg.user_config is not None or cfg.repo_config is not None:
+        label = ", ".join(detected) if detected else "configured"
+        return CheckResult("companions", "pass", f"healthy ({label})", tuple(details), action)
     return CheckResult("companions", "pass", "standalone (no optional companions installed)")
 
 

@@ -19,7 +19,7 @@ disable-model-invocation: true
    It checks five areas:
    - **`pin-cache`:** verifies that the pinned release in `docs/process/binding.md` (or `.ratchet/version`) exists and matches its tree in `~/.ratchet/versions/` (`--repair-pins` repairs from a matching local copy; `--prune-pins` removes unreferenced stale versions).
    - **`hook-latency`:** times benign invocations of `hooks/guard.py` and `hooks/ci_watch.py` and flags slow or failing probes.
-   - **`companions`:** checks installed optional companion plugins and slug/playbook health via `scripts/companions.py`.
+   - **`companions`:** checks installed optional companion plugins, slug/playbook health, and user `~/.ratchet/config.toml` plus repository advisory `ratchet.toml` `[companions]` status via `scripts/companions.py`; flags missing configured `worker_preamble_files` as advisory notes and prints a copy-pasteable `~/.ratchet/config.toml` discovery snippet (`scripts/companions.py --discover`) only when unconfigured companion plugins are detected on disk (silent standalone).
    - **`ci-watch`:** inspects `<git-common-dir>/ratchet-ci-watch.json` and stale `.lock` files.
    - **`worktrees`:** lists prunable or temporary linked git worktrees belonging to this repository.
 
