@@ -179,6 +179,7 @@ ALLOWED = [
     "python3 -c \"print(open('DESIGN.md').read().replace('a', 'b', 1))\"",
     "python3 -c \"import re; print(re.sub('a', 'b', open('DESIGN.md').read()))\"",
     "python3 -c \"import os; print(os.path.exists('DESIGN.md'), os.getcwd())\"",
+    "python3 -c \"import os; print(os.getcwd(), open('DESIGN.md', 'r').read())\"",
     "python3 -c \"import os; print(os.stat('DESIGN.md').st_mtime)\"",
     "python3 -c \"import json; print(json.loads('{}'), 'DESIGN.md')\"",
     "python3 -c \"open('/tmp/out.txt','w').write('x')\"",
@@ -515,6 +516,8 @@ def test_prose_punctuation_and_string_delimiter_dots_do_not_match_manifest_root(
     assert rules("python3 -c \"import os; os.remove('.')\"", on_branch) != []
     assert "." in interpreters.named_paths("os.system('rm -rf .')")
     assert "." not in interpreters.named_paths('s = "done (`x`)."')
+    assert interpreters.git_commands("['git']") == []
+    assert interpreters.git_commands("['git', 'status']") == ["git status"]
 
 
 @pytest.mark.parametrize(

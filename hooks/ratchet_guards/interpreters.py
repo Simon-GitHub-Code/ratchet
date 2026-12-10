@@ -524,7 +524,16 @@ def _regex_analysis(
     return PythonAnalysis(writes=writes, removes=removes, call_name=None, git_commands=commands)
 
 
+_PYTHON_MAYBE = re.compile(
+    r"\b(?:open|write(?:_text|_bytes)?|touch|chmod|chown|truncate|unlink|remove(?:dirs)?|"
+    r"rename(?:s)?|replace|rmdir|symlink(?:_to)?|hardlink_to|link|system|popen|exec\w*|spawn\w*|"
+    r"shutil|subprocess|fileinput|inplace|O_(?:WRONLY|RDWR|CREAT|APPEND|TRUNC)|git)\b"
+)
+
+
 def analyze_python(program: str) -> PythonAnalysis:
+    if not _PYTHON_MAYBE.search(program):
+        return PythonAnalysis(writes=False, removes=False, call_name=None, git_commands=())
     try:
         tree = ast.parse(program)
     except SyntaxError:
