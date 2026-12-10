@@ -138,7 +138,12 @@ class Row:
 
     @property
     def gate(self) -> str:
-        return self.command.split()[-1] if self.command else ""
+        parts = self.command.split()
+        if not parts:
+            return ""
+        if parts[0] == "just" and len(parts) > 1:
+            return parts[1]
+        return parts[-1]
 
     @property
     def bound(self) -> bool:
@@ -152,10 +157,25 @@ def gate_rows(binding: str) -> list[Row]:
     return list(split_gates(binding)[0])
 
 
+GATES_HEADING = re.compile(r"(?m)^## Gates[ \t]*(?:\r?\n|$)")
+NEXT_SECTION = re.compile(r"(?m)^## ")
+
+
 @functools.lru_cache(maxsize=256)
 def split_gates(binding: str) -> tuple[tuple[Row, ...], str]:
-    before, marker, body = binding.partition("\n## Gates\n")
-    section, divider, after = body.partition("\n## ")
+    match = GATES_HEADING.search(binding)
+    if match is None:
+        return (), binding
+    before, marker, body = binding[: match.start()], match.group(0), binding[match.end() :]
+    next_heading = NEXT_SECTION.search(body)
+    if next_heading is None:
+        section, divider, after = body, "", ""
+    else:
+        section, divider, after = (
+            body[: next_heading.start()],
+            next_heading.group(0),
+            body[next_heading.end() :],
+        )
     kept: list[str] = []
     rows: list[Row] = []
     header = False

@@ -479,3 +479,65 @@ def test_trailing_html_comments_on_headings_and_bullets_are_stripped() -> None:
     assert markdown_text.with_section("## Telemetry", block, ["## Telemetry"])(commented) == (
         commented
     )
+
+
+def test_fenced_blocks_subsection_bounds_and_backticked_pipes_are_handled_cleanly() -> None:
+    doc = (
+        "# Top\n\n"
+        "## Real\n\n"
+        "```markdown\n"
+        "## Fake heading\n"
+        "- Fake: value\n"
+        "| A | B |\n"
+        "| - | - |\n"
+        "| fake | row |\n"
+        "```\n\n"
+        "~~~text\n"
+        "### Fake sub\n"
+        "~~~\n\n"
+        "- Real: kept\n\n"
+        "| Gate | Command |\n"
+        "| --- | --- |\n"
+        '| lint | `rg "foo|bar"` |\n'
+        "| esc | a \\| b |\n\n"
+        "### First sub\n\n"
+        "Sub body.\n\n"
+        "#### Deeper\n\n"
+        "Still inside first sub.\n\n"
+        "### Second sub\n\n"
+        "Other body.\n\n"
+        "## Next\n\n"
+        "After.\n"
+    )
+    assert not markdown_text.has_section(doc, "## Fake heading")
+    assert not markdown_text.has_section(doc, "### Fake sub")
+    assert markdown_text.bullets(markdown_text.section(doc, "## Real")) == {"Real": "kept"}
+
+    found = markdown_text.table(doc, "## Real")
+    assert found is not None
+    assert found.rows == (("lint", '`rg "foo|bar"`'), ("esc", r"a \| b"))
+    assert len(markdown_text.tables(doc, "## Real")) == 1
+    assert markdown_text.table_cells(markdown_text.section(doc, "## Real")) == [
+        ("lint", '`rg "foo|bar"`'),
+        ("esc", r"a \| b"),
+    ]
+
+    first_sub = markdown_text.section(doc, "### First sub")
+    assert "Sub body." in first_sub
+    assert "#### Deeper" in first_sub
+    assert "Still inside first sub." in first_sub
+    assert "Other body." not in first_sub
+    second_sub = markdown_text.section(doc, "### Second sub")
+    assert "Other body." in second_sub
+    assert "After." not in second_sub
+
+    fenced_table = (
+        "```\n| a | b |\n| - | - |\n| 1 | 22 |\n```\n\n| x | y |\n| - | - |\n| 1 | 22 |\n"
+    )
+    assert markdown_text.padded_tables(fenced_table) == (
+        "```\n| a | b |\n| - | - |\n| 1 | 22 |\n```\n\n"
+        "| x   | y   |\n| --- | --- |\n| 1   | 22  |\n"
+    )
+    unclosed = "## Asking the owner\n\n```"
+    added = section_wants("## What this is")(unclosed)
+    assert section_wants("## What this is")(added) == added

@@ -9,7 +9,6 @@ import math
 import os
 import stat
 import subprocess
-import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -198,7 +197,6 @@ def lines(path: Path, *, window: int | None = None) -> Iterator[bytes]:
 
 
 def trim(path: Path, *, max_bytes: int = MAX_BYTES, keep_bytes: int = KEEP_BYTES) -> bool:
-    temp: Path | None = None
     try:
         with os.fdopen(os.open(path, READ | os.O_NOFOLLOW), "rb") as handle:
             info = os.fstat(handle.fileno())
@@ -208,14 +206,8 @@ def trim(path: Path, *, max_bytes: int = MAX_BYTES, keep_bytes: int = KEEP_BYTES
             handle.seek(start)
             tail = handle.read()
         kept_tail = tail.partition(b"\n")[2] if start else tail
-        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        temp = Path(name)
-        with os.fdopen(fd, "wb") as out:
-            out.write(kept_tail)
-        temp.replace(path)
+        gatelib.atomic_write_bytes(path, kept_tail)
     except OSError:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
         return False
     return True
 

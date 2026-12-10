@@ -179,3 +179,95 @@ def test_gate_cache_handles_corrupt_cache_walk_dir_errors_and_cli_entry(
     with pytest.raises(SystemExit) as entry:
         runpy.run_path(gate_cache.__file__, run_name="__main__")
     assert entry.value.code == 0
+
+
+def test_gate_cache_skips_build_dirs_handles_missing_version_cmd_caps_output_and_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("RATCHET_NO_GATE_CACHE", raising=False)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "real.py").write_text("x = 1\n", encoding="utf-8")
+    for skipped in (
+        "node_modules",
+        ".venv",
+        ".venv-floor",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".ratchet",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+    ):
+        folder = src / skipped
+        folder.mkdir()
+        (folder / "noise.py").write_text("ignored\n", encoding="utf-8")
+    first_hash, _ = gate_cache.inputs_digest(tmp_path, ["src"])
+    (src / "node_modules" / "noise.py").write_text("changed\n", encoding="utf-8")
+    second_hash, _ = gate_cache.inputs_digest(tmp_path, ["src"])
+    assert first_hash == second_hash
+
+    monkeypatch.setattr(gate_cache, "MAX_CACHED_BYTES", 16)
+    report_rel = Path(".ratchet/cache-timing.jsonl")
+    argv = [
+        "--key",
+        "streamed",
+        "--root",
+        str(tmp_path),
+        "--input",
+        "src",
+        "--version-cmd",
+        "nonexistent-tool-xyz-588 --version",
+        "--report",
+        str(report_rel),
+        "--",
+        *_py_cmd(
+            "import sys; sys.stdout.write('A' * 10000); sys.stdout.flush();"
+            " sys.stderr.write('B' * 30)"
+        ),
+    ]
+    assert gate_cache.main(argv) == 0
+    first = capsys.readouterr()
+    assert first.out == "A" * 10000
+    assert first.err == "B" * 30
+    saved = json.loads((tmp_path / gate_cache.DEFAULT_CACHE_DIR / "streamed.json").read_text())
+    assert saved["stdout"] == "A" * 16
+    assert saved["stderr"] == "B" * 16
+
+    assert gate_cache.main(argv) == 0
+    second = capsys.readouterr()
+    assert second.out == "A" * 16
+    assert second.err == "B" * 16
+
+    abs_report = tmp_path / "abs-timing.jsonl"
+    monkeypatch.setenv("CI", "1")
+    assert (
+        gate_cache.main(
+            [
+                "--key",
+                "streamed",
+                "--root",
+                str(tmp_path),
+                "--report",
+                str(abs_report),
+                "--",
+                *_py_cmd("pass"),
+            ]
+        )
+        == 0
+    )
+    records = [
+        json.loads(line)
+        for line in (tmp_path / report_rel).read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(r["kind"], r["key"], r["outcome"], r["status"]) for r in records] == [
+        ("gate-cache", "streamed", "miss", 0),
+        ("gate-cache", "streamed", "hit", 0),
+    ]
+    bypass_records = [
+        json.loads(line) for line in abs_report.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(r["outcome"], r["status"]) for r in bypass_records] == [("bypass", 0)]

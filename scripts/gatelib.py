@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 import unproven
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    from collections.abc import Generator, Iterable, Mapping
     from types import FrameType
     from typing import TextIO
 
@@ -52,6 +52,7 @@ SCHEMA = 1
 SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 APPROVE = "approve"
 UNJUDGED = 3
+FALSY_ENV = frozenset({"", "0", "false", "no"})
 
 REPOSITORY_VARIABLES = frozenset(
     {
@@ -381,6 +382,43 @@ def state_dir(root: Path) -> Path:
 def subjects(root: Path, base: str, head: str = "HEAD") -> list[str]:
     listed = git(root, "log", "--no-merges", "--format=%s", f"{base}..{head}")
     return [line for line in (listed or "").splitlines() if line]
+
+
+def is_ci(env: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if env is None else env
+    return source.get("CI", "").strip().lower() not in FALSY_ENV
+
+
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    directory: Path | None = None,
+    prefix: str | None = None,
+    preserve_mode: bool = False,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}." if prefix is None else prefix,
+        dir=path.parent if directory is None else directory,
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if preserve_mode:
+            if path.is_file():
+                shutil.copymode(path, tmp)
+            else:
+                tmp.chmod(0o644)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def read_text(path: Path) -> str | None:

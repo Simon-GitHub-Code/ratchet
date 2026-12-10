@@ -337,3 +337,30 @@ def test_usage_errors_exit_2(arguments: list[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         sink(*arguments)
     assert caught.value.code == 2
+
+
+def test_case_insensitive_headers_and_rejected_errors_surface_even_when_signals_arrive() -> None:
+    with receiving() as receiver:
+        body = json.dumps(
+            {
+                "resourceLogs": [
+                    {
+                        "resource": {
+                            "attributes": [{"key": "service.name", "value": {"stringValue": "api"}}]
+                        },
+                        "scopeLogs": [{"logRecords": [{}]}],
+                    }
+                ]
+            }
+        ).encode()
+        headers = {"Content-Type": "Application/JSON", "Content-Encoding": "GZIP"}
+        assert post(receiver, "/v1/logs", gzip.compress(body), headers) == (
+            200,
+            b"{}",
+            "Application/JSON",
+        )
+        assert receiver.judge(["logs"], "api") == []
+        assert post(receiver, "/v1/traces", b"bad", headers)[0] == 400
+        problems = receiver.judge(["logs"], "api")
+        assert len(problems) == 1
+        assert problems[0].startswith("traces: an export could not be read: ")

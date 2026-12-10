@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import subprocess
 import sys
@@ -17,6 +18,17 @@ CONDITION = re.compile(r"\((\d+)/(\d+)\)")
 QUESTION = "coverage, absolute and ratcheted"
 EXCLUDED_FROM_SCAN = (".xml", ".toml", ".md", ".json", ".lock", ".d.ts")
 RUST_EXECUTABLE = re.compile(r"\bfn\s+[A-Za-z_]|#\[derive\(")
+C_TOKEN = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|/\*.*?\*/|//[^\n]*',
+    re.DOTALL,
+)
+GO_PACKAGE = re.compile(r"^\s*package\s+[A-Za-z_]\w*\s*;?\s*$")
+TS_JS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+TS_CONT_END = ("=", "|", "&", "?", ":", ",", "=>", "<")
+TS_CONT_START = ("|", "&", "?", ":", "=>", "extends")
+TS_TYPE_DECL = re.compile(
+    r"^(?:(?:export\s+(?:default\s+)?)?(?:interface|type|declare)\b|import\s+type\b)"
+)
 
 
 @dataclass
@@ -35,6 +47,13 @@ class Tally:
     branches: int = 0
     branches_hit: int = 0
     files: list[str] = field(default_factory=list)
+    _line_hits: dict[str, bool] = field(default_factory=dict, repr=False, compare=False)
+    _branch_hits: dict[str, dict[str, bool]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _branch_counts: dict[str, tuple[int, int]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @property
     def measured(self) -> bool:
@@ -45,6 +64,31 @@ class Tally:
             (self.lines, self.lines_hit) if kind == "line" else (self.branches, self.branches_hit)
         )
         return FULL if total == 0 else round(hit / total * 100, 1)
+
+    def record_line(self, number: str, *, hit: bool) -> None:
+        self._line_hits[number] = self._line_hits.get(number, False) or hit
+
+    def record_branch(self, line: str, branch_id: str, *, hit: bool) -> None:
+        by_line = self._branch_hits.setdefault(line, {})
+        by_line[branch_id] = by_line.get(branch_id, False) or hit
+
+    def record_branch_counts(self, line: str, hit: int, total: int) -> None:
+        prev_hit, prev_total = self._branch_counts.get(line, (0, 0))
+        self._branch_counts[line] = (max(prev_hit, hit), max(prev_total, total))
+
+    def sync(self) -> None:
+        self.lines = len(self._line_hits)
+        self.lines_hit = sum(self._line_hits.values())
+        branches = 0
+        branches_hit = 0
+        for line in set(self._branch_hits) | set(self._branch_counts):
+            named = self._branch_hits.get(line)
+            n_hit, n_total = (sum(named.values()), len(named)) if named is not None else (0, 0)
+            c_hit, c_total = self._branch_counts.get(line, (0, 0))
+            branches_hit += max(n_hit, c_hit)
+            branches += max(n_total, c_total)
+        self.branches = branches
+        self.branches_hit = branches_hit
 
 
 def groups(thresholds: dict[str, object]) -> list[Group]:
@@ -90,41 +134,42 @@ def measured(report: Path, root: Path, tallies: dict[str, Tally] | None = None) 
 def cobertura(report: Path, root: Path, tallies: dict[str, Tally]) -> None:
     tree = ET.parse(report)  # noqa: S314 # -- see the import
     sources = [s.text.strip() for s in tree.iter("source") if s.text and s.text.strip()]
+    seen: set[str] = set()
     for cls in tree.iter("class"):
         path = relative(cls.get("filename", ""), sources, root)
         tally = tallies.setdefault(path, Tally())
         tally.files = [path]
-        for line in cls.findall("lines/line"):
-            tally.lines += 1
-            tally.lines_hit += int(line.get("hits", "0")) > 0
+        seen.add(path)
+        for index, line in enumerate(cls.findall("lines/line")):
+            number = line.get("number") or f"#{index}"
+            tally.record_line(number, hit=int(line.get("hits", "0")) > 0)
             if match := CONDITION.search(line.get("condition-coverage", "")):
-                tally.branches_hit += int(match.group(1))
-                tally.branches += int(match.group(2))
+                tally.record_branch_counts(number, int(match.group(1)), int(match.group(2)))
+    for path in seen:
+        tallies[path].sync()
 
 
 def lcov(text: str, root: Path, tallies: dict[str, Tally]) -> int:
-    files: dict[str, dict[tuple[str, str], bool]] = {}
-    marks: dict[tuple[str, str], bool] = {}
+    seen: set[str] = set()
+    current: Tally | None = None
     for record in text.splitlines():
         kind, _, value = record.strip().partition(":")
         if kind == "SF":
-            marks = files.setdefault(relative(value, [], root), {})
+            path = relative(value, [], root)
+            current = tallies.setdefault(path, Tally())
+            current.files = [path]
+            seen.add(path)
+        elif current is None:
+            continue
         elif kind == "DA":
             line, hits = value.split(",")[:2]
-            marks[kind, line] = marks.get((kind, line), False) or int(hits) > 0
+            current.record_line(line, hit=int(hits) > 0)
         elif kind == "BRDA":
             where, _, taken = value.rpartition(",")
-            marks[kind, where] = marks.get((kind, where), False) or taken not in {"-", "0"}
-    for path, found in files.items():
-        tally = tallies.setdefault(path, Tally())
-        tally.files = [path]
-        lines = [hit for (kind, _), hit in found.items() if kind == "DA"]
-        branches = [hit for (kind, _), hit in found.items() if kind == "BRDA"]
-        tally.lines += len(lines)
-        tally.lines_hit += sum(lines)
-        tally.branches += len(branches)
-        tally.branches_hit += sum(branches)
-    return len(files)
+            current.record_branch(where.partition(",")[0], where, hit=taken not in {"-", "0"})
+    for path in seen:
+        tallies[path].sync()
+    return len(seen)
 
 
 def relative(filename: str, sources: list[str], root: Path) -> str:
@@ -244,9 +289,97 @@ class Scope:
     ignore: list[str] | None = None
 
 
+def _is_type_checking(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _py_body_executable(body: list[ast.stmt]) -> bool:
+    for stmt in body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)):
+            continue
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        if isinstance(stmt, ast.If) and _is_type_checking(stmt.test):
+            if _py_body_executable(stmt.orelse):
+                return True
+            continue
+        return True
+    return False
+
+
+def _py_has_executable(text: str) -> bool:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return True
+    return _py_body_executable(tree.body)
+
+
+def _strip_c_comments(text: str, *, erase_strings: bool = False) -> str:
+    return C_TOKEN.sub(
+        lambda m: " " if m.group(0).startswith("/") else ('""' if erase_strings else m.group(0)),
+        text,
+    )
+
+
+def _go_has_executable(text: str) -> bool:
+    stripped = _strip_c_comments(text)
+    return any(line.strip() and not GO_PACKAGE.match(line) for line in stripped.splitlines())
+
+
+def _collapse_brackets(text: str) -> str:
+    out: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "{([":
+            if depth == 0:
+                out.append(ch)
+            depth += 1
+        elif ch in "})]":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                out.append(ch)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _ts_statements(text: str) -> list[str]:
+    flat = _collapse_brackets(_strip_c_comments(text, erase_strings=True))
+    statements: list[str] = []
+    for raw_line in flat.splitlines():
+        for part in raw_line.split(";"):
+            piece = part.strip()
+            if not piece:
+                continue
+            if statements and (
+                statements[-1].endswith(TS_CONT_END) or piece.startswith(TS_CONT_START)
+            ):
+                statements[-1] = f"{statements[-1]} {piece}"
+            else:
+                statements.append(piece)
+    return statements
+
+
+def _ts_has_executable(text: str) -> bool:
+    return any(not TS_TYPE_DECL.match(stmt) for stmt in _ts_statements(text))
+
+
 def _has_executable_code(path: str, text: str) -> bool:
     if path.endswith(".rs"):
         return bool(RUST_EXECUTABLE.search(text))
+    if path.endswith(".py"):
+        return _py_has_executable(text)
+    if path.endswith(".go"):
+        return _go_has_executable(text)
+    if path.endswith(TS_JS_SUFFIXES):
+        return _ts_has_executable(text)
     return True
 
 

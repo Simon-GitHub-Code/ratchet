@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import difflib
 import fcntl
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -771,19 +769,7 @@ def write_order(changes: dict[str, Change]) -> list[str]:
 
 
 def write_atomically(path: Path, data: bytes, holder: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(dir=holder, prefix=TEMPORARY)
-    try:
-        with os.fdopen(handle, "wb") as out:
-            out.write(data)
-        if path.is_file():
-            shutil.copymode(path, temporary)
-        else:
-            Path(temporary).chmod(0o644)
-        Path(temporary).replace(path)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            Path(temporary).unlink()
+    gatelib.atomic_write_bytes(path, data, directory=holder, prefix=TEMPORARY, preserve_mode=True)
 
 
 def apply(root: Path, changes: dict[str, Change]) -> None:
