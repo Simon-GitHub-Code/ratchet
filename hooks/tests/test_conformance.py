@@ -2942,3 +2942,39 @@ def test_anti_bloat_proofs_and_upgrade_owed_transition(tmp_path: Path, repo: Pat
     assert any("split-responsibility-module" in problem for problem in owed_problems), owed_problems
     assert any("pass-through-wrapper" in problem for problem in owed_problems), owed_problems
     assert still_red(old_repo) == ([], [])
+
+
+def test_tier1_verification_wins_proofs_and_upgrade_owed_transition(
+    tmp_path: Path, repo: Path
+) -> None:
+    assert red(repo) == []
+    registry_path = repo / project_bite.REGISTRY
+    original = registry_path.read_text(encoding="utf-8")
+    for proof in (
+        "n-plus-one-query",
+        "fake-diverges-from-adapter",
+        "vacuous-or-skipped-test",
+        "undocumented-or-stale-config-flag",
+    ):
+        registry_path.write_text(
+            original.replace(f'proof = "{proof}"\n', ""),
+            encoding="utf-8",
+        )
+        found = red(repo)
+        assert any(proof in line for line in found), (proof, found)
+    registry_path.write_text(original, encoding="utf-8")
+
+    old_repo = adopted.copy(adopted.adopted("0.9.2"), tmp_path / "old-repo-wins")
+    write(str(project_bite.REGISTRY), OWN_BITES)(old_repo)
+    repos.commit(old_repo, "feat(core): older adopted repo before tier1 verification wins")
+    repos.branch(old_repo, "upgrade")
+    assert upgrade.main(["upgrade.py", "--root", str(old_repo), "--apply"]) == 0
+    owed_problems = [entry.problem for entry in owed.read(old_repo).entries]
+    for question in (
+        "bounded query and call amplification",
+        "test doubles match real adapters",
+        "no skipped or assertion-free tests",
+        "documented flags and env vars match code",
+    ):
+        assert any(question in problem for problem in owed_problems), (question, owed_problems)
+    assert still_red(old_repo) == ([], [])

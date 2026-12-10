@@ -121,6 +121,7 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | coverage, absolute and ratcheted | `ratchet` plugin `scripts/coverage_groups.py` over the suite's Cobertura or LCOV report | 1 | 100% for absolute paths; `quality/thresholds.toml` for the rest | `just coverage` |
 | diff coverage | | 1 | every changed line and branch | `just diff-coverage` |
 | test count did not fall | | 1 | the merge base's count | `just test-counts` |
+| no skipped or assertion-free tests | | 1 | zero unexpected skipped tests (`scripts/junit_slice.py --check-skipped`) and zero assertion-free tests | `just test-hygiene` |
 | changed tests run | the suites' own runners, through `ratchet` plugin `scripts/changed_tests.py` | 1 | the suites table of the Tests section | `just tests-changed` |
 | changed tests order-independent | | 1 | | `just test-stability-changed` |
 | changed-code mutation | the mutation tool, judged by `ratchet` plugin `scripts/mutation_survivors.py` | 1 | `quality/mutation-register.toml` | `just mutation-changed` |
@@ -133,8 +134,11 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | telemetry emitted | | 1 | the Telemetry section below | `just telemetry` |
 | changed flags off and on | | 1 | `flags.toml` against the merge base | `just flag-states` |
 | load smoke | `ratchet` plugin `scripts/load_smoke.py` inside `with_service.py` | 1 | zero errors; the Limits section below | `just load-smoke` |
+| bounded query and call amplification | | 1 | bounded storage and outbound call count per list or batch path | `just amplification-bounds` |
 | survives failing dependencies | | 1 | every outbound call has a timeout | `just dependency-faults` |
+| test doubles match real adapters | | 1 | shared contract suite passing against both test double and real adapter | `just double-parity` |
 | refuses bad configuration | | 1 | | `just config-refusal` |
+| documented flags and env vars match code | | 1 | every documented CLI flag, environment variable, and default matches code | `just config-doc-parity` |
 | shuts down gracefully | | 1 | the seconds it may take to exit | `just graceful-stop` |
 | every changed gate still bites | `ratchet` plugin `scripts/project_bite.py --changed` | 1 | `quality/bites.toml` | `just bite` |
 | public surface changed on purpose | | 1 | `quality/snapshots/` | `just api-check` |

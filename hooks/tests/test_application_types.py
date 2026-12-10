@@ -79,6 +79,10 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
         "no prose comments": ("prose-comment", "doc-comment"),
         "duplication": ("new-clone-introduced",),
         "hotspot complexity did not rise": ("hotspot-complexity-rose",),
+        "bounded query and call amplification": ("n-plus-one-query",),
+        "test doubles match real adapters": ("fake-diverges-from-adapter",),
+        "no skipped or assertion-free tests": ("vacuous-or-skipped-test",),
+        "documented flags and env vars match code": ("undocumented-or-stale-config-flag",),
         "telemetry emitted": ("outside-the-seam",),
         "changed flags off and on": ("broken-flag-state",),
         "load smoke": ("erroring-route",),
@@ -575,3 +579,25 @@ def test_stakes_profile_promotes_triggers_and_gates_high_stakes_questions() -> N
     assert list(cat.failures(bad_binding, [("mut", "later: life:depended-on")], ADRS)) == [
         "'- Stakes:' names 'custom'; write one of standard, high-consequence"
     ]
+
+
+def test_tier1_verification_wins_questions_and_triggers() -> None:
+    assert SHIPPED.trigger_of("no skipped or assertion-free tests") == "code:source"
+    assert (
+        SHIPPED.trigger_of("bounded query and call amplification")
+        == "code:entry-point and code:stored-format"
+    )
+    assert SHIPPED.trigger_of("test doubles match real adapters") == "code:outbound-call"
+    assert SHIPPED.trigger_of("documented flags and env vars match code") == "code:config-read"
+    assert {"bounded query and call amplification", "test doubles match real adapters"} <= (
+        SHIPPED.collections
+    )
+    assert SHIPPED.asked_of("bounded query and call amplification") == {"service", "app", "job"}
+    assert SHIPPED.asked_of("test doubles match real adapters") == set(SHIPPED.types)
+    assert SHIPPED.asked_of("no skipped or assertion-free tests") == set(SHIPPED.types)
+    assert SHIPPED.asked_of("documented flags and env vars match code") == {
+        "service",
+        "app",
+        "cli",
+        "job",
+    }

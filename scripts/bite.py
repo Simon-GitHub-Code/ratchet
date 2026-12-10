@@ -28,6 +28,7 @@ import feature_preflight
 import flags
 import gatelib
 import hooks_installed
+import junit_slice
 import load_smoke
 import lowered
 import markers
@@ -619,6 +620,26 @@ def behind_an_open_blocker(root: Path) -> None:
     commit(root, "docs(tracker): a blocker the owner has not agreed")
 
 
+JUNIT_CLEAN = '<testsuite><testcase classname="tests.core" name="test_ok"/></testsuite>\n'
+JUNIT_SKIPPED = (
+    '<testsuite><testcase classname="tests.core" name="test_ok"/>'
+    '<testcase classname="tests.core" name="test_skipped">'
+    '<skipped message="silent skip"/></testcase></testsuite>\n'
+)
+
+
+def junit_skipped_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    report = root / "junit.xml"
+    if not report.is_file():
+        write(root, "junit.xml", JUNIT_CLEAN)
+    return junit_slice.main(["--report", str(report), "--check-skipped"])
+
+
+def skipped_testcase(root: Path) -> None:
+    write(root, "junit.xml", JUNIT_SKIPPED)
+
+
 TOOL = "any-tool"
 ANY_TOOL = ["--tool", TOOL, "--mutants", "mutants.jsonl"]
 TICKET_REF = [TICKET_PATH]
@@ -711,6 +732,12 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
         "tier2-projection: a tier 2 gate near its ceiling",
         tier2_projection_gate,
         tier2_gate_near_ceiling,
+        [],
+    ),
+    (
+        "junit-slice: a skipped testcase in the report",
+        junit_skipped_gate,
+        skipped_testcase,
         [],
     ),
 ]
