@@ -84,7 +84,7 @@ text = "<what this adds, as someone using it would notice it>: should it stay hi
 
 [[ask]]
 key = "feature.open-question"
-skills = ["feature"]
+skills = ["feature", "drain"]
 kind = "product"
 text = "<the question the build stopped on, in the words of someone using the product>"
 
@@ -114,7 +114,7 @@ text = "<what the project now does that the way it is built did not plan for, an
 
 [[ask]]
 key = "architecture.program-design"
-skills = ["feature"]
+skills = ["feature", "drain"]
 kind = "architecture"
 text = "Before writing code for this cross-cutting change, does this layout of files, calls, and public functions match what you want?"
 
