@@ -221,10 +221,8 @@ pub fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
         .arg(cwd)
         .args(args)
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+        .ok()
+        .filter(|done| done.status.success())?;
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -633,6 +631,8 @@ mod tests {
         assert_eq!(git_output(&base, &["status"]), None);
         assert_eq!(merge_base_file(&base, "GLOSSARY.md"), None);
 
+        let _ = fs::write(base.join(".git"), [0xff, 0xfe]);
+        assert_eq!(git_dirs(&base), None);
         let _ = fs::write(base.join(".git"), "");
         assert_eq!(git_dirs(&base), None);
         let _ = fs::write(base.join(".git"), "invalid\n");
@@ -644,8 +644,12 @@ mod tests {
         let _ = fs::create_dir_all(&real_git);
         let _ = fs::write(base.join(".git"), "gitdir: actual-git\n");
         assert!(git_dirs(&base).is_some());
+        let _ = fs::write(real_git.join("commondir"), [0xff, 0xfe]);
+        assert_eq!(git_dirs(&base), None);
         let _ = fs::write(real_git.join("commondir"), "missing-common\n");
         assert!(git_dirs(&base).is_some());
+        let _ = fs::write(real_git.join("HEAD"), [0xff, 0xfe]);
+        assert_eq!(read_head(&real_git), None);
         let _ = fs::write(real_git.join("HEAD"), "   \n");
         assert_eq!(read_head(&real_git), None);
         let _ = fs::write(real_git.join("HEAD"), "ref: refs/heads/missing\n");
