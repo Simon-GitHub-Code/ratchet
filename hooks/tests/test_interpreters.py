@@ -515,3 +515,195 @@ def test_prose_punctuation_and_string_delimiter_dots_do_not_match_manifest_root(
     assert rules("python3 -c \"import os; os.remove('.')\"", on_branch) != []
     assert "." in interpreters.named_paths("os.system('rm -rf .')")
     assert "." not in interpreters.named_paths('s = "done (`x`)."')
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -c \"import os; os.symlink('/tmp/x', 'DESIGN.md')\"",
+        "python3 -c \"from os import symlink; symlink('/tmp/x', 'DESIGN.md')\"",
+        "python3 -c \"import os; os.link('/tmp/x', 'DESIGN.md')\"",
+        "python3 -c \"from pathlib import Path; Path('DESIGN.md').symlink_to('/tmp/x')\"",
+        "python3 -c \"from pathlib import Path; Path('DESIGN.md').hardlink_to('/tmp/x')\"",
+        "python3 -c \"import os; os.open('DESIGN.md', 1)\"",
+        "python3 -c \"import os; os.open('DESIGN.md', 2)\"",
+        "python3 -c \"import os; os.open('DESIGN.md', 64)\"",
+        "python3 -c \"import os; os.open('DESIGN.md', os.O_WRONLY | os.O_CREAT)\"",
+        "python3 -c \"from os import O_WRONLY; import os; os.open('DESIGN.md', O_WRONLY)\"",
+        "python3 -c \"import os; os.open('DESIGN.md', os.O_WRONLY | flags)\"",
+        "python3 -c \"import os; os.open('DESIGN.md', flags)\"",
+        "python3 -c \"import os; os.open('DESIGN.md')\"",
+        "python3 -c \"import os; os.write(fd, b'x'); p = 'DESIGN.md'\"",
+        "python3 -c \"from pathlib import Path; Path('DESIGN.md').replace(target='/tmp/x')\"",
+        "python3 -c \"open('DESIGN.md', mode_var)\"",
+        "python3 -c \"from pathlib import Path; Path('DESIGN.md').open(mode=mode_var)\"",
+        "python3 -c \"import subprocess; subprocess.run(['cp', '/tmp/x', 'DESIGN.md'])\"",
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['sed', '--in-place', 's/a/b/', 'DESIGN.md'])\""
+        ),
+        "python3 -c \"import subprocess; subprocess.run(['sed', flag, 'DESIGN.md'])\"",
+        "python3 -c \"import subprocess; subprocess.run(['sh', '-c', 'echo x > DESIGN.md'])\"",
+        "python3 -c \"import subprocess; subprocess.run('echo x > DESIGN.md', shell=True)\"",
+        "python3 -c \"import subprocess; subprocess.run(cmd, shell=True); p = 'DESIGN.md'\"",
+        "python3 -c \"import subprocess; subprocess.run('echo x > DESIGN.md')\"",
+        "python3 -c \"import subprocess; subprocess.run(cmd); p = 'DESIGN.md'\"",
+        "python3 -c \"import subprocess; subprocess.run([cmd, 'DESIGN.md'])\"",
+        "python3 -c \"import os; os.execvp('cp', ['cp', '/tmp/x', 'DESIGN.md'])\"",
+        "python3 -c \"open('DESIGN.md', 'w'\"",
+        "node -e \"require('fs').cpSync('/tmp/x', 'DESIGN.md')\"",
+        "node -e \"require('fs').cp('/tmp/x', 'DESIGN.md', () => {})\"",
+        "node -e \"require('fs').symlinkSync('/tmp/x', 'DESIGN.md')\"",
+        "node -e \"require('fs').symlink('/tmp/x', 'DESIGN.md', () => {})\"",
+        "node -e \"require('fs').linkSync('/tmp/x', 'DESIGN.md')\"",
+        "node -e \"require('fs').link('/tmp/x', 'DESIGN.md', () => {})\"",
+    ],
+)
+def test_concrete_interpreter_write_bypasses_are_denied_on_main(command: str) -> None:
+    assert rules(command, ON_MAIN) == [P]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -c \"import subprocess; print(open('DESIGN.md').read())\"",
+        (
+            "python3 -c \"import subprocess; subprocess.run(['git', 'status']); "
+            "print(open('DESIGN.md').read())\""
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['git', 'worktree', 'list']); "
+            "print(open('DESIGN.md').read())\""
+        ),
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['gh', 'issue', 'edit', '42', '--body', body]); "
+            "print(open('DESIGN.md').read())\""
+        ),
+        (
+            "python3 -c \"import subprocess; subprocess.run(['cargo', 'test']); "
+            "print(open('DESIGN.md').read())\""
+        ),
+        "python3 -c \"import subprocess; subprocess.run([]); print(open('DESIGN.md').read())\"",
+        "python3 -c \"import subprocess; subprocess.run(['sed', '-n', '1,5p', 'DESIGN.md'])\"",
+        (
+            "python3 -c \"import subprocess; subprocess.run('echo hi'); "
+            "print(open('DESIGN.md').read())\""
+        ),
+        "python3 -c \"import os; os.open('DESIGN.md', 0)\"",
+        "python3 -c \"import os; os.open('DESIGN.md', os.O_RDONLY)\"",
+        "python3 -c \"import fileinput; fileinput.input('DESIGN.md', inplace=False)\"",
+        "python3 -c \"Image.open(path); print(open('DESIGN.md').read())\"",
+        "python3 -c \"dt.replace(tzinfo=None); print(open('DESIGN.md').read())\"",
+        "python3 -c \"(lambda: None)(); print(open('DESIGN.md').read())\"",
+        "node -e \"const link = 'DESIGN.md'; console.log(link)\"",
+    ],
+)
+def test_read_only_subprocess_and_non_write_calls_pass_on_main(command: str) -> None:
+    assert rules(command, ON_MAIN) == []
+
+
+def test_str_replace_is_never_a_file_removal() -> None:
+    two_arg = interpreters.analyze_python("s.replace('a', 'b')")
+    three_arg = interpreters.analyze_python("s.replace('a', 'b', 1)")
+    path_arg = interpreters.analyze_python("Path('DESIGN.md').replace('/tmp/x')")
+    path_kw = interpreters.analyze_python("Path('DESIGN.md').replace(target='/tmp/x')")
+    os_rep = interpreters.analyze_python("import os; os.replace('a', 'b')")
+    assert two_arg == interpreters.PythonAnalysis(writes=False, removes=False)
+    assert three_arg == interpreters.PythonAnalysis(writes=False, removes=False)
+    assert path_arg == interpreters.PythonAnalysis(
+        writes=True, removes=True, call_name="Path.replace"
+    )
+    assert path_kw == interpreters.PythonAnalysis(
+        writes=True, removes=True, call_name="Path.replace"
+    )
+    assert os_rep == interpreters.PythonAnalysis(writes=True, removes=True, call_name="os.replace")
+
+
+def test_subprocess_git_extraction_respects_temp_cwd() -> None:
+    temp_dir = (
+        "python3 - <<'PY'\n"
+        "import subprocess, tempfile\n"
+        "from pathlib import Path\n"
+        "with tempfile.TemporaryDirectory() as td:\n"
+        "    repo = Path(td) / 'repo'\n"
+        "    subprocess.run(['git', 'branch', '-f', 'main'], cwd=td)\n"
+        "    subprocess.run(['git', 'push', '--force'], cwd=repo)\n"
+        "PY"
+    )
+    mkdtemp_and_tmp_path = (
+        "python3 - <<'PY'\n"
+        "import os, subprocess, tempfile\n"
+        "d = tempfile.TemporaryDirectory()\n"
+        "m = tempfile.mkdtemp()\n"
+        "subprocess.run(['git', 'push', '--force'], cwd=d.name)\n"
+        "subprocess.run(['git', 'push', '--force'], cwd=os.path.join(m, 'sub'))\n"
+        "subprocess.run(['git', 'push', '--force'], cwd=tmp_path)\n"
+        "subprocess.run(['git', 'push', '--force'], cwd=tmp_path / 'r')\n"
+        "subprocess.run(['git', 'push', '--force'], cwd='/tmp/scratch')\n"
+        "PY"
+    )
+    assert rules(temp_dir, GUARD) == []
+    assert rules(mkdtemp_and_tmp_path, GUARD) == []
+    assert rules(
+        "python3 -c \"import subprocess; subprocess.run(['git', 'push', '--force'])\"",
+        GUARD,
+    ) == ["force-push"]
+    assert rules(
+        "python3 -c \"import subprocess; subprocess.run(['git', 'push', '--force'], cwd=repo)\"",
+        GUARD,
+    ) == ["force-push"]
+    assert rules(
+        (
+            'python3 -c "import subprocess; '
+            "subprocess.run(['git', 'push', '--force'], cwd='/tmp/../repo')\""
+        ),
+        GUARD,
+    ) == ["force-push"]
+    assert rules(
+        "python3 -c \"import subprocess; subprocess.run(['sh', '-c', 'git push --force'])\"",
+        GUARD,
+    ) == ["force-push"]
+    assert rules(
+        "python3 -c \"import os; os.execvp('git', ['git', 'push', '--force'])\"",
+        GUARD,
+    ) == ["force-push"]
+
+
+def test_subprocess_rm_of_locked_path_is_denied_on_a_branch() -> None:
+    assert rules(
+        "python3 -c \"import subprocess; subprocess.run(['rm', 'LOCKED.md'])\"",
+        GUARD,
+    ) == [W]
+    assert rules(
+        "python3 -c \"import subprocess; subprocess.run('rm LOCKED.md', shell=True)\"",
+        GUARD,
+    ) == [W]
+
+
+def test_ast_dot_extraction_ignores_prose_fstrings_and_delimiters() -> None:
+    assert "." not in interpreters.named_paths("s = 'a . b'")
+    assert "." not in interpreters.named_paths("s = f'done {x} .'")
+    assert "." not in interpreters.named_paths("s = f'{a}.{b}'")
+    assert "." not in interpreters.named_paths("s = x.replace('_', '.')")
+    assert "." not in interpreters.named_paths("print('.')")
+    assert "." not in interpreters.named_paths("const x = 'a.b'.split('.'); const y = 'DESIGN.md'")
+    assert "." in interpreters.named_paths("d = '.'; shutil.rmtree(d)")
+    assert "." in interpreters.named_paths("subprocess.run(['rm', '-rf', '.'])")
+    assert "." in interpreters.named_paths("Path('.').unlink()")
+    assert "." in interpreters.named_paths("p.replace('.')")
+    assert "." in interpreters.named_paths("const x = '.'; require('fs').rmSync('.')")
+
+
+def test_detail_includes_triggering_call_name_while_preserving_message() -> None:
+    (verdict,) = verdicts("python3 -c \"import os; os.symlink('/tmp/x', 'DESIGN.md')\"", ON_MAIN)
+    base = (
+        f"an inline python3 program names DESIGN.md (design) and writes files. "
+        f"{interpreters.ADVICE}"
+    )
+    assert base in verdict.detail
+    assert "os.symlink" in verdict.detail
+    assert interpreters.detail("python3", "DESIGN.md", "design") == base
+    assert interpreters.detail("python3", "DESIGN.md", "design", call="open") == (
+        f"{base} (trigger: open)"
+    )
