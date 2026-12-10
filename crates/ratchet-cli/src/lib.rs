@@ -1,19 +1,26 @@
-use std::io::Write;
+use std::io::{self, Read, Write};
 
 use ratchet_core::{ExitCode, JsonValue, TARGET, VERSION};
-use ratchet_guards::PROTOCOL_VERSION;
+use ratchet_guards::{HookEvent, PROTOCOL_VERSION, RuntimeFormat, run_hook};
 
 const HELP_TEXT: &str = "\
 Usage: ratchet <command>
 
 Commands:
-  version [--json]  Print CLI version and target
-  self-check        Verify built-in guard protocol
-  help              Show this help message
+  hook <event> [--format <fmt>]  Run guard hook reading JSON from stdin
+  version [--json]               Print CLI version and target
+  self-check                     Verify built-in guard protocol
+  help                           Show this help message
+
+Events:
+  pre-tool, post-tool, stop, session-start, subagent-start
+
+Formats:
+  auto, claude, antigravity, codex, grok, pi, opencode, v2
 
 Options:
-  -V, --version     Print CLI version and target
-  -h, --help        Show this help message";
+  -V, --version                  Print CLI version and target
+  -h, --help                     Show this help message";
 
 #[must_use]
 pub fn version_json() -> String {
@@ -55,8 +62,68 @@ fn emit_self_check(ok: bool, stdout: &mut dyn Write, stderr: &mut dyn Write) -> 
     }
 }
 
+fn run_hook_command(
+    args: &[&str],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let Some((event_arg, rest)) = args.split_first() else {
+        let _ = writeln!(stderr, "ratchet hook: missing event (try --help)");
+        return ExitCode::Usage;
+    };
+    let Some(event) = HookEvent::from_cli_arg(event_arg) else {
+        let _ = writeln!(stderr, "ratchet hook: unknown event '{event_arg}'");
+        return ExitCode::Usage;
+    };
+    let mut format = RuntimeFormat::Auto;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i];
+        if arg == "--format" {
+            let Some(val) = rest.get(i + 1) else {
+                let _ = writeln!(stderr, "ratchet hook: --format requires a value");
+                return ExitCode::Usage;
+            };
+            let Some(parsed) = RuntimeFormat::parse(val) else {
+                let _ = writeln!(stderr, "ratchet hook: unknown format '{val}'");
+                return ExitCode::Usage;
+            };
+            format = parsed;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            let Some(parsed) = RuntimeFormat::parse(val) else {
+                let _ = writeln!(stderr, "ratchet hook: unknown format '{val}'");
+                return ExitCode::Usage;
+            };
+            format = parsed;
+            i += 1;
+        } else {
+            let _ = writeln!(stderr, "ratchet hook: unexpected argument '{arg}'");
+            return ExitCode::Usage;
+        }
+    }
+    let mut input = String::new();
+    if stdin.read_to_string(&mut input).is_err() {
+        let _ = writeln!(stderr, "ratchet hook: failed to read stdin");
+        return ExitCode::Error;
+    }
+    let fallback_cwd = std::env::current_dir().unwrap_or_default();
+    let rendered = run_hook(event, &input, format, &fallback_cwd);
+    if rendered.is_empty() {
+        ExitCode::Ok
+    } else {
+        write_line(stdout, &rendered)
+    }
+}
+
 #[must_use]
-pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
+pub fn run_with_stdin(
+    args: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     match refs.as_slice() {
         [] | ["-h" | "--help" | "help"] => write_line(stdout, HELP_TEXT),
@@ -65,6 +132,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> E
         }
         ["version", "--json"] => write_line(stdout, &version_json()),
         ["self-check"] => emit_self_check(ratchet_guards::self_check(), stdout, stderr),
+        ["hook", rest @ ..] => run_hook_command(rest, stdin, stdout, stderr),
         other => {
             let joined = other.join(" ");
             let _ = writeln!(stderr, "ratchet: unknown command '{joined}' (try --help)");
@@ -73,13 +141,19 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> E
     }
 }
 
+#[must_use]
+pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
+    let mut empty = io::empty();
+    run_with_stdin(args, &mut empty, stdout, stderr)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Write};
+    use std::io::{self, Cursor, Read, Write};
 
     use ratchet_core::{ExitCode, TARGET, VERSION};
 
-    use super::{emit_self_check, run, version_json};
+    use super::{emit_self_check, run, run_with_stdin, version_json};
 
     struct FailingWriter;
 
@@ -93,11 +167,30 @@ mod tests {
         }
     }
 
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+
     fn invoke(args: &[&str]) -> (ExitCode, String, String) {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run(&owned, &mut out, &mut err);
+        let stdout = String::from_utf8(out).unwrap_or_default();
+        let stderr = String::from_utf8(err).unwrap_or_default();
+        (code, stdout, stderr)
+    }
+
+    fn invoke_stdin(args: &[&str], input: &str) -> (ExitCode, String, String) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let mut cursor = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_stdin(&owned, &mut cursor, &mut out, &mut err);
         let stdout = String::from_utf8(out).unwrap_or_default();
         let stderr = String::from_utf8(err).unwrap_or_default();
         (code, stdout, stderr)
@@ -150,6 +243,46 @@ mod tests {
             String::from_utf8(err_buf).unwrap_or_default(),
             "ratchet: self-check failed\n"
         );
+    }
+
+    #[test]
+    fn hook_subcommand_parses_events_formats_and_errors() {
+        let echo =
+            "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo hi\"},\"cwd\":\"/tmp\"}";
+        let (code, out, err) = invoke_stdin(&["hook", "pre-tool"], echo);
+        assert_eq!(code, ExitCode::Ok);
+        assert_eq!(out, "");
+        assert_eq!(err, "");
+
+        let (code, out, err) = invoke_stdin(&["hook", "pre-tool", "--format", "v2"], echo);
+        assert_eq!(code, ExitCode::Ok);
+        assert!(out.contains("\"decision\":\"allow\""));
+        assert_eq!(err, "");
+
+        let (code, out, err) = invoke_stdin(&["hook", "pre-tool", "--format=antigravity"], echo);
+        assert_eq!(code, ExitCode::Ok);
+        assert_eq!(out, "{\"decision\":\"ask\"}\n");
+        assert_eq!(err, "");
+
+        for bad in [
+            &["hook"][..],
+            &["hook", "bad-event"][..],
+            &["hook", "pre-tool", "--format"][..],
+            &["hook", "pre-tool", "--format", "bad"][..],
+            &["hook", "pre-tool", "--format=bad"][..],
+            &["hook", "pre-tool", "--extra"][..],
+        ] {
+            let (c, _, e) = invoke_stdin(bad, echo);
+            assert_eq!(c, ExitCode::Usage);
+            assert_ne!(e, "");
+        }
+
+        let owned = vec![String::from("hook"), String::from("pre-tool")];
+        let mut reader = FailingReader;
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let read_err = run_with_stdin(&owned, &mut reader, &mut out_buf, &mut err_buf);
+        assert_eq!(read_err, ExitCode::Error);
     }
 
     #[test]

@@ -105,7 +105,8 @@ def test_each_missing_piece_names_what_produces_it(tmp_path: Path) -> None:
     root = repository(tmp_path, {"docs/agents/triage-labels.md": RECORD})
     report = run(root, "4", gh_returning(issue(body="## What to build\n\nA thing.\n", labels=())))
     assert checks(report) == ["conjecture", "label"]
-    assert "owner adds `## Conjecture`" in report.failures[0].produce
+    assert "owner adds `## Intent & Invariants`" in report.failures[0].produce
+    assert "`## Conjecture`" in report.failures[0].produce
     assert report.failures[1].produce == preflight.produce_for("label")
     assert "labels: []" in report.failures[1].detail
     closed = run(root, "4", gh_returning(issue(state="CLOSED")))
@@ -120,13 +121,23 @@ def test_each_missing_piece_names_what_produces_it(tmp_path: Path) -> None:
         "## Conjecture\n\nShort.\n\n## Next\n\nA long enough body under another heading.\n",
         "## Conjecture\n",
         "## Conjecture\n\n## Acceptance criteria\n\nSomething long enough to pass on its own.\n",
+        "## Intent & Invariants\n\nTBD\n",
+        "## Intent & Invariants\n",
     ],
 )
 def test_a_placeholder_conjecture_is_no_conjecture(tmp_path: Path, body: str) -> None:
     root = repository(tmp_path)
     report = run(root, "4", gh_returning(issue(body=body, labels=("ready-for-agent",))))
     assert checks(report) == ["conjecture"]
-    assert "states no conjecture" in report.failures[0].detail
+    assert "states no intent or invariants" in report.failures[0].detail
+
+
+def test_intent_and_invariants_heading_is_accepted_alongside_legacy_conjecture(
+    tmp_path: Path,
+) -> None:
+    root = repository(tmp_path)
+    modern = BODY.replace("## Conjecture", "## Intent & Invariants")
+    assert run(root, "4", gh_returning(issue(body=modern, labels=("ready-for-agent",)))).ok
 
 
 class ParentGh:
@@ -576,7 +587,7 @@ def test_a_ticket_of_a_service_says_how_it_is_operated(tmp_path: Path) -> None:
         " gain), `Security:` (the surface it adds: routes, inputs, who may call); write each, or"
         " `none` and why"
     )
-    assert "`/ratchet:conjecture <ticket>` writes" in silent.failures[0].produce
+    assert "`/ratchet:spec <ticket>` writes" in silent.failures[0].produce
 
 
 @pytest.mark.parametrize(
@@ -1137,7 +1148,7 @@ def test_a_part_that_names_no_parent_is_told_to_add_its_tickets_parent_line(
     said = report.failures[0].detail
     assert said.startswith("21: the part names no parent, and the ticket it was split from, #13,")
     assert 'names #12; add its line "Parent: #12" to the part' in said
-    assert "or run `/ratchet:conjecture 21`, which writes it" in said
+    assert "or run `/ratchet:spec 21`, which writes it" in said
     assert "lacks" not in said
     for name, line in (("bold", "**Parent:** `#12`"), ("noted", "Parent: #12 (the list spec)")):
         said = split_part(tmp_path / name, line).failures[0].detail

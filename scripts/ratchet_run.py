@@ -25,6 +25,11 @@ SELF_TIMED_COMMANDS = frozenset({"parallel", "budget", "ci-jobs"})
 
 REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "acceptance": ("acceptance.py", (), "Run acceptance checks against the served deliverable"),
+    "adr-tripwires": (
+        "adr_tripwires.py",
+        (),
+        "Evaluate executable ADR tripwires and the two-fail loop-breaker",
+    ),
     "already-proven": ("already_proven.py", (), "Check whether a commit is already proven in CI"),
     "application-types": (
         "application_types.py",

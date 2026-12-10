@@ -32,6 +32,15 @@ PIN = re.compile(
 )
 PIN_LINE = re.compile(r"^- Ratchet plugin: \S+ at \S+(?: tree \S+)?[ \t]*(?=\r?$)", re.MULTILINE)
 PLUGIN_REF = re.compile(r'repository:\s*\S*ratchet\S*?[,\s]+ref:\s*"?([^",\s}]+)')
+REUSABLE_USES = re.compile(
+    r"^([ \t]*uses:[ \t]*[\"']?Simon-GitHub-Code/ratchet/\.github/workflows/"
+    r"(reusable-(?:ci|deep|merge)\.yml)@)([^\s\"'#]+)",
+    re.MULTILINE,
+)
+REUSABLE_INPUT_REF = re.compile(
+    r"^([ \t]*ratchet_ref:[ \t]*[\"']?)([^\s\"'#]+)",
+    re.MULTILINE,
+)
 CHECKED = "RATCHET_PLUGIN_CHECKED"
 RUNNER = "## Runner"
 WORKFLOWS = Path(".github/workflows")
@@ -265,8 +274,21 @@ def line_for(plugin: Path) -> str:
     return f"- Ratchet plugin: {version} at {commit} tree {tree or f'<the tree of {version}>'}"
 
 
+def reusable_calls(text: str) -> list[tuple[str, str]]:
+    return [(match.group(2), match.group(3)) for match in REUSABLE_USES.finditer(text)]
+
+
+def reusable_input_refs(text: str) -> list[str]:
+    return [match.group(2) for match in REUSABLE_INPUT_REF.finditer(text)]
+
+
 def refs(text: str) -> set[str]:
-    return set(PLUGIN_REF.findall(text))
+    found = set(PLUGIN_REF.findall(text))
+    calls = reusable_calls(text)
+    if calls:
+        found.update(ref for _, ref in calls)
+        found.update(reusable_input_refs(text))
+    return found
 
 
 def with_refs(commit: str) -> gatelib.Want:
@@ -274,7 +296,14 @@ def with_refs(commit: str) -> gatelib.Want:
         whole, start = match.group(0), match.start()
         return whole[: match.start(1) - start] + commit + whole[match.end(1) - start :]
 
-    return lambda text: PLUGIN_REF.sub(set_ref, text or "")
+    def rewrite(text: str | None) -> str:
+        updated = PLUGIN_REF.sub(set_ref, text or "")
+        if not REUSABLE_USES.search(updated):
+            return updated
+        updated = REUSABLE_USES.sub(lambda m: f"{m.group(1)}{commit}", updated)
+        return REUSABLE_INPUT_REF.sub(lambda m: f"{m.group(1)}{commit}", updated)
+
+    return rewrite
 
 
 def with_pin(line: str) -> gatelib.Want:

@@ -125,19 +125,71 @@ def resolve_preflight_script(workflow_args: object, js_path: Path) -> Path:
     return js_path.resolve().parents[1] / "scripts/feature_preflight.py"
 
 
-def _load_checkpoint_module(js_path: Path) -> Any:
+def _load_script_module(js_path: Path, filename: str, module_name: str) -> Any:
     scripts_dir = js_path.resolve().parents[1] / "scripts"
-    module_path = scripts_dir / "run_checkpoint.py"
+    module_path = scripts_dir / filename
     if not module_path.is_file():
         return None
+    existing = sys.modules.get(module_name)
+    if existing is not None and getattr(existing, "__file__", None) == str(module_path):
+        return existing
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
-    spec = importlib.util.spec_from_file_location("_ratchet_run_checkpoint", module_path)
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
     if spec is None or spec.loader is None:
         return None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(module_name, None)
+        raise
     return module
+
+
+def _load_checkpoint_module(js_path: Path) -> Any:
+    return _load_script_module(js_path, "run_checkpoint.py", "_ratchet_run_checkpoint")
+
+
+def _load_companions_module(js_path: Path) -> Any:
+    return _load_script_module(js_path, "companions.py", "_ratchet_companions")
+
+
+def load_worker_preamble(
+    js_path: Path,
+    *,
+    root: Path | None = None,
+    workflow_args: object = None,
+) -> str:
+    if isinstance(workflow_args, dict):
+        for container in (
+            workflow_args.get("rejudge"),
+            workflow_args.get("ciFix"),
+            workflow_args,
+        ):
+            if isinstance(container, dict):
+                raw = container.get("workerPreamble")
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+    comp_mod = _load_companions_module(js_path)
+    if comp_mod is None:
+        return ""
+    return str(comp_mod.worker_preamble(root=root)).strip()
+
+
+def _compose_prompt(prompt: str, *, worker_preamble: str, stance_text: str) -> str:
+    body = prompt
+    if worker_preamble:
+        if body.startswith(f"{worker_preamble}\n\n"):
+            body = body[len(worker_preamble) + 2 :]
+        elif body.startswith(f"{worker_preamble}\n"):
+            body = body[len(worker_preamble) + 1 :]
+    if stance_text and STANCE_HEADING not in body:
+        body = f"{stance_text}\n\n{body}"
+    if worker_preamble and not (body.startswith(f"{worker_preamble}\n") or body == worker_preamble):
+        return f"{worker_preamble}\n\n{body}"
+    return body
 
 
 STANCE_HEADING = "## The stance"
@@ -186,6 +238,8 @@ def _preflight_error(detail: str, produce: str) -> dict[str, Any]:
         "deployed": True,
         "flag": {"form": "unasked", "key": None},
         "companions": None,
+        "worker_preamble": "",
+        "role_skills": None,
         "failures": [{"check": "script", "detail": detail, "produce": produce}],
         "output": detail,
     }
@@ -199,6 +253,8 @@ def _normalize_preflight(parsed: dict[str, Any], combined: str) -> dict[str, Any
         else {"form": "unasked", "key": None}
     )
     companions = parsed.get("companions")
+    worker_preamble = parsed.get("worker_preamble")
+    role_skills = parsed.get("role_skills")
     return {
         "ok": bool(parsed.get("ok")),
         "number": parsed.get("number"),
@@ -213,6 +269,8 @@ def _normalize_preflight(parsed: dict[str, Any], combined: str) -> dict[str, Any
         "deployed": bool(parsed.get("deployed", True)),
         "flag": normalized_flag,
         "companions": companions if isinstance(companions, dict) else None,
+        "worker_preamble": worker_preamble.strip() if isinstance(worker_preamble, str) else "",
+        "role_skills": role_skills if isinstance(role_skills, dict) else None,
         "failures": parsed.get("failures") if isinstance(parsed.get("failures"), list) else [],
         "output": combined,
     }
@@ -347,6 +405,9 @@ async def run_pipeline(
             if loaded is not None:
                 args_dict["checkpoint"] = loaded
 
+    stance_text = load_stance(js_path) if inject_stance else ""
+    preamble_text = load_worker_preamble(js_path, root=cp_root, workflow_args=args_dict)
+
     proc = await asyncio.create_subprocess_exec(
         node,
         "--no-warnings",
@@ -370,7 +431,6 @@ async def run_pipeline(
             proc.stdin.write(raw)
             await proc.stdin.drain()
 
-    stance_text = load_stance(js_path) if inject_stance else ""
     current_phase: str | None = None
 
     def set_phase(name: str) -> None:
@@ -380,6 +440,7 @@ async def run_pipeline(
             phase(name)
 
     async def handle_agent(msg: dict[str, Any]) -> None:
+        nonlocal preamble_text
         req_id = msg["id"]
         label = msg["label"] or None
         msg_phase = msg.get("phase")
@@ -390,11 +451,17 @@ async def run_pipeline(
             if direct_preflight and label == "preflight" and isinstance(args_dict, dict):
                 runner = preflight_runner or run_preflight_direct
                 answer = await runner(args_dict, js_path=js_path)
+                if isinstance(answer, dict):
+                    pf_preamble = answer.get("worker_preamble")
+                    if isinstance(pf_preamble, str) and pf_preamble.strip():
+                        preamble_text = pf_preamble.strip()
                 await send({"op": "reply", "id": req_id, "ok": True, "result": answer})
                 return
-            prompt = msg["prompt"]
-            if stance_text and STANCE_HEADING not in prompt:
-                prompt = f"{stance_text}\n\n{prompt}"
+            prompt = _compose_prompt(
+                msg["prompt"],
+                worker_preamble=preamble_text,
+                stance_text=stance_text,
+            )
             call_kwargs = _agent_kwargs(
                 agent,
                 schema=msg["schema"],

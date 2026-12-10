@@ -67,7 +67,19 @@ const DEFAULT_COMPANIONS = {
   benchmark_checklist: '',
   ui_design: '',
 }
+const STAGE_ROLE_KEYS = ['spec', 'holdout', 'write', 'critic', 'review', 'fix', 'ui']
+const EMPTY_COMPANION_CONFIG = { worker_preamble: '', roles: {}, pipeline: null }
 let COMPANIONS = companionsOf(REJUDGE && REJUDGE.companions ? REJUDGE.companions : ARGS.companions)
+let WORKER_PREAMBLE = cleanPreamble(
+  (REJUDGE && REJUDGE.workerPreamble) || (CI_FIX && CI_FIX.workerPreamble) || ARGS.workerPreamble
+)
+let ROLE_SKILLS = roleSkillsOf(
+  (REJUDGE && REJUDGE.roleSkills) || (CI_FIX && CI_FIX.roleSkills) || ARGS.roleSkills
+)
+
+function cleanPreamble(raw) {
+  return typeof raw === 'string' ? raw.trim() : ''
+}
 
 function companionsOf(raw) {
   const out = { ...DEFAULT_COMPANIONS }
@@ -76,6 +88,104 @@ function companionsOf(raw) {
     if (typeof raw[key] === 'string') out[key] = raw[key].trim()
   }
   return out
+}
+
+function hasAnyCompanions(map) {
+  return Object.keys(DEFAULT_COMPANIONS).some(key => Boolean(map && map[key]))
+}
+
+function roleSkillsOf(raw) {
+  const out = Object.fromEntries(STAGE_ROLE_KEYS.map(key => [key, []]))
+  if (!raw || typeof raw !== 'object') return out
+  for (const key of STAGE_ROLE_KEYS) {
+    const entry = raw[key]
+    const items = typeof entry === 'string' ? [entry] : (Array.isArray(entry) ? entry : [])
+    const seen = []
+    for (const item of items) {
+      const cleaned = typeof item === 'string' ? item.trim() : ''
+      if (cleaned && !seen.includes(cleaned)) seen.push(cleaned)
+    }
+    out[key] = seen
+  }
+  return out
+}
+
+function hasAnyRoleSkills(map) {
+  return STAGE_ROLE_KEYS.some(key => Array.isArray(map && map[key]) && map[key].length > 0)
+}
+
+function roleSkillsNote(stage, intro = '') {
+  const skills = ROLE_SKILLS[stage] || []
+  if (!skills.length) return ''
+  const listed = skills.map(skill => `\`${skill}\``).join(', ')
+  if (intro) return `\n${intro} ${listed}.`
+  return `\nConfigured companion skills for \`${stage}\`: load and apply ${listed} alongside the method rules above (Ratchet gates and guard paths still win on merge safety).`
+}
+
+function expandHomePath(raw, osMod, pathMod) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  if (trimmed === '~') return osMod.homedir()
+  if (trimmed.startsWith('~/')) return pathMod.join(osMod.homedir(), trimmed.slice(2))
+  return trimmed
+}
+
+function resolveCompanionsScript(fsMod, pathMod) {
+  const candidates = []
+  if (PREFLIGHT_SCRIPT) candidates.push(pathMod.join(pathMod.dirname(PREFLIGHT_SCRIPT), 'companions.py'))
+  if (typeof process !== 'undefined' && Array.isArray(process.argv) && process.argv[1]) {
+    const argvPath = String(process.argv[1])
+    if (argvPath.endsWith('pipeline.js')) {
+      candidates.push(pathMod.resolve(pathMod.dirname(argvPath), '..', 'scripts', 'companions.py'))
+    }
+  }
+  if (typeof process !== 'undefined' && process.env) {
+    if (process.env.CLAUDE_PLUGIN_ROOT) {
+      candidates.push(pathMod.join(process.env.CLAUDE_PLUGIN_ROOT, 'scripts', 'companions.py'))
+    }
+    if (process.env.RATCHET_PLUGIN) {
+      candidates.push(pathMod.join(process.env.RATCHET_PLUGIN, 'scripts', 'companions.py'))
+    }
+  }
+  return candidates.find(candidate => candidate && fsMod.existsSync(candidate)) || ''
+}
+
+function loadLocalCompanionConfig() {
+  if (typeof process === 'undefined') return EMPTY_COMPANION_CONFIG
+  const fsMod = builtinModule('node:fs')
+  const pathMod = builtinModule('node:path')
+  const osMod = builtinModule('node:os')
+  const cpMod = builtinModule('node:child_process')
+  if (!fsMod || !pathMod || !osMod || !cpMod) return EMPTY_COMPANION_CONFIG
+  const env = process.env || {}
+  const userPath = expandHomePath(env.RATCHET_USER_CONFIG, osMod, pathMod) ||
+    pathMod.join(osMod.homedir(), '.ratchet', 'config.toml')
+  const repoPath = ROOT ? pathMod.join(ROOT, 'ratchet.toml') : ''
+  if (!fsMod.existsSync(userPath) && !(repoPath && fsMod.existsSync(repoPath))) {
+    return EMPTY_COMPANION_CONFIG
+  }
+  const script = resolveCompanionsScript(fsMod, pathMod)
+  if (!script) return EMPTY_COMPANION_CONFIG
+  const argv = ['-E', '-s', '-B', script, '--config']
+  if (ROOT) argv.push('--root', ROOT)
+  try {
+    const stdout = cpMod.execFileSync('python3', argv, { encoding: 'utf8', timeout: 5000 })
+    const parsed = JSON.parse(stdout)
+    return parsed && typeof parsed === 'object' ? parsed : EMPTY_COMPANION_CONFIG
+  } catch (_error) {
+    return EMPTY_COMPANION_CONFIG
+  }
+}
+
+const LOCAL_COMPANION_CONFIG = loadLocalCompanionConfig()
+if (!WORKER_PREAMBLE && LOCAL_COMPANION_CONFIG.worker_preamble) {
+  WORKER_PREAMBLE = cleanPreamble(LOCAL_COMPANION_CONFIG.worker_preamble)
+}
+if (!hasAnyRoleSkills(ROLE_SKILLS) && LOCAL_COMPANION_CONFIG.roles) {
+  ROLE_SKILLS = roleSkillsOf(LOCAL_COMPANION_CONFIG.roles)
+}
+if (!hasAnyCompanions(COMPANIONS) && LOCAL_COMPANION_CONFIG.pipeline) {
+  COMPANIONS = companionsOf(LOCAL_COMPANION_CONFIG.pipeline)
 }
 
 function companionStep(skill, withSkill, standalone) {
@@ -1012,6 +1122,18 @@ const PREFLIGHT_SCHEMA = {
       ),
       additionalProperties: false,
     },
+    worker_preamble: {
+      type: ['string', 'null'],
+      description: 'the "worker_preamble" field, verbatim: configured worker preamble lines from user or repository companion config, or empty string when absent',
+    },
+    role_skills: {
+      type: ['object', 'null'],
+      description: 'the "role_skills" field, verbatim: configured companion skills keyed by pipeline stage, or null when absent',
+      properties: Object.fromEntries(
+        STAGE_ROLE_KEYS.map(key => [key, { type: 'array', items: { type: 'string' } }])
+      ),
+      additionalProperties: false,
+    },
     failures: {
       type: 'array',
       description: 'the "failures" field, verbatim; when the script could not run, one entry with check "script"',
@@ -1167,7 +1289,7 @@ ${deployedNote()}
 2. ${INPUT_READINGS}
 3. Read each line under \`## Neighbouring cases\` of spec.md as you read an input case. A line that
    holds the behaviour for fewer values than its test uses, with no assumption in spec.md giving
-   the reason, leaves a promise bent: read that promise as \`bent\`, with the line as \`specLine\`.
+   the reason, leaves a promise bent: read that promise as \`bent\`, with the line as \`specLine\`.${roleSkillsNote('holdout')}
 
 Read what the ticket says, not what you would have built. Your final output is consumed by a
 script, not a human: return only the structured object.`
@@ -1192,8 +1314,8 @@ Run, in a single Bash call, ${where}:
 ${enter}    ${PLUGIN_PY} ${script} ${shellWord(REF)} --root .${baseFlag}${branchFlag}
 
 It prints a JSON object on stdout ({ ok, ref, failures: [{ check, detail, produce }], number,
-title, slug, branch, base, label, critic, critic_reason, parent, deployed, flag, companions }) and a verdict line on stderr. Return that JSON's fields in the
-structured result, verbatim (including "companions"), plus the full output. Do not fix, label, edit or commit anything,
+title, slug, branch, base, label, critic, critic_reason, parent, deployed, flag, companions, worker_preamble, role_skills }) and a verdict line on stderr. Return that JSON's fields in the
+structured result, verbatim (including "companions", "worker_preamble", and "role_skills"), plus the full output. Do not fix, label, edit or commit anything,
 and do not re-run with different arguments. If it prints no JSON object, return ok: false with
 one failure { check: "script", detail: <what it printed, verbatim>, produce: <one of these two> }.
 When Python cannot open the script itself, produce is "install the ratchet plugin; the skill
@@ -1228,7 +1350,7 @@ ${companionStep(
   COMPANIONS.codebase_design,
   skill => `Load the \`${skill}\` skill too, and use its vocabulary (module,\ninterface, depth, seam, adapter) for the Design section: where the feature lives, which seams\nit adds or changes, and deep modules over shallow wrappers.`,
   'Use deep-module design vocabulary (module, interface, depth, seam, adapter) for the Design section: where the feature lives, which seams it adds or changes, and deep modules over shallow wrappers.'
-)}${COMPANIONS.architect ? `\nUse \`${COMPANIONS.architect}\` to sketch types, signatures, and module boundaries before finalizing spec.md.` : ''}${COMPANIONS.blast_radius ? `\nWhen the ticket alters a shared seam or public contract, apply \`${COMPANIONS.blast_radius}\` to verify what callers outside the diff could break.` : ''}
+)}${COMPANIONS.architect ? `\nUse \`${COMPANIONS.architect}\` to sketch types, signatures, and module boundaries before finalizing spec.md.` : ''}${COMPANIONS.blast_radius ? `\nWhen the ticket alters a shared seam or public contract, apply \`${COMPANIONS.blast_radius}\` to verify what callers outside the diff could break.` : ''}${roleSkillsNote('spec')}${roleSkillsNote('holdout', 'Configured holdout-test skills for failing acceptance tests:')}${roleSkillsNote('ui', 'If the change touches a user interface, also apply configured UI skills:')}
 ${lastRunNote()}${amendNote(gaps)}
 Inputs you may read:
 - The ticket: ${ticketHint()}
@@ -1460,7 +1582,7 @@ ${companionStep(
   COMPANIONS.ui_design,
   skill => `load \`${skill}\` as well: \`shape\` before you build the surface,\n\`polish\` before you return, and DESIGN.md is the standard you build to.`,
   'build to DESIGN.md (or PRODUCT.md when DESIGN.md does not yet exist) as the visual standard.'
-)} Visually verify every new
+)}${roleSkillsNote('write')}${roleSkillsNote('ui', spec.touchesUI ? 'Configured UI skills for this interface change:' : 'If the change touches a user interface, also apply configured UI skills:')} Visually verify every new
 or changed screen, route, component, and interactive state before returning: boot the live
 deliverable (via binding.md's \`start\` convenience entry point or the project's preview command),
 capture rendered screenshots to temporary scratch space (never commit scratch screenshots), inspect
@@ -1508,7 +1630,7 @@ ${companionStep(
   COMPANIONS.tdd,
   skill => `Load the \`${skill}\` skill and work one slice at a time.`,
   'Work one vertical slice at a time (red-green-refactor).'
-)}${COMPANIONS.diagnosing_bugs ? ` Use \`${COMPANIONS.diagnosing_bugs}\` to isolate the root cause before editing.` : ''}${iteration >= 2 && COMPANIONS.attack_the_premise ? ` This is fix round ${iteration}: apply \`${COMPANIONS.attack_the_premise}\` — state and directly test the shared premise behind the failed fix before patching again.` : ''} ${spec.touchesUI ? 'This feature touches a user interface (`touchesUI: true`): after your fix, re-boot the live deliverable, re-capture and visually inspect screenshots of the affected surfaces (in temp/scratch space, never committed), and return the updated proof in `visualVerification`.' : 'If your fix alters any user-facing UI, visually verify the rendered result by screenshot and return `visualVerification` with `applicable: true`; otherwise return `visualVerification` with `applicable: false` and empty fields.'}
+)}${COMPANIONS.diagnosing_bugs ? ` Use \`${COMPANIONS.diagnosing_bugs}\` to isolate the root cause before editing.` : ''}${iteration >= 2 && COMPANIONS.attack_the_premise ? ` This is fix round ${iteration}: apply \`${COMPANIONS.attack_the_premise}\` — state and directly test the shared premise behind the failed fix before patching again.` : ''}${roleSkillsNote('fix')}${roleSkillsNote('ui', spec.touchesUI ? 'Configured UI skills for this interface fix:' : 'If your fix alters a user interface, also apply configured UI skills:')} ${spec.touchesUI ? 'This feature touches a user interface (`touchesUI: true`): after your fix, re-boot the live deliverable, re-capture and visually inspect screenshots of the affected surfaces (in temp/scratch space, never committed), and return the updated proof in `visualVerification`.' : 'If your fix alters any user-facing UI, visually verify the rendered result by screenshot and return `visualVerification` with `applicable: true`; otherwise return `visualVerification` with `applicable: false` and empty fields.'}
 
 Findings you MUST resolve (blocker, major, or a test the critic kept failing):
 ${JSON.stringify(blockingFindings, null, 2)}
@@ -1562,7 +1684,7 @@ Inputs you may read:
       git log --oneline --end-of-options ${shellWord(`${BRANCH}..${BASE}`)}
 
 - AGENTS.md, GLOSSARY.md, docs/process/binding.md, docs/adr/
-${stagingLines(conflicts)}
+${stagingLines(conflicts)}${roleSkillsNote('fix')}
 Do this, in order:
 1. Run the first line below. If it fails, run the second.
 
@@ -1682,7 +1804,7 @@ Do all of the following and report evidence for each:
   COMPANIONS.ui_design,
   skill => `if the change touches one, load \`${skill}\` and run its \`audit\`\n   and \`critique\` on the surface; each finding they prove is a finding here, judged against\n   DESIGN.md.`,
   'if the change touches one, audit and critique the rendered surface against DESIGN.md; each defect proven by a run or screenshot is a finding here.'
-)}${COMPANIONS.interrogate ? `\n6a. Adversarial review: apply \`${COMPANIONS.interrogate}\` — actively try to break the change and keep only findings proven by a run.` : ''}${COMPANIONS.blast_radius ? ` Check \`${COMPANIONS.blast_radius}\` beyond the diff for callers and invariants that could break.` : ''}${COMPANIONS.benchmark_checklist ? ` For any performance or budget claim, vet it against \`${COMPANIONS.benchmark_checklist}\`.` : ''}
+)}${COMPANIONS.interrogate ? `\n6a. Adversarial review: apply \`${COMPANIONS.interrogate}\` — actively try to break the change and keep only findings proven by a run.` : ''}${COMPANIONS.blast_radius ? ` Check \`${COMPANIONS.blast_radius}\` beyond the diff for callers and invariants that could break.` : ''}${COMPANIONS.benchmark_checklist ? ` For any performance or budget claim, vet it against \`${COMPANIONS.benchmark_checklist}\`.` : ''}${roleSkillsNote('critic')}${roleSkillsNote('ui', 'If the change touches a user interface, also apply configured UI skills:')}
 7. Guard paths: run \`guard-diff\` and put every guard path it lists in \`guardFilesChanged\`.
    Grade each by the Guard paths line of the severity list below; a finding on a changed
    guard path is titled "guard path changed: <path>", and the gate disputes are those under
@@ -1781,7 +1903,7 @@ ${companionStep(
   COMPANIONS.codebase_design,
   skill => `Load the \`${skill}\` skill for axis F and\nuse its vocabulary.`,
   'Use deep-module design vocabulary (module, interface, depth, seam, adapter) for axis F.'
-)} Record every issue with axis, severity, location and evidence:
+)}${roleSkillsNote('review')}${roleSkillsNote('ui', spec.touchesUI ? 'Configured UI review skills:' : 'If the diff touches a user interface, also apply configured UI skills:')} Record every issue with axis, severity, location and evidence:
 A. Spec conformance: does each Given/When/Then acceptance criterion have a test and an
    implementation that satisfies it? Any criterion silently narrowed? Any test weakened,
    skipped or deleted? Any behaviour added that the spec does not ask for? Hold each recorded
@@ -2449,15 +2571,23 @@ function isTransientText(text) {
   return TRANSIENT_PATTERN.test(String(text || ''))
 }
 
+function withWorkerPreamble(prompt) {
+  const text = String(prompt)
+  if (!WORKER_PREAMBLE) return text
+  if (text.startsWith(`${WORKER_PREAMBLE}\n`) || text === WORKER_PREAMBLE) return text
+  return `${WORKER_PREAMBLE}\n\n${text}`
+}
+
 async function callAgent(prompt, options) {
+  const fullPrompt = withWorkerPreamble(prompt)
   try {
-    return await agent(prompt, options)
+    return await agent(fullPrompt, options)
   } catch (error) {
     const message = error && error.message ? error.message : String(error)
     if (ARGS.retryTransient !== false && TRANSIENT_STATE.retries < 1 && isTransientText(message)) {
       TRANSIENT_STATE.retries += 1
       log(`Transient error on ${options && options.label ? options.label : 'agent'} (${message}); automatic retry 1/1`)
-      return await agent(prompt, options)
+      return await agent(fullPrompt, options)
     }
     throw error
   }
@@ -2575,7 +2705,7 @@ function ciFixPrompt(spec, cards, rawCard, attempt, maxAttempts, allowTransientR
   return `${PREAMBLE}
 You are the CI FIX agent (attempt ${attempt} of ${maxAttempts}) for feature \`${spec.slug}\` of this repository.
 ${commonRules('fix')}
-${retryGuidance}
+${retryGuidance}${roleSkillsNote('fix')}
 
 Per-job failure cards from \`scripts/watch_ci.py\`:
 ${JSON.stringify(cards, null, 2)}
@@ -2875,6 +3005,13 @@ PARENT = typeof preflight.parent === 'string' ? preflight.parent.trim() : ''
 DEPLOYED = preflight.deployed !== false
 FLAG = flagOf(preflight.flag, DEPLOYED)
 if (preflight.companions && typeof preflight.companions === 'object') COMPANIONS = companionsOf(preflight.companions)
+if (typeof preflight.worker_preamble === 'string' && preflight.worker_preamble.trim()) {
+  WORKER_PREAMBLE = cleanPreamble(preflight.worker_preamble)
+}
+if (preflight.role_skills && typeof preflight.role_skills === 'object') {
+  const preflightRoles = roleSkillsOf(preflight.role_skills)
+  if (hasAnyRoleSkills(preflightRoles)) ROLE_SKILLS = preflightRoles
+}
 const unfitPreflight = unfitArgument()
 if (unfitPreflight) return unfitPreflight
 CRITIC = preflight.critic !== false

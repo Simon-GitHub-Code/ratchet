@@ -1,0 +1,350 @@
+name: reusable-ci
+on:
+  workflow_call:
+    inputs:
+      ratchet_ref:
+        description: Pinned commit SHA or tag of Simon-GitHub-Code/ratchet
+        required: true
+        type: string
+      runner:
+        description: GitHub Actions runner label
+        required: false
+        type: string
+        default: ubuntu-latest
+      setup_command:
+        description: Optional repo-local toolchain setup command run before gates
+        required: false
+        type: string
+        default: ""
+      tier0_recipe:
+        description: Justfile recipe name for tier 0
+        required: false
+        type: string
+        default: tier0
+      tier1_recipe:
+        description: Justfile recipe name for tier 1 (defaults to ci-job routing)
+        required: false
+        type: string
+        default: tier1
+      cache_path:
+        description: Repo-local cache path to restore and save between CI runs
+        required: false
+        type: string
+        default: .ratchet/cache
+      cache_key_files:
+        description: Glob pattern for lockfiles hashed into the CI cache key
+        required: false
+        type: string
+        default: "**/*.lock"
+      timeout_minutes:
+        description: Per-job timeout in minutes for tier 0 and tier 1 jobs
+        required: false
+        type: number
+        default: 20
+permissions:
+  contents: read
+concurrency:
+  group: reusable-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  RATCHET_PLUGIN: ${{ github.workspace }}/ratchet
+  RATCHET_RUN: ${{ github.run_id }}
+jobs:
+  proven:
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Simon-GitHub-Code/ratchet
+          ref: ${{ inputs.ratchet_ref }}
+          path: ratchet
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          skip=false
+          tmp="$(mktemp -d)"
+          trap 'echo "skip=$skip" >> "$GITHUB_OUTPUT"; [ -n "${tmp:-}" ] && rm -rf "$tmp"' EXIT
+          [ -n "$tmp" ] || exit 0
+          head="$(git rev-parse --verify -q HEAD^2 2>/dev/null || true)"
+          if [ -z "$head" ]; then
+            head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '.[0].head.sha // empty' 2>/dev/null)" || head=""
+          fi
+          [ -n "$head" ] || exit 0
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${head}&event=pull_request&status=completed&per_page=100" > "$tmp/runs.json" || exit 0
+          python3 "$RATCHET_PLUGIN/scripts/already_proven.py" select \
+            --root . \
+            --repository "$GITHUB_REPOSITORY" \
+            --base-branch "$GITHUB_REF_NAME" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --head "$head" \
+            --runs "$tmp/runs.json" \
+            --output "$tmp/select.out" || exit 0
+          run_id="$(sed -n 's/^run_id=//p' "$tmp/select.out" | head -n 1)"
+          [ -n "$run_id" ] || exit 0
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" > "$tmp/run.json" || exit 0
+          mkdir -p "$tmp/proven" "$tmp/timings" || exit 0
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name proven --dir "$tmp/proven" || exit 0
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --pattern "timing-*" --dir "$tmp/timings" || exit 0
+          python3 "$RATCHET_PLUGIN/scripts/already_proven.py" judge \
+            --root . \
+            --repository "$GITHUB_REPOSITORY" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --head "$head" \
+            --run "$tmp/run.json" \
+            --proven "$tmp/proven/proven.json" \
+            --timings "$tmp/timings" \
+            --output "$tmp/judge.out" || exit 0
+          if grep -qx "skip=true" "$tmp/judge.out" 2>/dev/null; then
+            skip=true
+          fi
+  shape:
+    if: ${{ !cancelled() && (needs.proven.result == 'skipped' || needs.proven.outputs.skip != 'true') }}
+    needs: proven
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.shards.outputs.list }}
+      count: ${{ steps.shards.outputs.count }}
+      tier1: ${{ steps.shards.outputs.tier1 }}
+      tier1_long: ${{ steps.shards.outputs.tier1_long }}
+      tier1_long_matrix: ${{ steps.shards.outputs.tier1_long_matrix }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          sparse-checkout: |
+            justfile
+            docs/process/binding.md
+            quality/bites.toml
+            quality/bites
+            guards/manifest.toml
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Simon-GitHub-Code/ratchet
+          ref: ${{ inputs.ratchet_ref }}
+          path: ratchet
+      - id: shards
+        run: |
+          mkdir -p .ratchet
+          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --output "$GITHUB_OUTPUT"
+          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --output .ratchet/ci-base.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ci-base
+          path: .ratchet/ci-base.txt
+  tier0:
+    if: ${{ !cancelled() && (needs.proven.result == 'skipped' || needs.proven.outputs.skip != 'true') }}
+    needs: proven
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Simon-GitHub-Code/ratchet
+          ref: ${{ inputs.ratchet_ref }}
+          path: ratchet
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache
+        with:
+          path: |
+            ${{ inputs.cache_path }}
+            .ratchet/timing.jsonl
+          key: tier0-${{ runner.os }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
+          restore-keys: |
+            tier0-${{ runner.os }}-
+      - env:
+          CACHE_PATH: ${{ inputs.cache_path }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: python3 "$RATCHET_PLUGIN/scripts/cache_restore.py" --report .ratchet/timing.jsonl --hit "$CACHE_HIT" -- "$CACHE_PATH"
+      - if: inputs.setup_command != ''
+        env:
+          SETUP_COMMAND: ${{ inputs.setup_command }}
+        run: bash -euo pipefail -c "$SETUP_COMMAND"
+      - env:
+          TIER0_RECIPE: ${{ inputs.tier0_recipe }}
+        run: python3 "$RATCHET_PLUGIN/scripts/budget.py" tier0 --over report --report .ratchet/timing.jsonl -- just "$TIER0_RECIPE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: timing-tier0
+          path: .ratchet/timing.jsonl
+      - if: github.event_name == 'pull_request'
+        run: python3 "$RATCHET_PLUGIN/scripts/already_proven.py" record --out .ratchet/proven.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'pull_request'
+        with:
+          name: proven
+          path: .ratchet/proven.json
+  tier1:
+    if: ${{ !cancelled() && needs.shape.result == 'success' && needs.shape.outputs.tier1 != '[]' }}
+    needs: shape
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(needs.shape.outputs.tier1) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Simon-GitHub-Code/ratchet
+          ref: ${{ inputs.ratchet_ref }}
+          path: ratchet
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache
+        with:
+          path: |
+            ${{ inputs.cache_path }}
+            .ratchet/timing.jsonl
+          key: tier1-${{ runner.os }}-${{ matrix.gate }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
+          restore-keys: |
+            tier1-${{ runner.os }}-${{ matrix.gate }}-
+      - env:
+          CACHE_PATH: ${{ inputs.cache_path }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: python3 "$RATCHET_PLUGIN/scripts/cache_restore.py" --report .ratchet/timing.jsonl --hit "$CACHE_HIT" -- "$CACHE_PATH"
+      - if: inputs.setup_command != ''
+        env:
+          SETUP_COMMAND: ${{ inputs.setup_command }}
+        run: bash -euo pipefail -c "$SETUP_COMMAND"
+      - env:
+          GATE: ${{ matrix.gate }}
+          TIER1_RECIPE: ${{ inputs.tier1_recipe }}
+        run: |
+          if [ "$TIER1_RECIPE" = "tier1" ]; then
+            python3 "$RATCHET_PLUGIN/scripts/budget.py" "$GATE" --tier tier1 --over report --report .ratchet/timing.jsonl -- just ci-job "$GATE"
+          else
+            python3 "$RATCHET_PLUGIN/scripts/budget.py" "$GATE" --tier tier1 --over report --report .ratchet/timing.jsonl -- just "$TIER1_RECIPE" "$GATE"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: timing-${{ matrix.gate }}
+          path: .ratchet/timing.jsonl
+  tier1-long:
+    if: ${{ !cancelled() && needs.shape.result == 'success' && needs.shape.outputs.tier1_long != '[]' }}
+    needs: shape
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.shape.outputs.tier1_long_matrix) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Simon-GitHub-Code/ratchet
+          ref: ${{ inputs.ratchet_ref }}
+          path: ratchet
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: cache
+        with:
+          path: |
+            ${{ inputs.cache_path }}
+            .ratchet/timing.jsonl
+          key: tier1-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
+          restore-keys: |
+            tier1-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-
+      - env:
+          CACHE_PATH: ${{ inputs.cache_path }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: python3 "$RATCHET_PLUGIN/scripts/cache_restore.py" --report .ratchet/timing.jsonl --hit "$CACHE_HIT" -- "$CACHE_PATH"
+      - if: inputs.setup_command != ''
+        env:
+          SETUP_COMMAND: ${{ inputs.setup_command }}
+        run: bash -euo pipefail -c "$SETUP_COMMAND"
+      - env:
+          GATE: ${{ matrix.gate }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
+          TIER1_RECIPE: ${{ inputs.tier1_recipe }}
+        run: |
+          if [ "$TIER1_RECIPE" = "tier1" ]; then
+            python3 "$RATCHET_PLUGIN/scripts/budget.py" "$GATE" --tier tier1 --over report --report .ratchet/timing.jsonl -- just ci-job "$GATE"
+          else
+            python3 "$RATCHET_PLUGIN/scripts/budget.py" "$GATE" --tier tier1 --over report --report .ratchet/timing.jsonl -- just "$TIER1_RECIPE" "$GATE"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: timing-${{ matrix.gate }}-${{ matrix.shard }}
+          path: .ratchet/timing.jsonl
+  loop:
+    if: always() && !cancelled() && (needs.proven.result == 'skipped' || needs.proven.outputs.skip != 'true')
+    needs: [proven, tier0, shape, tier1, tier1-long]
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Simon-GitHub-Code/ratchet
+          ref: ${{ inputs.ratchet_ref }}
+          path: ratchet
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .ratchet/timing.jsonl
+          key: loop-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            loop-${{ runner.os }}-
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: always() && !cancelled()
+        continue-on-error: true
+        with:
+          pattern: timing-*
+          path: .ratchet/timings
+      - id: judge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set +e
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" --paginate > "$RUNNER_TEMP/jobs.json"
+          jobs_status=$?
+          set -e
+          place=default-branch
+          if [ "$EVENT_NAME" = pull_request ]; then place=pull-request; fi
+          python3 "$RATCHET_PLUGIN/scripts/forge_runs.py" loop \
+            --workflow .github/workflows/ci.yml \
+            --jobs "$RUNNER_TEMP/jobs.json" \
+            --jobs-status "$jobs_status" \
+            --artifacts .ratchet/timings \
+            --place "$place" \
+            --root . \
+            --report .ratchet/timing.jsonl
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        if: always() && !cancelled()
+        with:
+          path: .ratchet/timing.jsonl
+          key: loop-${{ runner.os }}-${{ github.run_id }}

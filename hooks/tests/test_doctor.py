@@ -218,6 +218,96 @@ def test_companions_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert "drift: missing slug" in drifted.details
 
 
+def test_companions_check_opt_in_discovery_and_config_advisories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RATCHET_USER_CONFIG", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+
+    standalone = doctor.check_companions(repo, home=home)
+    assert standalone.status == "pass"
+    assert "standalone" in standalone.summary
+    assert standalone.details == ()
+    assert standalone.action == ""
+
+    acme = home / ".gemini/config/plugins/acme/skills/code-review"
+    acme.mkdir(parents=True)
+    (acme / "SKILL.md").write_text("---\nname: code-review\n---\n", encoding="utf-8")
+    worker = home / ".gemini/config/plugins/acme/skills/worker.md"
+    worker.write_text("rules\n", encoding="utf-8")
+
+    discovered = doctor.check_companions(repo, home=home)
+    assert discovered.status == "pass"
+    assert "acme" in discovered.summary
+    assert any("opt-in ~/.ratchet/config.toml snippet" in d for d in discovered.details)
+    assert any("worker_preamble_files" in d for d in discovered.details)
+    assert "--discover" in discovered.action
+
+    user_cfg = home / ".ratchet/config.toml"
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text(
+        f'worker_preamble_files = ["{worker}", "{home / "missing-worker.md"}"]\n'
+        '[companions.roles]\nreview = "acme:code-review"\n',
+        encoding="utf-8",
+    )
+    advisory = doctor.check_companions(repo, home=home)
+    assert advisory.status == "warn"
+    assert "advisory" in advisory.summary
+    assert any("missing worker preamble file" in d for d in advisory.details)
+    assert str(user_cfg) in advisory.action
+
+
+def test_companions_check_configured_status_and_repo_toml_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RATCHET_USER_CONFIG", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / "home"
+    acme = home / ".gemini/config/plugins/acme/skills/code-review"
+    acme.mkdir(parents=True)
+    (acme / "SKILL.md").write_text("---\nname: code-review\n---\n", encoding="utf-8")
+    worker = home / ".gemini/config/plugins/acme/skills/worker.md"
+    worker.write_text("rules\n", encoding="utf-8")
+    user_cfg = home / ".ratchet/config.toml"
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text(
+        f'worker_preamble_files = ["{worker}"]\n[companions.roles]\nreview = "acme:code-review"\n',
+        encoding="utf-8",
+    )
+    (repo / "ratchet.toml").write_text(
+        '[companions.roles]\nspec = "uninstalled:spec"\n',
+        encoding="utf-8",
+    )
+    configured = doctor.check_companions(repo, home=home)
+    assert configured.status == "pass"
+    assert any("user config:" in d for d in configured.details)
+    assert any("repo config:" in d for d in configured.details)
+    assert any("worker preamble: 1 line(s)" in d for d in configured.details)
+    assert any("role hooks: review=acme:code-review" in d for d in configured.details)
+    assert not any("opt-in ~/.ratchet/config.toml snippet" in d for d in configured.details)
+    assert configured.action == ""
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    bad_repo = tmp_path / "bad-repo"
+    bad_repo.mkdir()
+    (bad_repo / "ratchet.toml").write_text("broken = [toml\n", encoding="utf-8")
+    bad_toml = doctor.check_companions(bad_repo, home=empty_home)
+    assert bad_toml.status == "warn"
+    assert str(bad_repo / "ratchet.toml") in bad_toml.action
+
+    clean_repo = tmp_path / "clean-repo"
+    clean_repo.mkdir()
+    (clean_repo / "ratchet.toml").write_text("[companions]\n", encoding="utf-8")
+    repo_only = doctor.check_companions(clean_repo, home=empty_home)
+    assert repo_only.status == "pass"
+    assert "configured" in repo_only.summary
+
+
 def test_ci_watch_and_locks_check(tmp_path: Path) -> None:
     assert doctor.check_ci_watch_and_locks(tmp_path).status == "pass"
 

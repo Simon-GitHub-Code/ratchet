@@ -15,6 +15,7 @@ This command is read-only. It edits nothing, commits nothing and asks no questio
 Pass any of these flags to `audit.py` when requested by the owner:
 
 - `--fast`: skip slow live hook probes for a sub-second static and recorded scorecard.
+- `--run-tripwire-commands`: execute declared `kind: command` ADR tripwires in addition to telemetry tripwires.
 - `--area <guards|bites|speed|ci|formal|lifecycle>`: scope the audit to one or more areas (repeatable).
 - `--fix-plan`: emit a concrete one-branch remediation plan handoff ordered from blocking (`red`) to debt (`warn`).
 - `--format text|json|sarif`: render human text, machine JSON (`--json` alias), or SARIF 2.1.0 output.
@@ -28,7 +29,7 @@ Pass any of these flags to `audit.py` when requested by the owner:
    python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/audit.py" --root .
    ```
 
-   The full scorecard covers seventeen deterministic areas: `conformance`, `plugin-pin`, `pin-cache`, `hooks`, `hook-latency`, `settings`, `incidents`, `triggers`, `life-events`, `formal-model`, `owed`, `opt-ins`, `budgets`, `runtime-health`, `records`, `worktrees`, and `binding-review`.
+   The full scorecard covers eighteen deterministic areas: `conformance`, `plugin-pin`, `pin-cache`, `hooks`, `hook-latency`, `settings`, `incidents`, `triggers`, `life-events`, `formal-model`, `owed`, `opt-ins`, `budgets`, `runtime-health`, `records`, `adr-tripwires`, `worktrees`, and `binding-review`.
 
    Done when you hold the scorecard output.
 
