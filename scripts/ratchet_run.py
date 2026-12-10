@@ -80,6 +80,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
         (),
         "Compute the SHA-1 digest of a ticket or spec criteria section",
     ),
+    "daemon": (
+        "daemon.py",
+        ("daemon",),
+        "Manage the local incremental gate daemon and workspace graph",
+    ),
     "documents": ("documents.py", (), "Inspect stale documentation citations and prune passes"),
     "drain": ("drain.py", (), "Drain queued feature worktrees through the merge judge"),
     "drift": ("drift.py", (), "Check repository docs and bindings for drift"),
@@ -177,6 +182,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "tier2-projection": ("tier2_projection.py", (), "Project tier 2 suite runtime"),
     "timed": ("timed.py", (), "Run a command in its own process group under a timeout"),
     "triggers": ("triggers.py", (), "Check code triggers for owed safeguards and reviews"),
+    "tui": (
+        "daemon.py",
+        ("tui",),
+        "Render the live gate, ceiling, cache, owed, and guard dashboard",
+    ),
     "universe": (
         "universe.py",
         (),

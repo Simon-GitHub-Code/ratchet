@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "ratchet"
 path = "src/main.rs"
 
+[[bin]]
+name = "ratchetd"
+path = "src/bin/ratchetd.rs"
+
 [dependencies]
 ratchet-core = { path = "../ratchet-core" }
 ratchet-guards = { path = "../ratchet-guards" }
