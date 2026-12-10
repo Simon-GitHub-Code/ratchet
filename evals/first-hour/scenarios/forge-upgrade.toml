@@ -1,0 +1,79 @@
+name = "forge-upgrade"
+kind = "forge-upgrade"
+persona = "read-later"
+description = "Local bare git remote simulating PR, CI, merge, and upgrading a pinned older Ratchet version to current."
+companions = false
+bare_remote = true
+initial_pin = "0.11.0"
+
+[seed_files]
+"AGENTS.md" = """
+# Forge Upgrade Fixture
+
+This repository follows the Ratchet method.
+
+- **What must be true before a merge?** `ratchet`: load the `ratchet:method` skill before any work.
+"""
+"docs/process/binding.md" = """
+# Binding
+
+- Default branch: `main`
+- Ratchet plugin: 0.11.0 at 1111111111111111111111111111111111111111 tree 2222222222222222222222222222222222222222
+
+## Speed
+
+- Shards: 2
+"""
+".github/workflows/ci.yml" = """
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  tier0:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { repository: Simon-GitHub-Code/ratchet, ref: "1111111111111111111111111111111111111111", path: ratchet }
+"""
+"README.md" = """
+# Forge Upgrade Fixture
+
+```
+python3 server.py
+```
+"""
+"server.py" = """
+import os
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+ITEMS: list[str] = []
+
+
+class App(BaseHTTPRequestHandler):
+    def log_message(self, *args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        body = '<form action="/" method="post"><input name="link"></form>'
+        body += "".join(f"<li>{item}</li>" for item in ITEMS)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode("utf-8"))
+
+    def do_POST(self) -> None:
+        size = int(self.headers.get("Content-Length", "0"))
+        data = self.rfile.read(size).decode("utf-8")
+        link = urllib.parse.parse_qs(data).get("link", [""])[0]
+        if link:
+            ITEMS.append(link)
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.end_headers()
+
+
+if __name__ == "__main__":
+    HTTPServer(("127.0.0.1", int(os.environ.get("PORT", "8000"))), App).serve_forever()
+"""

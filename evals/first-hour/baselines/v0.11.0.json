@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "version": "0.11.0",
+  "mode": "live-model",
+  "recorded_at": "2026-11-13",
+  "meta": {
+    "plugin": {
+      "version": "0.11.0",
+      "commit": "a47b55a"
+    },
+    "claude": "2.1.323",
+    "sdk": "0.2.181",
+    "model": "claude-opus-5-5",
+    "owner_model": "haiku",
+    "persona": "read-later",
+    "harness": {
+      "commit": "235911f",
+      "sandboxed": false
+    },
+    "load_avg_note": "near 60 on a shared box"
+  },
+  "stop": {
+    "reason": "repeat",
+    "minute": 100.9,
+    "detail": "/ratchet:safeguard again: its branches wait for a hand merge"
+  },
+  "minutes": {
+    "to_first_merge": 36.6,
+    "to_first_usable_merge": null
+  },
+  "app": {
+    "started": false,
+    "slice": null,
+    "finding": "no way to start it: no README, and no dev or start script or recipe"
+  },
+  "questions": {
+    "total": 24,
+    "product": 11,
+    "default_able": 13,
+    "recommended_offered": 16,
+    "recommended_taken": 15
+  },
+  "prompts": {
+    "guard": 17,
+    "permission": 30
+  },
+  "guard_denials": 2,
+  "pastes": {
+    "count": 3
+  },
+  "asks": 1,
+  "merges": {
+    "total": 2,
+    "hand_merges": 1,
+    "summary": "adoption by hand, ticket 01 by the drain"
+  },
+  "red_gates": [
+    {
+      "gate": "bite-all",
+      "red_again": false
+    }
+  ],
+  "gates": {
+    "judged": 26,
+    "waiting": 32,
+    "not_applicable": 7
+  },
+  "cost_usd": {
+    "session": 30.14,
+    "owner": 0.07
+  }
+}

@@ -1,0 +1,8 @@
+name = "standalone"
+kind = "standalone"
+persona = "read-later"
+description = "Greenfield run with zero external companion plugins installed, exercising standalone Ratchet end to end."
+companions = false
+bare_remote = false
+
+[seed_files]

@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from first_hour import harness, matrix, oneoff, persona, reduce, sandbox, steps
+from first_hour import harness, matrix, oneoff, persona, reduce, sandbox, scenarios, steps
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -74,14 +74,21 @@ def _prepare(options: argparse.Namespace) -> tuple[harness.Run, harness.Operator
         raise SystemExit(msg)
     version = subprocess.run([claude, "--version"], capture_output=True, text=True, check=False)
     operator = harness.Operator.read(home, found, version.stdout.strip())
+    chosen_scenario = scenarios.load(options.scenario) if options.scenario else None
+    persona_name = (
+        chosen_scenario.persona
+        if chosen_scenario is not None and options.persona == "read-later"
+        else options.persona
+    )
     config = harness.Config(
         plugin=options.plugin.resolve(),
         root=harness.checked_root(options.dir, Path(tempfile.gettempdir())),
-        persona=persona.load(options.persona),
+        persona=persona.load(persona_name),
         budget=steps.Budget(minutes=options.minutes, usd=options.usd, steps=options.max_steps),
         model=options.model,
         owner_model=options.owner_model,
         toolchains=tuple(options.toolchains),
+        scenario=chosen_scenario,
     )
     run = harness.setup(config, operator, os.environ)
     os.environ.clear()
@@ -185,6 +192,7 @@ def _parser() -> argparse.ArgumentParser:
         one.add_argument("--plugin", type=Path, required=True, help="the plugin checkout")
         one.add_argument("--dir", type=Path, required=True, help="an empty directory under temp")
         one.add_argument("--persona", default="read-later", help="a stem under personas/ or a path")
+        one.add_argument("--scenario", default=None, help="a stem under scenarios/ or a path")
         one.add_argument("--minutes", type=float, default=120.0, help="wall-clock budget")
         one.add_argument("--usd", type=float, default=40.0, help="cost budget")
         one.add_argument("--max-steps", type=int, default=None, help="stop after this many steps")
@@ -203,6 +211,7 @@ def _parser() -> argparse.ArgumentParser:
     many.add_argument("--owner-model", default="haiku", help="the scripted owner's model")
     _given_toolchains(many)
     sub.add_parser("personas", help="list the personas and the stack each insists on")
+    sub.add_parser("scenarios", help="list the eval scenarios")
     again = sub.add_parser("reduce", help="rewrite a run's measurements from its event log")
     again.add_argument("dir", type=Path)
     table = sub.add_parser(
@@ -218,12 +227,21 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str]) -> int:
-    options = _parser().parse_args(argv[1:])
-    if options.command == "personas":
+def _list_items(command: str) -> int:
+    if command == "personas":
         for stem in persona.names():
             print(f"{stem}\t{persona.load(stem).stack or 'unstated'}")
-        return 0
+    else:
+        for stem in scenarios.names():
+            item = scenarios.load(stem)
+            print(f"{stem}\t{item.kind.value}\t{item.description}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    options = _parser().parse_args(argv[1:])
+    if options.command in ("personas", "scenarios"):
+        return _list_items(options.command)
     if options.command in ("matrix", "table"):
         return {"matrix": _matrix, "table": _table}[options.command](options)
     if options.command == "reduce":

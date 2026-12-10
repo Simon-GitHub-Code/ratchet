@@ -1,0 +1,96 @@
+{
+  "schema": 1,
+  "version": "0.28.0",
+  "mode": "deterministic-harness",
+  "recorded_at": "2026-12-10",
+  "meta": {
+    "plugin": {
+      "version": "0.28.0-rc",
+      "base_commit": "9eaa5bd2"
+    },
+    "claude": "2.1.337",
+    "sdk": "0.2.181",
+    "python": "3.14.10",
+    "personas": [
+      "read-later",
+      "dotnet-chores",
+      "go-todo-cli",
+      "kotlin-recipes",
+      "ruby-plants",
+      "rust-shortener"
+    ],
+    "scenarios": [
+      "brownfield",
+      "standalone",
+      "forge-upgrade"
+    ]
+  },
+  "plugin_checks": {
+    "claude_plugin_validate_warnings": 0,
+    "stack_leaks": {
+      "count": 0,
+      "files": 55,
+      "names": []
+    },
+    "conformance_self_test": {
+      "mutations": 201,
+      "passed": true,
+      "serial_median_s": 31.98,
+      "parallel_median_s": 7.42,
+      "speedup": 4.31
+    },
+    "bite": {
+      "scenarios": 54,
+      "repo_scenarios": 48,
+      "service_scenarios": 6,
+      "passed": true,
+      "serial_median_s": 30.31,
+      "parallel_median_s": 8.01,
+      "speedup": 3.78
+    },
+    "first_hour_coverage": {
+      "files": 20,
+      "statements": 2457,
+      "branches": 628,
+      "coverage_pct": 100.0
+    }
+  },
+  "scenario_runs": {
+    "brownfield": {
+      "kind": "brownfield",
+      "companions_enabled": true,
+      "bare_remote": false,
+      "seeded_files": [
+        "README.md",
+        "pyproject.toml",
+        "server.py",
+        "tests/test_legacy.py"
+      ],
+      "legacy_tests_preserved": true,
+      "stop_reason": "usable-merged",
+      "app_slice": "works"
+    },
+    "standalone": {
+      "kind": "standalone",
+      "companions_enabled": false,
+      "companions_installed": 0,
+      "bare_remote": false,
+      "stop_reason": "usable-merged",
+      "app_slice": "works"
+    },
+    "forge-upgrade": {
+      "kind": "forge-upgrade",
+      "companions_enabled": false,
+      "bare_remote": true,
+      "initial_pin": "0.11.0",
+      "pr_branch_pushed": true,
+      "merged_to_remote_main": true,
+      "pin_upgraded_to_current": true
+    }
+  },
+  "live_model_run": {
+    "status": "not-run-offline",
+    "cost_usd": null,
+    "minutes": null
+  }
+}

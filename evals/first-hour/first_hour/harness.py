@@ -24,6 +24,7 @@ from first_hour import (
     owner,
     reduce,
     sandbox,
+    scenarios,
     steps,
     transcript,
 )
@@ -70,6 +71,7 @@ class Config:
     model: str = "opus"
     owner_model: str = "haiku"
     toolchains: tuple[Path, ...] = ()
+    scenario: scenarios.Scenario | None = None
 
 
 @dataclass(frozen=True)
@@ -570,30 +572,42 @@ def under_test(layout: sandbox.Layout, meta: Mapping[str, object]) -> sandbox.Pl
 
 
 def setup(config: Config, operator: Operator, environ: Mapping[str, str]) -> Run:
-    layout = sandbox.Layout(config.root, config.toolchains)
+    scenario = config.scenario
+    bare_remote = bool(scenario and scenario.bare_remote)
+    layout = sandbox.Layout(config.root, config.toolchains, bare_remote=bare_remote)
     layout.root.mkdir(parents=True, exist_ok=True)
     plugin = _pin(config, layout)
-    sandbox.prepare(layout, operator.tools, [*operator.plugins, under_test(layout, plugin)])
+    companions = () if (scenario and not scenario.companions) else operator.plugins
+    sandbox.prepare(layout, operator.tools, [*companions, under_test(layout, plugin)])
+    seeded = (
+        scenarios.seed_repository(
+            layout.app, scenario, remote=layout.remote if bare_remote else None
+        )
+        if scenario is not None
+        else None
+    )
     for name in ("events.jsonl", "transcript.jsonl", "stderr.log"):
         (layout.root / name).touch()
     log = Log(layout.root)
-    log.emit(
-        "run",
-        started=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
-        persona=config.persona.name,
-        model=config.model,
-        owner_model=config.owner_model,
-        budget=dataclasses.asdict(config.budget),
-        plugin=plugin,
-        plugins={
-            p.name: {"id": p.key, "version": p.version, "commit": p.commit}
-            for p in operator.plugins
+    run_fields: dict[str, object] = {
+        "started": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "persona": config.persona.name,
+        "model": config.model,
+        "owner_model": config.owner_model,
+        "budget": dataclasses.asdict(config.budget),
+        "plugin": plugin,
+        "plugins": {
+            p.name: {"id": p.key, "version": p.version, "commit": p.commit} for p in companions
         },
-        claude=operator.claude,
-        toolchains=[str(t) for t in config.toolchains],
-        harness=_harness(),
-        load_avg=os.getloadavg(),
-    )
+        "claude": operator.claude,
+        "toolchains": [str(t) for t in config.toolchains],
+        "harness": _harness(),
+        "load_avg": os.getloadavg(),
+    }
+    if scenario is not None:
+        run_fields["scenario"] = scenario.name
+        run_fields["seed"] = seeded
+    log.emit("run", **run_fields)
     env = sandbox.environment(layout, environ)
     return Run(config=config, layout=layout, log=log, env=env, tools=operator.tools)
 

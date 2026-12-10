@@ -1,0 +1,76 @@
+name = "brownfield"
+kind = "brownfield"
+persona = "read-later"
+description = "Existing codebase with legacy code, existing tests, and partial lint and coverage debt adopting Ratchet."
+companions = true
+bare_remote = false
+
+[seed_files]
+"README.md" = """
+# Legacy Bookmark Service
+
+A small existing Python web app with legacy modules and partial test coverage.
+
+```
+python3 server.py
+```
+"""
+"server.py" = """
+import os
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+ITEMS: list[str] = []
+
+
+def normalize_link(raw: str) -> str:
+    return raw.strip()
+
+
+def legacy_unused_helper(value: str) -> str:
+    if value:
+        return value.lower()
+    return ""
+
+
+class App(BaseHTTPRequestHandler):
+    def log_message(self, *args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        body = '<form action="/" method="post"><input name="link"></form>'
+        body += "".join(f"<li>{item}</li>" for item in ITEMS)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body.encode("utf-8"))
+
+    def do_POST(self) -> None:
+        size = int(self.headers.get("Content-Length", "0"))
+        data = self.rfile.read(size).decode("utf-8")
+        link = normalize_link(urllib.parse.parse_qs(data).get("link", [""])[0])
+        if link and link not in ITEMS:
+            ITEMS.append(link)
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.end_headers()
+
+
+if __name__ == "__main__":
+    HTTPServer(("127.0.0.1", int(os.environ.get("PORT", "8000"))), App).serve_forever()
+"""
+"tests/test_legacy.py" = """
+from server import normalize_link
+
+
+def test_normalize_link_strips_whitespace() -> None:
+    assert normalize_link("  https://example.com  ") == "https://example.com"
+"""
+"pyproject.toml" = """
+[project]
+name = "legacy-bookmarks"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.coverage.report]
+fail_under = 60
+"""

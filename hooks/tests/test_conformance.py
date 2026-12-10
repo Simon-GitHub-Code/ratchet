@@ -101,7 +101,7 @@ def test_the_pristine_templates_pass() -> None:
 
 
 def test_the_self_test_shows_every_mutation_bites(capsys: pytest.CaptureFixture[str]) -> None:
-    assert conformance.main(["conformance.py", "--self-test"]) == 0
+    assert conformance.main(["conformance.py", "--self-test", "--jobs", "1"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "self-test: pristine templates pass"
     assert len(lines) == 1 + len(conformance.mutations())
@@ -2864,3 +2864,33 @@ def test_immutable_exact_cache_is_allowed_without_per_run_or_matrix_keys(tmp_pat
         )
         is False
     )
+
+
+def test_self_test_supports_jobs_and_pattern_filtering(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert conformance.main(["conformance.py", "--self-test", "--jobs", "2", "-k", "ADR"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "self-test: pristine templates pass"
+    assert len(lines) > 2
+    assert all("adr" in line.lower() and line.endswith(": bites") for line in lines[1:])
+
+    assert conformance.main(["conformance.py", "--self-test", "-j", "1", "-k", "gap"]) == 0
+    single = capsys.readouterr().out.splitlines()
+    assert single == [
+        "self-test: pristine templates pass",
+        "self-test: ADR numbering with a gap: bites",
+    ]
+
+    assert conformance.main(["conformance.py", "--self-test", "-k", "no-such-mutation-xyz"]) == 1
+    assert "no mutations matched" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit):
+        conformance.main(["conformance.py", "--self-test", "--jobs", "0"])
+
+    pristine_dir = pristine()
+    worker_scratch = tmp_path / "worker"
+    worker_scratch.mkdir()
+    label, bites = conformance.self_test_worker((str(pristine_dir), str(worker_scratch), 0))
+    assert label == conformance.mutations()[0][0]
+    assert bites is True
