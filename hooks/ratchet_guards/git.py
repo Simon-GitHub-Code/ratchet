@@ -168,8 +168,13 @@ def _commit_tree(call: Invocation, context: Context, guard: Guard) -> list[Verdi
     return [Verdict("no-verify", "git commit-tree writes a commit no hook sees")]
 
 
+_HELP = frozenset({"-h", "--help"})
+
+
 def _rewrite(call: Invocation, context: Context, guard: Guard) -> list[Verdict]:
     del context, guard
+    if call.args and set(call.args) <= _HELP:
+        return []
     return [Verdict("rewrite-history", f"git {call.subcommand}")]
 
 

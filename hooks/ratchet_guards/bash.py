@@ -586,28 +586,48 @@ class _Checker:
     def _programs(
         self, call: interpreters.Invocation, programs: Sequence[str], context: Context
     ) -> list[Verdict]:
-        verdicts: list[Verdict] = []
         inner = self._deeper()
-        for program in filter(call.writes, programs):
-            for command in interpreters.git_commands(program):
-                verdicts += inner.script(command, context)
-            names = interpreters.named_paths(program)
-            if names:
-                from ratchet_guards import tickets  # noqa: PLC0415 # -- only when paths appear
+        return [
+            verdict
+            for program in programs
+            for verdict in self._program(call, program, context, inner=inner)
+        ]
 
-                verdicts += tickets.named(names, self.line, context, guard=self.guard, wild=False)
-            removes = call.removes(program)
-            locator = self.guard.locator
-            hits = locator.hits(locator.named(names, context.cwd), destructive=removes)
-            verdicts += self.guard.writes(
-                context, hits, lambda hit: interpreters.detail(call.name, hit.path, hit.group.name)
-            )
-            verdicts += self.guard.unfollowed(
-                context, locator.literal(names), destructive=removes, by=call.name
-            )
-            written = interpreters.written_names(program)
-            verdicts += self.guard.acting(locator.named(written, context.cwd))
-        return verdicts
+    def _program(
+        self,
+        call: interpreters.Invocation,
+        program: str,
+        context: Context,
+        *,
+        inner: _Checker,
+    ) -> list[Verdict]:
+        analysis = call.analyze(program)
+        verdicts = [
+            verdict
+            for command in analysis.git_commands
+            for verdict in inner.script(command, context)
+        ]
+        if not analysis.writes:
+            return verdicts
+        names = interpreters.named_paths(program)
+        if names:
+            from ratchet_guards import tickets  # noqa: PLC0415 # -- only when paths appear
+
+            verdicts += tickets.named(names, self.line, context, guard=self.guard, wild=False)
+        locator = self.guard.locator
+        hits = locator.hits(locator.named(names, context.cwd), destructive=analysis.removes)
+        verdicts += self.guard.writes(
+            context,
+            hits,
+            lambda hit: interpreters.detail(
+                call.name, hit.path, hit.group.name, call=analysis.call_name
+            ),
+        )
+        verdicts += self.guard.unfollowed(
+            context, locator.literal(names), destructive=analysis.removes, by=call.name
+        )
+        written = interpreters.written_names(program)
+        return verdicts + self.guard.acting(locator.named(written, context.cwd))
 
     def _writes(
         self, written: Sequence[str], removed: Sequence[str], context: Context, *, verb: str
