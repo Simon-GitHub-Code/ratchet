@@ -33,6 +33,7 @@ def test_ratchet_run_help_list_version_and_unknown(
     lines = capsys.readouterr().out.splitlines()
     listed = {line.split()[0] for line in lines}
     assert {
+        "anti-tautology",
         "application-types",
         "build-cache",
         "companions",
