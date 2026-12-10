@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod attest;
 pub mod config;
 pub mod crypto;
 pub mod daemon;

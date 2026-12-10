@@ -672,6 +672,7 @@ pub fn adopt_instant_floor(
         formal: Vec::new(),
         opt_ins: std::collections::BTreeMap::new(),
         companions: std::collections::BTreeMap::new(),
+        review_attestation: crate::config::ReviewAttestationConfig::default(),
     };
 
     let toml = config.to_toml();

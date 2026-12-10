@@ -18,7 +18,7 @@ use ratchet_core::{JsonValue, parse_json};
 use crate::bash::{check_bash, is_trivial_noop};
 use crate::ci_watch::{handle_post_tool, handle_stop};
 use crate::locator::{Hit, RepoGuardContext};
-use crate::manifest::{HOLDOUT_LOCK_GROUP, MANIFEST_GROUP, manifest_grown};
+use crate::manifest::{ATTESTATION_LOCK_GROUP, HOLDOUT_LOCK_GROUP, MANIFEST_GROUP, manifest_grown};
 use crate::records::{check_additions, parse_patch_sections, patch_after, written_from_tool};
 use crate::rules::{make_verdict, strictest};
 use crate::session::session_message;
@@ -298,7 +298,9 @@ fn hit_verdict(hit: &Hit, extra: &str, override_rule: Option<&str>) -> Verdict {
         "{} is in guard group '{}'. {}{extra}",
         hit.path, hit.group.name, hit.group.reason
     );
-    let rule = override_rule.unwrap_or(if hit.group.name == HOLDOUT_LOCK_GROUP {
+    let rule = override_rule.unwrap_or(if hit.group.name == ATTESTATION_LOCK_GROUP {
+        "attestation-lock"
+    } else if hit.group.name == HOLDOUT_LOCK_GROUP {
         "holdout-lock"
     } else if hit.group.is_locked() || hit.group.is_additive_locked() {
         "guard-path-locked"
@@ -1406,6 +1408,45 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
             run_hook(
                 HookEvent::PreToolUse,
                 &unlocked_edit,
+                RuntimeFormat::Claude,
+                &repo,
+            ),
+            ""
+        );
+
+        let att_home_path = crate::locator::home_dir()
+            .join(".ratchet/attestations/demo/abc.sig.json")
+            .to_string_lossy()
+            .into_owned();
+        let att_write = format!(
+            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"{att_home_path}\",\"content\":\"forged\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let att_write_verdict = run_hook(
+            HookEvent::PreToolUse,
+            &att_write,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(att_write_verdict.contains("[ratchet:attestation-lock]"));
+
+        let att_bash = format!(
+            "{{\"tool_name\":\"Bash\",\"tool_input\":{{\"command\":\"echo forged > ~/.ratchet/attestations/reviewer.key\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let att_bash_verdict = run_hook(
+            HookEvent::PreToolUse,
+            &att_bash,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(att_bash_verdict.contains("[ratchet:attestation-lock]"));
+
+        let att_read = format!(
+            "{{\"tool_name\":\"Read\",\"tool_input\":{{\"file_path\":\"~/.ratchet/attestations/demo/abc.sig.json\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &att_read,
                 RuntimeFormat::Claude,
                 &repo,
             ),

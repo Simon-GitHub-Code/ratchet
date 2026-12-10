@@ -333,7 +333,9 @@ def test_stats_ingestion_computation_and_formatting(tmp_path: Path) -> None:
     assert isinstance(eff, list)
     assert eff[0]["gate"] == "slow-zero"
     assert eff[0]["prune_candidate"] is True
-    assert "[prune-candidate]" in fleet.format_stats_text(summary)
+    assert eff[0]["p95_duration_s"] == 60.0
+    assert "prune or demote" in str(eff[0]["recommendation"])
+    assert "[prune-candidate:" in fleet.format_stats_text(summary)
 
     all_summary = fleet.compute_stats(synthetic, now_ts=now)
     assert float(str(all_summary["owner_interrupts_per_week"])) < 2.0
@@ -343,6 +345,40 @@ def test_stats_ingestion_computation_and_formatting(tmp_path: Path) -> None:
     empty_text = fleet.format_stats_text(empty_summary)
     assert "top_guard_friction:        none" in empty_text
     assert "per_gate_efficiency:       none" in empty_text
+
+
+def test_stats_bite_only_gate_efficiency() -> None:
+    now = 1_800_000_000
+    bite_only = fleet.compute_stats(
+        [
+            {
+                "version": 1,
+                "ts": now,
+                "kind": "bite_run",
+                "repo": "alpha",
+                "gate": "bite-gate",
+                "bite": "b1",
+                "passed": True,
+                "duration_s": 0.5,
+            },
+            {
+                "version": 1,
+                "ts": now,
+                "kind": "bite_run",
+                "repo": "alpha",
+                "gate": "bite-gate",
+                "bite": "b2",
+                "passed": False,
+                "duration_s": 0.5,
+            },
+        ],
+        now_ts=now,
+    )
+    bite_eff = bite_only["per_gate_efficiency"]
+    assert isinstance(bite_eff, list)
+    assert bite_eff[0]["bite_catches"] == 1
+    assert bite_eff[0]["runs"] == 0
+    assert bite_eff[0]["p95_duration_s"] == 0.0
 
 
 def test_fleet_config_paths_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

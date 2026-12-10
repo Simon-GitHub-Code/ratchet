@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::attest::{
+    DEFAULT_REVIEW_PUB_FILE, ReviewAttestation, VerifyReviewOptions, default_attestation_dir,
+    load_key_32, review_attestation_path, verify_review_attestation,
+};
 use crate::config::{CONFIG_FILENAME, GateConfig, RatchetConfig, glob_matches};
 use crate::git::{git_dirs, read_head};
 use crate::json::JsonValue;
@@ -642,12 +646,153 @@ impl MergeReadyReport {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MergeReadyOptions {
+    pub attestation: Option<PathBuf>,
+    pub attestation_pubkey: Option<String>,
+    pub attestation_dir: Option<PathBuf>,
+    pub require_attestation: bool,
+}
+
 #[must_use]
 pub fn evaluate_merge_ready(
     config: &RatchetConfig,
     root: &Path,
     base: &str,
     head: &str,
+    executor: &dyn CommandExecutor,
+) -> MergeReadyReport {
+    evaluate_merge_ready_with_options(
+        config,
+        root,
+        base,
+        head,
+        &MergeReadyOptions::default(),
+        executor,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn check_review_attestation(
+    config: &RatchetConfig,
+    root: &Path,
+    head: &str,
+    opts: &MergeReadyOptions,
+    executor: &dyn CommandExecutor,
+    reasons: &mut Vec<String>,
+) {
+    let active = opts.require_attestation
+        || opts.attestation.is_some()
+        || config.review_attestation.required;
+    if !active {
+        return;
+    }
+    let commit_out = executor.run_program("git", &["rev-parse", "--verify", "--quiet", head], root);
+    let tree_ref = format!("{head}^{{tree}}");
+    let tree_out = executor.run_program(
+        "git",
+        &["rev-parse", "--verify", "--quiet", &tree_ref],
+        root,
+    );
+    let commit_sha = commit_out.stdout.trim();
+    let tree_hash = tree_out.stdout.trim();
+    if commit_out.exit_code != 0
+        || tree_out.exit_code != 0
+        || commit_sha.is_empty()
+        || tree_hash.is_empty()
+    {
+        reasons.push(String::from(
+            "review-attestation: could not resolve head commit or tree hash",
+        ));
+        return;
+    }
+    let att_dir = opts
+        .attestation_dir
+        .clone()
+        .or_else(|| {
+            config
+                .review_attestation
+                .attestation_dir
+                .as_deref()
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(default_attestation_dir);
+    let repo_name = if config.project.name.trim().is_empty() {
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repo")
+            .to_owned()
+    } else {
+        config.project.name.clone()
+    };
+    let att_path = opts
+        .attestation
+        .clone()
+        .unwrap_or_else(|| review_attestation_path(&att_dir, &repo_name, tree_hash));
+    let Ok(raw) = fs::read_to_string(&att_path) else {
+        reasons.push(format!(
+            "review-attestation: missing attestation at {}",
+            att_path.display()
+        ));
+        return;
+    };
+    let att = match ReviewAttestation::parse_json(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            reasons.push(format!("review-attestation: {err}"));
+            return;
+        }
+    };
+    let pubkey_spec = opts
+        .attestation_pubkey
+        .clone()
+        .or_else(|| config.review_attestation.pubkey_path.clone())
+        .or_else(|| {
+            let candidate = att_dir.join(DEFAULT_REVIEW_PUB_FILE);
+            candidate
+                .is_file()
+                .then(|| candidate.to_string_lossy().into_owned())
+        });
+    let Some(pk_spec) = pubkey_spec else {
+        reasons.push(String::from(
+            "review-attestation: no trusted reviewer public key configured",
+        ));
+        return;
+    };
+    let trusted_pubkey = match load_key_32(&pk_spec) {
+        Ok(pk) => pk,
+        Err(err) => {
+            reasons.push(format!(
+                "review-attestation: invalid trusted public key: {err}"
+            ));
+            return;
+        }
+    };
+    let verification = verify_review_attestation(
+        &att,
+        &VerifyReviewOptions {
+            expected_tree_hash: Some(tree_hash.to_owned()),
+            expected_commit_sha: Some(commit_sha.to_owned()),
+            trusted_pubkey: Some(trusted_pubkey),
+            require_approve: true,
+            expected_issuer: None,
+            expected_subject: None,
+        },
+    );
+    if !verification.valid {
+        for err in verification.errors {
+            reasons.push(format!("review-attestation: {err}"));
+        }
+    }
+}
+
+#[must_use]
+pub fn evaluate_merge_ready_with_options(
+    config: &RatchetConfig,
+    root: &Path,
+    base: &str,
+    head: &str,
+    opts: &MergeReadyOptions,
     executor: &dyn CommandExecutor,
 ) -> MergeReadyReport {
     let range = format!("{base}...{head}");
@@ -693,6 +838,7 @@ pub fn evaluate_merge_ready(
     if config.gates.is_empty() {
         reasons.push(String::from("no gates defined in ratchet.toml"));
     }
+    check_review_attestation(config, root, head, opts, executor, &mut reasons);
 
     let ready = reasons.is_empty();
     MergeReadyReport {
@@ -1814,6 +1960,187 @@ remove = ["src/never-existed.txt"]
         );
         let doc_legacy = run_doctor(&dir, &MockExecutor::new(vec![]));
         assert!(doc_legacy.ok);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn merge_ready_verifies_out_of_band_review_attestation_and_fails_closed() {
+        use super::{MergeReadyOptions, evaluate_merge_ready_with_options};
+        use crate::attest::{
+            IDENTITY_LOCAL_REVIEWER, ReviewSignOptions, SCHEME_ED25519, review_attestation_path,
+            sign_review_attestation, write_keypair,
+        };
+
+        let dir = temp_dir("mr-attest");
+        let att_dir = dir.join("attestations");
+        let seed = [5u8; 32];
+        let key_path = att_dir.join("reviewer.key");
+        let pub_path = att_dir.join("reviewer.pub");
+        let _ = write_keypair(&key_path, &pub_path, &seed, true);
+
+        let commit_sha = "1111111111111111111111111111111111111111";
+        let tree_hash = "2222222222222222222222222222222222222222";
+        let att = sign_review_attestation(&ReviewSignOptions {
+            repo: String::from("demo"),
+            commit_sha: String::from(commit_sha),
+            tree_hash: String::from(tree_hash),
+            pr_number: None,
+            reviewer_identity: String::from(IDENTITY_LOCAL_REVIEWER),
+            verdict: String::from("approve"),
+            issued_at: String::from("2026-12-10T19:00:00Z"),
+            signer_key_id: String::from("local-ed25519"),
+            scheme: String::from(SCHEME_ED25519),
+            seed,
+            oidc_issuer: None,
+            oidc_subject: None,
+            oidc_workflow_ref: None,
+        });
+        assert!(att.is_ok());
+        let att_val = att.ok();
+        let dest = review_attestation_path(&att_dir, "demo", tree_hash);
+        let _ = fs::create_dir_all(att_dir.join("demo"));
+        let _ = fs::write(&dest, att_val.map_or_default(|a| a.to_json()));
+
+        let mut cfg = sample_config();
+        cfg.review_attestation.required = true;
+        cfg.review_attestation.attestation_dir = Some(att_dir.to_string_lossy().into_owned());
+
+        let git_ok = || {
+            MockExecutor::new(vec![
+                CommandOutput {
+                    exit_code: 0,
+                    stdout: String::from("src/app.rs\n"),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+                CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{commit_sha}\n"),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+                CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{tree_hash}\n"),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+            ])
+        };
+
+        let ok = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions::default(),
+            &git_ok(),
+        );
+        assert!(ok.ready, "{:?}", ok.reasons);
+
+        let git_fail = MockExecutor::new(vec![
+            CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::from("bad rev"),
+                duration_ms: 1,
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            },
+        ]);
+        let rev_err = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions::default(),
+            &git_fail,
+        );
+        assert!(!rev_err.ready);
+
+        let missing = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions {
+                attestation: Some(dir.join("missing.json")),
+                ..MergeReadyOptions::default()
+            },
+            &git_ok(),
+        );
+        assert!(!missing.ready);
+
+        let bad_json_path = dir.join("bad.json");
+        let _ = fs::write(&bad_json_path, "not-json");
+        let bad_json = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions {
+                attestation: Some(bad_json_path),
+                ..MergeReadyOptions::default()
+            },
+            &git_ok(),
+        );
+        assert!(!bad_json.ready);
+
+        let bad_pk = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions {
+                attestation_pubkey: Some(String::from("not-hex")),
+                ..MergeReadyOptions::default()
+            },
+            &git_ok(),
+        );
+        assert!(!bad_pk.ready);
+
+        let wrong_pk_hex =
+            crate::crypto::encode_hex(&crate::crypto::ed25519_public_key(&[9u8; 32]));
+        let untrusted = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions {
+                attestation_pubkey: Some(wrong_pk_hex),
+                ..MergeReadyOptions::default()
+            },
+            &git_ok(),
+        );
+        assert!(!untrusted.ready);
+
+        let _ = fs::remove_file(&pub_path);
+        let mut empty_name_cfg = cfg;
+        empty_name_cfg.project.name.clear();
+        let no_pk = evaluate_merge_ready_with_options(
+            &empty_name_cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions {
+                attestation: Some(dest),
+                ..MergeReadyOptions::default()
+            },
+            &git_ok(),
+        );
+        assert!(!no_pk.ready);
 
         let _ = fs::remove_dir_all(&dir);
     }

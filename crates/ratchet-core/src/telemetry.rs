@@ -260,11 +260,15 @@ pub struct RuleCount {
 pub struct GateEfficiency {
     pub gate: String,
     pub runs: u64,
+    pub failed_runs: u64,
+    pub bite_catches: u64,
     pub defects_caught: u64,
     pub total_duration_s: f64,
     pub mean_duration_s: f64,
+    pub p95_duration_s: f64,
     pub defects_per_hour: f64,
     pub prune_candidate: bool,
+    pub recommendation: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,6 +296,8 @@ fn gate_efficiency_to_json(g: &GateEfficiency) -> JsonValue {
     JsonValue::Object(vec![
         (String::from("gate"), JsonValue::Str(g.gate.clone())),
         (String::from("runs"), JsonValue::U64(g.runs)),
+        (String::from("failed_runs"), JsonValue::U64(g.failed_runs)),
+        (String::from("bite_catches"), JsonValue::U64(g.bite_catches)),
         (
             String::from("defects_caught"),
             JsonValue::U64(g.defects_caught),
@@ -304,6 +310,7 @@ fn gate_efficiency_to_json(g: &GateEfficiency) -> JsonValue {
             String::from("mean_duration_s"),
             float_json(g.mean_duration_s),
         ),
+        (String::from("p95_duration_s"), float_json(g.p95_duration_s)),
         (
             String::from("defects_per_hour"),
             float_json(g.defects_per_hour),
@@ -311,6 +318,10 @@ fn gate_efficiency_to_json(g: &GateEfficiency) -> JsonValue {
         (
             String::from("prune_candidate"),
             JsonValue::Bool(g.prune_candidate),
+        ),
+        (
+            String::from("recommendation"),
+            JsonValue::Str(g.recommendation.clone()),
         ),
     ])
 }
@@ -447,14 +458,21 @@ impl StatsSummary {
             let _ = writeln!(out, "  per_gate_efficiency:");
             for g in &self.per_gate_efficiency {
                 let flag = if g.prune_candidate {
-                    " [prune-candidate]"
+                    format!(" [prune-candidate: {}]", g.recommendation)
                 } else {
-                    ""
+                    String::new()
                 };
                 let _ = writeln!(
                     out,
-                    "    - {}: runs={} catches={} total={:.2}s mean={:.2}s{flag}",
-                    g.gate, g.runs, g.defects_caught, g.total_duration_s, g.mean_duration_s
+                    "    - {}: runs={} catches={} (failed={}, bites={}) total={:.2}s mean={:.2}s p95={:.2}s{flag}",
+                    g.gate,
+                    g.runs,
+                    g.defects_caught,
+                    g.failed_runs,
+                    g.bite_catches,
+                    g.total_duration_s,
+                    g.mean_duration_s,
+                    g.p95_duration_s
                 );
             }
         }
@@ -919,6 +937,15 @@ pub fn ingest_repo_local(repo_root: &Path, repo_name: &str) -> Vec<TelemetryEven
 }
 
 #[derive(Default)]
+struct GateBucket {
+    runs: u64,
+    failed_runs: u64,
+    bite_catches: u64,
+    total_duration_s: f64,
+    durations: Vec<f64>,
+}
+
+#[derive(Default)]
 struct StatsAccumulator {
     total_events: u64,
     gate_runs_total: u64,
@@ -937,7 +964,7 @@ struct StatsAccumulator {
     min_ts: Option<u64>,
     max_ts: Option<u64>,
     friction_counts: BTreeMap<String, u64>,
-    gate_agg: BTreeMap<String, (u64, u64, f64)>,
+    gate_agg: BTreeMap<String, GateBucket>,
 }
 
 impl StatsAccumulator {
@@ -962,14 +989,20 @@ impl StatsAccumulator {
                         self.cache_hits += 1;
                     }
                 }
-                let entry = self.gate_agg.entry(gate.clone()).or_insert((0, 0, 0.0));
-                entry.0 += 1;
+                let entry = self.gate_agg.entry(gate.clone()).or_default();
+                entry.runs += 1;
                 if *caught_defect {
-                    entry.1 += 1;
+                    entry.failed_runs += 1;
                 }
-                entry.2 += *duration_s;
+                entry.total_duration_s += *duration_s;
+                entry.durations.push(*duration_s);
             }
-            TelemetryPayload::BiteRun { .. } => self.bite_runs_total += 1,
+            TelemetryPayload::BiteRun { gate, passed, .. } => {
+                self.bite_runs_total += 1;
+                if *passed {
+                    self.gate_agg.entry(gate.clone()).or_default().bite_catches += 1;
+                }
+            }
             TelemetryPayload::GuardDecision { rule, action, .. } => {
                 self.guard_decisions_total += 1;
                 if *action == GuardAction::Deny {
@@ -998,12 +1031,32 @@ impl StatsAccumulator {
     }
 }
 
+fn compute_p95(durations: &mut [f64]) -> f64 {
+    if durations.is_empty() {
+        return 0.0;
+    }
+    durations.sort_by(f64::total_cmp);
+    let idx = (durations.len() * 95)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(durations.len() - 1);
+    durations[idx]
+}
+
 #[allow(clippy::cast_precision_loss)]
-fn build_gate_efficiency(gate_agg: BTreeMap<String, (u64, u64, f64)>) -> Vec<GateEfficiency> {
+fn build_gate_efficiency(gate_agg: BTreeMap<String, GateBucket>) -> Vec<GateEfficiency> {
     let mut rows: Vec<GateEfficiency> = gate_agg
         .into_iter()
-        .map(|(gate, (runs, defects_caught, total_duration_s))| {
-            let mean_duration_s = total_duration_s / (runs as f64);
+        .map(|(gate, mut bucket)| {
+            let runs = bucket.runs;
+            let defects_caught = bucket.failed_runs + bucket.bite_catches;
+            let total_duration_s = bucket.total_duration_s;
+            let mean_duration_s = if runs > 0 {
+                total_duration_s / (runs as f64)
+            } else {
+                0.0
+            };
+            let p95_duration_s = compute_p95(&mut bucket.durations);
             let defects_per_hour = if total_duration_s > 0.0 {
                 (defects_caught as f64) / (total_duration_s / 3600.0)
             } else {
@@ -1011,14 +1064,25 @@ fn build_gate_efficiency(gate_agg: BTreeMap<String, (u64, u64, f64)>) -> Vec<Gat
             };
             let prune_candidate =
                 defects_caught == 0 && total_duration_s >= PRUNE_CANDIDATE_SECONDS;
+            let recommendation = if prune_candidate {
+                format!(
+                    "prune or demote to tier 2 (0 catches across {runs} runs, {total_duration_s:.1}s total, p95={p95_duration_s:.1}s)"
+                )
+            } else {
+                String::from("keep")
+            };
             GateEfficiency {
                 gate,
                 runs,
+                failed_runs: bucket.failed_runs,
+                bite_catches: bucket.bite_catches,
                 defects_caught,
                 total_duration_s,
                 mean_duration_s,
+                p95_duration_s,
                 defects_per_hour,
                 prune_candidate,
+                recommendation,
             }
         })
         .collect();
@@ -1325,6 +1389,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn sample_metrics_events(now: u64) -> Vec<TelemetryEvent> {
         vec![
             make_gate(now - 100, "lint", 2.0, Some(true), true),
@@ -1351,6 +1416,17 @@ mod tests {
                     rule: String::from("thresholds"),
                     action: GuardAction::Deny,
                     latency_ms: 3,
+                },
+            },
+            TelemetryEvent {
+                version: 1,
+                ts: now - 45,
+                payload: TelemetryPayload::BiteRun {
+                    repo: String::from("alpha"),
+                    gate: String::from("lint"),
+                    bite: String::from("failed-bite"),
+                    passed: false,
+                    duration_s: 0.4,
                 },
             },
             TelemetryEvent {
@@ -1433,9 +1509,9 @@ mod tests {
         let events = sample_metrics_events(now);
 
         let stats = compute_stats(&events, Some("alpha"), Some(7), now);
-        assert_eq!(stats.total_events, 16);
+        assert_eq!(stats.total_events, 17);
         assert_eq!(stats.gate_runs_total, 5);
-        assert_eq!(stats.bite_runs_total, 1);
+        assert_eq!(stats.bite_runs_total, 2);
         assert_eq!(stats.guard_decisions_total, 5);
         assert_eq!(stats.merge_verdicts_total, 4);
         assert_eq!(stats.agent_merges, 2);
@@ -1458,7 +1534,7 @@ mod tests {
 
         let text = stats.format_text();
         assert!(text.contains("autonomy_rate:"));
-        assert!(text.contains("[prune-candidate]"));
+        assert!(text.contains("[prune-candidate:"));
         assert!(text.contains("thresholds: 2"));
         let rendered_json = stats.to_json();
         assert!(rendered_json.contains("\"prune_candidate\":true"));
@@ -1467,8 +1543,28 @@ mod tests {
         let all_window = compute_stats(&events, None, None, now);
         assert!(all_window.owner_interrupts_per_week < 5.0);
 
-        let zero_ts = vec![make_gate(0, "zero-ts", 1.0, None, false)];
-        assert_eq!(compute_stats(&zero_ts, None, None, now).gate_runs_total, 1);
+        let zero_ts = vec![
+            make_gate(0, "zero-ts", 1.0, None, false),
+            TelemetryEvent {
+                version: 1,
+                ts: now,
+                payload: TelemetryPayload::BiteRun {
+                    repo: String::from("alpha"),
+                    gate: String::from("bite-only"),
+                    bite: String::from("b2"),
+                    passed: true,
+                    duration_s: 0.5,
+                },
+            },
+        ];
+        let zero_stats = compute_stats(&zero_ts, None, None, now);
+        assert_eq!(zero_stats.gate_runs_total, 1);
+        assert!(
+            zero_stats
+                .per_gate_efficiency
+                .iter()
+                .any(|g| g.gate == "bite-only" && g.bite_catches == 1 && g.runs == 0)
+        );
 
         let empty = compute_stats(&[], None, None, now);
         assert_eq!(empty.total_events, 0);

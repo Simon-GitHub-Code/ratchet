@@ -19,6 +19,7 @@ from unittest import mock
 
 import adr_tripwires
 import anti_tautology
+import attest
 import budget
 import change_size
 import comments
@@ -904,6 +905,115 @@ def tripped_adr_telemetry(root: Path) -> None:
     )
 
 
+_BITE_ATT_SEED = b"\x11" * 32
+_BITE_ROGUE_SEED = b"\x22" * 32
+
+
+def review_attestation_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    if merge_ready.dirty(root, VERDICT_RECORD) or not (root / VERDICT_RECORD).is_file():
+        write(root, "src/b.py", "B = 1\n")
+        commit(root, "feat(core): the change")
+        merge_ready.write_record(root, json.dumps(VERDICT))
+        commit(root, "docs(core): the verdict record")
+    att_dir = root.parent / f"{root.name}-attestations"
+    pub_path = att_dir / attest.DEFAULT_REVIEW_PUB_FILE
+    att_path = att_dir / "review.sig.json"
+    if not att_path.is_file():
+        att_dir.mkdir(parents=True, exist_ok=True)
+        pub = attest.ed25519_public_key(_BITE_ATT_SEED)
+        pub_path.write_text(f"{pub.hex()}\n", encoding="utf-8")
+        head_sha = (gatelib.git_strict(root, "rev-parse", "HEAD") or "").strip()
+        tree_sha = (gatelib.git_strict(root, "rev-parse", "HEAD^{tree}") or "").strip()
+        signed = attest.sign_review_attestation(
+            attest.ReviewSignOptions(
+                repo=root.name,
+                commit_sha=head_sha,
+                tree_hash=tree_sha,
+                seed=_BITE_ATT_SEED,
+                verdict="approve",
+                issued_at="2026-12-10T19:00:00Z",
+            )
+        )
+        att_path.write_text(attest.canonical_json(signed) + "\n", encoding="utf-8")
+    return merge_ready.main(
+        [
+            *argv,
+            "--base",
+            "main",
+            "--attestation",
+            str(att_path),
+            "--attestation-pubkey",
+            str(pub_path),
+        ]
+    )
+
+
+def forged_review_signature(root: Path) -> None:
+    att_dir = root.parent / f"{root.name}-attestations"
+    att_path = att_dir / "review.sig.json"
+    head_sha = (gatelib.git_strict(root, "rev-parse", "HEAD") or "").strip()
+    tree_sha = (gatelib.git_strict(root, "rev-parse", "HEAD^{tree}") or "").strip()
+    forged = attest.sign_review_attestation(
+        attest.ReviewSignOptions(
+            repo=root.name,
+            commit_sha=head_sha,
+            tree_hash=tree_sha,
+            seed=_BITE_ROGUE_SEED,
+            verdict="approve",
+            issued_at="2026-12-10T19:00:00Z",
+        )
+    )
+    att_path.write_text(attest.canonical_json(forged) + "\n", encoding="utf-8")
+
+
+def assurance_bundle_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    bundle_dir = root.parent / f"{root.name}-bundle"
+    artifact = bundle_dir / "release.bin"
+    bundle_path = bundle_dir / "assurance.bundle.json"
+    pub_path = bundle_dir / "release.pub"
+    if not bundle_path.is_file():
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        write(root, ".ratchet/holdout/spec.lock.json", '{"spec":"v1"}\n')
+        artifact.write_bytes(b"ratchet-verified-release-v1")
+        pub = attest.ed25519_public_key(_BITE_ATT_SEED)
+        pub_path.write_text(f"{pub.hex()}\n", encoding="utf-8")
+        bundle = attest.generate_assurance_bundle(
+            attest.BundleGenerateOptions(
+                repo_root=root,
+                artifact_path=artifact,
+                seed=_BITE_ATT_SEED,
+                issued_at_override="2026-12-10T19:00:00Z",
+            )
+        )
+        bundle_path.write_text(attest.canonical_json(bundle) + "\n", encoding="utf-8")
+    return attest.main(
+        [
+            "attest.py",
+            "verify",
+            str(artifact),
+            str(bundle_path),
+            "--pubkey",
+            str(pub_path),
+            "--repo",
+            str(root),
+            "--offline",
+        ]
+    )
+
+
+def tampered_release_artifact(root: Path) -> None:
+    artifact = root.parent / f"{root.name}-bundle" / "release.bin"
+    data = bytearray(artifact.read_bytes())
+    data[-1] ^= 0x01
+    artifact.write_bytes(bytes(data))
+
+
+def tampered_holdout_digest(root: Path) -> None:
+    write(root, ".ratchet/holdout/spec.lock.json", '{"spec":"tampered"}\n')
+
+
 TOOL = "any-tool"
 ANY_TOOL = ["--tool", TOOL, "--mutants", "mutants.jsonl"]
 TICKET_REF = [TICKET_PATH]
@@ -1074,6 +1184,24 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
         "adr-tripwires: a telemetry tripwire crosses its threshold",
         adr_tripwires_gate,
         tripped_adr_telemetry,
+        [],
+    ),
+    (
+        "attestation: a forged review verdict signature",
+        review_attestation_gate,
+        forged_review_signature,
+        [],
+    ),
+    (
+        "attestation: a tampered release artifact",
+        assurance_bundle_gate,
+        tampered_release_artifact,
+        [],
+    ),
+    (
+        "attestation: a tampered holdout digest",
+        assurance_bundle_gate,
+        tampered_holdout_digest,
         [],
     ),
     ("universe: an unaccounted product source file", universe.main, unaccounted_product_file, []),

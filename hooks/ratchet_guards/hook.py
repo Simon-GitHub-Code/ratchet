@@ -16,6 +16,7 @@ from ratchet_guards.committed import committed_manifest, default_branch
 from ratchet_guards.context import DETACHED, Context, Guard
 from ratchet_guards.early import FEATURE_STARTS
 from ratchet_guards.manifest import (
+    ATTESTATION_LOCK_GROUP,
     EMPTY,
     HOLDOUT_LOCK_GROUP,
     MANIFEST_LOCK,
@@ -627,6 +628,8 @@ def _hit_verdict(hit: Hit, more: str = "", rule: str | None = None) -> Verdict:
     detail = f"{hit.path} is in guard group '{hit.group.name}'. {hit.group.reason}{more}"
     if rule is not None:
         named = rule
+    elif hit.group.name == ATTESTATION_LOCK_GROUP:
+        named = "attestation-lock"
     elif hit.group.name == HOLDOUT_LOCK_GROUP:
         named = "holdout-lock"
     elif hit.group.locked or hit.group.additive_locked:

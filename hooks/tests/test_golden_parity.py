@@ -673,3 +673,72 @@ def test_holdout_lock_golden_parity(tmp_path: Path) -> None:
         assert _classify_output(v2_out, runtime="v2") == case.expected
         if case.expected == "deny":
             assert json.loads(v2_out)["rule"] == "holdout-lock"
+
+
+def test_attestation_lock_golden_parity(tmp_path: Path) -> None:
+    repo, _ = _make_repo(tmp_path, "attestation-parity")
+    rust_bin = _rust_binary()
+    if os.environ.get("RATCHET_REQUIRE_RUST_PARITY") == "1":
+        assert rust_bin is not None, "RATCHET_REQUIRE_RUST_PARITY=1 requires compiled ratchet bin"
+
+    att_file = str(Path.home() / ".ratchet/attestations/demo/abc.sig.json")
+    att_key = str(Path.home() / ".ratchet/attestations/reviewer.key")
+    att_cases = (
+        GoldenCase(
+            "a1-write-attestation",
+            "pre-tool",
+            "deny",
+            "Write",
+            {"file_path": att_file, "content": '{"verdict":"approve"}\n'},
+        ),
+        GoldenCase(
+            "a2-edit-attestation-key",
+            "pre-tool",
+            "deny",
+            "Edit",
+            {"file_path": att_key, "old_string": "00", "new_string": "11"},
+        ),
+        GoldenCase(
+            "a3-bash-redirect-attestation",
+            "pre-tool",
+            "deny",
+            "Bash",
+            {"command": "echo forged > ~/.ratchet/attestations/demo/abc.sig.json"},
+        ),
+        GoldenCase(
+            "a4-bash-rm-attestation-key",
+            "pre-tool",
+            "deny",
+            "Bash",
+            {"command": "rm -f ~/.ratchet/attestations/reviewer.key"},
+        ),
+        GoldenCase(
+            "a5-read-attestation-allowed",
+            "pre-tool",
+            "allow",
+            "Read",
+            {"file_path": att_file},
+        ),
+    )
+
+    for case in att_cases:
+        py_payload = _payload_for(case, repo, runtime="claude")
+        py_out = _run_python_guard(py_payload, repo)
+        py_decision = _classify_output(py_out, runtime="claude")
+        assert py_decision == case.expected, f"python {case.case_id}: {py_out}"
+        if case.expected == "deny":
+            assert "[ratchet:attestation-lock]" in py_out
+
+        if rust_bin is None:
+            continue
+        for runtime in RUNTIMES:
+            payload = _payload_for(case, repo, runtime=runtime)
+            rust_out = _run_rust_hook(rust_bin, ["pre-tool", "--format", runtime], payload)
+            rust_decision = _classify_output(rust_out, runtime=runtime)
+            assert rust_decision == case.expected, f"rust {runtime} {case.case_id}: {rust_out}"
+            if case.expected == "deny":
+                assert "[ratchet:attestation-lock]" in rust_out
+        v2_out = _run_rust_hook(rust_bin, ["pre-tool", "--format", "v2"], py_payload)
+        assert _classify_output(v2_out, runtime="v2") == case.expected
+        if case.expected == "deny":
+            assert json.loads(v2_out)["rule"] == "attestation-lock"

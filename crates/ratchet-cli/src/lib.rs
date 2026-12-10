@@ -1,3 +1,4 @@
+mod attest_cmd;
 mod daemon_cli;
 
 use std::fs;
@@ -20,9 +21,9 @@ use ratchet_core::packs::{
     update_registry, verify_pack,
 };
 use ratchet_core::runner::{
-    CheckFilter, CommandExecutor, SystemExecutor, create_dispute, evaluate_merge_ready,
-    list_disputes, recommend_next, run_audit, run_bites, run_doctor, run_gates, run_status,
-    run_watch_ci,
+    CheckFilter, CommandExecutor, MergeReadyOptions, SystemExecutor, create_dispute,
+    evaluate_merge_ready_with_options, list_disputes, recommend_next, run_audit, run_bites,
+    run_doctor, run_gates, run_status, run_watch_ci,
 };
 use ratchet_core::shadow::{
     EnforceOptions, ShadowAdoptOptions, ShadowReportOptions, adopt_shadow, enforce_shadow,
@@ -46,7 +47,8 @@ Commands:
   daemon <start|stop|status|workspace|invalidate>  Manage local ratchetd gate daemon
   tui [--once] [--json] [--no-ansi]        Render live gate, ceiling, cache, owed, guard TUI
   bite [--gate <name>] [--list]            Run or list quality/bites.toml proofs
-  merge-ready [--base <r>] [--head <r>] [--json]  Check merge policy and guard paths
+  merge-ready [--base <r>] [--head <r>] [--attestation <p>] [--attestation-pubkey <p>] [--require-attestation] [--json]  Check merge policy, guards, and review attestation
+  attest <keygen|review-sign|generate|verify|report> [...]  Manage out-of-band review attestations and assurance certificates
   watch-ci [--branch <b>] [--repo <r>]     Inspect or watch CI runs via gh
   next                                     Recommend the single next repository action
   audit [--json]                           Validate ratchet.toml, guards, and bites
@@ -346,6 +348,7 @@ fn run_merge_ready_command(
     let mut base = "main";
     let mut head = "HEAD";
     let mut json_mode = false;
+    let mut opts = MergeReadyOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -365,6 +368,40 @@ fn run_merge_ready_command(
                 head = *val;
                 i += 2;
             }
+            "--attestation" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet merge-ready: --attestation requires a path");
+                    return ExitCode::Usage;
+                };
+                opts.attestation = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--attestation-pubkey" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet merge-ready: --attestation-pubkey requires a path or hex key"
+                    );
+                    return ExitCode::Usage;
+                };
+                opts.attestation_pubkey = Some((*val).to_owned());
+                i += 2;
+            }
+            "--attestation-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet merge-ready: --attestation-dir requires a directory"
+                    );
+                    return ExitCode::Usage;
+                };
+                opts.attestation_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--require-attestation" => {
+                opts.require_attestation = true;
+                i += 1;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -378,7 +415,7 @@ fn run_merge_ready_command(
     let Some(cfg) = load_config_or_err(cwd, stderr) else {
         return ExitCode::Error;
     };
-    let report = evaluate_merge_ready(&cfg, cwd, base, head, executor);
+    let report = evaluate_merge_ready_with_options(&cfg, cwd, base, head, &opts, executor);
     if json_mode {
         let _ = write_line(stdout, &report.to_json());
     } else {
@@ -1644,6 +1681,9 @@ pub fn run_in_dir(
         ["safeguard", rest @ ..] => run_safeguard_command(rest, cwd, stdout, stderr),
         ["migrate", rest @ ..] => run_migrate_command(rest, cwd, stdout, stderr),
         ["pack", rest @ ..] => run_pack_command(rest, cwd, stdout, stderr),
+        ["attest", rest @ ..] => {
+            attest_cmd::run_attest_command(rest, cwd, executor, stdout, stderr)
+        }
         ["stats", rest @ ..] => run_stats_command(rest, cwd, stdout, stderr),
         ["fleet", rest @ ..] => run_fleet_command(rest, cwd, executor, stdout, stderr),
         ["daemon", rest @ ..] => daemon_cli::run_daemon_command(rest, cwd, stdout, stderr),
@@ -3159,11 +3199,10 @@ paths = ["crates/b/**"]
             ];
             super::run_daemon_main(&args, &mut out_buf, &mut err_buf)
         });
-        for _ in 0..50 {
-            if ping(&fg_sock_client).is_ok() {
-                break;
-            }
+        let mut ready = false;
+        while !ready {
             thread::sleep(Duration::from_millis(10));
+            ready = ping(&fg_sock_client).is_ok();
         }
         assert!(send_shutdown(&fg_sock).is_ok());
         assert_eq!(t.join().ok(), Some(ExitCode::Ok));
@@ -3291,5 +3330,446 @@ paths = ["crates/b/**"]
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn attest_and_merge_ready_attestation_cli_subcommands() {
+        let dir = temp_workspace("attest-cli");
+        let repo = dir.join("repo");
+        let _ = fs::create_dir_all(repo.join("guards"));
+        let _ = fs::create_dir_all(repo.join(".ratchet/holdout"));
+        let sys = SystemExecutor;
+        let _ = sys.run_program("git", &["init", "-q", "-b", "main"], &repo);
+        let _ = sys.run_program("git", &["config", "user.name", "Test"], &repo);
+        let _ = sys.run_program("git", &["config", "user.email", "t@example.com"], &repo);
+        let _ = fs::write(
+            repo.join("ratchet.toml"),
+            "[project]\nname = \"repo\"\nschema_version = 1\n\n[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"true\"\n",
+        );
+        let _ = fs::write(
+            repo.join("guards/manifest.toml"),
+            "[[group]]\nname = \"g\"\n",
+        );
+        let _ = fs::write(repo.join(".ratchet/holdout/s.lock.json"), "{\"v\":1}\n");
+        let _ = sys.run_program("git", &["add", "."], &repo);
+        let _ = sys.run_program("git", &["commit", "-q", "-m", "init"], &repo);
+
+        let att_dir = dir.join("att");
+        let att_dir_s = att_dir.to_string_lossy().into_owned();
+        let key_p = att_dir.join("custom.key");
+        let pub_p = att_dir.join("custom.pub");
+        let key_s = key_p.to_string_lossy().into_owned();
+        let pub_s = pub_p.to_string_lossy().into_owned();
+
+        let (c, out, _) = invoke_dir(&["attest", "keygen", "--dir", &att_dir_s], &repo, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("generated keypair:"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "attest", "keygen", "--key", &key_s, "--pubkey", &pub_s, "--force", "--json",
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"public_key_hex\""));
+
+        let (c, _, _) = invoke_dir(&["attest", "keygen", "--key", &key_s], &repo, &sys);
+        assert_eq!(c, ExitCode::Error);
+
+        let rev_out = dir.join("rev.sig.json");
+        let rev_out_s = rev_out.to_string_lossy().into_owned();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &[
+                "attest",
+                "review-sign",
+                "--repo-dir",
+                &repo_s,
+                "--repo",
+                "repo",
+                "--head",
+                "HEAD",
+                "--pr",
+                "7",
+                "--verdict",
+                "approve",
+                "--identity",
+                "local-isolated-reviewer",
+                "--scheme",
+                "ed25519",
+                "--key",
+                &key_s,
+                "--key-id",
+                "k1",
+                "--issued-at",
+                "2026-12-10T19:00:00Z",
+                "--dir",
+                &att_dir_s,
+                "--output",
+                &rev_out_s,
+                "--json",
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"verdict\":\"approve\""));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "attest",
+                "review-sign",
+                "--repo-dir",
+                &repo_s,
+                "--commit",
+                "1111111111111111111111111111111111111111",
+                "--tree",
+                "2222222222222222222222222222222222222222",
+                "--scheme",
+                "sigstore-oidc",
+                "--issuer",
+                "https://token.actions.githubusercontent.com",
+                "--subject",
+                "repo:o/r:ref:refs/heads/main",
+                "--workflow-ref",
+                "o/r/.github/workflows/merge.yml@main",
+                "--dir",
+                &att_dir_s,
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("wrote review attestation"));
+
+        let (c, _, _) = invoke_dir(
+            &[
+                "merge-ready",
+                "--base",
+                "main",
+                "--head",
+                "HEAD",
+                "--attestation",
+                &rev_out_s,
+                "--attestation-pubkey",
+                &pub_s,
+                "--attestation-dir",
+                &att_dir_s,
+                "--require-attestation",
+                "--json",
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+
+        let artifact = dir.join("release.bin");
+        let _ = fs::write(&artifact, b"release-bytes");
+        let art_s = artifact.to_string_lossy().into_owned();
+        let scan = dir.join("scan.json");
+        let _ = fs::write(&scan, b"{}");
+        let scan_arg = format!("sbom={}", scan.display());
+        let metrics = dir.join("metrics.json");
+        let _ = fs::write(&metrics, r#"{"coverage":{"statement":100}}"#);
+        let metrics_s = metrics.to_string_lossy().into_owned();
+        let bundle_p = dir.join("bundle.json");
+        let bundle_s = bundle_p.to_string_lossy().into_owned();
+        let report_p = dir.join("report.md");
+        let report_s = report_p.to_string_lossy().into_owned();
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "attest",
+                "generate",
+                &art_s,
+                "--repo",
+                &repo_s,
+                "--key",
+                &key_s,
+                "--key-id",
+                "rel-k1",
+                "--scheme",
+                "ed25519",
+                "--review-attestation",
+                &rev_out_s,
+                "--metrics",
+                &metrics_s,
+                "--security-scan",
+                &scan_arg,
+                "--output",
+                &bundle_s,
+                "--report",
+                &report_s,
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("wrote assurance bundle"));
+        assert!(report_p.is_file());
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "attest",
+                "generate",
+                &art_s,
+                "--repo",
+                &repo_s,
+                "--key",
+                &key_s,
+                "--scheme",
+                "sigstore-oidc",
+                "--issuer",
+                "https://token.actions.githubusercontent.com",
+                "--subject",
+                "repo:o/r:ref:refs/tags/v1",
+                "--workflow-ref",
+                "wf",
+                "--commit",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--tree",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "--issued-at",
+                "2026-12-10T19:00:00Z",
+                "--json",
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("ratchet-assurance-bundle/v1"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "attest",
+                "verify",
+                &art_s,
+                &bundle_s,
+                "--pubkey",
+                &pub_s,
+                "--review-pubkey",
+                &pub_s,
+                "--repo",
+                &repo_s,
+                "--json",
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"valid\":true"));
+
+        let _ = fs::write(&artifact, b"tampered");
+        let (c, out, _) = invoke_dir(
+            &[
+                "attest",
+                "verify",
+                &art_s,
+                &bundle_s,
+                "--pubkey",
+                &pub_s,
+                "--expected-issuer",
+                "https://x",
+                "--expected-subject",
+                "sub",
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        assert!(out.contains("INVALID"));
+
+        let (c, out, _) = invoke_dir(&["attest", "report", &bundle_s], &repo, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("# Software Assurance Certificate"));
+        let markdown_out = dir.join("rep2.md");
+        let markdown_out_s = markdown_out.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &["attest", "report", &bundle_s, "--output", &markdown_out_s],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("wrote assurance report"));
+
+        let usage_cases: &[&[&str]] = &[
+            &["attest"],
+            &["attest", "unknown"],
+            &["attest", "keygen", "--dir"],
+            &["attest", "keygen", "--key"],
+            &["attest", "keygen", "--pubkey"],
+            &["attest", "keygen", "--bogus"],
+            &["attest", "review-sign", "--repo-dir"],
+            &["attest", "review-sign", "--repo"],
+            &["attest", "review-sign", "--commit"],
+            &["attest", "review-sign", "--tree"],
+            &["attest", "review-sign", "--head"],
+            &["attest", "review-sign", "--pr"],
+            &["attest", "review-sign", "--pr", "notnum"],
+            &["attest", "review-sign", "--verdict"],
+            &["attest", "review-sign", "--identity"],
+            &["attest", "review-sign", "--scheme"],
+            &["attest", "review-sign", "--key"],
+            &["attest", "review-sign", "--key-id"],
+            &["attest", "review-sign", "--issuer"],
+            &["attest", "review-sign", "--subject"],
+            &["attest", "review-sign", "--workflow-ref"],
+            &["attest", "review-sign", "--issued-at"],
+            &["attest", "review-sign", "--dir"],
+            &["attest", "review-sign", "--output"],
+            &["attest", "review-sign", "--bogus"],
+            &["attest", "generate"],
+            &["attest", "generate", "--repo"],
+            &["attest", "generate", "--key"],
+            &["attest", "generate", "--key-id"],
+            &["attest", "generate", "--scheme"],
+            &["attest", "generate", "--issuer"],
+            &["attest", "generate", "--subject"],
+            &["attest", "generate", "--workflow-ref"],
+            &["attest", "generate", "--commit"],
+            &["attest", "generate", "--tree"],
+            &["attest", "generate", "--issued-at"],
+            &["attest", "generate", "--review-attestation"],
+            &["attest", "generate", "--metrics"],
+            &["attest", "generate", "--security-scan"],
+            &["attest", "generate", "--security-scan", "noequals"],
+            &["attest", "generate", "--output"],
+            &["attest", "generate", "--report"],
+            &["attest", "generate", "--bogus"],
+            &["attest", "verify"],
+            &["attest", "verify", "--pubkey"],
+            &["attest", "verify", "--review-pubkey"],
+            &["attest", "verify", "--repo"],
+            &["attest", "verify", "--expected-issuer"],
+            &["attest", "verify", "--expected-subject"],
+            &["attest", "verify", "--bogus"],
+            &["attest", "report"],
+            &["attest", "report", "--output"],
+            &["attest", "report", "--bogus"],
+            &["merge-ready", "--attestation"],
+            &["merge-ready", "--attestation-pubkey"],
+            &["merge-ready", "--attestation-dir"],
+        ];
+        for argv in usage_cases {
+            let (code, _, _) = invoke_dir(argv, &repo, &sys);
+            assert_eq!(code, ExitCode::Usage, "expected Usage for {argv:?}");
+        }
+
+        let bad_file = dir.join("bad.json");
+        let _ = fs::write(&bad_file, "not-json");
+        let bad_s = bad_file.to_string_lossy().into_owned();
+        let blocker = dir.join("blocker");
+        let _ = fs::write(&blocker, "x");
+        let unwritable = blocker.join("out.json").to_string_lossy().into_owned();
+        let missing_s = dir.join("nope.json").to_string_lossy().into_owned();
+        let non_git_s = dir.to_string_lossy().into_owned();
+
+        let err_cases: &[&[&str]] = &[
+            &["attest", "review-sign", "--repo-dir", &non_git_s],
+            &[
+                "attest",
+                "review-sign",
+                "--repo-dir",
+                &non_git_s,
+                "--commit",
+                "abc",
+            ],
+            &[
+                "attest",
+                "review-sign",
+                "--repo-dir",
+                &repo_s,
+                "--key",
+                "badhex",
+            ],
+            &[
+                "attest",
+                "review-sign",
+                "--repo-dir",
+                &repo_s,
+                "--key",
+                &key_s,
+                "--verdict",
+                "bad",
+            ],
+            &[
+                "attest",
+                "review-sign",
+                "--repo-dir",
+                &repo_s,
+                "--key",
+                &key_s,
+                "--output",
+                &unwritable,
+            ],
+            &["attest", "generate", &art_s, "--key", "badhex"],
+            &["attest", "generate", &art_s],
+            &[
+                "attest",
+                "generate",
+                &art_s,
+                "--key",
+                &key_s,
+                "--review-attestation",
+                &missing_s,
+            ],
+            &[
+                "attest",
+                "generate",
+                &art_s,
+                "--key",
+                &key_s,
+                "--review-attestation",
+                &bad_s,
+            ],
+            &[
+                "attest", "generate", &art_s, "--key", &key_s, "--scheme", "bad",
+            ],
+            &[
+                "attest",
+                "generate",
+                &art_s,
+                "--repo",
+                &repo_s,
+                "--key",
+                &key_s,
+                "--output",
+                &unwritable,
+            ],
+            &[
+                "attest",
+                "generate",
+                &art_s,
+                "--repo",
+                &repo_s,
+                "--key",
+                &key_s,
+                "--report",
+                &unwritable,
+            ],
+            &["attest", "verify", &art_s, &missing_s],
+            &["attest", "verify", &art_s, &bad_s],
+            &["attest", "verify", &art_s, &bundle_s, "--pubkey", "badhex"],
+            &[
+                "attest",
+                "verify",
+                &art_s,
+                &bundle_s,
+                "--review-pubkey",
+                "badhex",
+            ],
+            &["attest", "report", &missing_s],
+            &["attest", "report", &bad_s],
+            &["attest", "report", &bundle_s, "--output", &unwritable],
+        ];
+        for argv in err_cases {
+            let (code, _, _) = invoke_dir(argv, &repo, &sys);
+            assert_eq!(code, ExitCode::Error, "expected Error for {argv:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

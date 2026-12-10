@@ -7,8 +7,8 @@ use ratchet_core::git::{
 };
 
 use crate::manifest::{
-    Group, HOLDOUT_LOCK_PATH, Manifest, Scope, git_state_manifest, parse_holdout_lock,
-    parse_manifest,
+    Group, HOLDOUT_LOCK_PATH, Manifest, Scope, attestation_lock_manifest, git_state_manifest,
+    parse_holdout_lock, parse_manifest,
 };
 
 #[derive(Debug, Clone)]
@@ -130,11 +130,18 @@ pub fn is_disposable_checkout(root: &Path, cwd: &Path, session_root: Option<&Pat
     fs::symlink_metadata(&marker).is_ok_and(|meta| !meta.file_type().is_symlink())
 }
 
+fn resolve_attestation_env(raw: Option<&str>) -> Option<PathBuf> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| canonicalize_loose(Path::new(s)))
+}
+
 #[derive(Debug, Clone)]
 pub struct RepoGuardContext {
     pub session_root: PathBuf,
     pub plugin_root: Option<PathBuf>,
     session_manifest: Manifest,
+    attestation_lock: Manifest,
     git_state: Manifest,
 }
 
@@ -146,10 +153,13 @@ impl RepoGuardContext {
             .and_then(|root| load_manifest(&root))
             .unwrap_or_default();
         let session_manifest = base_manifest.with_plugin_group(plugin_root.as_deref());
+        let env_att = resolve_attestation_env(env::var("RATCHET_ATTESTATION_DIR").ok().as_deref());
+        let attestation_lock = attestation_lock_manifest(env_att.as_deref());
         Self {
             session_root,
             plugin_root,
             session_manifest,
+            attestation_lock,
             git_state: git_state_manifest(),
         }
     }
@@ -162,6 +172,7 @@ impl RepoGuardContext {
     }
 
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn classify(
         &self,
         path: &Path,
@@ -170,6 +181,18 @@ impl RepoGuardContext {
     ) -> Option<Hit> {
         let canonical = canonicalize_loose(path);
         let canon_str = canonical.to_string_lossy();
+        if let Some(group) = match_manifest(
+            &self.attestation_lock,
+            &canon_str,
+            destructive,
+            Scope::Absolute,
+        ) {
+            return Some(Hit {
+                path: canon_str.into_owned(),
+                group: group.clone(),
+                canonical,
+            });
+        }
         if let Some(group) = match_manifest(
             &self.session_manifest,
             &canon_str,
@@ -185,6 +208,15 @@ impl RepoGuardContext {
         let home = canonicalize_loose(&home_dir());
         if let Ok(rel_home) = canonical.strip_prefix(&home) {
             let rel_str = rel_home.to_string_lossy();
+            if let Some(group) =
+                match_manifest(&self.attestation_lock, &rel_str, destructive, Scope::Home)
+            {
+                return Some(Hit {
+                    path: format!("~/{rel_str}"),
+                    group: group.clone(),
+                    canonical,
+                });
+            }
             if let Some(group) =
                 match_manifest(&self.session_manifest, &rel_str, destructive, Scope::Home)
             {
@@ -456,6 +488,25 @@ mod tests {
         assert!(
             ctx.classify(&repo.join("quality/thresholds.toml"), false, None)
                 .is_some()
+        );
+        assert!(
+            ctx.classify(
+                &home_dir().join(".ratchet/attestations/reviewer.key"),
+                false,
+                None
+            )
+            .is_some_and(|h| h.group.name == "attestation-lock")
+        );
+        assert!(super::resolve_attestation_env(Some("/tmp/att-env")).is_some());
+        assert!(super::resolve_attestation_env(Some("  ")).is_none());
+        assert!(super::resolve_attestation_env(None).is_none());
+        let mut att_ctx = ctx.clone();
+        att_ctx.attestation_lock =
+            crate::manifest::attestation_lock_manifest(Some(&base.join("custom-att")));
+        assert!(
+            att_ctx
+                .classify(&base.join("custom-att/demo/x.sig.json"), false, None)
+                .is_some_and(|h| h.group.name == "attestation-lock")
         );
         assert!(
             ctx.classify(&home_dir().join(".claude/settings.json"), false, None)

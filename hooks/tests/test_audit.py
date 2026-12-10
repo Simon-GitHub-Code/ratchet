@@ -553,3 +553,40 @@ def test_adr_tripwires_section_covers_empty_ok_skipped_no_data_tripped_and_error
     )
     assert code == 1
     assert "adr-tripwires" in capsys.readouterr().out
+
+
+def test_gate_efficiency_section_and_gates_area(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty = audit.gate_efficiency_section(tmp_path)
+    assert empty.status == "green"
+    assert "no gate timing records" in empty.summary
+
+    timing = tmp_path / ".ratchet/timing.jsonl"
+    timing.parent.mkdir(parents=True, exist_ok=True)
+    timing.write_text(
+        json.dumps({"key": "lint", "seconds": 1.5, "exit": 1}) + "\n",
+        encoding="utf-8",
+    )
+    healthy = audit.gate_efficiency_section(tmp_path)
+    assert healthy.status == "green"
+    assert "0 prune candidates" in healthy.summary
+
+    timing.write_text(
+        "\n".join(
+            [
+                json.dumps({"key": "lint", "seconds": 1.5, "exit": 1}),
+                json.dumps({"key": "slow-zero", "seconds": 25.0, "exit": 0}),
+                json.dumps({"key": "slow-zero", "seconds": 35.0, "exit": 0}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    flagged = audit.gate_efficiency_section(tmp_path)
+    assert flagged.status == "warn"
+    assert "1/2 gate(s)" in flagged.summary
+    assert any("slow-zero" in item and "p95=35.0s" in item for item in flagged.items)
+
+    assert audit.main(["audit.py", "--root", str(tmp_path), "--area", "gates"]) == 0
+    assert "gate-efficiency:" in capsys.readouterr().out

@@ -12,6 +12,9 @@ pub const HOLDOUT_LOCK_PATH: &str = ".ratchet/holdout-lock.json";
 pub const HOLDOUT_LOCK_GROUP: &str = "holdout-lock";
 pub const HOLDOUT_LOCK_REASON: &str = "Active blind spec-first holdout tests and their lockfile are write-locked while implementing; if the spec itself is wrong, stop and file a dispute via /ratchet:dispute.";
 pub const HOLDOUT_LOCK_SOURCE: &str = "Locked by .ratchet/holdout-lock.json.";
+pub const ATTESTATION_LOCK_GROUP: &str = "attestation-lock";
+pub const ATTESTATION_LOCK_REASON: &str = "Out-of-band review attestations and signing keys are write-locked so coding agents cannot forge or overwrite review verdicts or keys.";
+pub const ATTESTATION_LOCK_SOURCE: &str = "Locked by Ratchet out-of-band attestation guard.";
 pub const COMMITTED_SOURCE: &str =
     "Guard paths come from guards/manifest.toml as committed on the default branch.";
 pub const GONE_SOURCE: &str = "guards/manifest.toml is gone from the default branch, which held it, so every guard path it named is locked until the owner puts it back.";
@@ -260,6 +263,33 @@ pub fn plugin_group(plugin_root: Option<&Path>) -> Group {
         edit: EditRule::Deny,
         excluded: Vec::new(),
         source: String::new(),
+    }
+}
+
+#[must_use]
+pub fn attestation_lock_manifest(extra_dir: Option<&Path>) -> Manifest {
+    let mut patterns = vec![
+        String::from("~/.ratchet/attestations"),
+        String::from("~/.ratchet/attestations/**"),
+    ];
+    if let Some(dir) = extra_dir {
+        let raw = dir.to_string_lossy();
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.starts_with('/') && trimmed.len() > 1 {
+            patterns.push(String::from(trimmed));
+            patterns.push(format!("{trimmed}/**"));
+        }
+    }
+    Manifest {
+        groups: vec![Group {
+            name: String::from(ATTESTATION_LOCK_GROUP),
+            reason: String::from(ATTESTATION_LOCK_REASON),
+            patterns,
+            edit: EditRule::Deny,
+            excluded: Vec::new(),
+            source: String::from(ATTESTATION_LOCK_SOURCE),
+        }],
+        doors: Vec::new(),
     }
 }
 
@@ -800,6 +830,19 @@ on = "removal"
                 .map(|g| g.name.as_str()),
             Some("test-contracts")
         );
+        let att_m = super::attestation_lock_manifest(Some(Path::new("/tmp/custom-att/")));
+        assert_eq!(
+            att_m
+                .group_of(".ratchet/attestations/reviewer.key", Scope::Home)
+                .map(|g| g.name.as_str()),
+            Some("attestation-lock")
+        );
+        assert_eq!(
+            att_m
+                .group_of("/tmp/custom-att/demo/abc.sig.json", Scope::Absolute)
+                .map(|g| g.name.as_str()),
+            Some("attestation-lock")
+        );
         assert!(manifest.groups[2].is_additive_locked());
         let gt_toml = "[[group]]\nname = \"ground-truth\"\nreason = \"Immutable.\"\nedit = \"append\"\npaths = [\"tests/ground-truth/**\"]\n";
         let gt_manifest = parse_manifest(gt_toml)?;
@@ -822,6 +865,12 @@ on = "removal"
                 .group_of(".git/hooks/pre-commit", Scope::Repository)
                 .is_some()
         );
+        assert_eq!(
+            super::attestation_lock_manifest(Some(Path::new("relative"))).groups[0]
+                .patterns
+                .len(),
+            2
+        );
         Ok(())
     }
 
@@ -843,6 +892,12 @@ on = "removal"
         assert!(manifest_grown(&before, &mutated_door).is_some());
         let overlap = SAMPLE.replace("\"quality/**\",", "\"quality/**\", \"tests/contracts/**\",");
         assert!(manifest_grown(&before, &overlap).is_some());
+        assert_eq!(
+            super::attestation_lock_manifest(Some(Path::new("relative"))).groups[0]
+                .patterns
+                .len(),
+            2
+        );
         Ok(())
     }
 
@@ -921,6 +976,12 @@ on = "removal"
                     == Some("holdout-lock")
                 && m.group_of("src/app.py", Scope::Repository).is_none()
         }));
+        assert_eq!(
+            super::attestation_lock_manifest(Some(Path::new("relative"))).groups[0]
+                .patterns
+                .len(),
+            2
+        );
         Ok(())
     }
 }
