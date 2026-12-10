@@ -6,7 +6,10 @@ use ratchet_core::git::{
     default_branch_names, find_repo_root, git_dirs, read_committed_manifest, read_head,
 };
 
-use crate::manifest::{Group, Manifest, Scope, git_state_manifest, parse_manifest};
+use crate::manifest::{
+    Group, HOLDOUT_LOCK_PATH, Manifest, Scope, git_state_manifest, parse_holdout_lock,
+    parse_manifest,
+};
 
 #[derive(Debug, Clone)]
 pub struct Hit {
@@ -192,6 +195,28 @@ impl RepoGuardContext {
                 });
             }
         }
+        if let Some(root) = find_repo_root(&canonical) {
+            let canon_root = canonicalize_loose(&root);
+            let disposable = removing_from.is_some_and(|from| {
+                canonical == canon_root
+                    && is_disposable_checkout(&canon_root, from, Some(&self.session_root))
+            });
+            if !disposable
+                && let Ok(rel) = canonical.strip_prefix(&canon_root)
+                && let Some(holdout) = load_holdout_lock(&canon_root)
+            {
+                let rel_str = rel.to_string_lossy();
+                if let Some(group) =
+                    match_manifest(&holdout, &rel_str, destructive, Scope::Repository)
+                {
+                    return Some(Hit {
+                        path: rel_str.into_owned(),
+                        group: group.clone(),
+                        canonical,
+                    });
+                }
+            }
+        }
         if let Some((root, manifest)) = self.checkout_manifest(&canonical) {
             let canon_root = canonicalize_loose(&root);
             let disposable = removing_from.is_some_and(|from| {
@@ -296,6 +321,11 @@ impl RepoGuardContext {
         }
         None
     }
+}
+
+fn load_holdout_lock(root: &Path) -> Option<Manifest> {
+    let text = fs::read_to_string(root.join(HOLDOUT_LOCK_PATH)).ok()?;
+    parse_holdout_lock(&text)
 }
 
 fn load_manifest(root: &Path) -> Option<Manifest> {

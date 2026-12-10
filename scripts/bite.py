@@ -47,6 +47,7 @@ import suppressions
 import telemetry_sink
 import tier2_projection
 import triggers
+import universe
 import with_service
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
@@ -181,6 +182,11 @@ def install_hooks(root: Path) -> None:
 def commit(root: Path, subject: str) -> None:
     git(root, "add", "-A")
     git(root, "commit", "-q", "--allow-empty", "-m", subject)
+
+
+def unaccounted_product_file(root: Path) -> None:
+    write(root, "lib/dark_matter.py", "VALUE = 1\n")
+    commit(root, "feat(core): add unaccounted product file")
 
 
 def lint_green_on_its_fault(root: Path) -> None:
@@ -784,6 +790,7 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
         tripped_adr_telemetry,
         [],
     ),
+    ("universe: an unaccounted product source file", universe.main, unaccounted_product_file, []),
 ]
 
 

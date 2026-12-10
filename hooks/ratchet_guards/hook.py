@@ -17,6 +17,7 @@ from ratchet_guards.context import DETACHED, Context, Guard
 from ratchet_guards.early import FEATURE_STARTS
 from ratchet_guards.manifest import (
     EMPTY,
+    HOLDOUT_LOCK_GROUP,
     MANIFEST_LOCK,
     Manifest,
     gone,
@@ -624,11 +625,14 @@ def _manifest_edit(
 
 def _hit_verdict(hit: Hit, more: str = "", rule: str | None = None) -> Verdict:
     detail = f"{hit.path} is in guard group '{hit.group.name}'. {hit.group.reason}{more}"
-    named = rule or (
-        "guard-path-locked"
-        if hit.group.locked or hit.group.additive_locked
-        else "guard-path-default"
-    )
+    if rule is not None:
+        named = rule
+    elif hit.group.name == HOLDOUT_LOCK_GROUP:
+        named = "holdout-lock"
+    elif hit.group.locked or hit.group.additive_locked:
+        named = "guard-path-locked"
+    else:
+        named = "guard-path-default"
     return Verdict(named, detail, hit.group.source)
 
 

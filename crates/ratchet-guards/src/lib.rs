@@ -18,7 +18,7 @@ use ratchet_core::{JsonValue, parse_json};
 use crate::bash::{check_bash, is_trivial_noop};
 use crate::ci_watch::{handle_post_tool, handle_stop};
 use crate::locator::{Hit, RepoGuardContext};
-use crate::manifest::{MANIFEST_GROUP, manifest_grown};
+use crate::manifest::{HOLDOUT_LOCK_GROUP, MANIFEST_GROUP, manifest_grown};
 use crate::records::{check_additions, parse_patch_sections, patch_after, written_from_tool};
 use crate::rules::{make_verdict, strictest};
 use crate::session::session_message;
@@ -298,12 +298,13 @@ fn hit_verdict(hit: &Hit, extra: &str, override_rule: Option<&str>) -> Verdict {
         "{} is in guard group '{}'. {}{extra}",
         hit.path, hit.group.name, hit.group.reason
     );
-    let rule =
-        override_rule.unwrap_or(if hit.group.is_locked() || hit.group.is_additive_locked() {
-            "guard-path-locked"
-        } else {
-            "guard-path-default"
-        });
+    let rule = override_rule.unwrap_or(if hit.group.name == HOLDOUT_LOCK_GROUP {
+        "holdout-lock"
+    } else if hit.group.is_locked() || hit.group.is_additive_locked() {
+        "guard-path-locked"
+    } else {
+        "guard-path-default"
+    });
     make_verdict(rule, &detail, &hit.group.source)
 }
 
@@ -1370,6 +1371,45 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
         assert!(
             render_stop(Some(String::from("pending")), RuntimeFormat::Claude)
                 .contains("\"decision\":\"block\"")
+        );
+
+        let _ = fs::create_dir_all(repo.join(".ratchet"));
+        let _ = fs::write(
+            repo.join(".ratchet/holdout-lock.json"),
+            r#"{"version":1,"slug":"demo","active":true,"paths":["tests/acceptance/test_demo.py"]}"#,
+        );
+        let holdout_edit = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"tests/acceptance/test_demo.py\",\"old_string\":\"a\",\"new_string\":\"b\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let holdout_verdict = run_hook(
+            HookEvent::PreToolUse,
+            &holdout_edit,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(holdout_verdict.contains("[ratchet:holdout-lock]"));
+        assert!(holdout_verdict.contains("/ratchet:dispute"));
+        let lock_shell = format!(
+            "{{\"tool_name\":\"Bash\",\"tool_input\":{{\"command\":\"echo x > .ratchet/holdout-lock.json\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let lock_verdict = run_hook(
+            HookEvent::PreToolUse,
+            &lock_shell,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(lock_verdict.contains("[ratchet:holdout-lock]"));
+        let unlocked_edit = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"src/app.py\",\"old_string\":\"1\",\"new_string\":\"2\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &unlocked_edit,
+                RuntimeFormat::Claude,
+                &repo,
+            ),
+            ""
         );
 
         let _ = fs::remove_dir_all(&base);

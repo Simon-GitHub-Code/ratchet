@@ -9,9 +9,11 @@ from ratchet_guards.early import Kind, kind_of
 from ratchet_guards.manifest import (
     EMPTY,
     GIT_STATE,
+    HOLDOUT_LOCK_PATH,
     Group,
     Manifest,
     Scope,
+    parse_holdout_lock,
     with_manifest_lock,
 )
 
@@ -83,6 +85,17 @@ class Locator:
         home = self.filesystem.home
         if canonical.is_relative_to(home):
             yield canonical.relative_to(home).as_posix(), Scope.HOME, session
+        root = self.filesystem.checkout(canonical)
+        if root is not None:
+            disposable_root = (
+                removing_from is not None
+                and canonical == root
+                and self.filesystem.disposable_checkout(root, removing_from)
+            )
+            if not disposable_root:
+                holdout = parse_holdout_lock(self.filesystem.read_text(root / HOLDOUT_LOCK_PATH))
+                if holdout is not None:
+                    yield canonical.relative_to(root).as_posix(), Scope.REPOSITORY, holdout
         checkout = self.filesystem.guarded_checkout(canonical)
         if checkout is not None:
             disposable = (
@@ -93,7 +106,6 @@ class Locator:
             if not disposable:
                 relative = canonical.relative_to(checkout.root).as_posix()
                 yield relative, Scope.REPOSITORY, with_manifest_lock(checkout.manifest)
-        root = self.filesystem.checkout(canonical)
         if root is not None and canonical != root:
             yield canonical.relative_to(root).as_posix(), Scope.REPOSITORY, GIT_STATE
 
