@@ -51,13 +51,11 @@ import re
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 from typing import NoReturn
 
 COMMIT_FILE = ".claude-plugin/commit"
 MANIFEST = ".claude-plugin/plugin.json"
-PYPROJECT = "pyproject.toml"
 CHANGELOG = "CHANGELOG.md"
 DOTTED = re.compile(r"\d+(?:\.\d+)*")
 
@@ -97,25 +95,6 @@ def version_in(repo: Path, commit: str) -> str | None:
         return None
     version = manifest.get("version") if isinstance(manifest, dict) else None
     return version if isinstance(version, str) else None
-
-
-def pyproject_version_in(repo: Path, commit: str) -> tuple[bool, str | None]:
-    raw = try_git(repo, "show", f"{commit}:{PYPROJECT}")
-    if raw is None:
-        return False, None
-    try:
-        data = tomllib.loads(raw)
-    except ValueError:
-        return True, None
-    project = data.get("project")
-    version = project.get("version") if isinstance(project, dict) else None
-    return True, version if isinstance(version, str) else None
-
-
-def refuse_unless_pyproject_matches(repo: Path, commit: str, version: str) -> None:
-    present, found = pyproject_version_in(repo, commit)
-    if present and found != version:
-        stop(f"{PYPROJECT} version {found!r} does not match {MANIFEST} version {version!r}")
 
 
 def bump_commit(repo: Path, ref: str, version: str) -> str | None:
@@ -173,7 +152,6 @@ def release(repo: Path, *, create: bool = True) -> str:
     base = bump_commit(repo, "HEAD", version)
     if base is None:
         stop(f"no commit on HEAD's first-parent line is where the version became {version}")
-    refuse_unless_pyproject_matches(repo, base, version)
     commit = release_commit(repo, base, version)
     git(repo, "tag", tag, commit)
     return f"created {tag} {commit}"

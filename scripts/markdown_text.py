@@ -194,7 +194,7 @@ def _section_end(lines: Sequence[str], heading_index: int, fenced: Sequence[bool
         if fenced[i]:
             continue
         other = _heading_level(lines[i])
-        if other and other <= level:
+        if 2 <= other <= level:  # noqa: PLR2004 # -- level-1 headings do not close level-2 sections
             return i
     return len(lines)
 

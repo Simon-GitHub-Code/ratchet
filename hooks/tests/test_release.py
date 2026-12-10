@@ -413,37 +413,9 @@ def test_help_prints_the_whole_description(capsys: pytest.CaptureFixture[str]) -
     assert "install the plugin at the previous" in shown
 
 
-def test_pyproject_version_matches_plugin_manifest_and_is_enforced_by_release_scripts(
-    tmp_path: Path, capsys: Out
-) -> None:
+def test_pyproject_version_matches_plugin_manifest() -> None:
     manifest_ver = json.loads((PLUGIN_ROOT / MANIFEST).read_text("utf-8"))["version"]
     pyproject_ver = tomllib.loads((PLUGIN_ROOT / "pyproject.toml").read_text("utf-8"))["project"][
         "version"
     ]
     assert pyproject_ver == manifest_ver
-
-    matching = repos.repository(
-        tmp_path / "ok",
-        {**versioned("1.2.3"), "pyproject.toml": '[project]\nname = "x"\nversion = "1.2.3"\n'},
-    )
-    assert release.main(["release.py", "--repo", str(matching)]) == 0
-    assert checked(matching, capsys) == (0, ["release-check: v1.2.3 green"])
-
-    mismatched = repos.repository(
-        tmp_path / "bad",
-        {**versioned("1.2.3"), "pyproject.toml": '[project]\nname = "x"\nversion = "1.2.2"\n'},
-    )
-    assert release.main(["release.py", "--repo", str(mismatched)]) == 1
-    assert "pyproject.toml version '1.2.2' does not match" in capsys.readouterr().err
-    base = repos.git(mismatched, "rev-parse", "HEAD")
-    repos.git(mismatched, "tag", "v1.2.3", forged_on(mismatched, base, tmp_path))
-    code, lines = checked(mismatched, capsys)
-    assert code == 1
-    red(lines, says="pyproject.toml is 1.2.2, not 1.2.3")
-
-    invalid = repos.repository(
-        tmp_path / "invalid",
-        {**versioned("1.2.3"), "pyproject.toml": "[project\n"},
-    )
-    assert release.main(["release.py", "--repo", str(invalid)]) == 1
-    assert "pyproject.toml version None does not match" in capsys.readouterr().err

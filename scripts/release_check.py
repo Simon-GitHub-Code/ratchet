@@ -47,26 +47,6 @@ def named_commit(repo: Path, tag: str, release_commit: str) -> tuple[str | None,
     return text, None
 
 
-def _version_findings(repo: Path, tag: str, commit: str, *, main: str, label: str) -> list[str]:
-    found: list[str] = []
-    version = release.version_in(repo, commit)
-    if version is None or f"v{version}" != tag:
-        found.append(f"{tag}: the version in {commit}'s {release.MANIFEST} is {version}, not {tag}")
-        return found
-    if release.bump_commit(repo, main, version) != commit:
-        found.append(
-            f"{tag}: {commit} is not the commit on {label}'s first-parent line where the version"
-            f" became {version}"
-        )
-    has_pyproject, pyproject_version = release.pyproject_version_in(repo, commit)
-    if has_pyproject and pyproject_version != version:
-        found.append(
-            f"{tag}: the version in {commit}'s {release.PYPROJECT} is"
-            f" {pyproject_version}, not {version}"
-        )
-    return found
-
-
 def findings(repo: Path, tag: str, release_commit: str, *, main: str, label: str) -> list[str]:
     if git(repo, "cat-file", "-e", f"{release_commit}^{{commit}}") is None:
         return [f"{tag}: its commit {release_commit} is not held here; run git fetch and again"]
@@ -86,7 +66,14 @@ def findings(repo: Path, tag: str, release_commit: str, *, main: str, label: str
         found.append(f"{tag}: the release commit differs from {commit} by more than {COMMIT_FILE}")
     if git(repo, "merge-base", "--is-ancestor", commit, main) is None:
         found.append(f"{tag}: {commit} is not on {label}")
-    found.extend(_version_findings(repo, tag, commit, main=main, label=label))
+    version = release.version_in(repo, commit)
+    if version is None or f"v{version}" != tag:
+        found.append(f"{tag}: the version in {commit}'s {release.MANIFEST} is {version}, not {tag}")
+    elif release.bump_commit(repo, main, version) != commit:
+        found.append(
+            f"{tag}: {commit} is not the commit on {label}'s first-parent line where the version"
+            f" became {version}"
+        )
     return found
 
 
