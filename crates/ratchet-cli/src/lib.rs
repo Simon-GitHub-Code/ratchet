@@ -2,6 +2,10 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use ratchet_core::fleet::{
+    FleetScanOptions, SshHostConfig, default_fleet_config_path, default_versions_dir,
+    load_fleet_config, scan_fleet,
+};
 use ratchet_core::migrate::migrate_directory;
 use ratchet_core::packs::{
     DEFAULT_KEY_ID, PACK_FILENAME, REGISTRY_PUBKEY_FILENAME, detect_packs, format_detect_json,
@@ -12,6 +16,10 @@ use ratchet_core::runner::{
     CheckFilter, CommandExecutor, SystemExecutor, create_dispute, evaluate_merge_ready,
     list_disputes, recommend_next, run_audit, run_bites, run_doctor, run_gates, run_status,
     run_watch_ci,
+};
+use ratchet_core::telemetry::{
+    append_event, compute_stats, default_telemetry_dir, infer_repo_name, ingest_repo_local,
+    now_epoch_secs, parse_event_json, read_events,
 };
 use ratchet_core::{CONFIG_FILENAME, ExitCode, JsonValue, RatchetConfig, TARGET, VERSION};
 use ratchet_guards::{HookEvent, PROTOCOL_VERSION, RuntimeFormat, run_hook};
@@ -35,6 +43,8 @@ Commands:
   docs [--write]                           Render read-only binding.md from ratchet.toml
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
+  stats [--repo <r>] [--dir <d>] [--since-days <n>] [--record-json <j>] [--json]  Show or record telemetry stats
+  fleet [--root <d>...] [--host <h>...] [--versions-dir <d>] [--config <p>] [--json]  Scan local and configured remote repos
   version [--json]                         Print CLI version and target
   self-check                               Verify built-in guard protocol
   help                                     Show this help message
@@ -900,6 +910,205 @@ fn run_pack_sign(
     )
 }
 
+fn run_stats_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut repo_filter: Option<&str> = None;
+    let mut telemetry_dir: Option<PathBuf> = None;
+    let mut since_days: Option<u64> = None;
+    let mut record_json: Option<&str> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet stats: --repo requires a name");
+                    return ExitCode::Usage;
+                };
+                repo_filter = Some(*val);
+                i += 2;
+            }
+            "--dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet stats: --dir requires a directory");
+                    return ExitCode::Usage;
+                };
+                telemetry_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--since-days" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet stats: --since-days requires a number");
+                    return ExitCode::Usage;
+                };
+                let Ok(days) = val.parse::<u64>() else {
+                    let _ = writeln!(stderr, "ratchet stats: invalid --since-days '{val}'");
+                    return ExitCode::Usage;
+                };
+                since_days = Some(days);
+                i += 2;
+            }
+            "--record-json" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet stats: --record-json requires a JSON payload"
+                    );
+                    return ExitCode::Usage;
+                };
+                record_json = Some(*val);
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet stats: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let dir = telemetry_dir.unwrap_or_else(default_telemetry_dir);
+    let now = now_epoch_secs();
+    if let Some(raw) = record_json {
+        let event = match parse_event_json(raw, now) {
+            Ok(ev) => ev,
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet stats: {err}");
+                return ExitCode::Error;
+            }
+        };
+        let dest = match append_event(&dir, &event) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet stats: {err}");
+                return ExitCode::Error;
+            }
+        };
+        return if json_mode {
+            write_line(stdout, &event.to_json())
+        } else {
+            write_line(
+                stdout,
+                &format!("recorded {} event to {}", event.kind(), dest.display()),
+            )
+        };
+    }
+    let mut events = read_events(&dir);
+    let local_name = infer_repo_name(cwd);
+    events.extend(ingest_repo_local(cwd, &local_name));
+    let summary = compute_stats(&events, repo_filter, since_days, now);
+    if json_mode {
+        write_line(stdout, &summary.to_json())
+    } else {
+        write_text(stdout, &summary.format_text())
+    }
+}
+
+fn run_fleet_command(
+    args: &[&str],
+    cwd: &Path,
+    executor: &dyn CommandExecutor,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cli_roots: Vec<PathBuf> = Vec::new();
+    let mut cli_hosts: Vec<String> = Vec::new();
+    let mut versions_dir: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet fleet: --root requires a directory");
+                    return ExitCode::Usage;
+                };
+                cli_roots.push(PathBuf::from(val));
+                i += 2;
+            }
+            "--host" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet fleet: --host requires an SSH alias");
+                    return ExitCode::Usage;
+                };
+                cli_hosts.push((*val).to_owned());
+                i += 2;
+            }
+            "--versions-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet fleet: --versions-dir requires a directory");
+                    return ExitCode::Usage;
+                };
+                versions_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--config" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet fleet: --config requires a file path");
+                    return ExitCode::Usage;
+                };
+                config_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet fleet: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let cfg_path = config_path.unwrap_or_else(default_fleet_config_path);
+    let file_cfg = match load_fleet_config(&cfg_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet fleet: {err}");
+            return ExitCode::Error;
+        }
+    };
+    let local_roots = if !cli_roots.is_empty() {
+        cli_roots
+    } else if !file_cfg.local_roots.is_empty() {
+        file_cfg.local_roots
+    } else {
+        vec![cwd.to_path_buf()]
+    };
+    let mut hosts = file_cfg.hosts;
+    for alias in cli_hosts {
+        if !hosts.iter().any(|h| h.alias == alias) {
+            hosts.push(SshHostConfig {
+                alias,
+                roots: Vec::new(),
+                ratchet_bin: None,
+            });
+        }
+    }
+    let report = scan_fleet(
+        &FleetScanOptions {
+            local_roots,
+            hosts,
+            versions_dir: versions_dir.unwrap_or_else(default_versions_dir),
+            installed_version: String::from(VERSION),
+        },
+        cwd,
+        executor,
+    );
+    if json_mode {
+        write_line(stdout, &report.to_json())
+    } else {
+        write_text(stdout, &report.format_text())
+    }
+}
+
 fn run_pack_command(
     args: &[&str],
     cwd: &Path,
@@ -959,6 +1168,8 @@ pub fn run_in_dir(
         ["docs", rest @ ..] => run_docs_command(rest, cwd, stdout, stderr),
         ["migrate", rest @ ..] => run_migrate_command(rest, cwd, stdout, stderr),
         ["pack", rest @ ..] => run_pack_command(rest, cwd, stdout, stderr),
+        ["stats", rest @ ..] => run_stats_command(rest, cwd, stdout, stderr),
+        ["fleet", rest @ ..] => run_fleet_command(rest, cwd, executor, stdout, stderr),
         other => {
             let joined = other.join(" ");
             let _ = writeln!(stderr, "ratchet: unknown command '{joined}' (try --help)");
@@ -1599,6 +1810,197 @@ tool = "demo"
             assert_ne!(err, "");
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_subcommand_covers_record_query_and_errors() {
+        let dir = temp_workspace("stats-cli");
+        let tel_dir = dir.join("telemetry");
+        let tel_s = tel_dir.to_string_lossy().into_owned();
+        let sys = SystemExecutor;
+
+        let ev = r#"{"kind":"merge_verdict","repo":"demo","pr":7,"merge_mode":"agent","cycle_time_s":60}"#;
+        let (c, out, _) = invoke_dir(&["stats", "--dir", &tel_s, "--record-json", ev], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("recorded merge_verdict event"));
+
+        let (c, out, _) = invoke_dir(
+            &["stats", "--dir", &tel_s, "--record-json", ev, "--json"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"merge_mode\":\"agent\""));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "stats",
+                "--dir",
+                &tel_s,
+                "--repo",
+                "demo",
+                "--since-days",
+                "7",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("autonomy_rate:             100.0%"));
+
+        let (c, out, _) = invoke_dir(&["stats", "--dir", &tel_s, "--json"], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"agent_merges\":2"));
+
+        for bad in [
+            &["stats", "--repo"][..],
+            &["stats", "--dir"][..],
+            &["stats", "--since-days"][..],
+            &["stats", "--since-days", "abc"][..],
+            &["stats", "--record-json"][..],
+            &["stats", "--bad"][..],
+        ] {
+            let (code, _, err) = invoke_dir(bad, &dir, &sys);
+            assert_eq!(code, ExitCode::Usage, "expected Usage for {bad:?}");
+            assert_ne!(err, "");
+        }
+
+        let (c, _, _) = invoke_dir(
+            &["stats", "--dir", &tel_s, "--record-json", "not-json"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        let blocker = dir.join("blocker-file");
+        let _ = fs::write(&blocker, "x");
+        let blocker_s = blocker.to_string_lossy().into_owned();
+        let (c, _, _) = invoke_dir(
+            &["stats", "--dir", &blocker_s, "--record-json", ev],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_subcommand_usage_and_invalid_config_errors() {
+        let dir = temp_workspace("fleet-cli-err");
+        let sys = SystemExecutor;
+        for bad in [
+            &["fleet", "--root"][..],
+            &["fleet", "--host"][..],
+            &["fleet", "--versions-dir"][..],
+            &["fleet", "--config"][..],
+            &["fleet", "--bad"][..],
+        ] {
+            let (code, _, err) = invoke_dir(bad, &dir, &sys);
+            assert_eq!(code, ExitCode::Usage, "expected Usage for {bad:?}");
+            assert_ne!(err, "");
+        }
+        let bad_cfg = dir.join("bad-fleet.toml");
+        let _ = fs::write(&bad_cfg, "broken = [\n");
+        let bad_cfg_s = bad_cfg.to_string_lossy().into_owned();
+        let (c, _, _) = invoke_dir(&["fleet", "--config", &bad_cfg_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Error);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_subcommand_covers_local_remote_and_config() {
+        let dir = temp_workspace("fleet-cli");
+        let sys = SystemExecutor;
+        let repo = dir.join("ws/app");
+        let _ = fs::create_dir_all(&repo);
+        let _ = fs::write(
+            repo.join("ratchet.toml"),
+            format!("[project]\nname = \"app\"\nschema_version = 1\npin = \"{VERSION}\"\n"),
+        );
+        let versions = dir.join("versions");
+        let _ = fs::create_dir_all(versions.join(VERSION));
+        let cfg_missing = dir.join("no-fleet.toml");
+        let ws_s = dir.join("ws").to_string_lossy().into_owned();
+        let ver_s = versions.to_string_lossy().into_owned();
+        let cfg_missing_s = cfg_missing.to_string_lossy().into_owned();
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "fleet",
+                "--root",
+                &ws_s,
+                "--versions-dir",
+                &ver_s,
+                "--config",
+                &cfg_missing_s,
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("repo=app"));
+
+        let remote_exec = StubExec {
+            code: 255,
+            out: String::new(),
+        };
+        let (c, out, _) = invoke_dir(
+            &[
+                "fleet",
+                "--root",
+                &ws_s,
+                "--host",
+                "offline-box",
+                "--versions-dir",
+                &ver_s,
+                "--config",
+                &cfg_missing_s,
+                "--json",
+            ],
+            &dir,
+            &remote_exec,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"unreachable_hosts\":1"));
+
+        let cfg_file = dir.join("fleet.toml");
+        let _ = fs::write(
+            &cfg_file,
+            format!("[local]\nroots = [\"{ws_s}\"]\n\n[[host]]\nalias = \"cfg-box\"\n"),
+        );
+        let cfg_s = cfg_file.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &[
+                "fleet",
+                "--host",
+                "cfg-box",
+                "--host",
+                "extra-box",
+                "--versions-dir",
+                &ver_s,
+                "--config",
+                &cfg_s,
+            ],
+            &dir,
+            &remote_exec,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("repo=app"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "fleet",
+                "--versions-dir",
+                &ver_s,
+                "--config",
+                &cfg_missing_s,
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("repo=app"));
         let _ = fs::remove_dir_all(&dir);
     }
 
