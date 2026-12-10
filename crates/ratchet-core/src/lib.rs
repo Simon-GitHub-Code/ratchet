@@ -1,4 +1,7 @@
-use std::fmt::Write as _;
+pub mod git;
+pub mod json;
+
+pub use json::{JsonError, JsonValue, escape_json_string, parse_json};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -49,73 +52,9 @@ impl ExitCode {
     }
 }
 
-#[must_use]
-pub fn escape_json_string(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
-    out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < '\u{0020}' => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JsonValue {
-    Null,
-    Bool(bool),
-    U64(u64),
-    Str(String),
-    Object(Vec<(String, Self)>),
-}
-
-impl JsonValue {
-    #[must_use]
-    pub fn to_json(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out);
-        out
-    }
-
-    fn write_json(&self, out: &mut String) {
-        match self {
-            Self::Null => out.push_str("null"),
-            Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-            Self::U64(value) => {
-                let _ = write!(out, "{value}");
-            }
-            Self::Str(value) => out.push_str(&escape_json_string(value)),
-            Self::Object(entries) => {
-                out.push('{');
-                for (index, (key, value)) in entries.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&escape_json_string(key));
-                    out.push(':');
-                    value.write_json(out);
-                }
-                out.push('}');
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ExitCode, JsonValue, TARGET, VERSION, escape_json_string, format_target};
+    use super::{ExitCode, TARGET, VERSION, format_target};
 
     #[test]
     fn version_and_target_constants_are_non_empty() {
@@ -148,32 +87,5 @@ mod tests {
         assert_eq!(cloned, ExitCode::Error);
         assert_ne!(cloned, ExitCode::Ok);
         assert_eq!(format!("{cloned:?}"), "Error");
-    }
-
-    #[test]
-    fn json_escaping_covers_all_special_and_control_characters() {
-        assert_eq!(escape_json_string("plain"), "\"plain\"");
-        assert_eq!(
-            escape_json_string("a\"b\\c\u{0008}\u{000C}\n\r\t\u{0001}"),
-            "\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001\""
-        );
-    }
-
-    #[test]
-    fn json_value_renders_all_variants() {
-        let obj = JsonValue::Object(vec![
-            (String::from("null_v"), JsonValue::Null),
-            (String::from("yes"), JsonValue::Bool(true)),
-            (String::from("no"), JsonValue::Bool(false)),
-            (String::from("num"), JsonValue::U64(42)),
-            (String::from("text"), JsonValue::Str(String::from("hi\n"))),
-        ]);
-        assert_eq!(
-            obj.to_json(),
-            "{\"null_v\":null,\"yes\":true,\"no\":false,\"num\":42,\"text\":\"hi\\n\"}"
-        );
-        let cloned = obj.clone();
-        assert_eq!(cloned, obj);
-        assert!(format!("{cloned:?}").contains("Object"));
     }
 }

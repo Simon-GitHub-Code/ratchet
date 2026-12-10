@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 
 const PLUGIN_ROOT = "__RATCHET_PLUGIN_ROOT__";
 const GUARD = `${PLUGIN_ROOT}/hooks/guard.py`;
+const TIMEOUT_MS = 10_000;
 const TOOLS: Record<string, string> = { bash: "Bash", edit: "Edit", write: "Write" };
 
 type Decision = { permissionDecision?: string; permissionDecisionReason?: string };
@@ -24,7 +25,15 @@ export const RatchetGuard = async ({ directory }: { directory: string }) => ({
     if (!tool) return;
     const toolInput = tool === "Bash" ? { command: output.args.command } : editInput(output.args);
     const payload = { hook_event_name: "PreToolUse", tool_name: tool, tool_input: toolInput, cwd: directory };
-    const result = spawnSync("python3", ["-E", "-s", GUARD], { input: JSON.stringify(payload), encoding: "utf8" });
+    const ratchetBin = process.env.RATCHET_BIN;
+    const options = { input: JSON.stringify(payload), encoding: "utf8" as const, timeout: TIMEOUT_MS };
+    const result = ratchetBin
+      ? spawnSync(ratchetBin, ["hook", "pre-tool", "--format", "opencode"], options)
+      : spawnSync("python3", ["-E", "-s", GUARD], options);
+    const errCode = (result.error as { code?: string } | undefined)?.code;
+    if (errCode === "ETIMEDOUT" || result.signal === "SIGTERM") {
+      throw new Error(`Ratchet guard timed out after ${TIMEOUT_MS}ms`);
+    }
     const stdout = (result.stdout ?? "").trim();
     if (result.status !== 0 && !stdout) {
       throw new Error(`Ratchet guard could not run: ${(result.stderr ?? "").trim()}`);
