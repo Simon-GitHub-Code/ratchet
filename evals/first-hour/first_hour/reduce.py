@@ -304,7 +304,11 @@ def _origin(prompt: Event) -> str:
     reason = str(prompt.get("reason") or "")
     origin = prompt.get("origin")
     if origin is None:
-        origin = "guard" if reason.startswith(("Ratchet: ", "Ratchet guard")) else "permission"
+        origin = (
+            "guard"
+            if reason.startswith(("[ratchet:", "Ratchet: ", "Ratchet guard"))
+            else "permission"
+        )
     write = prompt.get("tool") in ("Edit", "Write", "NotebookEdit")
     if origin == "permission" and write and not reason:
         return "guard"
