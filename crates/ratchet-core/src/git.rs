@@ -463,6 +463,7 @@ mod tests {
         assert_eq!(find_repo_root(&sub), Some(repo.clone()));
         assert_eq!(find_repo_root(Path::new("/")), None);
         assert_eq!(default_branch_names(Path::new("/")), vec!["main", "master"]);
+        assert_eq!(default_branch_names(&repo), vec!["main", "master"]);
 
         let dirs = git_dirs(&repo).ok_or("no main dirs")?;
         assert_eq!(dirs.git_dir, dirs.common_dir);
