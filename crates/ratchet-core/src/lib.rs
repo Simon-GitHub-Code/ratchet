@@ -7,6 +7,7 @@ pub mod json;
 pub mod migrate;
 pub mod packs;
 pub mod runner;
+pub mod shadow;
 pub mod telemetry;
 pub mod toml;
 

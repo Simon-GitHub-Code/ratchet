@@ -801,9 +801,8 @@ on = "removal"
             Some("test-contracts")
         );
         assert!(manifest.groups[2].is_additive_locked());
-        let gt_manifest = parse_manifest(
-            "[[group]]\nname = \"ground-truth\"\nreason = \"Immutable.\"\nedit = \"append\"\npaths = [\"tests/ground-truth/**\"]\n",
-        )?;
+        let gt_toml = "[[group]]\nname = \"ground-truth\"\nreason = \"Immutable.\"\nedit = \"append\"\npaths = [\"tests/ground-truth/**\"]\n";
+        let gt_manifest = parse_manifest(gt_toml)?;
         assert!(gt_manifest.groups[0].is_additive_locked());
         assert_eq!(scope_of("/abs/path"), Scope::Absolute);
         let locked = manifest.with_manifest_lock();
