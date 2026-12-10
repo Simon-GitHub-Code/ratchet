@@ -4,10 +4,10 @@ A map of the repository. [The README](../README.md) says what the method is and 
 
 | Path | What it is |
 | --- | --- |
-| `skills/method/SKILL.md` | the founding document: the words, the eleven commitments, how work runs |
-| `skills/method/*.md` | the reference behind each commitment: the merge rule, tiers as questions, the ratchet, guards and disputes, the pipeline, records, verifiable shape |
+| `skills/method/SKILL.md` | the compact method routing index and behavioral card |
+| `skills/method/*.md` | the on-demand reference behind each commitment: the contract and vocabulary (`contract.md`), working playbooks (`working.md`), the merge rule (`epistemology.md`), tiers as questions (`tiers.md`), the ratchet (`ratchet.md`), guards and disputes (`guards.md`), the pipeline (`pipeline.md`), records (`records.md`), the route (`route.md`), architecture (`architecture.md`), verifiable shape (`code.md`) |
 | `skills/method/application-types.toml` | the six application types and the questions each is asked; `scripts/application_types.py <type>...` prints the rows a set of types leaves out |
-| `skills/init/` | `/ratchet:init`: the bare bones for any repository: `git init` where needed, an `AGENTS.md` naming the four plugins with `CLAUDE.md` linked to it, the pstack and impeccable one-time setups, the first commit and the remote; the mattpocock-skills setup is the owner's command after it, and a rerun of init creates the triage labels that setup recorded |
+| `skills/init/` | `/ratchet:init`: the bare bones for any repository: `git init` where needed, an `AGENTS.md` naming Ratchet (and any installed optional companions) with `CLAUDE.md` linked to it, standalone tracker config or optional companion setups, the first commit and the remote; when `mattpocock-skills` is installed, its setup is the owner's command after it, and a rerun of init creates the triage labels that setup recorded |
 | `skills/adopt/` | `/ratchet:adopt`: the steps and the stack-neutral templates that bind the method to a repository's runner, forge and stack |
 | `skills/fill/` | `/ratchet:fill`: writes the rows an upgrade left owed that an agent can write from the repository alone, with nothing asked of the owner; no feature or drain starts before it is done |
 | `skills/architecture/` | `/ratchet:architecture`: the architecture an adopted repository owes, or a revisit of it: whole options from the code, one round of questions, the decision record and the binding's `## Architecture` section; and its review when an arrival or a life event reopens it: the decision holds, or the owner is asked once how to change it |

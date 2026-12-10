@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import argparse
 import json
 import re
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
 PLUGIN_MARKERS = (
     "CLAUDE_PLUGIN_ROOT",
@@ -64,11 +67,30 @@ LEXICON = _names(
     ("eslint", r"\beslint\b|\bprettier\b|\bvitest\b|\bjest\b|\bstryker\b", True),
     ("hypothesis", r"\bhypothesis\b(?= (?:test|librar|strateg|property))", True),
     ("clippy", r"\bclippy\b|\bproptest\b", True),
-    ("gradle", r"\bgradle\b|\bmaven\b|\bjunit\b", True),
+    ("gradle", r"\bgradle\b|\bmaven\b|\bjunit\b(?!\s+xml\b)", True),
     ("SQLite", r"\bsqlite\b", True),
     ("PostgreSQL", r"\bpostgres(?:ql)?\b|\bmysql\b|\bredis\b|\bmongodb\b", True),
     ("Docker", r"\bdocker\b|\bkubernetes\b", True),
+    ("Kani/CBMC", r"\bkani\b|\bcbmc\b", True),
+    (
+        "Lean 4",
+        r"\blean\s*4\b|\.lean\b|\belan\b|\bmathlib\b|\blean\s+--run\b|\[\[lean_proof\]\]",
+        True,
+    ),
+    ("TLA+", r"\btla\+(?!\w)|\btla-rs\b|\bapalache\b|\btlc\b", True),
+    ("Cargo/sccache", r"\bcargo_[a-z0-9_]+\b|\bsccache\b|\bbtreeset\b|\bbuint\b", True),
+    (
+        "Browser engine",
+        r"\bchromium\b|\bgecko\b|\bfirefox\b|\bwebkit\b|\bplaywright\b|\bcypress\b|\bselenium\b",
+        True,
+    ),
+    ("Package runner", r"\buvx\b|\bbunx\b|\bnpx\b|\bpipx\b", True),
 )
+
+SHIPPED_RESIDUE: dict[str, frozenset[str]] = {
+    "skills/method/guards.md": frozenset({"Ruby"}),
+    "skills/feature/SKILL.md": frozenset({"Python"}),
+}
 
 
 @dataclass(frozen=True)
@@ -125,7 +147,7 @@ def stated(*texts: str) -> frozenset[str]:
     return frozenset(n.label for n in LEXICON if (n.said or n.pattern).search(joined))
 
 
-def scan(sources: Iterable[Source], owner_said: frozenset[str]) -> dict[str, object]:
+def _scan_items(sources: Iterable[Source], owner_said: frozenset[str]) -> list[dict[str, object]]:
     items: dict[tuple[str, str], dict[str, object]] = {}
     for source in sources:
         for name in LEXICON:
@@ -146,10 +168,81 @@ def scan(sources: Iterable[Source], owner_said: frozenset[str]) -> dict[str, obj
                 "excerpt": excerpt,
                 "count": 1,
             }
-    names = sorted({str(i["name"]) for i in items.values()})
+    return list(items.values())
+
+
+def scan(sources: Iterable[Source], owner_said: frozenset[str]) -> dict[str, object]:
+    found = _scan_items(sources, owner_said)
+    names = sorted({str(i["name"]) for i in found})
     return {
-        "count": len(items),
+        "count": len(found),
         "names": names,
         "owner_said": sorted(owner_said),
-        "items": list(items.values()),
+        "items": found,
     }
+
+
+def _skill_files(root: Path) -> list[Path]:
+    skills_dir = root / "skills"
+    if not skills_dir.is_dir():
+        return []
+    return sorted(
+        path for path in skills_dir.rglob("*") if path.is_file() and "__pycache__" not in path.parts
+    )
+
+
+def _scan_tree_parts(
+    root: Path,
+    residue: Mapping[str, frozenset[str]] = SHIPPED_RESIDUE,
+) -> tuple[int, list[dict[str, object]]]:
+    all_items: list[dict[str, object]] = []
+    files = 0
+    for path in _skill_files(root):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        files += 1
+        relative = path.relative_to(root).as_posix()
+        all_items.extend(_scan_items([Source(relative, text)], residue.get(relative, frozenset())))
+    return files, all_items
+
+
+def scan_tree(
+    root: Path,
+    residue: Mapping[str, frozenset[str]] = SHIPPED_RESIDUE,
+) -> dict[str, object]:
+    files, all_items = _scan_tree_parts(root, residue)
+    names = sorted({str(item["name"]) for item in all_items})
+    return {
+        "count": len(all_items),
+        "files": files,
+        "names": names,
+        "items": all_items,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="leaks.py")
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[3])
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    files, items = _scan_tree_parts(args.root.resolve())
+    if args.json:
+        payload = {
+            "count": len(items),
+            "files": files,
+            "names": sorted({str(item["name"]) for item in items}),
+            "items": items,
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    elif not items:
+        sys.stdout.write(f"leaks: 0 leaks across {files} shipped skill files\n")
+    else:
+        for item in items:
+            sys.stderr.write(f"{item['source']}: [{item['name']}] {item['excerpt']}\n")
+    return 0 if not items else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

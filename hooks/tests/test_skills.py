@@ -30,7 +30,7 @@ def test_adopt_asks_its_product_questions_first_and_chooses_tools_itself() -> No
     assert "interactive" not in ADOPT
     assert not (SKILLS / "adopt/presets").exists()
     assert "preset" not in ADOPT
-    assert 'scripts/application_types.py" <type>...' in ADOPT
+    assert 'scripts/ratchet_run.py" --no-timing application-types <type>...' in ADOPT
     assert "never from this plugin" in ADOPT
     assert "**A gate with nothing to run is red.**" in ADOPT
     assert "**A bite for every gate you bind.**" in ADOPT
@@ -39,8 +39,8 @@ def test_adopt_asks_its_product_questions_first_and_chooses_tools_itself() -> No
 
 def test_adopt_binds_the_floor_and_what_has_arrived_and_builds_no_skeleton() -> None:
     assert "walking skeleton" not in ADOPT
-    assert 'scripts/triggers.py" --count' in ADOPT
-    assert 'scripts/triggers.py" --json' in ADOPT
+    assert 'scripts/ratchet_run.py" --no-timing triggers --count' in ADOPT
+    assert 'scripts/ratchet_run.py" --no-timing triggers --json' in ADOPT
     assert '`@echo "later: <trigger>"`' in ADOPT
     assert "On an empty repository none of the three is asked." in ADOPT
 
@@ -51,7 +51,7 @@ def test_adopt_provisions_what_the_first_slice_needs_and_rehearses_it() -> None:
     assert "**A key a declared type needs is never removed to quiet a gate.**" in ADOPT
     assert 'no rule leaves a config to "the change that brings" something' in ADOPT
     assert "`just start` and the address it prints" in ADOPT
-    assert "from ratchet_guards import diff; sys.exit(diff.main())'" in ADOPT
+    assert 'scripts/ratchet_run.py" --no-timing guard-diff --root . --base HEAD' in ADOPT
     assert "--root . --base HEAD` lists no guard path" in ADOPT
     assert 'Set the four to "none"' not in ADOPT
     assert "Slice one is the one step 11's design brief names. When the brief names none" in ADOPT
@@ -216,9 +216,11 @@ def test_init_leaves_the_agent_skills_block_to_the_tracker_setup() -> None:
 
 
 def test_every_ratchet_skill_ends_with_the_route() -> None:
-    for name in ("init", "adopt", "feature", "safeguard", "architecture"):
+    for name in ("init", "adopt", "safeguard", "architecture", "prune"):
         text = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
-        assert 'scripts/route.py" --root .' in text, name
+        assert 'scripts/ratchet_run.py" --no-timing route --root .' in text, name
+    feature = (SKILLS / "feature/SKILL.md").read_text(encoding="utf-8")
+    assert 'scripts/route.py" --root .' in feature
 
 
 def test_the_safeguard_skill_asks_nothing_and_commits_as_the_gate_accepts() -> None:
@@ -236,7 +238,7 @@ def test_the_architecture_skill_asks_once_and_only_when_the_architecture_changes
     assert "**Assume** `architecture.holds`" in review
     assert review.count("**Ask**") == 1
     assert "**Ask** `architecture.change`" in review
-    assert 'scripts/triggers.py" --root . --reviews' in review
+    assert 'scripts/ratchet_run.py" --no-timing triggers --root . --reviews' in review
     for line in ("- Architecture review:", "- Outcome:", "- Decided: YYYY-MM-DD"):
         assert f"`{line}" in review, line
     assert commits.SUBJECT.match("docs(adr): architecture review for stored data")
@@ -287,7 +289,7 @@ def test_a_config_the_manifest_does_not_list_is_said_to_be_unguarded(tmp_path: P
     hand_over = safeguard.split("6. **Hand over.**", 1)[1]
     assert "holds the tool's effective configuration" not in safeguard
     assert "name the path you added to the manifest" in hand_over
-    for page in ("method/SKILL.md", "method/ratchet.md"):
+    for page in ("method/contract.md", "method/ratchet.md"):
         text = flat(page)
         assert "a config the group does not list is neither guarded nor recorded" in text, page
         assert "effective configuration is snapshotted" not in text.lower(), page
@@ -387,7 +389,12 @@ RULE_PARTS = (
     ),
     "/ratchet:architecture",
 )
-PLACES = ["init/templates/AGENTS.md", "method/SKILL.md", "method/records.md", "method/pipeline.md"]
+PLACES = [
+    "init/templates/AGENTS.md",
+    "method/epistemology.md",
+    "method/records.md",
+    "method/pipeline.md",
+]
 
 
 @pytest.mark.parametrize("page", PLACES)
@@ -604,9 +611,29 @@ def test_a_digest_command_that_cannot_run_is_not_read_as_changed_criteria(
     )
     bash = shutil.which("bash")
     assert bash
-    unset = {name: value for name, value in os.environ.items() if name != "CLAUDE_PLUGIN_ROOT"}
-    done = subprocess.run(  # noqa: S603 # -- the page's own command with the plugin root unset
-        [bash, "-c", run], env=unset, capture_output=True, text=True, check=False
+    unset = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in {"CLAUDE_PLUGIN_ROOT", "RATCHET_PLUGIN_DIR", "RATCHET_PLUGIN"}
+    }
+    fallback_env = {**unset, "RATCHET_PLUGIN_DIR": str(SKILLS.parent)}
+    fallback = subprocess.run(  # noqa: S603 # -- the page's own command with fallback plugin env
+        [bash, "-c", run],
+        env=fallback_env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert re.fullmatch(r"[0-9a-f]{40}", fallback.stdout.strip())
+    empty_env = {**unset, "HOME": str(tmp_path)}
+    done = subprocess.run(  # noqa: S603 # -- the page's own command with no plugin copy present
+        [bash, "-c", run],
+        env=empty_env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert done.stdout == ""
     assert done.returncode not in (0, 3), done.stderr
@@ -804,7 +831,7 @@ def test_an_overturned_assumption_has_a_route_and_a_stated_cost() -> None:
     assert "the owner types `/ratchet:safeguard <event>`" in procedure
     assert "Never tell the owner to edit the binding by hand" in procedure
     assert "`/ratchet:conjecture` on it again" in procedure
-    for page in ("init/templates/AGENTS.md", "method/SKILL.md", "method/records.md"):
+    for page in ("init/templates/AGENTS.md", "method/epistemology.md", "method/records.md"):
         assert "what changing it later costs" in (SKILLS / page).read_text(encoding="utf-8"), page
 
 
@@ -817,7 +844,7 @@ def example_costs(page: str) -> list[str]:
 
 
 def test_every_cost_line_the_owner_reads_says_what_is_redone() -> None:
-    for page in ("init/templates/AGENTS.md", "method/SKILL.md", "method/records.md"):
+    for page in ("init/templates/AGENTS.md", "method/epistemology.md", "method/records.md"):
         assert COST_PARTS in flat(page), page
     examples = {page: example_costs(f"{page}/SKILL.md") for page in ("init", "adopt", "safeguard")}
     for page, spans in examples.items():
@@ -883,7 +910,7 @@ def test_no_skill_holds_text_the_harness_replaces_with_its_argument() -> None:
 
 
 def test_method_and_adopt_skills_reflect_local_loop_budget() -> None:
-    method = flat("method/SKILL.md")
+    method = flat("method/working.md")
     assert "A tier runs over its ceiling" not in method
     assert (
         "**The loop is over its budget:** narrow the gate the red names to what the change"

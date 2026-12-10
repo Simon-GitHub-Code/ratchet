@@ -11,9 +11,9 @@ agy plugin list
 
 `agy plugin list` should show `ratchet` as enabled. The plugin lands in `~/.gemini/config/plugins/ratchet/`, with its hooks in `hooks.json` there.
 
-- Antigravity has no `SubagentStart` event, so the install skips that hook. The feature pipeline (`workflows/pipeline.py`) injects `## The stance` from `skills/method/SKILL.md` into every spawned role prompt directly.
+- Antigravity has no `SubagentStart` event, so the install skips that hook. The feature pipeline (`workflows/pipeline.py`) injects the compact `## The stance` card from `skills/method/SKILL.md` into every spawned role prompt directly.
 - Antigravity overwrites `~/.gemini/config/plugins/ratchet/` in place on upgrade. On `SessionStart`, Ratchet snapshots each installed release once into `~/.ratchet/versions/<version>` (locked under the `plugin` guard group), so repositories pinned to earlier releases continue running their pinned tree locally without a Claude Code cache.
-- Antigravity has no dependency field, so `/ratchet:init` installs whichever of `mattpocock-skills`, `pstack` and `impeccable` is missing without asking, and says so in its hand-over.
+- Ratchet runs standalone with zero required dependencies. `/ratchet:init` detects whichever optional companion plugins (`mattpocock-skills`, `pstack`, `impeccable`) are installed, never auto-installs missing ones without asking, and reports installed vs missing optional companions in its hand-over.
 
 ## Upgrade
 
@@ -58,7 +58,7 @@ The session hook answers `SessionStart` with `{"injectSteps": [{"systemMessage":
 | --- | --- |
 | `RATCHET_PLUGIN`, the plugin an adopted repository's gates run from | unset: the session hook, once it has run in the repository, records the installed copy's folder in `.git/ratchet-plugin`, and the template `justfile` reads it. Until then, export it as `~/.gemini/config/plugins/ratchet`, the folder the install made |
 | `${CLAUDE_SKILL_DIR}` | the skill folder under `~/.gemini/config/plugins/<plugin>/skills/<name>/` |
-| `${CLAUDE_PLUGIN_ROOT}` | the plugin folder, `~/.gemini/config/plugins/ratchet`. Hooks run with it as their working directory. Whether Antigravity sets this variable in the shell of a skill's command is not verified. Export `CLAUDE_PLUGIN_ROOT="$HOME/.gemini/config/plugins/ratchet"` before starting a session, so the commands in the skills resolve |
+| `${CLAUDE_PLUGIN_ROOT}` | the plugin folder, `~/.gemini/config/plugins/ratchet`. Hooks run with it as their working directory. Skill commands invoke `scripts/ratchet_run.py` through a fallback chain (`CLAUDE_PLUGIN_ROOT` -> `RATCHET_PLUGIN_DIR` -> `RATCHET_PLUGIN` -> `.git/ratchet-plugin` -> `~/.gemini/config/plugins/ratchet`), so they resolve even when `CLAUDE_PLUGIN_ROOT` is unset |
 | `disable-model-invocation: true` | read the `SKILL.md` and follow it |
 | the question tool | ask in plain text |
 | `claude plugin list` | `agy plugin list` |

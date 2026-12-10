@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Choose how an adopted repository is built, record it and declare its parts, or review that choice when the project's shape has changed. Load the `ratchet:method` skill first, then read its [architecture.md](../method/architecture.md): it says what an option states, how fit is judged, what the record holds and what the binding declares.
 
-- **Review:** run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/triggers.py" --root . --reviews` in one Bash call. When it lists an owed review, and the owner did not ask to revisit the choice, follow [Review the architecture](#review-the-architecture).
+- **Review:** run `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing triggers --root . --reviews` in one Bash call. When it lists an owed review, and the owner did not ask to revisit the choice, follow [Review the architecture](#review-the-architecture).
 - **Choose:** for a repository adopted before the architecture was asked, which the route sends here while `quality/owed.toml` lists an `architecture` entry, and for an owner who wants to revisit the choice, follow [Choose the architecture](#choose-the-architecture). Adoption does this at its step 3 on a new repository.
 - **Both are owed:** review first. The review reads what is here as the decision, and its record states it in full. The choice follows as its own change.
 
@@ -33,7 +33,7 @@ Skip a question whose choice the owner's words already make. Assume everything e
    Done when you can describe what is here as an option.
 
 2. **Draft and ask.**
-   - Draft the options and their tool sets as [architecture.md](../method/architecture.md) says. Look each tool up in its current documentation. When two architectural options have no local precedent and real runtime trade-offs, run `pstack:arena` to spike competing prototypes before committing.
+   - Draft the options and their tool sets as [architecture.md](../method/architecture.md) says. Look each tool up in its current documentation. When two architectural options have no local precedent and real runtime trade-offs, run `pstack:arena` when `pstack` is installed (otherwise spike and compare competing prototypes directly) before committing.
    - Ask the round above.
 
    Done when both questions are answered or left to you.
@@ -61,7 +61,7 @@ Skip a question whose choice the owner's words already make. Assume everything e
    - Commit with the subject `chore(method): record the architecture`.
    - **With a forge:** push and open the pull request with every template section filled, the options and the answers under its summary.
    - **With no forge:** write the change description at `.scratch/changes/chore-architecture.md` and run `just merge chore/architecture`.
-   - **The chosen system is other than what is here:** build none of it in this change. Name the tickets it needs for `/mattpocock-skills:to-spec`: moving each part, and replacing each tool as *Overturning an assumption* in the records page says.
+   - **The chosen system is other than what is here:** build none of it in this change. Name the tickets it needs (for `/mattpocock-skills:to-spec` when `mattpocock-skills` is installed, or direct spec/ticket files standalone): moving each part, and replacing each tool as *Overturning an assumption* in the records page says.
 
    A new record and the binding are guard paths, so the merge is the owner's, and the judge says so.
 
@@ -70,7 +70,7 @@ Skip a question whose choice the owner's words already make. Assume everything e
 6. **Hand over.**
    - Under **You chose**: the system and the tools, one plain line each with what changing it later costs, or "I took my recommendation, as you left it to me".
    - Then the **Assumed** block for anything else you chose, and the number of questions the owner answered.
-   - The last lines are the route: run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and print its lines as they are.
+   - The last lines are the route: run `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing route --root .` in one Bash call and print its lines as they are.
 
    Done when the reply holds **You chose**, the **Assumed** block and the number of questions answered, and ends with the route's lines.
 
@@ -98,7 +98,7 @@ At most one message, and only when the review finds that the architecture should
 
 1. **Check the ground.**
    - Start on the default branch with a clean tree.
-   - Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/triggers.py" --root . --reviews` in one Bash call.
+   - Run `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing triggers --root . --reviews` in one Bash call.
    - When it lists nothing, say so, print the route as step 6 does, and stop.
    - Make the branch `docs/architecture-<what>`, where `<what>` is the kinds or the events in a word or two.
 
@@ -113,9 +113,9 @@ At most one message, and only when the review finds that the architecture should
    Done when you can say the decision in three sentences and name each part's job.
 
 3. **Read the code as it now is.**
-   - Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/triggers.py" --root . --count`.
+   - Run `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing triggers --root . --count`.
    - For each owed trigger, open every instance and say which part it sits in, what it reaches and what reaches it.
-   - Use `mattpocock-skills:codebase-design` on the boundary the new kind sits at, and the owner can run `/mattpocock-skills:improve-codebase-architecture` when the architecture holds but a module inside it needs deepening.
+   - Review the boundary the new kind sits at for deep modules and clean seams (using `mattpocock-skills:codebase-design` when `mattpocock-skills` is installed; the owner can run `/mattpocock-skills:improve-codebase-architecture` when installed if the architecture holds but a module inside it needs deepening).
    - **For an event:** read what the event changes for the people it brings: who reaches the project and from where, what must survive, which surfaces are now promises.
    - Answer the question the catalogue gives the trigger, from the code and the records.
 
@@ -162,6 +162,6 @@ At most one message, and only when the review finds that the architecture should
    - what arrived, what the review found, and what now holds: the decision kept, or the option the owner chose and what follows from it;
    - **The decision holds:** list it under **Assumed**, one line per trigger: what arrived, what you concluded and why in a clause, what changing it later costs, and that saying "rethink how it is built for <the thing that arrived>" reopens it.
 
-   The last lines are the route: run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and print its lines as they are.
+   The last lines are the route: run `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing route --root .` in one Bash call and print its lines as they are.
 
    Done when the reply says what arrived, what the review found and what now holds, lists a decision that holds under **Assumed**, and ends with the route's lines.

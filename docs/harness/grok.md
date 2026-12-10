@@ -4,8 +4,15 @@ Grok installs Claude Code plugins as they are and speaks the same hook JSON. It 
 
 ## Install
 
+Ratchet runs standalone with zero required dependencies:
+
 ```bash
 grok plugin install Simon-GitHub-Code/ratchet --trust
+```
+
+Optional companion plugins (install any subset you want):
+
+```bash
 grok plugin install "michael-denyer/pstack-claude#plugins/pstack" --trust
 grok plugin install mattpocock/skills --trust
 grok plugin install "pbakaus/impeccable#plugin" --trust
@@ -13,7 +20,7 @@ grok plugin install "pbakaus/impeccable#plugin" --trust
 
 `--trust` activates a plugin's hooks. Without it Grok shows the source and stops.
 
-`grok plugin list` shows what is installed. Grok has no dependency field, so `/ratchet:init` installs what is missing without asking, and says so in its hand-over.
+`grok plugin list` shows what is installed. `/ratchet:init` detects whichever optional companions are installed, never auto-installs missing ones without asking, and reports installed vs missing optional companions in its hand-over.
 
 ## The guard
 
@@ -35,7 +42,7 @@ The Cursor preset uses `Shell`, `StrReplace`, `Write` and `EditNotebook`, with t
 | --- | --- |
 | `RATCHET_PLUGIN`, the plugin an adopted repository's gates run from | unset: the session hook, once it has run in the repository, records the installed copy's folder in `.git/ratchet-plugin`, and the template `justfile` reads it. Until then, export it as the `ratchet` folder under `~/.grok/installed-plugins/`, which `registry.json` names |
 | `${CLAUDE_SKILL_DIR}` | the skill folder under `~/.grok/installed-plugins/<plugin>/skills/<name>/` |
-| `${CLAUDE_PLUGIN_ROOT}` | the plugin folder under `~/.grok/installed-plugins/`. Grok expands it in hook commands. The guard's command in `hooks/hooks.json` uses it, and the guard denied calls (see Verified). Whether it is set in the shell of a skill's Bash call is not verified. Export it to the plugin folder before starting a session, so the commands in the skills resolve |
+| `${CLAUDE_PLUGIN_ROOT}` | the plugin folder under `~/.grok/installed-plugins/`. Grok expands it in hook commands. Skill commands invoke `scripts/ratchet_run.py` through a fallback chain (`CLAUDE_PLUGIN_ROOT` -> `RATCHET_PLUGIN_DIR` -> `RATCHET_PLUGIN` -> `.git/ratchet-plugin` -> `~/.gemini/config/plugins/ratchet`), so once `SessionStart` records `.git/ratchet-plugin` (or `RATCHET_PLUGIN_DIR` is exported before the first session) they resolve even when `CLAUDE_PLUGIN_ROOT` is unset |
 | `disable-model-invocation: true` | read the `SKILL.md` and follow it |
 | the question tool | Grok's question tool when the session has one. Otherwise ask in plain text |
 | subagents | Grok subagents, with `plugin-name:agent-name` for plugin agents |

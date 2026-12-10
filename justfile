@@ -5,7 +5,7 @@ export UV_LINK_MODE := "copy"
 default:
     @just --list --unsorted
 
-tier0_gates := "lint types validate parse-workflow parse-adapters"
+tier0_gates := "lint types leaks validate parse-workflow parse-adapters"
 tier1_gates := "test conformance-self-test lowered-smoke bite"
 
 test_shards := "12"
@@ -37,6 +37,9 @@ lint:
 
 types:
     uv run ty check
+
+leaks:
+    python3 evals/first-hour/first_hour/leaks.py --root .
 
 validate:
     claude plugin validate .

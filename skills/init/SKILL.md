@@ -1,6 +1,6 @@
 ---
 name: init
-description: "Set up a repository for agents to build in: git, an AGENTS.md naming the four plugins, the pstack and impeccable one-time setups, the first commit and the remote, then the owner's next command. Asks four or five questions about the product, in one message."
+description: "Set up a repository for agents to build in: git, an AGENTS.md naming Ratchet (and any installed optional companions), standalone tracker config or optional companion setups, the first commit and the remote, then the owner's next command. Asks four or five questions about the product, in one message."
 disable-model-invocation: true
 ---
 
@@ -43,10 +43,10 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
 ## Steps
 
 1. **Check the ground.**
-   - Name the harness you run in and read its page, `${CLAUDE_PLUGIN_ROOT}/docs/harness/<harness>.md` (Claude Code, Grok, Codex, Antigravity, pi or OpenCode). It gives the command that lists installed plugins, the one that installs each of the four, and the names this skill uses mapped to that harness.
+   - Name the harness you run in and read its page, `${CLAUDE_PLUGIN_ROOT}/docs/harness/<harness>.md` (Claude Code, Grok, Codex, Antigravity, pi or OpenCode). It gives the command that lists installed plugins, the one that installs Ratchet (and optional companions), and the names this skill uses mapped to that harness.
    - List installed plugins and detect which optional companions (`mattpocock-skills`, `pstack`, `impeccable`) are present. Note each installed plugin's version and marketplace (`<plugin>@<marketplace>` in Claude Code) for step 5.
    - Ratchet works standalone with zero companion plugins required: **never auto-install a missing optional companion plugin without asking**; report which optional companions are installed and which are not in the hand-over so the owner can add any of them later if desired.
-   - Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/companions.py" --check --root .` and report any drifted skill in an installed companion in the hand-over.
+   - Run `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing companions --check --root .` and report any drifted skill in an installed companion in the hand-over.
    - `gh auth status`, and `glab auth status` when `glab` exists, decide whether `init.online` is asked.
    - Look for code: a package manifest, a lockfile, source directories. None means greenfield, whose stack adoption asks.
    - Check git:
@@ -55,7 +55,7 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
      - **Ambiguous:** `.git` is a file (a worktree or submodule), `git rev-parse --show-toplevel` names a parent directory (a nested checkout), or the directory is a bare repository. Stop and say what you found: the owner runs init again in the directory they mean.
    - Ask the questions of [What the owner is asked](#what-the-owner-is-asked) and settle the assumptions.
 
-   Done when the directory is the top level of a git repository, the four plugins are listed (or the hand-over will name the one missing) and each question that was asked is answered. A question that a record or a typed preference answers, or whose condition does not hold, is not asked.
+   Done when the directory is the top level of a git repository, installed plugins are listed (Ratchet plus whichever optional companions are present) and each question that was asked is answered. A question that a record or a typed preference answers, or whose condition does not hold, is not asked.
 
 2. **Write `AGENTS.md`.** The template is `${CLAUDE_SKILL_DIR}/templates/AGENTS.md`. Its opening stanza names `ratchet`. For each optional companion plugin installed in step 1 (`mattpocock-skills`, `pstack`, `impeccable`), add its plain bullet (`- \`<plugin>\``) directly above the `ratchet` bullet.
    - **No `AGENTS.md`:** copy the template to the repository root (plus bullets for any installed optional companions). If a `CLAUDE.md` with content exists, move that content under the stanza.
@@ -113,12 +113,12 @@ Take an answer as given; never refine it with a follow-up. A question whose answ
    Done, and skipped, when every recorded label is listed.
 
 9. **Hand over.** Report, in this order:
-   - **The plugins.** Four lines, one per plugin, saying what it now does in this repository. A line says so when this run installed its plugin, or when the plugin is missing because it has no package for this harness. The `mattpocock-skills` line says so when its setup was skipped because `docs/agents/issue-tracker.md` exists. The pstack line says where the rule lives and whether this run wrote it or found it.
+   - **The plugins.** Report `ratchet` and each optional companion (`mattpocock-skills`, `pstack`, `impeccable`) as installed or not installed, saying what each installed plugin now does in this repository. Never claim init auto-installed a missing optional companion. The `mattpocock-skills` line says so when its setup was skipped because `docs/agents/issue-tracker.md` exists (or when standalone tracker config was written). The pstack line says where the rule lives and whether this run wrote it or found it when `pstack` is installed.
    - **The commit and the remote.** The commit hash, and the remote URL or "local only" with the reason (no forge login, or the owner kept it on this computer, and so local markdown is the tracker).
    - **The labels.** Created (the count), already present, not applicable (local tracker), not yet (the tracker setup creates them), or refused (the dispute's path).
    - **Assumed.** The block the method's rule on asking describes, with no question key or method term in it. One line per assumption this run took (each part of the defaults that applied, the interface) and per preference the owner typed: "you asked for", or, where the rule on preferences kept it from applying, as not applied, with what was asked for, why not and the route that exists. Each line says what was chosen and why in a clause, what changing it later costs (what changes, roughly how much work, and whether anything built is redone), and what the owner can say to change it, such as ``Screen: a web page that works on your phone and your laptop, because you said you will use it on both. Changing it before you run `/ratchet:adopt` is one line in the project notes, and nothing built is redone; adoption then offers ways to build it that fit what you say. Say "make it an app" or "no screen" to change it.``
    - **The questions.** The count of questions the owner answered, where the answer to each question not asked came from, and each one a companion plugin's setup still asked.
-   - **The route, as the last lines.** Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root . --offline` in one Bash call and print its lines (`next:`, `why:`, `then:`, and any `also:`) as they are. Close with the bare command on its own line.
+   - **The route, as the last lines.** Run `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing route --root . --offline` in one Bash call and print its lines (`next:`, `why:`, `then:`, and any `also:`) as they are. Close with the bare command on its own line.
 
    Give the owner no command to paste besides that one.
 

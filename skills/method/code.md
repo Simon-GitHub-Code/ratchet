@@ -2,7 +2,7 @@
 
 Read this before you shape code the gates judge. It holds only the rules that exist so the gates can see the code, and each one has a gate in the binding.
 
-Design and testing belong to the other plugins:
+When `mattpocock-skills` is installed, design and testing also draw on:
 
 - `mattpocock-skills:codebase-design` for modules, seams and adapters;
 - `mattpocock-skills:tdd` for the loop and the seams under test.

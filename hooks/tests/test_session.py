@@ -134,6 +134,24 @@ def test_the_real_skill_carries_a_stance() -> None:
     assert "## Working" not in text
 
 
+def test_shipped_stance_card_and_cold_start_drop_by_at_least_seventy_percent() -> None:
+    baseline_stance = 3954
+    baseline_method_skill = 28926
+    baseline_total = baseline_stance + baseline_method_skill
+
+    card = session.stance(PLUGIN_ROOT)
+    card_bytes = len(card.encode("utf-8"))
+    method_bytes = len((PLUGIN_ROOT / session.METHOD_SKILL).read_bytes())
+
+    assert card_bytes <= session.STANCE_BUDGET_BYTES
+    assert card_bytes <= int(baseline_stance * 0.25)
+    assert method_bytes <= 4096
+    assert (card_bytes + method_bytes) <= int(baseline_total * 0.30)
+    assert "guard paths" in card
+    assert "dispute" in card
+    assert "skills/method/SKILL.md" in card
+
+
 def test_render_is_plain_for_a_session_and_json_for_a_subagent() -> None:
     assert session.render("SessionStart", "hello") == "hello"
     assert session.render("", "hello") == "hello"

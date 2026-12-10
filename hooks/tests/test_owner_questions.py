@@ -291,7 +291,7 @@ def asked_one_by_one(root: Path = SKILLS, also: tuple[Path, ...] = (PIPELINE,)) 
 
 def test_all_open_questions_of_a_step_go_in_one_message() -> None:
     assert asked_one_by_one() == []
-    places = ["init/templates/AGENTS.md", "method/SKILL.md", "method/records.md"]
+    places = ["init/templates/AGENTS.md", "method/epistemology.md", "method/records.md"]
     places += ["method/pipeline.md"]
     for page in places:
         text = " ".join((SKILLS / page).read_text(encoding="utf-8").split())

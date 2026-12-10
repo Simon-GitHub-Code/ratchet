@@ -133,6 +133,19 @@ DENIED = (
     "k6",
     "locust",
     "opentelemetry",
+    "kani",
+    "cbmc",
+    "lean 4",
+    "elan",
+    "mathlib",
+    "tla-rs",
+    "sccache",
+    "gecko",
+    "firefox",
+    "webkit",
+    "bunx",
+    "npx",
+    "pipx",
 )
 PATTERN = re.compile(
     r"(?<![\w.-])(" + "|".join(re.escape(name) for name in DENIED) + r")(?![\w-])", re.IGNORECASE
