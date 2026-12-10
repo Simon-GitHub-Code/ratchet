@@ -6346,6 +6346,38 @@ def bite_mutations() -> list[Mutation]:
             "config-doc parity gate without undocumented-or-stale-config-flag proof",
             reregister('\nproof = "undocumented-or-stale-config-flag"\n', "\n"),
         ),
+        (
+            "crash-consistent local persistence gate without torn-write-corrupts-state proof",
+            reregister('\nproof = "torn-write-corrupts-state"\n', "\n"),
+        ),
+        (
+            "supply-chain hygiene gate without unallowlisted-install-script proof",
+            reregister('\nproof = "unallowlisted-install-script"\n', "\n"),
+        ),
+        (
+            "wire compatibility gate without breaking-surface-without-major proof",
+            reregister('\nproof = "breaking-surface-without-major"\n', "\n"),
+        ),
+        (
+            "wire compatibility gate without unknown-field-breaks-prior-reader proof",
+            reregister('\nproof = "unknown-field-breaks-prior-reader"\n', "\n"),
+        ),
+        (
+            "SSRF refusal gate without ssrf-private-ip-allowed proof",
+            reregister('\nproof = "ssrf-private-ip-allowed"\n', "\n"),
+        ),
+        (
+            "error envelopes gate without stack-trace-leaked-in-response proof",
+            reregister('\nproof = "stack-trace-leaked-in-response"\n', "\n"),
+        ),
+        (
+            "bundle budget gate without bundle-budget-exceeded proof",
+            reregister('\nproof = "bundle-budget-exceeded"\n', "\n"),
+        ),
+        (
+            "UI faults gate without console-error-or-focus-trap proof",
+            reregister('\nproof = "console-error-or-focus-trap"\n', "\n"),
+        ),
         ("bite that does not say why the gate is red", reregister('expect = "a fault"\n', "")),
         (
             "bite with an empty expect pattern list",

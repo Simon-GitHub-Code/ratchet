@@ -29,6 +29,7 @@ import drain
 import feature_preflight
 import flags
 import gatelib
+import high_assurance_checks
 import hooks_installed
 import junit_slice
 import load_smoke
@@ -648,6 +649,97 @@ def skipped_testcase(root: Path) -> None:
     write(root, "junit.xml", JUNIT_SKIPPED)
 
 
+CLEAN_ERROR_ENVELOPE = '{"error": "not_found", "request_id": "req-42"}\n'
+LEAKED_STACK_TRACE = (
+    '{"error": "Traceback (most recent call last):\\n'
+    '  File \\"/app/handler.py\\", line 19, in serve"}\n'
+)
+BASE_WIRE_SCHEMA = (
+    '{"version": "1.0.0", "fields": {"id": {"type": "string", "required": true},'
+    ' "name": "string"}}\n'
+)
+HEAD_WIRE_SCHEMA_COMPAT = (
+    '{"version": "1.1.0", "fields": {"id": {"type": "string", "required": true},'
+    ' "name": "string", "label": "string"}}\n'
+)
+HEAD_WIRE_SCHEMA_BREAKING = (
+    '{"version": "1.1.0", "fields": {"id": {"type": "string", "required": true}}}\n'
+)
+BASE_WIRE_SCHEMA_STRICT = (
+    '{"version": "1.0.0", "additionalProperties": false,'
+    ' "fields": {"id": {"type": "string", "required": true}, "name": "string"}}\n'
+)
+CLEAN_SSRF_TARGETS = "https://api.example.com/v1/items\n"
+METADATA_SSRF_TARGETS = (
+    "https://api.example.com/v1/items\nhttp://169.254.169.254/latest/meta-data/\n"
+)
+
+
+def error_envelope_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    sample = root / "error-envelope.json"
+    if not sample.is_file():
+        write(root, "error-envelope.json", CLEAN_ERROR_ENVELOPE)
+    return high_assurance_checks.main(["check-error-envelope", "--sample", str(sample)])
+
+
+def leaked_stack_trace(root: Path) -> None:
+    write(root, "error-envelope.json", LEAKED_STACK_TRACE)
+
+
+def wire_compat_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    base_schema = root / "wire-base.json"
+    head_schema = root / "wire-head.json"
+    if not base_schema.is_file():
+        write(root, "wire-base.json", BASE_WIRE_SCHEMA)
+    if not head_schema.is_file():
+        write(root, "wire-head.json", HEAD_WIRE_SCHEMA_COMPAT)
+    return high_assurance_checks.main(
+        [
+            "check-wire-compat",
+            "--base-schema",
+            str(base_schema),
+            "--head-schema",
+            str(head_schema),
+        ]
+    )
+
+
+def breaking_wire_without_major(root: Path) -> None:
+    write(root, "wire-head.json", HEAD_WIRE_SCHEMA_BREAKING)
+
+
+def unknown_field_rejected_by_prior_reader(root: Path) -> None:
+    write(root, "wire-base.json", BASE_WIRE_SCHEMA_STRICT)
+
+
+def ssrf_target_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    targets = root / "outbound-targets.txt"
+    if not targets.is_file():
+        write(root, "outbound-targets.txt", CLEAN_SSRF_TARGETS)
+    return high_assurance_checks.main(["check-ssrf-target", "--targets-file", str(targets)])
+
+
+def ssrf_metadata_ip_allowed(root: Path) -> None:
+    write(root, "outbound-targets.txt", METADATA_SSRF_TARGETS)
+
+
+def bundle_budget_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    bundle = root / "dist/app.bundle"
+    if not bundle.is_file():
+        write(root, "dist/app.bundle", "x" * 100)
+    return high_assurance_checks.main(
+        ["check-bundle-budget", "--root", str(root), "--budget", "dist/*.bundle=200"]
+    )
+
+
+def bundle_over_budget(root: Path) -> None:
+    write(root, "dist/app.bundle", "x" * 400)
+
+
 CLEAN_CHECK_TEST = "def test_sum():\n    assert 1 + 2 == 3\n"
 VACUOUS_CHECK_TEST = "def test_sum():\n    _ = 1 + 2\n"
 SELF_COMPARE_TEST = "def test_sum():\n    assert f(1) == f(1)\n"
@@ -910,6 +1002,36 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
         "junit-slice: a skipped testcase in the report",
         junit_skipped_gate,
         skipped_testcase,
+        [],
+    ),
+    (
+        "high-assurance: error envelope leaks a stack trace",
+        error_envelope_gate,
+        leaked_stack_trace,
+        [],
+    ),
+    (
+        "high-assurance: breaking wire change without major version bump",
+        wire_compat_gate,
+        breaking_wire_without_major,
+        [],
+    ),
+    (
+        "high-assurance: N-1 reader rejects unknown additive field",
+        wire_compat_gate,
+        unknown_field_rejected_by_prior_reader,
+        [],
+    ),
+    (
+        "high-assurance: SSRF target allows cloud metadata IP",
+        ssrf_target_gate,
+        ssrf_metadata_ip_allowed,
+        [],
+    ),
+    (
+        "high-assurance: client bundle exceeds byte budget",
+        bundle_budget_gate,
+        bundle_over_budget,
         [],
     ),
     (

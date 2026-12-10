@@ -2978,3 +2978,44 @@ def test_tier1_verification_wins_proofs_and_upgrade_owed_transition(
     ):
         assert any(question in problem for problem in owed_problems), (question, owed_problems)
     assert still_red(old_repo) == ([], [])
+
+
+def test_high_assurance_proofs_and_upgrade_owed_transition(tmp_path: Path, repo: Path) -> None:
+    assert red(repo) == []
+    registry_path = repo / project_bite.REGISTRY
+    original = registry_path.read_text(encoding="utf-8")
+    for proof in (
+        "torn-write-corrupts-state",
+        "unallowlisted-install-script",
+        "breaking-surface-without-major",
+        "unknown-field-breaks-prior-reader",
+        "ssrf-private-ip-allowed",
+        "stack-trace-leaked-in-response",
+        "bundle-budget-exceeded",
+        "console-error-or-focus-trap",
+    ):
+        registry_path.write_text(
+            original.replace(f'proof = "{proof}"\n', ""),
+            encoding="utf-8",
+        )
+        found = red(repo)
+        assert any(proof in line for line in found), (proof, found)
+    registry_path.write_text(original, encoding="utf-8")
+
+    old_repo = adopted.copy(adopted.adopted("0.9.2"), tmp_path / "old-repo-high-assurance")
+    write(str(project_bite.REGISTRY), OWN_BITES)(old_repo)
+    repos.commit(old_repo, "feat(core): older adopted repo before high-assurance catalogue")
+    repos.branch(old_repo, "upgrade")
+    assert upgrade.main(["upgrade.py", "--root", str(old_repo), "--apply"]) == 0
+    owed_problems = [entry.problem for entry in owed.read(old_repo).entries]
+    for question in (
+        "crash-consistent local persistence",
+        "supply-chain install and integrity hygiene",
+        "semantic and forward wire compatibility",
+        "outbound SSRF refusal",
+        "error envelopes hide internals",
+        "client bundle within budget",
+        "zero console, hydration, and keyboard-trap faults",
+    ):
+        assert any(question in problem for problem in owed_problems), (question, owed_problems)
+    assert still_red(old_repo) == ([], [])

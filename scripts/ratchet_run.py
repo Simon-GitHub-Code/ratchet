@@ -91,6 +91,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     ),
     "forge-runs": ("forge_runs.py", (), "Inspect CI run status and loop budgets on the forge"),
     "gate-cache": ("gate_cache.py", (), "Run a local gate with content-addressed caching"),
+    "high-assurance": (
+        "high_assurance_checks.py",
+        (),
+        "Run built-in error-envelope, wire-compat, SSRF, and bundle-budget checks",
+    ),
     "holdout": (
         "holdout.py",
         (),

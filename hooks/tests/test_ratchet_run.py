@@ -41,6 +41,7 @@ def test_ratchet_run_help_list_version_and_unknown(
         "criteria-digest",
         "documents",
         "guard-diff",
+        "high-assurance",
         "merge-ready",
         "plugin-pin",
         "report",
