@@ -879,3 +879,31 @@ def test_merge_ready_attestation_config_and_guard_env_lock(
         }
     )
     assert "[ratchet:attestation-lock]" in run_guard(home_payload, lambda: local_guard(repo))
+
+
+def test_attest_native_delegation_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_bin = tmp_path / "fake-ratchet"
+    monkeypatch.setattr(attest.ratchet_bin, "resolve_binary", lambda **_kw: fake_bin)
+    outcomes = [
+        subprocess.CompletedProcess([str(fake_bin)], 0, stdout="delegated ok\n", stderr=""),
+        subprocess.CompletedProcess([str(fake_bin)], 1, stdout="", stderr="delegated err\n"),
+    ]
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return outcomes.pop(0)
+
+    monkeypatch.setattr(attest.subprocess, "run", fake_run)
+    assert attest.main(["attest.py", "keygen", "--dir", str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "delegated ok\n"
+    assert captured.err == ""
+    assert calls[0][0:2] == [str(fake_bin), "attest"]
+
+    assert attest.main(["attest.py", "keygen", "--dir", str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "delegated err\n"
