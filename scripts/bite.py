@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 import adr_tripwires
+import anti_tautology
 import budget
 import change_size
 import comments
@@ -641,6 +642,133 @@ def skipped_testcase(root: Path) -> None:
     write(root, "junit.xml", JUNIT_SKIPPED)
 
 
+CLEAN_CHECK_TEST = "def test_sum():\n    assert 1 + 2 == 3\n"
+VACUOUS_CHECK_TEST = "def test_sum():\n    _ = 1 + 2\n"
+SELF_COMPARE_TEST = "def test_sum():\n    assert f(1) == f(1)\n"
+MOCK_ONLY_TEST = "def test_sum(m):\n    m.assert_called_once()\n"
+IMPL_CODE = (
+    "def compute(items):\n"
+    "    total = 0\n"
+    "    for item in items:\n"
+    "        if item > 0:\n"
+    "            total += item\n"
+    "    return total\n"
+)
+INDEPENDENT_ORACLE = "def reference(items):\n    return sum(filter(lambda v: v > 0, items))\n"
+COPIED_ORACLE = (
+    "def reference(values):\n"
+    "    acc = 0\n"
+    "    for val in values:\n"
+    "        if val > 0:\n"
+    "            acc += val\n"
+    "    return acc\n"
+)
+ORACLE_PROP = "def check_prop(x):\n    assert x >= 0\n"
+ORACLE_RUNNER_STRICT = "import oracle_prop; oracle_prop.check_prop(1)\n"
+ORACLE_RUNNER_WEAK = "pass\n"
+BB_MUTANT_CLEAN = (
+    '{"file": "src/a.py", "mutator": "operator", "replacement": "-", "status": "killed",'
+    ' "start": [2, 14], "end": [2, 15], "killed_by": ["tests/contracts/test_a.py"]}\n'
+)
+BB_MUTANT_WHITEBOX = (
+    '{"file": "src/a.py", "mutator": "operator", "replacement": "-", "status": "killed",'
+    ' "start": [2, 14], "end": [2, 15], "killed_by": ["tests/unit/test_a.py"]}\n'
+)
+
+
+def anti_tautology_check_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    target = root / "tests/test_anti.py"
+    if not target.is_file():
+        write(root, "tests/test_anti.py", CLEAN_CHECK_TEST)
+    return anti_tautology.main(["anti_tautology.py", "check", str(target)])
+
+
+def vacuous_test(root: Path) -> None:
+    write(root, "tests/test_anti.py", VACUOUS_CHECK_TEST)
+
+
+def self_comparison_test(root: Path) -> None:
+    write(root, "tests/test_anti.py", SELF_COMPARE_TEST)
+
+
+def mock_only_test(root: Path) -> None:
+    write(root, "tests/test_anti.py", MOCK_ONLY_TEST)
+
+
+def oracle_independence_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    impl_file = root / "src/impl_calc.py"
+    oracle_file = root / "tests/oracle_calc.py"
+    if not oracle_file.is_file():
+        write(root, "src/impl_calc.py", IMPL_CODE)
+        write(root, "tests/oracle_calc.py", INDEPENDENT_ORACLE)
+    return anti_tautology.main(
+        [
+            "anti_tautology.py",
+            "oracle-independence",
+            "--oracle",
+            str(oracle_file),
+            "--impl",
+            str(impl_file),
+        ]
+    )
+
+
+def copied_oracle(root: Path) -> None:
+    write(root, "tests/oracle_calc.py", COPIED_ORACLE)
+
+
+def verify_oracle_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    oracle_file = root / "oracle_prop.py"
+    runner_file = root / "run_oracle.py"
+    if not runner_file.is_file():
+        write(root, "oracle_prop.py", ORACLE_PROP)
+        write(root, "run_oracle.py", ORACLE_RUNNER_STRICT)
+    return anti_tautology.main(
+        [
+            "anti_tautology.py",
+            "verify-oracle",
+            "--root",
+            str(root),
+            "--oracle",
+            str(oracle_file),
+            "--cmd",
+            *gatelib.interpreter(),
+            str(runner_file),
+        ]
+    )
+
+
+def oracle_unchecked(root: Path) -> None:
+    write(root, "run_oracle.py", ORACLE_RUNNER_WEAK)
+
+
+def black_box_mutation_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    target = root / "bb_mutants.jsonl"
+    if not target.is_file():
+        write(root, "bb_mutants.jsonl", BB_MUTANT_CLEAN)
+    return mutation_survivors.main(
+        [
+            "mutation",
+            "--root",
+            str(root),
+            "--tool",
+            TOOL,
+            "--mutants",
+            "bb_mutants.jsonl",
+            "--min-black-box-kill-rate",
+            "0.5",
+        ]
+    )
+
+
+def white_box_only_kills(root: Path) -> None:
+    write(root, "bb_mutants.jsonl", BB_MUTANT_WHITEBOX)
+
+
 ADR_TRIPWIRE_DOC = (
     "---\n"
     "status: accepted\n"
@@ -776,6 +904,42 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
         "junit-slice: a skipped testcase in the report",
         junit_skipped_gate,
         skipped_testcase,
+        [],
+    ),
+    (
+        "anti-tautology: a vacuous test with zero assertions",
+        anti_tautology_check_gate,
+        vacuous_test,
+        [],
+    ),
+    (
+        "anti-tautology: a self-comparison assertion",
+        anti_tautology_check_gate,
+        self_comparison_test,
+        [],
+    ),
+    (
+        "anti-tautology: a mock-only test",
+        anti_tautology_check_gate,
+        mock_only_test,
+        [],
+    ),
+    (
+        "anti-tautology: a copy-paste differential oracle",
+        oracle_independence_gate,
+        copied_oracle,
+        [],
+    ),
+    (
+        "anti-tautology: a broken oracle not caught by tests",
+        verify_oracle_gate,
+        oracle_unchecked,
+        [],
+    ),
+    (
+        "mutation: black-box kill rate below threshold",
+        black_box_mutation_gate,
+        white_box_only_kills,
         [],
     ),
     (

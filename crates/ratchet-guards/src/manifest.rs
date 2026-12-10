@@ -5,6 +5,7 @@ use ratchet_core::git::{MANIFEST_CACHE, MANIFEST_PATH};
 use crate::glob::{glob_match, normalize_posix};
 
 pub const TEST_CONTRACTS_GROUP: &str = "test-contracts";
+pub const GROUND_TRUTH_GROUP: &str = "ground-truth";
 pub const MANIFEST_GROUP: &str = "manifest-file";
 pub const COMMITTED_SOURCE: &str =
     "Guard paths come from guards/manifest.toml as committed on the default branch.";
@@ -102,7 +103,11 @@ impl Group {
 
     #[must_use]
     pub fn is_additive_locked(&self) -> bool {
-        self.is_additive() && self.name == TEST_CONTRACTS_GROUP
+        self.is_additive()
+            && matches!(
+                self.name.as_str(),
+                TEST_CONTRACTS_GROUP | GROUND_TRUTH_GROUP
+            )
     }
 
     #[must_use]
@@ -722,6 +727,10 @@ on = "removal"
             Some("test-contracts")
         );
         assert!(manifest.groups[2].is_additive_locked());
+        let gt_manifest = parse_manifest(
+            "[[group]]\nname = \"ground-truth\"\nreason = \"Immutable.\"\nedit = \"append\"\npaths = [\"tests/ground-truth/**\"]\n",
+        )?;
+        assert!(gt_manifest.groups[0].is_additive_locked());
         assert_eq!(scope_of("/abs/path"), Scope::Absolute);
         let locked = manifest.with_manifest_lock();
         assert_eq!(locked.groups[0].name, "manifest-file");

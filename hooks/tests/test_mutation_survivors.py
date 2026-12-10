@@ -937,3 +937,142 @@ def test_tests_completed_emits_ratchet_work_line_and_omits_when_absent(
     write(root, "mutants.jsonl", zero + "\n")
     assert any_tool(root) == 0
     assert "ratchet-work: tests-per-mutant 0\n" in capsys.readouterr().out
+
+
+def test_black_box_vs_white_box_kill_rate_split_and_threshold(tmp_path: Path, capsys: Out) -> None:
+    root = tmp_path
+    write(root, "src/a.src", SOURCE_TEXT)
+    lines = [
+        record(
+            file="src/a.src",
+            status="killed",
+            start=[4, 10],
+            end=[4, 11],
+            killed_by="tests/acceptance/test_flow.py::test_ok",
+        ),
+        record(
+            file="src/a.src",
+            status="timeout",
+            start=[4, 12],
+            end=[4, 13],
+            killed_by=["./tests/unit/test_a.py", r"tests\contracts\test_api.py"],
+        ),
+        record(
+            file="src/a.src",
+            status="killed",
+            start=[4, 14],
+            end=[4, 15],
+            killed_by=["tests/unit/test_a.py", "", 123],
+        ),
+        record(
+            file="src/a.src",
+            status="killed",
+            start=[4, 16],
+            end=[4, 17],
+            killed_by=42,
+        ),
+        record(
+            file="src/a.src",
+            status="survived",
+            start=[4, 18],
+            end=[4, 19],
+        ),
+    ]
+    write(root, "mutants.jsonl", "\n".join(lines) + "\n")
+    mutants, unread = gate.neutral_mutants((root / "mutants.jsonl").read_text(), root)
+    assert unread == []
+    survived = next(m for m in mutants if m.status == "survived")
+    register(root, entry("any-tool", survived.identity, survived.function_hash))
+
+    assert any_tool(root, "--min-black-box-kill-rate", "0.4") == 0
+    out = capsys.readouterr().out
+    expected_split = (
+        "mutation: kill-rate: overall 80.0% (4/5), "
+        "black-box 40.0% (2/5), white-box-only 20.0% (1/5)"
+    )
+    assert expected_split in out
+
+    assert any_tool(root, "--min-black-box-kill-rate", "0.5") == 1
+    out = capsys.readouterr().out
+    assert "any-tool: black-box kill rate 40.0% (2/5) is below minimum 50.0%" in out
+
+    assert (
+        any_tool(
+            root,
+            "--black-box-prefix",
+            "tests/unit,tests/acceptance",
+            "--min-black-box-kill-rate",
+            "0.6",
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "black-box 60.0% (3/5), white-box-only 0.0% (0/5)" in out
+
+
+def test_black_box_kill_rate_json_output_and_validation(tmp_path: Path, capsys: Out) -> None:
+    root = tmp_path
+    write(root, "src/a.src", SOURCE_TEXT)
+    lines = [
+        record(
+            file="src/a.src",
+            status="killed",
+            start=[4, 10],
+            end=[4, 11],
+            killed_by="tests/acceptance/test_flow.py::test_ok",
+        ),
+        record(
+            file="src/a.src",
+            status="killed",
+            start=[4, 14],
+            end=[4, 15],
+            killed_by=["tests/unit/test_a.py"],
+        ),
+        record(
+            file="src/a.src",
+            status="killed",
+            start=[4, 16],
+            end=[4, 17],
+            killed_by=42,
+        ),
+    ]
+    write(root, "mutants.jsonl", "\n".join(lines) + "\n")
+
+    assert any_tool(root, "--black-box-prefix", "/", "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["green"] is True
+    assert payload["mutants"] == 3
+    assert payload["tested"] == 3
+    assert payload["overall_killed"] == 3
+    assert payload["overall_kill_rate"] == 1.0
+    assert payload["black_box_killed"] == 0
+    assert payload["white_box_only_killed"] == 2
+
+    assert any_tool(root, "--min-black-box-kill-rate", "0.5", "--json") == 1
+    red_payload = json.loads(capsys.readouterr().out)
+    assert red_payload["green"] is False
+    assert any("below minimum 50.0%" in p for p in red_payload["problems"])
+
+    empty_split = gate.classify_kills([])
+    assert (
+        empty_split.overall_rate,
+        empty_split.black_box_rate,
+        empty_split.white_box_only_rate,
+    ) == (0.0, 0.0, 0.0)
+
+    write(root, "empty.jsonl", "")
+    assert (
+        run(root, "--tool", "any-tool", "--mutants", "empty.jsonl", "--only", "src/a.src", "--json")
+        == 0
+    )
+    empty_payload = json.loads(capsys.readouterr().out)
+    assert empty_payload["green"] is True
+    assert empty_payload["mutants"] == 0
+
+    assert run(root, "--tool", "any-tool", "--json") == 1
+    missing_payload = json.loads(capsys.readouterr().out)
+    assert missing_payload["green"] is False
+
+    for bad_rate in ("-0.1", "1.5", "nan"):
+        with pytest.raises(SystemExit):
+            any_tool(root, "--min-black-box-kill-rate", bad_rate)

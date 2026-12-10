@@ -14,6 +14,8 @@ from ratchet_guards.globs import matches, normalised, regex
 
 MANIFEST_PATH = "guards/manifest.toml"
 TEST_CONTRACTS_GROUP = "test-contracts"
+GROUND_TRUTH_GROUP = "ground-truth"
+ADDITIVE_LOCKED_GROUPS = frozenset({TEST_CONTRACTS_GROUP, GROUND_TRUTH_GROUP})
 COMMITTED = "Guard paths come from guards/manifest.toml as committed on the default branch."
 MANIFEST_GROUP = "manifest-file"
 MANIFEST_REASON = (
@@ -123,7 +125,7 @@ class Group:
 
     @property
     def additive_locked(self) -> bool:
-        return self.edit is EditRule.APPEND and self.name == TEST_CONTRACTS_GROUP
+        return self.edit is EditRule.APPEND and self.name in ADDITIVE_LOCKED_GROUPS
 
     def excludes(self, path: PurePosixPath) -> bool:
         return any(matches(str(path), pattern) for pattern in self.excluded)
