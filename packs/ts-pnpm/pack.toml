@@ -1,0 +1,237 @@
+[pack]
+id = "ts-pnpm"
+version = "1.0.0"
+schema_version = 1
+description = "First-party TypeScript and pnpm signed stack pack with Tier 0-2, UI, and high-assurance gates"
+detect_files = ["package.json", "tsconfig.json"]
+detect_lockfiles = ["pnpm-lock.yaml"]
+cache_keys = ["pnpm-lock.yaml", ".nvmrc"]
+junit_flags = ["--reporter=junit", "--outputFile=reports/junit.xml"]
+
+[[gate]]
+name = "format"
+question = "Is every file in one canonical form?"
+tier = "0"
+command = "pnpm exec biome format --check ."
+timeout_seconds = 30
+paths = ["**/*.ts", "**/*.tsx", "package.json"]
+tool = "biome"
+
+[[gate]]
+name = "lint"
+question = "Does the code break any rule a linter can state?"
+tier = "0"
+command = "pnpm exec eslint . --max-warnings=0"
+timeout_seconds = 60
+paths = ["**/*.ts", "**/*.tsx"]
+tool = "eslint"
+
+[[gate]]
+name = "types"
+question = "Is every type as strict as the language allows?"
+tier = "0"
+command = "pnpm exec tsc --noEmit"
+timeout_seconds = 60
+paths = ["**/*.ts", "**/*.tsx", "tsconfig.json"]
+tool = "tsc"
+
+[[gate]]
+name = "dead-code"
+question = "Is everything reachable, declared, and free of unused exports?"
+tier = "0"
+command = "pnpm exec knip"
+timeout_seconds = 60
+paths = ["**/*.ts", "**/*.tsx", "package.json"]
+tool = "knip"
+
+[[gate]]
+name = "secrets"
+question = "Is anything secret in the commit, tree, or history?"
+tier = "0"
+command = "gitleaks detect --no-banner --redact"
+timeout_seconds = 30
+paths = ["**"]
+tool = "gitleaks"
+
+[[gate]]
+name = "test"
+question = "Does the code do what its tests claim?"
+tier = "1"
+command = "pnpm exec vitest run --reporter=junit --outputFile=reports/junit.xml"
+timeout_seconds = 300
+shards = 4
+paths = ["**/*.ts", "**/*.tsx", "package.json", "pnpm-lock.yaml"]
+tool = "vitest"
+
+[[gate]]
+name = "coverage"
+question = "How much did the tests reach, and did the reach fall?"
+tier = "1"
+command = "pnpm exec vitest run --coverage"
+timeout_seconds = 300
+paths = ["**/*.ts", "**/*.tsx"]
+tool = "v8-coverage"
+
+[[gate]]
+name = "audit"
+question = "Does anything shipped carry a known advisory?"
+tier = "1"
+command = "pnpm audit --audit-level=moderate"
+timeout_seconds = 60
+paths = ["package.json", "pnpm-lock.yaml"]
+tool = "pnpm-audit"
+
+[[gate]]
+name = "persistence"
+question = "Does old persisted data still load and enforce schema integrity?"
+tier = "1"
+command = "pnpm exec vitest run tests/persistence"
+timeout_seconds = 180
+paths = ["src/**/*.ts", "prisma/**", "migrations/**"]
+tool = "vitest"
+
+[[gate]]
+name = "wire-compat"
+question = "Do the published interfaces and wire schemas match the code?"
+tier = "1"
+command = "pnpm exec vitest run tests/contracts"
+timeout_seconds = 180
+paths = ["src/**/*.ts", "schemas/**"]
+tool = "vitest"
+
+[[gate]]
+name = "ssrf-envelope"
+question = "Do HTTP boundaries reject SSRF targets and enforce typed error envelopes?"
+tier = "1"
+command = "pnpm exec vitest run tests/security"
+timeout_seconds = 180
+paths = ["src/**/*.ts", "tests/security/**/*.ts"]
+tool = "vitest"
+
+[[gate]]
+name = "ui-e2e"
+question = "Do real browser journeys render, respond, and stay accessible?"
+tier = "1"
+command = "pnpm exec playwright test --reporter=junit"
+timeout_seconds = 300
+paths = ["src/**/*.tsx", "app/**/*.tsx", "e2e/**/*.ts"]
+tool = "playwright"
+
+[[gate]]
+name = "mutation"
+question = "Would the tests notice if the changed code were wrong?"
+tier = "2"
+command = "pnpm exec stryker run"
+timeout_seconds = 900
+paths = ["src/**/*.ts", "src/**/*.tsx"]
+tool = "stryker"
+
+[[gate]]
+name = "supply-chain"
+question = "Are production dependencies frozen and free of known advisories?"
+tier = "2"
+command = "pnpm install --frozen-lockfile --offline && pnpm audit --prod --audit-level=low"
+timeout_seconds = 120
+paths = ["package.json", "pnpm-lock.yaml"]
+tool = "pnpm-audit"
+
+[[gate]]
+name = "bundle-budget"
+question = "Does the production bundle build within size ceilings?"
+tier = "2"
+command = "pnpm run build && pnpm exec size-limit"
+timeout_seconds = 300
+paths = ["src/**/*.ts", "src/**/*.tsx", "package.json"]
+tool = "size-limit"
+
+[[trigger]]
+application_type = "web-ui"
+globs = ["src/**/*.tsx", "app/**/*.tsx", "e2e/**/*.ts"]
+gates = ["format", "lint", "types", "test", "coverage", "ui-e2e", "bundle-budget"]
+
+[[trigger]]
+application_type = "service"
+globs = ["src/**/*.ts", "prisma/**", "migrations/**"]
+gates = ["format", "lint", "types", "test", "coverage", "persistence", "wire-compat", "ssrf-envelope"]
+
+[[trigger]]
+application_type = "library"
+globs = ["src/**/*.ts", "package.json", "tsconfig.json"]
+gates = ["format", "lint", "types", "test", "coverage", "wire-compat", "mutation"]
+
+[[bite]]
+gate = "format"
+name = "format-bite"
+proof = "unformatted-spacing"
+expect = "format"
+fault_kind = "append_line"
+target_glob = "src/**/*.ts"
+
+[[bite]]
+gate = "lint"
+name = "lint-bite"
+proof = "silent-catch"
+expect = "error"
+fault_kind = "append_line"
+target_glob = "src/**/*.ts"
+
+[[bite]]
+gate = "types"
+name = "types-bite"
+proof = "type-escape"
+expect = "error TS"
+fault_kind = "append_line"
+target_glob = "src/**/*.ts"
+
+[[bite]]
+gate = "test"
+name = "test-bite"
+proof = "invert-assertion"
+expect = "FAIL"
+fault_kind = "replace_first"
+target_glob = "tests/**/*.ts"
+
+[[bite]]
+gate = "coverage"
+name = "coverage-bite"
+proof = "untested-branch"
+expect = "ERROR: Coverage"
+fault_kind = "append_line"
+target_glob = "src/**/*.ts"
+
+[[bite]]
+gate = "ui-e2e"
+name = "ui-e2e-bite"
+proof = "broken-primary-flow"
+expect = "failed"
+fault_kind = "replace_first"
+target_glob = "e2e/**/*.ts"
+
+[[bite]]
+gate = "persistence"
+name = "persistence-bite"
+proof = "schema-integrity"
+expect = "FAIL"
+fault_kind = "replace_first"
+target_glob = "migrations/**"
+
+[[bite]]
+gate = "wire-compat"
+name = "wire-compat-bite"
+proof = "breaking-wire-field"
+expect = "FAIL"
+fault_kind = "replace_first"
+target_glob = "schemas/**"
+
+[[bite]]
+gate = "ssrf-envelope"
+name = "ssrf-envelope-bite"
+proof = "loopback-ssrf-allowed"
+expect = "FAIL"
+fault_kind = "replace_first"
+target_glob = "src/**/*.ts"
+
+[helpers]
+formal = "pnpm exec vitest run tests/properties"
+browser = "pnpm exec playwright test --reporter=junit"
+anti_tautology = "pnpm exec eslint --rule 'vitest/expect-expect: error' tests"
