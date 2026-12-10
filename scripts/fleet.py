@@ -494,8 +494,17 @@ def _round_metric(value: float) -> float:
     return round(value, 4)
 
 
+def _gate_bucket(gate_agg: dict[str, dict[str, object]], gate: str) -> dict[str, object]:
+    return gate_agg.setdefault(
+        gate,
+        {"runs": 0, "failed_runs": 0, "bite_catches": 0, "total_dur": 0.0, "durations": []},
+    )
+
+
 def _observe_gate_run(
-    ev: Mapping[str, object], counts: dict[str, int], gate_agg: dict[str, list[float]]
+    ev: Mapping[str, object],
+    counts: dict[str, int],
+    gate_agg: dict[str, dict[str, object]],
 ) -> None:
     counts["gate_runs"] += 1
     hit = ev.get("cache_hit")
@@ -503,12 +512,14 @@ def _observe_gate_run(
         counts["cache_measured"] += 1
         if hit:
             counts["cache_hits"] += 1
-    bucket = gate_agg.setdefault(str(ev.get("gate", "")), [0.0, 0.0, 0.0])
-    bucket[0] += 1.0
+    bucket = _gate_bucket(gate_agg, str(ev.get("gate", "")))
+    bucket["runs"] = int(str(bucket["runs"])) + 1
     if ev.get("caught_defect") is True:
-        bucket[1] += 1.0
+        bucket["failed_runs"] = int(str(bucket["failed_runs"])) + 1
     dur = ev.get("duration_s", 0.0)
-    bucket[2] += float(dur) if isinstance(dur, int | float) else 0.0
+    dur_f = float(dur) if isinstance(dur, int | float) else 0.0
+    bucket["total_dur"] = float(str(bucket["total_dur"])) + dur_f
+    cast("list[float]", bucket["durations"]).append(dur_f)
 
 
 def _observe_event(
@@ -516,7 +527,7 @@ def _observe_event(
     *,
     counts: dict[str, int],
     friction: Counter[str],
-    gate_agg: dict[str, list[float]],
+    gate_agg: dict[str, dict[str, object]],
     formal_models: dict[str, bool],
 ) -> float:
     kind = ev.get("kind")
@@ -524,6 +535,9 @@ def _observe_event(
         _observe_gate_run(ev, counts, gate_agg)
     elif kind == "bite_run":
         counts["bite_runs"] += 1
+        if ev.get("passed") is True:
+            bucket = _gate_bucket(gate_agg, str(ev.get("gate", "")))
+            bucket["bite_catches"] = int(str(bucket["bite_catches"])) + 1
     elif kind == "guard_decision":
         counts["guard_decisions"] += 1
         if ev.get("action") == "deny":
@@ -566,20 +580,46 @@ def _observe_merge(ev: Mapping[str, object], counts: dict[str, int]) -> float:
     return 0.0
 
 
-def _build_efficiency_rows(gate_agg: Mapping[str, list[float]]) -> list[dict[str, object]]:
+def _compute_p95(durations: Sequence[float]) -> float:
+    if not durations:
+        return 0.0
+    ordered = sorted(durations)
+    n = len(ordered)
+    idx = min(max(((n * 95 + 99) // 100) - 1, 0), n - 1)
+    return ordered[idx]
+
+
+def _build_efficiency_rows(gate_agg: Mapping[str, dict[str, object]]) -> list[dict[str, object]]:
     efficiency: list[dict[str, object]] = []
-    for gate, (runs_f, catches_f, total_dur) in gate_agg.items():
-        runs_i, catches_i = int(runs_f), int(catches_f)
+    for gate, bucket in gate_agg.items():
+        runs_i = int(str(bucket["runs"]))
+        failed_i = int(str(bucket["failed_runs"]))
+        bites_i = int(str(bucket["bite_catches"]))
+        catches_i = failed_i + bites_i
+        total_dur = float(str(bucket["total_dur"]))
+        mean_dur = total_dur / runs_i if runs_i > 0 else 0.0
+        p95_dur = _compute_p95(cast("list[float]", bucket["durations"]))
         dph = catches_i / (total_dur / 3600.0) if total_dur > 0.0 else 0.0
+        prune = catches_i == 0 and total_dur >= PRUNE_CANDIDATE_SECONDS
+        rec = (
+            f"prune or demote to tier 2 (0 catches across {runs_i} runs, "
+            f"{total_dur:.1f}s total, p95={p95_dur:.1f}s)"
+            if prune
+            else "keep"
+        )
         efficiency.append(
             {
                 "gate": gate,
                 "runs": runs_i,
+                "failed_runs": failed_i,
+                "bite_catches": bites_i,
                 "defects_caught": catches_i,
                 "total_duration_s": _round_metric(total_dur),
-                "mean_duration_s": _round_metric(total_dur / runs_i),
+                "mean_duration_s": _round_metric(mean_dur),
+                "p95_duration_s": _round_metric(p95_dur),
                 "defects_per_hour": _round_metric(dph),
-                "prune_candidate": catches_i == 0 and total_dur >= PRUNE_CANDIDATE_SECONDS,
+                "prune_candidate": prune,
+                "recommendation": rec,
             }
         )
     efficiency.sort(
@@ -632,7 +672,7 @@ def compute_stats(
     green_cycle_sum = 0.0
     timestamps: list[int] = []
     friction: Counter[str] = Counter()
-    gate_agg: dict[str, list[float]] = {}
+    gate_agg: dict[str, dict[str, object]] = {}
     formal_models: dict[str, bool] = {}
 
     for ev in events:
@@ -736,10 +776,12 @@ def format_stats_text(summary: Mapping[str, object]) -> str:
     if isinstance(gates, list) and gates:
         lines.append("  per_gate_efficiency:")
         for row in gates:
-            flag = " [prune-candidate]" if row["prune_candidate"] else ""
+            flag = f" [prune-candidate: {row['recommendation']}]" if row["prune_candidate"] else ""
             lines.append(
                 f"    - {row['gate']}: runs={row['runs']} catches={row['defects_caught']} "
-                f"total={row['total_duration_s']:.2f}s mean={row['mean_duration_s']:.2f}s{flag}"
+                f"(failed={row['failed_runs']}, bites={row['bite_catches']}) "
+                f"total={row['total_duration_s']:.2f}s mean={row['mean_duration_s']:.2f}s "
+                f"p95={row['p95_duration_s']:.2f}s{flag}"
             )
     else:
         lines.append("  per_gate_efficiency:       none")

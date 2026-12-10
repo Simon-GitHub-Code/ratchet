@@ -13,6 +13,7 @@ from ratchet_guards.manifest import (
     Group,
     Manifest,
     Scope,
+    attestation_lock_manifest,
     parse_holdout_lock,
     with_manifest_lock,
 )
@@ -80,11 +81,15 @@ class Locator:
     def _views(
         self, canonical: Path, *, removing_from: Path | None = None
     ) -> Iterator[tuple[str, Scope, Manifest]]:
+        attestation = attestation_lock_manifest()
         session = self._session_manifest()
+        yield canonical.as_posix(), Scope.ABSOLUTE, attestation
         yield canonical.as_posix(), Scope.ABSOLUTE, session
         home = self.filesystem.home
         if canonical.is_relative_to(home):
-            yield canonical.relative_to(home).as_posix(), Scope.HOME, session
+            rel_home = canonical.relative_to(home).as_posix()
+            yield rel_home, Scope.HOME, attestation
+            yield rel_home, Scope.HOME, session
         root = self.filesystem.checkout(canonical)
         if root is not None:
             disposable_root = (

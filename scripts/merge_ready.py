@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 import application_types
+import attest
 import change_size
 import coverage_groups
 import documents
@@ -1395,6 +1396,10 @@ class Asked:
     deep: unproven.Deep | None = None
     pr_tier2: str = "none"
     fixes_tier2: bool = False
+    attestation: Path | None = None
+    attestation_pubkey: str | None = None
+    attestation_dir: Path | None = None
+    require_attestation: bool = False
 
 
 def declares_tier2_fix(change: Change) -> bool:
@@ -1785,6 +1790,106 @@ def expect_reasons(change: Change) -> list[Reason]:
     ]
 
 
+def _review_attestation_config(change: Change) -> tuple[bool, str | None, str | None, str | None]:
+    raw = change.tip("ratchet.toml") or change.before("ratchet.toml")
+    if raw is None:
+        return False, None, None, None
+    try:
+        parsed = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError:
+        return False, None, None, None
+    project = parsed.get("project")
+    repo_name = (
+        project["name"].strip()
+        if isinstance(project, dict)
+        and isinstance(project.get("name"), str)
+        and project["name"].strip()
+        else None
+    )
+    section = parsed.get("review_attestation")
+    if not isinstance(section, dict):
+        return False, None, None, repo_name
+    required = section.get("required") is True
+    pubkey = section.get("pubkey_path")
+    att_dir = section.get("attestation_dir")
+    return (
+        required,
+        pubkey.strip() if isinstance(pubkey, str) and pubkey.strip() else None,
+        att_dir.strip() if isinstance(att_dir, str) and att_dir.strip() else None,
+        repo_name,
+    )
+
+
+def _load_attestation_payload(att_path: Path) -> tuple[dict[str, object] | None, str | None]:
+    if not att_path.is_file():
+        return None, f"missing attestation at {att_path}"
+    try:
+        payload: object = json.loads(att_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"invalid attestation JSON: {exc}"
+    if not isinstance(payload, dict):
+        return None, "attestation must be a JSON object"
+    return payload, None
+
+
+def _load_trusted_review_key(
+    att_dir: Path,
+    asked_pubkey: str | None,
+    cfg_pubkey: str | None,
+) -> tuple[bytes | None, str | None]:
+    default_pub = att_dir / attest.DEFAULT_REVIEW_PUB_FILE
+    pubkey_spec = (
+        asked_pubkey or cfg_pubkey or (str(default_pub) if default_pub.is_file() else None)
+    )
+    if pubkey_spec is None:
+        return None, "no trusted reviewer public key configured"
+    try:
+        return attest.load_key_32(pubkey_spec), None
+    except attest.AttestError as exc:
+        return None, f"invalid trusted public key: {exc}"
+
+
+def attestation_reasons(change: Change, asked: Asked) -> list[Reason]:
+    cfg_required, cfg_pubkey, cfg_dir, cfg_repo = _review_attestation_config(change)
+    if not (asked.require_attestation or asked.attestation is not None or cfg_required):
+        return []
+    tree_ref = f"{change.head}^{{tree}}"
+    tree_hash = (git(change.root, "rev-parse", "--verify", "--quiet", tree_ref) or "").strip()
+    if not tree_hash:
+        return [Reason("review-attestation", "could not resolve head tree hash")]
+    att_dir = (
+        asked.attestation_dir
+        if asked.attestation_dir is not None
+        else (Path(cfg_dir) if cfg_dir is not None else attest.default_attestation_dir())
+    )
+    repo_name = cfg_repo or change.root.name or "repo"
+    att_path = (
+        asked.attestation
+        if asked.attestation is not None
+        else attest.review_attestation_path(att_dir, repo_name, tree_hash)
+    )
+    payload, load_err = _load_attestation_payload(att_path)
+    if payload is None:
+        return [Reason("review-attestation", load_err or "invalid attestation")]
+    trusted_pk, key_err = _load_trusted_review_key(att_dir, asked.attestation_pubkey, cfg_pubkey)
+    if trusted_pk is None:
+        return [Reason("review-attestation", key_err or "missing reviewer key")]
+    result = attest.verify_review_attestation(
+        payload,
+        attest.ReviewVerifyOptions(
+            expected_tree_hash=tree_hash,
+            expected_commit_sha=change.head,
+            trusted_pubkey=trusted_pk,
+            require_approve=True,
+        ),
+    )
+    if result["valid"]:
+        return []
+    errs = result["errors"]
+    items = errs if isinstance(errs, list) else ()
+    return [Reason("review-attestation", str(err)) for err in items]
+
+
 def judge(
     root: Path,
     base_ref: str,
@@ -1895,6 +2000,7 @@ def _judge(
     found = None if slug is None else ticket_of(change, slug)
     return [
         *setting_reasons(change, base_ref, asked or Asked(), notes=notes),
+        *attestation_reasons(change, asked or Asked()),
         *file_reasons(change, manifest),
         *guard_reasons(change, manifest),
         *stakes_reasons(change),
@@ -2012,6 +2118,10 @@ def main(argv: list[str]) -> int:
     deep_or_word.add_argument("--deep", type=Path)
     parser.add_argument("--pr-tier2", choices=TIER_STATES, default="none")
     parser.add_argument("--fixes-tier2", action="store_true")
+    parser.add_argument("--attestation", type=Path, default=None)
+    parser.add_argument("--attestation-pubkey", default=None)
+    parser.add_argument("--attestation-dir", type=Path, default=None)
+    parser.add_argument("--require-attestation", action="store_true")
     parser.add_argument("--report", type=Path)
     options = parser.parse_args(argv[2:] if recording else argv[1:])
     root = Path(options.root).resolve()
@@ -2033,6 +2143,10 @@ def main(argv: list[str]) -> int:
         deep=deep,
         pr_tier2=options.pr_tier2,
         fixes_tier2=options.fixes_tier2,
+        attestation=options.attestation,
+        attestation_pubkey=options.attestation_pubkey,
+        attestation_dir=options.attestation_dir,
+        require_attestation=options.require_attestation,
     )
     notes: list[str] = []
     reasons = judge(root, base, options.head, asked=asked, notes=notes)

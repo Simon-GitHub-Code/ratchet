@@ -11,7 +11,7 @@ use crate::toml::{
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const CONFIG_FILENAME: &str = "ratchet.toml";
 
-const ALLOWED_TOP_KEYS: [&str; 9] = [
+const ALLOWED_TOP_KEYS: [&str; 10] = [
     "project",
     "architecture",
     "gate",
@@ -21,6 +21,7 @@ const ALLOWED_TOP_KEYS: [&str; 9] = [
     "formal",
     "opt_ins",
     "companions",
+    "review_attestation",
 ];
 
 const VALID_TIERS: [&str; 4] = ["0", "1", "2", "off-ci"];
@@ -134,6 +135,13 @@ pub struct FormalConfig {
     pub command: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewAttestationConfig {
+    pub required: bool,
+    pub pubkey_path: Option<String>,
+    pub attestation_dir: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RatchetConfig {
     pub project: ProjectConfig,
@@ -145,6 +153,7 @@ pub struct RatchetConfig {
     pub formal: Vec<FormalConfig>,
     pub opt_ins: BTreeMap<String, bool>,
     pub companions: BTreeMap<String, TomlValue>,
+    pub review_attestation: ReviewAttestationConfig,
 }
 
 fn read_opt_string(
@@ -480,6 +489,32 @@ fn parse_companions(
     }
 }
 
+fn parse_review_attestation(
+    root: &BTreeMap<String, TomlValue>,
+    errors: &mut Vec<String>,
+) -> ReviewAttestationConfig {
+    let mut cfg = ReviewAttestationConfig::default();
+    let Some(val) = root.get("review_attestation") else {
+        return cfg;
+    };
+    let Some(tbl) = val.as_table() else {
+        errors.push(String::from("[review_attestation] must be a table"));
+        return cfg;
+    };
+    if let Some(req) = tbl.get("required") {
+        if let Some(flag) = req.as_bool() {
+            cfg.required = flag;
+        } else {
+            errors.push(String::from(
+                "review_attestation.required must be a boolean",
+            ));
+        }
+    }
+    cfg.pubkey_path = read_opt_string(tbl, "pubkey_path", "review_attestation", errors);
+    cfg.attestation_dir = read_opt_string(tbl, "attestation_dir", "review_attestation", errors);
+    cfg
+}
+
 fn format_string_array(items: &[String]) -> String {
     let escaped: Vec<String> = items.iter().map(|s| escape_toml_string(s)).collect();
     format!("[{}]", escaped.join(", "))
@@ -505,6 +540,7 @@ impl RatchetConfig {
             formal: parse_formal(&root, &mut errors),
             opt_ins: parse_opt_ins(&root, &mut errors),
             companions: parse_companions(&root, &mut errors),
+            review_attestation: parse_review_attestation(&root, &mut errors),
         };
         if let Err(mut val_errs) = cfg.validate() {
             errors.append(&mut val_errs);
@@ -833,6 +869,19 @@ impl RatchetConfig {
                 let _ = writeln!(out, "{} = {}", format_toml_key(k), format_toml_value(v));
             }
         }
+        if self.review_attestation.required
+            || self.review_attestation.pubkey_path.is_some()
+            || self.review_attestation.attestation_dir.is_some()
+        {
+            let _ = writeln!(out, "\n[review_attestation]");
+            let _ = writeln!(out, "required = {}", self.review_attestation.required);
+            if let Some(ref pk) = self.review_attestation.pubkey_path {
+                let _ = writeln!(out, "pubkey_path = {}", escape_toml_string(pk));
+            }
+            if let Some(ref dir) = self.review_attestation.attestation_dir {
+                let _ = writeln!(out, "attestation_dir = {}", escape_toml_string(dir));
+            }
+        }
     }
 
     #[must_use]
@@ -1106,6 +1155,17 @@ pstack = { enabled = true, mode = "auto" }
         let reparsed = RatchetConfig::parse(&rendered_toml);
         assert_eq!(reparsed, Ok(cfg.clone()));
 
+        let mut req_only = cfg.clone();
+        req_only.review_attestation = super::ReviewAttestationConfig {
+            required: true,
+            pubkey_path: None,
+            attestation_dir: None,
+        };
+        let req_toml = req_only.to_toml();
+        assert!(req_toml.contains("required = true"));
+        assert!(!req_toml.contains("pubkey_path ="));
+        assert!(!req_toml.contains("attestation_dir ="));
+
         let md = cfg.render_binding_md();
         assert!(md.contains("# Binding"));
         assert!(md.contains("`morpheus`"));
@@ -1171,6 +1231,34 @@ command = "true"
         assert!(cfg.to_toml().contains("name = \"mini\""));
         let md = cfg.render_binding_md();
         assert!(md.contains("- Application types: none"));
+
+        let with_att = r#"
+[project]
+name = "att"
+schema_version = 1
+
+[review_attestation]
+required = true
+pubkey_path = "/tmp/reviewer.pub"
+attestation_dir = "/tmp/attestations"
+"#;
+        let att_cfg = RatchetConfig::parse(with_att).unwrap_or_default();
+        assert!(att_cfg.review_attestation.required);
+        let serialized = att_cfg.to_toml();
+        assert!(serialized.contains("[review_attestation]"));
+        assert!(serialized.contains("pubkey_path = \"/tmp/reviewer.pub\""));
+        assert!(serialized.contains("attestation_dir = \"/tmp/attestations\""));
+        assert_eq!(RatchetConfig::parse(&serialized).ok(), Some(att_cfg));
+
+        let optional_att = RatchetConfig::parse(
+            "[project]\nname = \"opt\"\nschema_version = 1\n[review_attestation]\npubkey_path = \"/p\"\n",
+        )
+        .unwrap_or_default();
+        assert!(!optional_att.review_attestation.required);
+        assert_eq!(
+            optional_att.review_attestation.pubkey_path.as_deref(),
+            Some("/p")
+        );
     }
 
     #[test]
@@ -1204,6 +1292,8 @@ command = "true"
             "opt_ins = 1\n[project]\nname = \"a\"\nschema_version = 1\n",
             "[project]\nname = \"a\"\nschema_version = 1\n[opt_ins]\nx = 1\n",
             "companions = 1\n[project]\nname = \"a\"\nschema_version = 1\n",
+            "review_attestation = 1\n[project]\nname = \"a\"\nschema_version = 1\n",
+            "[project]\nname = \"a\"\nschema_version = 1\n[review_attestation]\nrequired = \"yes\"\n",
             "bad = [\n",
         ];
         for src in bad_cases {

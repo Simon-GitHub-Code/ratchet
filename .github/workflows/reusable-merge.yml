@@ -16,6 +16,16 @@ on:
         required: false
         type: string
         default: ""
+      attest_review:
+        description: Run an isolated workflow-owned independent review attestation job before merge judgment
+        required: false
+        type: boolean
+        default: false
+      require_attestation:
+        description: Require a valid signed out-of-band review attestation during merge judgment
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -24,22 +34,22 @@ concurrency:
 env:
   RATCHET_PLUGIN: ${{ github.workspace }}/ratchet
 jobs:
-  merge:
+  independent-review-attest:
     if: >-
+      inputs.attest_review && (
       github.event_name == 'workflow_dispatch'
       || (github.event.workflow_run.head_repository.full_name == github.repository
       && ((github.event.workflow_run.event == 'pull_request'
       && github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.path == '.github/workflows/ci.yml')
       || (github.event.workflow_run.path == '.github/workflows/deep.yml'
-      && github.event.workflow_run.head_branch == github.event.repository.default_branch)))
+      && github.event.workflow_run.head_branch == github.event.repository.default_branch))))
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 10
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
-      actions: write
+      contents: read
+      pull-requests: read
+      id-token: write
     env:
       GH_TOKEN: ${{ github.token }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -53,6 +63,74 @@ jobs:
           repository: Simon-GitHub-Code/ratchet
           ref: ${{ inputs.ratchet_ref }}
           path: ratchet
+      - name: Evaluate PR diffs and emit signed out-of-band review attestations
+        run: |
+          att_dir="$RUNNER_TEMP/attestations"
+          python3 "$RATCHET_PLUGIN/scripts/attest.py" keygen --offline --dir "$att_dir"
+          git fetch --no-tags -q origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr view "$PR_NUMBER" --json number,headRefOid,isCrossRepository \
+              --jq 'select(.isCrossRepository | not) | "\(.number) \(.headRefOid)"' > "$RUNNER_TEMP/review-open.txt"
+          else
+            gh pr list --state open --limit 100 --json number,headRefOid,isCrossRepository \
+              --jq '.[] | select(.isCrossRepository | not) | "\(.number) \(.headRefOid)"' > "$RUNNER_TEMP/review-open.txt"
+          fi
+          while read -r number sha; do
+            git fetch --no-tags -q origin "$sha"
+            verdict=approve
+            if ! python3 "$RATCHET_PLUGIN/scripts/merge_ready.py" --base "origin/$DEFAULT_BRANCH" --head "$sha" >/dev/null; then
+              verdict=reject
+            fi
+            python3 "$RATCHET_PLUGIN/scripts/attest.py" review-sign --offline \
+              --repo-dir . --repo "${GITHUB_REPOSITORY##*/}" --head "$sha" --pr "$number" \
+              --verdict "$verdict" --identity github-actions-reviewer \
+              --scheme sigstore-oidc --issuer "https://token.actions.githubusercontent.com" \
+              --subject "repo:${GITHUB_REPOSITORY}:ref:${GITHUB_REF}" \
+              --workflow-ref "${GITHUB_WORKFLOW_REF}" --dir "$att_dir"
+          done < "$RUNNER_TEMP/review-open.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ratchet-review-attestations
+          path: ${{ runner.temp }}/attestations
+          retention-days: 1
+  merge:
+    needs: [independent-review-attest]
+    if: >-
+      !failure() && !cancelled() && (
+      github.event_name == 'workflow_dispatch'
+      || (github.event.workflow_run.head_repository.full_name == github.repository
+      && ((github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.path == '.github/workflows/ci.yml')
+      || (github.event.workflow_run.path == '.github/workflows/deep.yml'
+      && github.event.workflow_run.head_branch == github.event.repository.default_branch))))
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      ATTEST_REVIEW: ${{ inputs.attest_review }}
+      REQUIRE_ATTESTATION: ${{ inputs.require_attestation }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Simon-GitHub-Code/ratchet
+          ref: ${{ inputs.ratchet_ref }}
+          path: ratchet
+      - if: ${{ inputs.attest_review }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ratchet-review-attestations
+          path: ${{ runner.temp }}/attestations
       - name: Judge every green pull request, say what was found, merge what passed
         run: |
           fetch() { git fetch --no-tags -q origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" "$@"; }
@@ -110,8 +188,12 @@ jobs:
             report="$RUNNER_TEMP/merge-$number.md"
             judged="$RUNNER_TEMP/judged-$number.txt"
             code=0
+            att_args=()
+            if [ "$ATTEST_REVIEW" = "true" ] || [ "$REQUIRE_ATTESTATION" = "true" ]; then
+              att_args=(--require-attestation --attestation-dir "$RUNNER_TEMP/attestations")
+            fi
             python3 "$RATCHET_PLUGIN/scripts/merge_ready.py" --base "origin/$DEFAULT_BRANCH" --head "$sha" \
-              --target "$target" --current --tier1 "$tier1" --deep "$answer" --report "$report" > "$judged" || code=$?
+              --target "$target" --current --tier1 "$tier1" --deep "$answer" --report "$report" "${att_args[@]}" > "$judged" || code=$?
             cat "$judged"
             if [ ! -s "$report" ]; then echo "#$number: the judge wrote no report"; failed=1; continue; fi
             first="$(head -n 1 "$judged")"

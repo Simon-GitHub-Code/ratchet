@@ -70,6 +70,12 @@ class Rule:
 
 
 RULES: dict[str, Rule] = {
+    "attestation-lock": Rule(
+        Decision.DENY,
+        "writes, edits, or deletes out-of-band review attestations or signing keys",
+        "Leave ~/.ratchet/attestations intact. Only the out-of-band reviewer or owner "
+        "generates and signs review attestations outside the coding-agent session.",
+    ),
     "holdout-lock": Rule(
         Decision.DENY,
         "modifies or deletes an active blind holdout test or its lockfile",

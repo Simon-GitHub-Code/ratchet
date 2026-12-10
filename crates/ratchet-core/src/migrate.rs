@@ -629,6 +629,7 @@ pub fn migrate_directory(
         formal,
         opt_ins: BTreeMap::new(),
         companions: BTreeMap::new(),
+        review_attestation: crate::config::ReviewAttestationConfig::default(),
     };
     config.validate().map_err(ConfigError::Validation)?;
     let toml = config.to_toml();

@@ -15,6 +15,12 @@ struct RuleSpec {
 #[allow(clippy::too_many_lines)]
 fn rule_spec(rule: &str) -> RuleSpec {
     match rule {
+        "attestation-lock" => RuleSpec {
+            decision: Decision::Deny,
+            because: "writes, edits, or deletes out-of-band review attestations or signing keys",
+            way_out: "Leave ~/.ratchet/attestations intact. Only the out-of-band reviewer or owner generates and signs review attestations outside the coding-agent session.",
+            owner_ask: false,
+        },
         "holdout-lock" => RuleSpec {
             decision: Decision::Deny,
             because: "modifies or deletes an active blind holdout test or its lockfile",
@@ -218,6 +224,7 @@ mod tests {
     #[test]
     fn renders_all_rule_messages_and_picks_strictest() {
         let rules = [
+            "attestation-lock",
             "holdout-lock",
             "guard-path-default",
             "guard-path-locked",

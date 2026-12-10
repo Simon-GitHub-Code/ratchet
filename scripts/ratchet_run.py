@@ -46,6 +46,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
         (),
         "Print the binding rows narrowed by application types",
     ),
+    "attest": (
+        "attest.py",
+        (),
+        "Sign and verify out-of-band review attestations and software assurance certificates",
+    ),
     "audit": ("audit.py", (), "Run a read-only compliance scorecard across the repository"),
     "bite": ("bite.py", (), "Verify built-in plugin gates bite on planted faults"),
     "bite-all": ("project_bite.py", (), "Run every bound gate bite proof"),

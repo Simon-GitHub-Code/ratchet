@@ -68,6 +68,10 @@ SYNC_BECAUSE = (
 def test_the_rule_catalogue_is_pinned() -> None:
     catalogue = {rule: (spec.decision.name, spec.because) for rule, spec in RULES.items()}
     assert catalogue == {
+        "attestation-lock": (
+            "DENY",
+            "writes, edits, or deletes out-of-band review attestations or signing keys",
+        ),
         "holdout-lock": (
             "DENY",
             "modifies or deletes an active blind holdout test or its lockfile",

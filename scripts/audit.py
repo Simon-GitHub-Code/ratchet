@@ -15,6 +15,7 @@ import application_types
 import conformance
 import doctor
 import documents
+import fleet
 import formal as formal_engine
 import formal_model
 import gatelib
@@ -44,6 +45,7 @@ MIN_SHARD_SKEW_SPREAD = 15.0
 AREAS: dict[str, tuple[str, ...]] = {
     "guards": ("conformance", "hooks", "settings", "incidents", "hook-latency"),
     "bites": ("conformance", "budgets", "runtime-health"),
+    "gates": ("gate-efficiency", "budgets", "runtime-health"),
     "speed": ("budgets", "runtime-health", "hook-latency"),
     "ci": ("plugin-pin", "pin-cache", "hooks", "owed", "opt-ins", "worktrees"),
     "formal": ("formal-model", "triggers"),
@@ -64,6 +66,9 @@ FIX_ACTIONS: dict[str, str] = {
     "owed": "run `/ratchet:fill` and clear entries in `quality/owed.toml`",
     "opt-ins": "review available opt-ins and apply desired updates via `/ratchet:upgrade`",
     "budgets": "set `[ceilings.loop]` or tighten ceilings with `just budget <gate> --set`",
+    "gate-efficiency": (
+        "prune or demote zero-catch slow gates flagged by empirical catch-rate telemetry"
+    ),
     "runtime-health": "narrow slow or flaky gates and rebalance skewed mutation shards",
     "records": (
         "resolve open disputes via `/ratchet:dispute` or prune stale pages via `/ratchet:prune`"
@@ -153,6 +158,30 @@ def _as_float(value: object) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     return None
+
+
+def gate_efficiency_section(root: Path) -> Section:
+    events = fleet.ingest_repo_local(root, root.name or "repo")
+    summary = fleet.compute_stats(events)
+    rows = summary["per_gate_efficiency"]
+    if not isinstance(rows, list) or not rows:
+        return Section("gate-efficiency", "green", "no gate timing records yet")
+    candidates = [row for row in rows if isinstance(row, dict) and row.get("prune_candidate")]
+    if candidates:
+        items = tuple(
+            f"prune candidate `{row['gate']}`: catches={row['defects_caught']} "
+            f"(failed={row['failed_runs']}, bites={row['bite_catches']}), "
+            f"total={float(str(row['total_duration_s'])):.1f}s, "
+            f"p95={float(str(row['p95_duration_s'])):.1f}s -> {row['recommendation']}"
+            for row in candidates
+        )
+        return Section(
+            "gate-efficiency",
+            "warn",
+            f"{len(candidates)}/{len(rows)} gate(s) flagged as zero-catch slow prune candidates",
+            items,
+        )
+    return Section("gate-efficiency", "green", f"{len(rows)} gate(s) measured, 0 prune candidates")
 
 
 def runtime_health_section(root: Path) -> Section:
@@ -601,6 +630,7 @@ def audit(
             ("owed", lambda: owed_section(root)),
             ("opt-ins", lambda: opt_ins_section(root, offered)),
             ("budgets", lambda: budgets_section(root, binding)),
+            ("gate-efficiency", lambda: gate_efficiency_section(root)),
             ("runtime-health", lambda: runtime_health_section(root)),
             ("records", lambda: records_section(root)),
             (

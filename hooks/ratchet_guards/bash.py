@@ -97,7 +97,13 @@ _CHECKOUT_FILES_ONLY = re.compile(r"\s+--(?:\s|$)")
 _XARGS = "xargs"
 _TREE_REMOVERS = frozenset({"rm", "rmdir"})
 _PATH_REFUSALS = frozenset(
-    {"holdout-lock", "guard-path-write", "guard-path-default", "guard-path-unseen-switch"}
+    {
+        "attestation-lock",
+        "holdout-lock",
+        "guard-path-write",
+        "guard-path-default",
+        "guard-path-unseen-switch",
+    }
 )
 _NO_EFFECT = frozenset({"true", "false", ":", "echo", "printf"})
 _TEXT_READERS = frozenset({"cat", "git", "gh"})

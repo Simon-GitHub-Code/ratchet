@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -21,6 +22,16 @@ HOLDOUT_LOCK_REASON = (
     "implementing; if the spec itself is wrong, stop and file a dispute via /ratchet:dispute."
 )
 HOLDOUT_LOCK_SOURCE = f"Locked by {HOLDOUT_LOCK_PATH}."
+ATTESTATION_LOCK_GROUP = "attestation-lock"
+ATTESTATION_LOCK_REASON = (
+    "Out-of-band review attestations and signing keys are write-locked so coding agents "
+    "cannot forge or overwrite review verdicts or keys."
+)
+ATTESTATION_LOCK_SOURCE = "Locked by Ratchet out-of-band attestation guard."
+ATTESTATION_HOME_PATTERNS = (
+    "~/.ratchet/attestations",
+    "~/.ratchet/attestations/**",
+)
 TEST_CONTRACTS_GROUP = "test-contracts"
 GROUND_TRUTH_GROUP = "ground-truth"
 ADDITIVE_LOCKED_GROUPS = frozenset({TEST_CONTRACTS_GROUP, GROUND_TRUTH_GROUP})
@@ -259,6 +270,23 @@ GIT_STATE = Manifest(
     )
 )
 MANIFEST_LOCK = Group(MANIFEST_GROUP, MANIFEST_REASON, (MANIFEST_PATH,), EditRule.DENY, source="")
+
+
+def attestation_lock_manifest() -> Manifest:
+    patterns: list[str] = list(ATTESTATION_HOME_PATTERNS)
+    raw = os.environ.get("RATCHET_ATTESTATION_DIR", "").strip()
+    if raw:
+        cleaned = Path(os.path.realpath(raw)).as_posix().rstrip("/")
+        if cleaned.startswith("/") and len(cleaned) > 1:
+            patterns.extend((cleaned, f"{cleaned}/**"))
+    group = Group(
+        ATTESTATION_LOCK_GROUP,
+        ATTESTATION_LOCK_REASON,
+        tuple(patterns),
+        EditRule.DENY,
+        source=ATTESTATION_LOCK_SOURCE,
+    )
+    return Manifest((group,))
 
 
 def plugin_group(plugin_root: Path) -> Group:
