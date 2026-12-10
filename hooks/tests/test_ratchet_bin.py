@@ -375,8 +375,11 @@ def test_resolve_binary_downloads_verifies_extracts_and_fails_closed(
 def test_default_opener_validates_scheme_and_fetches_from_local_http_server(
     tmp_path: Path,
 ) -> None:
+    version = json.loads(
+        (PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )["version"]
     plugin = tmp_path / "plugin"
-    _make_manifest(plugin, "0.28.0")
+    _make_manifest(plugin, version)
     assert (
         ratchet_bin.resolve_binary(
             plugin_root=plugin,
@@ -389,13 +392,17 @@ def test_default_opener_validates_scheme_and_fetches_from_local_http_server(
 
     target = ratchet_bin.current_target()
     assert target is not None
-    asset = f"ratchet-0.28.0-{target}.tar.gz"
+    asset = f"ratchet-{version}-{target}.tar.gz"
     serve_root = tmp_path / "www"
-    release_dir = serve_root / "v0.28.0"
+    release_dir = serve_root / f"v{version}"
     release_dir.mkdir(parents=True)
 
     compiled = PLUGIN_ROOT / "target" / "release" / "ratchet"
-    payload = compiled.read_bytes() if compiled.is_file() else b"#!/bin/sh\necho ratchet 0.28.0\n"
+    payload = (
+        compiled.read_bytes()
+        if compiled.is_file()
+        else f"#!/bin/sh\necho ratchet {version}\n".encode()
+    )
     tar_bytes = _make_tar_gz([("file", "ratchet", payload)])
     (release_dir / asset).write_bytes(tar_bytes)
     (release_dir / "SHA256SUMS").write_text(
@@ -419,7 +426,7 @@ def test_default_opener_validates_scheme_and_fetches_from_local_http_server(
             env={"RATCHET_RELEASE_BASE_URL": f"http://127.0.0.1:{port}"},
             allow_download=True,
         )
-        assert resolved == cache / "0.28.0" / target / "ratchet"
+        assert resolved == cache / version / target / "ratchet"
         done = subprocess.run(  # noqa: S603 # -- verified downloaded test binary
             [str(resolved), "--version"],
             capture_output=True,
@@ -427,7 +434,7 @@ def test_default_opener_validates_scheme_and_fetches_from_local_http_server(
             check=False,
         )
         assert done.returncode == 0
-        assert "0.28.0" in done.stdout
+        assert version in done.stdout
     finally:
         server.shutdown()
         server.server_close()
