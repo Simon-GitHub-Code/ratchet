@@ -59,6 +59,8 @@ class FakeFilesystem:
     home: Path = HOME
     guarded: tuple[Path, ...] = (ROOT, WORKTREE)
     unguarded: tuple[Path, ...] = (UNGUARDED,)
+    temp_roots: tuple[Path, ...] = (Path("/tmp"),)  # noqa: S108 # -- fake system temp root
+    project: Path | None = ROOT
     files: tuple[str, ...] = (
         "/repo/config/types.json",
         "/repo/config/types.node.json",
@@ -89,6 +91,14 @@ class FakeFilesystem:
     def checkout(self, path: Path) -> Path | None:
         roots = [root for root in (*self.guarded, *self.unguarded) if path.is_relative_to(root)]
         return max(roots, key=lambda root: len(root.parts)) if roots else None
+
+    def disposable_checkout(self, root: Path, cwd: Path) -> bool:
+        if not any(root != temp and root.is_relative_to(temp) for temp in self.temp_roots):
+            return False
+        if self.canonical(cwd).is_relative_to(root):
+            return False
+        session = None if self.project is None else self.checkout(self.canonical(self.project))
+        return session is None or not (session.is_relative_to(root) or root.is_relative_to(session))
 
     def read_text(self, path: Path) -> str | None:
         return self.contents.get(str(path))

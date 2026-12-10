@@ -124,6 +124,7 @@ _OS_WRITES = frozenset(
 )
 _OS_SHELLS = frozenset({"system", "popen"})
 _SHUTIL_REMOVES = frozenset({"rmtree", "move"})
+_TREE_REMOVES = frozenset({"shutil.rmtree", "os.rmdir", "os.removedirs", "Path.rmdir"})
 _METHOD_REMOVES = frozenset({"unlink", "rename", "rmdir"})
 _METHOD_WRITES = frozenset(
     {"write_text", "write_bytes", "touch", "chmod", "truncate", "symlink_to", "hardlink_to"}
@@ -207,6 +208,7 @@ class PythonAnalysis:
     removes: bool
     call_name: str | None = None
     git_commands: tuple[str, ...] = ()
+    removes_tree: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,13 +544,17 @@ def analyze_python(program: str) -> PythonAnalysis:
     scope = _Scope(modules, symbols, _temp_vars(tree))
     first_write: str | None = None
     first_remove: str | None = None
+    tree_removes = False
+    other_writes = False
     commands: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         effect = _call_effect(node, scope)
-        if effect.writes and first_write is None:
-            first_write = effect.call_name
+        if effect.writes:
+            first_write = first_write or effect.call_name
+            tree_removes |= effect.call_name in _TREE_REMOVES
+            other_writes |= effect.call_name not in _TREE_REMOVES
         if effect.removes and first_remove is None:
             first_remove = effect.call_name
         commands.extend(effect.git_commands)
@@ -559,6 +565,7 @@ def analyze_python(program: str) -> PythonAnalysis:
         removes=removes,
         call_name=first_remove or first_write,
         git_commands=tuple(commands),
+        removes_tree=tree_removes and not other_writes,
     )
 
 

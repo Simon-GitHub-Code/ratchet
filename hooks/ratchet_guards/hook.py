@@ -8,6 +8,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,6 +97,7 @@ LATE = (
 )
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 STANDARD_MANIFEST = "skills/adopt/templates/guards/manifest.toml"
+_SYSTEM_TEMP = Path("/tmp")  # noqa: S108 # -- checking whether a target lives in system temp
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +143,30 @@ class LocalFilesystem:
             return nearest
         tree = next((tree for tree in self._worktrees() if path.is_relative_to(tree)), None)
         return nearest if tree is None else self._within(tree, path)
+
+    def _temp_roots(self) -> tuple[Path, ...]:
+        home = self.canonical(self.home)
+        roots = [self.canonical(_SYSTEM_TEMP)]
+        candidates = [Path(tempfile.gettempdir())]
+        tmpdir = os.environ.get("TMPDIR")
+        if tmpdir and Path(tmpdir).is_absolute():
+            candidates.append(Path(tmpdir))
+        for candidate in candidates:
+            resolved = self.canonical(candidate)
+            if len(resolved.parts) > 1 and not home.is_relative_to(resolved):
+                roots.append(resolved)
+        return tuple(dict.fromkeys(roots))
+
+    def disposable_checkout(self, root: Path, cwd: Path) -> bool:
+        if not any(root != temp and root.is_relative_to(temp) for temp in self._temp_roots()):
+            return False
+        if self.canonical(cwd).is_relative_to(root):
+            return False
+        session = None if self._root is None else self.checkout(self._root)
+        if session is not None and (session.is_relative_to(root) or root.is_relative_to(session)):
+            return False
+        marker = root / ".git"
+        return marker.exists() and not marker.is_symlink()
 
     def _worktrees(self) -> list[Path]:
         if self._trees is None:

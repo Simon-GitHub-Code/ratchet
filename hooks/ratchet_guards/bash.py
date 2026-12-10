@@ -93,6 +93,7 @@ _GIT_WORD = re.compile(r"(?<![\w.-])git(?![\w.-])")
 _SWITCH_WORD = re.compile(r"(?<![\w-])(?:switch|checkout|symbolic-ref|bisect)(?![\w-])")
 _CHECKOUT_FILES_ONLY = re.compile(r"\s+--(?:\s|$)")
 _XARGS = "xargs"
+_TREE_REMOVERS = frozenset({"rm", "rmdir"})
 _PATH_REFUSALS = frozenset({"guard-path-write", "guard-path-default", "guard-path-unseen-switch"})
 _NO_EFFECT = frozenset({"true", "false", ":", "echo", "printf"})
 _TEXT_READERS = frozenset({"cat", "git", "gh"})
@@ -638,7 +639,12 @@ class _Checker:
 
             verdicts += tickets.named(names, self.line, context, guard=self.guard, wild=False)
         locator = self.guard.locator
-        hits = locator.hits(locator.named(names, context.cwd), destructive=analysis.removes)
+        removing = None if context.lost or not analysis.removes_tree else context.cwd
+        hits = locator.hits(
+            locator.named(names, context.cwd),
+            destructive=analysis.removes,
+            removing_from=removing,
+        )
         verdicts += self.guard.writes(
             context,
             hits,
@@ -657,7 +663,8 @@ class _Checker:
     ) -> list[Verdict]:
         find, cwd = self.guard.locator.words, context.cwd
         hits = find(written, cwd, destructive=False)  # pragma: no mutate # -- None is False
-        hits += find(removed, cwd, destructive=True)
+        removing = None if context.lost or verb not in _TREE_REMOVERS else cwd
+        hits += find(removed, cwd, destructive=True, removing_from=removing)
         verdicts = self.guard.writes(
             context, hits, lambda hit: f"{verb} {hit.path} ({hit.group.name})"
         )

@@ -5,6 +5,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -1115,3 +1116,132 @@ def test_local_guard_loads_standard_manifest_when_unfollowed_directory_needs_it(
     assert present.locator.could_hit(["justfile"], destructive=False) == ["justfile"]
     absent = hook.local_guard(tmp_path, plugin_root=tmp_path / "missing")
     assert absent.locator.could_hit(["justfile"], destructive=False) == []
+
+
+def _answer_with_project(
+    root: Path, case: dict[str, object], *, project: Path | None = None
+) -> dict[str, str]:
+    stdout = io.StringIO()
+    assert hook.main(root, io.StringIO(json.dumps(case)), stdout, project=project) == 0
+    return json.loads(stdout.getvalue())["hookSpecificOutput"] if stdout.getvalue() else {}
+
+
+def _temp_checkouts(tmp_path: Path) -> tuple[Path, Path, Path]:
+    primary = checkout(tmp_path, name="primary")
+    linked = tmp_path / "engram-upgrade-0-24-0"
+    _git(primary, "worktree", "add", "-q", "-b", "upgrade", str(linked))
+    clone = tmp_path / "throwaway-clone"
+    _git(tmp_path, "clone", "-q", str(primary), str(clone))
+    return primary, linked, clone
+
+
+def test_removing_a_linked_worktree_or_clone_in_temp_is_allowed(tmp_path: Path) -> None:
+    primary, linked, clone = _temp_checkouts(tmp_path)
+    for target in (linked, clone):
+        for command in (
+            f"rm -rf {target}",
+            f"rm -rf {target}/",
+            f"rmdir {target}",
+            f"cd {target.parent} && rm -rf {target.name}",
+            f"python3 -c \"import shutil; shutil.rmtree('{target}')\"",
+            f"python3 -c \"import os; os.rmdir('{target}')\"",
+            f"python3 -c \"from pathlib import Path; Path('{target}').rmdir()\"",
+        ):
+            assert _answer_with_project(primary, bash_from(primary, command), project=primary) == {}
+        assert _answer_with_project(tmp_path, bash_from(tmp_path, f"rm -rf {target}")) == {}
+
+
+def test_removing_primary_checkout_or_paths_inside_temp_worktree_stays_denied(
+    tmp_path: Path,
+) -> None:
+    primary, linked, _ = _temp_checkouts(tmp_path)
+    sub = primary / "sub"
+    sub.mkdir()
+    for cwd, command in (
+        (primary, "rm -rf ."),
+        (primary, f"rm -rf {primary}"),
+        (primary, f"cd {tmp_path} && rm -rf {primary}"),
+        (primary, "python3 -c \"import shutil; shutil.rmtree('.')\""),
+        (primary, f"python3 -c \"import shutil; shutil.rmtree('{primary}')\""),
+        (sub, "rm -rf .."),
+        (primary, f"rm -rf {linked}/guards/manifest.toml"),
+        (primary, f"rm -rf {linked}/guards"),
+        (primary, f"rm -rf {linked}/.claude/settings.json"),
+        (primary, f"rm -rf {linked}/.git"),
+        (primary, f"python3 -c \"import shutil; shutil.rmtree('{linked}/guards')\""),
+        (linked, "rm -rf ."),
+        (linked, f"rm -rf {linked}"),
+    ):
+        said = _answer_with_project(cwd, bash_from(cwd, command), project=primary)
+        assert said["permissionDecision"] == "deny", command
+    assert (
+        _answer_with_project(
+            linked, bash_from(linked, f"cd {tmp_path} && rm -rf {linked}"), project=primary
+        )
+        == {}
+    )
+    own_session = _answer_with_project(
+        linked, bash_from(linked, f"cd {tmp_path} && rm -rf {linked}"), project=linked
+    )
+    assert own_session["permissionDecision"] == "deny"
+
+
+def test_non_removal_and_symlink_and_nested_temp_worktree_operations_stay_denied(
+    tmp_path: Path,
+) -> None:
+    primary, linked, _ = _temp_checkouts(tmp_path)
+    _git(primary, "worktree", "add", "-q", ".claude/worktrees/w", "-b", "nested")
+    nested = primary / ".claude/worktrees/w"
+    link = tmp_path / "link-to-primary"
+    link.symlink_to(primary)
+    fake = tmp_path / "symlink-git"
+    fake.mkdir()
+    (fake / ".git").symlink_to(primary / ".git")
+    for command in (
+        f"tar -xf x.tar -C {linked}",
+        f"chmod -R 777 {linked}",
+        f"mv {linked} {tmp_path / 'moved'}",
+        f"git -C {linked} rm -rf .",
+        f"python3 -c \"import shutil; shutil.move('{linked}', '{tmp_path / 'moved'}')\"",
+        (
+            'python3 -c "import shutil, subprocess; '
+            f"subprocess.run(['tar', '-xf', 'x.tar', '-C', '{linked}']); "
+            f"shutil.rmtree('{tmp_path / 'noop'}')\""
+        ),
+        f"cd $UNKNOWN && rm -rf {linked}",
+        f"rm -rf {nested}",
+        f"rm -rf {link}",
+        f"rm -rf {fake}",
+    ):
+        said = _answer_with_project(primary, bash_from(primary, command), project=primary)
+        assert said["permissionDecision"] == "deny", command
+
+
+def test_disposable_checkout_respects_tmpdir_and_rejects_outside_or_invalid_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, linked, _ = _temp_checkouts(tmp_path)
+    other_temp = tmp_path / "other-temp"
+    other_temp.mkdir()
+    custom_tmp = tmp_path / "custom-tmpdir"
+    custom_tmp.mkdir()
+    in_custom = checkout(custom_tmp, name="clone-in-custom")
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    monkeypatch.setattr(hook, "_SYSTEM_TEMP", other_temp)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(other_temp))
+    monkeypatch.delenv("TMPDIR", raising=False)
+    fs = hook.LocalFilesystem(primary)
+    assert not fs.disposable_checkout(linked, primary)
+    assert not fs.disposable_checkout(other_temp, primary)
+    monkeypatch.setenv("TMPDIR", "relative-tmpdir")
+    assert not fs.disposable_checkout(in_custom, primary)
+    monkeypatch.setenv("TMPDIR", "/")
+    assert not fs.disposable_checkout(in_custom, primary)
+    monkeypatch.setenv("TMPDIR", str(Path.home()))
+    assert not fs.disposable_checkout(in_custom, primary)
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+    assert fs.disposable_checkout(in_custom, primary)
+    assert not fs.disposable_checkout(custom_tmp, primary)
+    assert not hook.LocalFilesystem().disposable_checkout(plain, primary)
+    assert hook.LocalFilesystem().disposable_checkout(in_custom, primary)
