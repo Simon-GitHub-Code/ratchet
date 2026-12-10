@@ -1,7 +1,9 @@
 pub mod config;
+pub mod crypto;
 pub mod git;
 pub mod json;
 pub mod migrate;
+pub mod packs;
 pub mod runner;
 pub mod toml;
 
