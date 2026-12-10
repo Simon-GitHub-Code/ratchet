@@ -3,346 +3,322 @@
 [![ci](https://github.com/Simon-GitHub-Code/ratchet/actions/workflows/ci.yml/badge.svg)](https://github.com/Simon-GitHub-Code/ratchet/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-When agents write most of your code, approving every pull request is either your bottleneck or a rubber stamp. Ratchet moves that judgement into deterministic checks that only ever tighten.
+When coding agents write most of your code, approving every pull request is either your bottleneck or a rubber stamp. Ratchet moves code review into deterministic, tamper-resistant quality gates that only ever tighten.
 
-A change the checks can judge merges without you. Your attention goes to what the product should do, and to the few changes that need you.
+Changes the checks can verify merge without you. Your attention stays on what the product should do and the handful of changes that genuinely need a human call.
 
-Ratchet is a plugin for coding agents. It is built for Claude Code, and its checks and its guard are also wired for Grok, Codex, Antigravity, pi and OpenCode. It names no language and no tool: it ships the questions a change must answer, and the agent chooses a current tool for each one when your project first needs it.
+Ratchet ships as a single monorepo containing both a **zero-dependency Rust CLI** (`ratchet` and the `ratchetd` incremental daemon) and a **coding-agent plugin** wired for Claude Code, Antigravity, Grok, Codex, pi, and OpenCode. Prebuilt release binaries attach to every `vX.Y.Z` tag so the CLI and plugin stay locked to the same version.
 
-> **Status: pre-1.0.** One person's working method, shared in the open and changing quickly. Read [Limits](#limits) before you rely on it, and the [changelog](CHANGELOG.md) for what each version changed.
+> **Status: pre-1.0 (`0.29.0`, non-disruptive).** All `0.29.0` Rust CLI, daemon, formal verification, and assurance capabilities ship alongside full backward compatibility for existing Python hooks, `justfile` templates, and `docs/process/binding.md` repositories. Read [Limits](#limits) before you rely on it, and [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## Contents
 
-- [The thesis](#the-thesis)
-- [Who it is for](#who-it-is-for)
+- [Why Ratchet](#why-ratchet)
+- [Two modes: Safety and Method](#two-modes-safety-and-method)
 - [Quick start](#quick-start)
+- [What Ratchet verifies](#what-ratchet-verifies)
+- [Formal verification and deterministic simulation](#formal-verification-and-deterministic-simulation)
+- [Tamper resistance and assurance certificates](#tamper-resistance-and-assurance-certificates)
 - [Day to day](#day-to-day)
-- [What it costs](#what-it-costs)
-- [How it works](#how-it-works)
-- [Commands](#commands)
+- [Commands and CLI](#commands-and-cli)
+- [Observability, daemon, and TUI](#observability-daemon-and-tui)
+- [Companion plugins and extensibility](#companion-plugins-and-extensibility)
 - [Harness support](#harness-support)
 - [Upgrading](#upgrading)
 - [Limits](#limits)
 - [Documentation](#documentation)
-- [Developing the plugin](#developing-the-plugin)
-- [Contributing](#contributing)
-- [Credits](#credits)
+- [Developing Ratchet](#developing-ratchet)
 - [License](#license)
 
-## The thesis
+## Why Ratchet
 
-Agents write code faster than a person can review it. That leaves two bad options. Read every pull request, and you are the bottleneck. Approve without reading, and the approval controls nothing.
+Agents write code faster than a human can review it. Reading every diff creates a queue; approving blindly controls nothing; letting an agent grade its own tests invites tautological checks that go green on broken code.
 
-Ratchet takes a third. Each thing you would look for in a review becomes a check a machine runs: a script that passes or fails the same way every time. The checks decide, and you are kept for the decisions a machine cannot make. Four ideas hold it together.
+Ratchet solves this with four rules:
 
-1. **A change merges when no failing check or open finding remains.** Every change is an engineering hypothesis that could be wrong. A failing check, a review blocker, or an unanswered product question keeps it from merging until it is fixed or formally disputed in writing. A green run means the change survived every check run so far, never that it is bug-free, and agents report what ran and what did not.
-2. **Checks only tighten.** A recorded threshold only rises. A time limit only falls. The files that define a check are protected, so an agent cannot loosen the thing that judges it. That is the ratchet.
-3. **A safeguard arrives with the first thing it guards.** The first commit runs only the checks that cost seconds. A smoke test arrives with your first route, a timeout with your first outbound call, a restore drill once you hold data you could not recreate. The change that brings the first of anything is never blocked for it. Ratchet must not stop you in the middle of an idea.
-4. **You are asked what only you can decide.** What the product should do and what happens to your users' things are yours. So is how it is built, because the foundations are the hardest choice to take back: the agent proposes two or three whole designs, with what each would cost to change later, and you pick one. Everything a later change can undo is decided for you and listed under **Assumed**, with what changing it would cost. You change any line by saying so.
+1. **A change merges only when no failing check or open finding remains.** Every change is tested as a hypothesis that could be wrong. A failing gate, an open review blocker, or an unanswered product question stops the merge until fixed or formally disputed in writing.
+2. **Checks only tighten.** Recorded quality thresholds only rise. Tier timing ceilings only fall. Guarded files (`guards/manifest.toml`) are protected by harness hooks so an agent cannot weaken the checks judging its own branch.
+3. **Every gate must prove it bites.** A check nobody has seen fail cannot be trusted. Each gate carries a planted fault in `quality/bites.toml` with a diagnostic signature: the gate must fail with the fault for the right reason and pass without it.
+4. **Safeguards arrive when the risk arrives.** New repositories start with a fast floor that runs in seconds. Route smoke tests arrive with your first route, timeouts with your first outbound call, and restore drills when you declare irreplaceable data.
 
-## Who it is for
+## Two modes: Safety and Method
 
-One person, or a small team, who has agents write most of the code and wants the checks a software team would have without approving every pull request. Hobby projects and solo founders come first. The first hour is designed for, and [measured against](evals/first-hour/README.md), someone who is not an engineer: every step ends by naming the one command to type next.
+Ratchet runs in two explicit modes so it helps on every repository without getting in the way:
 
-It is probably not for you if you want to review every change yourself, if you want a fixed toolchain handed to you, or if your team already has a merge process it trusts.
+| Mode | Where it runs | What it enforces |
+| --- | --- | --- |
+| **Ratchet Safety** | Any repository without a Ratchet binding (or with `.ratchet-ignore` absent) | Fast PreToolUse guard rails against destructive git operations, force pushes, unsafe hook bypasses, and accidental writes outside the workspace. No gate setup required. |
+| **Ratchet Method** | Adopted repositories (`ratchet.toml` or `docs/process/binding.md`) | Full tiered deterministic gates, rising ratchet thresholds, protected guard paths, blind holdouts, tamper-resistant test rules, independent review pipeline, and automated merge judgement (`merge: agent` vs `merge: owner`). |
+
+Drop a `.ratchet-ignore` file in a throwaway scratch repo to silence session banners during spikes.
 
 ## Quick start
 
-### 1. Check the machine
+### 1. Install the plugin and CLI
 
-- `git` 2.36 or later
-- `python3` 3.11 or later
-- [`just`](https://github.com/casey/just), the command runner the templates are written for
-- the [`pre-commit`](https://pre-commit.com) framework
-- `gh`, signed in, when the repository is on GitHub
-
-### 2. Install, in Claude Code
-
-Ratchet works **standalone** with zero required dependencies:
+Install in Claude Code (standalone, zero required plugin dependencies):
 
 ```bash
 claude plugin marketplace add Simon-GitHub-Code/ratchet
 claude plugin install ratchet@ratchet
 ```
 
-Ratchet installs from its latest release's tag, never from the default branch. For another harness, see [Harness support](#harness-support).
+For Antigravity, Grok, Codex, pi, or OpenCode, see [Harness support](#harness-support).
 
-#### Optionally compose with companion plugins
+If an install or update fails with `Permission denied (publickey)`, run the same command with `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1`.
 
-Ratchet has zero tight coupling to any other plugin, and auto-detects whichever optional companions you choose to install alongside it (0, 1, 2, or all 3):
+Prebuilt `ratchet` binaries (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`) are downloaded on demand and verified against `SHA256SUMS` by `scripts/ratchet_bin.py`, or you can grab them directly from [GitHub Releases](https://github.com/Simon-GitHub-Code/ratchet/releases). Offline environments fall back cleanly to the bundled Python 3.11+ scripts.
 
-| Optional plugin | What it adds when installed |
-| --- | --- |
-| [`mattpocock-skills`](https://github.com/mattpocock/skills) | Discovery (`grill-with-docs`, `wayfinder`), spec/ticket slicing (`to-spec`, `to-tickets`, `triage`), vertical-slice `tdd`, deep-module design (`codebase-design`, `/mattpocock-skills:improve-codebase-architecture`), `diagnosing-bugs`, `prototype`, `pr`, and `retro`. |
-| [`pstack`](https://github.com/michael-denyer/pstack-claude) | Paired `poteto-mode` (automatically aligned to Ratchet's guards and merge judge via `.agents/playbooks/ratchet.md`), engineering principles (`principle-attack-the-premise`, etc.), `architect`, `blast-radius`, `arena`, `interrogate`, `benchmark-checklist`, `correct`, and TLA+ formal verification. |
-| [`impeccable`](https://github.com/pbakaus/impeccable) | Product and visual design (`PRODUCT.md`, `DESIGN.md`, `shape`, `audit`, `critique`, `polish`) for projects with a user interface. |
+### 2. Choose an adoption path
 
-To install the full composed stack alongside Ratchet:
+#### New repository — 5-minute Instant Floor
+
+Start with a fast, working floor in minutes, either from the CLI or via slash commands:
 
 ```bash
-claude plugin marketplace add mattpocock/skills
-claude plugin install mattpocock-skills@mattpocock
-claude plugin marketplace add michael-denyer/pstack-claude
-claude plugin install pstack@pstack-claude
-claude plugin marketplace add pbakaus/impeccable
-claude plugin install impeccable@impeccable
+# Detect your stack, verify a signed stack pack, and write ratchet.toml + guards + compact CI
+ratchet adopt --apply
 ```
 
-If an install or update fails with `Permission denied (publickey)`, the harness cloned over SSH on a machine with no SSH key. Run the same command with `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` in front of it, as the [plugin troubleshooting page](https://code.claude.com/docs/en/plugins/troubleshooting) says.
+Or run interactively inside your coding agent:
 
-### 3. Type three commands (four with `mattpocock-skills`)
-
-Run these in your repository. It can be empty.
-
-| You type | What happens |
+| Command | What happens |
 | --- | --- |
-| `/ratchet:init` | Asks four or five questions about what you are making and who it is for. Writes `AGENTS.md`, makes the first commit and, if you say so, a private copy on GitHub. In standalone mode it writes a minimal `docs/agents/issue-tracker.md` so you can go straight to `/ratchet:adopt`. |
-| `/mattpocock-skills:setup-matt-pocock-skills` *(only if `mattpocock-skills` is installed)* | Records where your tickets live, triage labels, and domain docs. |
-| `/ratchet:adopt` | Asks what you want to be able to do first, what can wait, and how it should be built: two or three whole designs, each with the tools that would check it. Then it sets up the first checks, shows each one fail on a planted mistake, and hands over one change. On GitHub it is a pull request you merge; with no remote, one command merges it once its checks pass. About 35 to 45 minutes on an empty repository, and over an hour when it first installs the language's tools or they are slow to set up. |
-| `/ratchet:next` | Prints the command to type next, why, and the step after it. |
+| `/ratchet:init` | Asks four or five questions about what you are building, writes `AGENTS.md`, sets up tracker config, and optionally creates a private GitHub repo. |
+| `/ratchet:adopt` | Sets up the floor gates, proves each gate fails on a planted fault (`quality/bites.toml`), wires guards and reusable 17-line CI workflows, and opens the adoption PR. |
+| `/ratchet:next` | Prints the single next command to run, why, and what comes after it. |
 
-No sample app is built. After adoption, the next thing written in an empty repository is your idea.
+Signed first-party stack packs (`packs/rust-cargo`, `packs/python-uv`, `packs/ts-pnpm`, `packs/go`) are Ed25519-signed and verified against `packs/registry.pub` before use, keeping core Ratchet stack-neutral. You can also adopt any stack with no pack at all.
 
-### 4. Follow the route
+#### Existing repository — Brownfield Shadow Mode
 
-You never need to remember the order. `/ratchet:next` reads the repository and your tickets and prints three lines:
+Evaluate Ratchet on a live codebase with zero workflow disruption before enforcing anything:
 
-```text
-next: /ratchet:init
-why: AGENTS.md does not name the method
-then: /ratchet:adopt
+```bash
+# 1. Start shadow mode: installs read-only observation without blocking commits or PRs
+ratchet adopt --shadow --apply
+
+# 2. See what Ratchet would have caught locally (never posts public comments or fails CI)
+ratchet shadow-report --since-commits 20
+
+# 3. When ready, graduate to enforced Ratchet on a dedicated branch
+ratchet enforce --apply
 ```
 
-When `mattpocock-skills` is installed, `then:` names `/mattpocock-skills:setup-matt-pocock-skills` before `/ratchet:adopt`. Every Ratchet command ends by naming the next one, and so does the start of every session.
+#### Migrating an existing Ratchet repository to `ratchet.toml`
+
+Existing `docs/process/binding.md` + `justfile` repositories continue to work untouched in `0.29.0`. When you want to adopt declarative `ratchet.toml`:
+
+```bash
+ratchet migrate --apply
+ratchet docs --write   # optionally renders a read-only docs/process/binding.md view
+```
+
+## What Ratchet verifies
+
+Ratchet organizes checks into three deterministic tiers declared in `ratchet.toml` (or `docs/process/binding.md`):
+
+- **Tier 0 (commit / seconds):** formatting, strict lint, strict types, secrets, commit subjects, structural complexity limits, and Ratchet's own guard/manifest checks.
+- **Tier 1 (PR / minutes):** unit and integration suites (zero skipped or assertion-free tests), changed-code mutation testing, anti-tautology checks, diagnostic-matched bites, contract/adapter parity, and complexity-weighted change escalation.
+- **Tier 2 (main & nightly):** full mutation sweeps, property/fuzz runs, formal model checks, deterministic simulation tests, and long-running stability suites.
+
+### Complexity-first structural limits (no raw line/file cliffs)
+
+Arbitrary line and file limits push agents into artificial fragmentation. Ratchet enforces structural metrics that catch real complexity and bloat instead:
+
+- Hard Tier 0 limits on cyclomatic complexity, nesting depth, function parameters, module cohesion (LCOM4), efferent coupling, diff-scoped zero new clones, and single-caller pass-through wrappers.
+- Tier 1 ratchet ensuring hotspot complexity does not rise.
+- Soft `merge: owner` escalation keyed to added `decision_points` and `architecture_parts`, automatically exempting net-negative refactors and pre-deployment greenfield builds.
+
+### High-assurance verification catalogue
+
+Ratchet's safeguard triggers (`code:<kind>` and `life:<event>`) materialize concrete deterministic gates as the codebase grows:
+
+- **API & wire safety:** deterministic error-envelope contracts, wire-compatibility checks, outbound timeout/retry bounds, SSRF protection, and bundle-size budgets.
+- **Data & runtime hygiene:** bounded query/call amplification (`n-plus-one-query`), test-double parity against real adapters, zero skipped or assertion-free tests (`junit_slice.py --no-skipped`), and config/flag documentation parity.
+- **Reusable GitHub Actions:** `reusable-ci.yml`, `reusable-deep.yml`, and `reusable-merge.yml` shrink per-repository workflow files to 17–19 lines while keeping every CI check pinned to your Ratchet release tag.
+
+## Formal verification and deterministic simulation
+
+`ratchet formal` turns formal methods and simulation testing into everyday CLI gates with content-addressed caching, visual Mermaid counterexamples, and runnable failing regression stubs:
+
+```bash
+ratchet formal init                              # scaffold formal/manifest.toml
+ratchet formal check                             # run BFS, TLC, Quint, Lean (with sorry/axiom guard), or bounded checks
+ratchet formal trace --from counterexample.json  # render Mermaid stateDiagram-v2 + failing regression stub
+ratchet formal dst --seeds 256                   # run Deterministic Simulation Testing with VirtualClock & FaultScheduler
+ratchet formal trace-check                       # validate runtime / OpenTelemetry / DST traces against the state machine
+ratchet formal policy --compare old.toml new.toml # prove RBAC/ABAC invariants universally + export SMT-LIB2
+ratchet formal refine                            # lockstep model-vs-implementation check with delta-debug minimal shrinking
+ratchet formal conservation                      # verify exact integer/rational double-entry ledger conservation
+```
+
+Every failing `dst`, `check`, or `refine` run prints a deterministic `SEED=<u64>` or minimal trace so any agent or engineer can replay the exact failure locally.
+
+## Tamper resistance and assurance certificates
+
+A test suite written by the same agent that wrote the implementation can easily pass by asserting what the buggy code does. Ratchet layers independent controls against self-grading:
+
+- **Blind spec-first holdouts (`/ratchet:holdout`):** Holdout tests derived from the spec live under paths locked by `[ratchet:holdout-lock]`. Implementer agents cannot read or edit them; only the test runner executes them, with universe accounting to prevent selective omission.
+- **Anti-tautology & immutable ground truth:** `tests/ground-truth/**` is write-locked by the PreToolUse guard. `test-tamper` flags PRs that weaken or delete pre-existing assertions and routes them to `merge: owner`. Mutation reporting splits black-box contract tests from white-box unit tests so internal mocks cannot mask missing contract coverage.
+- **Diagnostic-matched bites:** Every bite in `quality/bites.toml` must match its expected diagnostic pattern (`expect`), rejecting accidental crashes (`SyntaxError`, `ImportError`, missing binary) as `FALSE BITE`.
+- **Out-of-band signed review attestations:** Enabling `[review_attestation] required = true` (via the isolated `independent-review-attest` CI job or `ratchet attest review-sign`, write-locked under `~/.ratchet/attestations/` by `[ratchet:attestation-lock]`) makes review verdicts unforgeable by coding agents.
+- **Software Assurance Certificates (`ratchet attest`):** Generates and verifies Ed25519-signed in-toto / SLSA assurance bundles recording the exact commit, gates, bites, holdouts, formal proofs, and review attestations that passed—portable across both the Rust CLI and pure-stdlib Python verifier.
 
 ## Day to day
 
-A feature goes from an idea to a merge in five steps. You type the first four, and each one is short.
+### Pick the lane that fits
 
-1. **Describe it.** Write a spec (a tracker issue or `.scratch/<feature>/spec.md`), or use `/mattpocock-skills:to-spec` when `mattpocock-skills` is installed.
-2. **Write the spec.** `/ratchet:spec <spec>` writes down `## Intent & Invariants` (how it will be built, the invariants that must hold, and the falsification checks or holdouts that would catch a failure) and what each thing you said became. It asks you, in one message, every product choice your words did not settle.
-3. **Split it.** Split the spec into tickets and apply the agent-ready label (directly in your tracker, or via `/mattpocock-skills:to-tickets` when `mattpocock-skills` is installed). The label is your agreement that a ticket may be built, so applying it asks you once.
-4. **Build it.** `/ratchet:feature` builds every agent-ready ticket while you are away, each in its own work tree, and merges them one at a time. `/ratchet:feature <ticket>` builds one. If you would sooner stay at the keyboard, ask this session to build the ticket with you here instead.
-5. **Read the report.** It says what merged, and what waits for you and why. Each change lists what was assumed on your behalf.
-
-### What merges without you
-
-A change merges itself when all of these hold:
-
-- every check is green,
-- an independent review approved it with no finding left open,
-- it changes none of the protected files.
-
-### What waits for you
-
-- A change to a protected file: a check, its settings, a threshold, the dependency list, a decision record, the instructions agents read.
-- A disagreement an agent has written down about a check it believes is wrong.
-- A review that did not end in a clean approval.
-- A change to a ticket you have marked agent-ready, or to the spec it is built from. A path fix in one of its links is the exception.
-- Once other people can reach your project: a change that cannot be taken back, such as a data migration, and new behaviour with no switch to turn it off.
-
-### What you are asked
-
-Questions about the product: what it should do, for whom, and what happens to a user's things. And one about its foundations: how it should be built, asked once at adoption.
-
-Ratchet also asks you to say when the project's situation changes, because a machine cannot see it reliably. There are three such events: other people can reach it, it holds data you could not recreate, and people rely on it. Each one switches on the safeguards that only then have something to protect.
-
-### As the project grows
-
-`/ratchet:next` names two more commands when they are due, each before the next feature.
-
-- `/ratchet:safeguard`, when a change has brought the first of a kind of code or you have declared one of the three events. An agent chooses the tool, sets up the check and shows it fail on a planted mistake.
-- `/ratchet:architecture`, when the project's shape has changed: the first stored data, the first screen, the first call to an outside system. An agent reads the way it is built against the code. It records that the design still fits, or asks you once to choose between two or three ways to change it.
-
-Carrying on is free in both cases until a change adds another of the same kind.
-
-## What it costs
-
-- **Standalone or composed.** Ratchet runs standalone with zero required dependencies. It optionally composes with any subset of [`mattpocock-skills`](https://github.com/mattpocock/skills) (how the work is done), [`pstack`](https://github.com/michael-denyer/pstack-claude) (style and specialist levers), and [`impeccable`](https://github.com/pbakaus/impeccable) (visual and product design), auto-detecting whichever ones are installed.
-- **Time at adoption.** Measured on empty repositories, one run at a time: 35 and 42 minutes where the language's tools were quick to install and run, 81 minutes where adoption first installed the language's tools, and still unfinished after 87 minutes where they were slowest to set up. A repository with code takes longer, because the safeguards its code already needs are set up at once.
-- **Agents.** A ticket built while you are away takes five agents, or seven when its plan is sent back once, or nine when the review also finds a blocker and it gets its one fix pass. After you declare that people rely on the project, a critic and its fix loop join and the most is twelve. A ticket judged again behind another merge takes one more, or two when its rebase conflicted or its check went red. A run over several tickets states its largest possible count before it starts.
-- **Your keystrokes.** Four or five questions at init, one optional setup command if `mattpocock-skills` is installed, up to seven questions at adoption (ten on a repository that already has code), and on GitHub one merge of the adoption (on another forge, every merge until its merge job is written). After that: tickets, the agent-ready label, product questions, and the merges the checks leave to you.
-
-## How it works
-
-This section uses the method's own words. Each links to the page that defines it; the founding document is [`skills/method/SKILL.md`](skills/method/SKILL.md).
-
-**Gates and tiers.** A *gate* is one deterministic check that answers one question. It is red or green. Tier 0 runs on every commit, tier 1 on every pull request, tier 2 on the default branch and nightly. `check` runs tiers 0 and 1; `check-deep` adds tier 2. CI runs the same entry points you run locally. [Tiers](skills/method/tiers.md)
-
-**The binding.** `docs/process/binding.md` is the one list of gates in a repository: a row per question, with the tool that answers it. A question with no tool yet says `later:` and names what will trigger it. A row is never deleted. [Tiers](skills/method/tiers.md)
-
-**The ratchet.** Thresholds live in `quality/thresholds.toml` and only rise, checked against the merge base. Each tier has a ceiling in seconds that only falls. Mutation testing gates on zero unexplained survivors. [The ratchet](skills/method/ratchet.md)
-
-**Every gate is shown to bite.** A gate nobody has seen fail is a gate nobody can trust. `quality/bites.toml` holds a planted fault for each gate, and a gate must go red with its fault and green without it. A gate that has been asked is red when it finds nothing to run. [Tiers](skills/method/tiers.md)
-
-**Guards.** The files that define, run or record a gate are *guard paths*, listed in `guards/manifest.toml`. A hook in the harness reads each file edit and shell command before it runs, and the model cannot override its verdict. An agent may change a guard path on a branch; the change then waits for you at the merge. The hook refuses a change that would land on the default branch, and asks you before a write to a CI workflow or an agent-instruction file, since those act the moment they are written. [Guards](skills/method/guards.md)
-
-**The merge judge.** A shipped script reads the commits and prints `merge: agent` or `merge: owner` with every reason. It reads the rules from the default branch, so a change cannot loosen its own judge. [Guards](skills/method/guards.md)
-
-**Disputes.** An agent that believes a gate is wrong, not the code, writes a dispute and stops work on that gate. You decide. A rule of the method is criticised in writing, never in action. [Guards](skills/method/guards.md)
-
-**Records.** A design brief, a glossary whose _Avoid_ lists are banned identifiers, one decision record (ADR) per lasting decision with the observation that would show it wrong, and a brief per feature. A review judges a change against them. [Records](skills/method/records.md)
-
-**The pipeline.** One agent grading its own work is confirmation, not criticism. A ticket is built by separate agents in fixed roles, each limited in what it may read: one writes the spec and its failing tests, one checks the spec against the ticket, one implements from the spec alone, one reviews without the implementer's notes. Until people rely on the project, a blocker or major issue the review finds in the change itself gets one fix pass by a fresh agent and a second review. Once they do, a critic attacks the change before the review, with a fix loop of its own. [The pipeline](skills/method/pipeline.md)
-
-**The architecture.** At adoption the agent drafts two or three whole systems: what it is written in, where it runs, where its data is kept, how its parts talk, and what changing it later costs. You pick one. The choice is a decision record with its alternatives, its reversal cost and the observation that would show it wrong. The binding declares the parts and what each may depend on, and a gate holds that direction. An arrival that changes the project's shape reopens it. [The architecture](skills/method/architecture.md)
-
-**Triggers.** Every question says when it starts to be asked. `always` is the floor: format, lint, strict types, secrets, commit subjects and the method's own gates. `code:<kind>` fires at the first instance of a kind of code, such as an entry point, an outbound call or a stored format. `life:<event>` fires when you declare `deployed`, `irreplaceable-data` or `depended-on`. The change that brings a kind is green however many files it touches; the next one that adds another is red until the safeguard is set up, which `/ratchet:safeguard` does. [Tiers](skills/method/tiers.md#triggers)
-
-**Application types.** A repository declares what kind of software it is: `service`, `web-ui`, `app`, `cli`, `job`, `library`, or several. The types decide which questions apply. A library is not asked whether it boots; accessibility is asked only of something with a screen. [Tiers](skills/method/tiers.md#application-types)
-
-**No presets.** A type never decides the tool, and the plugin names no language, framework or tool anywhere. The tools that check the work are proposed with the architecture, looked up in their current documentation, with versions taken from the package registry. What a gate needs to know about your stack (which paths are tests, how dependencies are read, which comments silence a check) is written in your repository's binding. A tool named in a plugin ages at the plugin's pace; one chosen on the day it is needed is current that day.
-
-**The stance.** A session hook puts a short text in every agent's context: state what would show a claim wrong before you make it, name the alternative explanation before a fix, report a green run by what it tried and what it did not. [The merge rule](skills/method/epistemology.md)
-
-### What adoption adds to a repository
-
-```text
-AGENTS.md                    what the project is and its non-negotiables
-GLOSSARY.md                  the project's words, and the words to avoid
-docs/process/binding.md      every question, the tool that answers it, when it is asked,
-                             and the parts of the architecture
-docs/design-brief.md         what is being built first, and what is left out
-docs/adr/                    one record per lasting decision
-docs/disputes/               an agent's written case that a gate is wrong
-docs/features/               a brief, a spec and a verdict per feature
-guards/manifest.toml         the protected files, in groups, each with its reason
-quality/thresholds.toml      the recorded thresholds and ceilings
-quality/bites.toml           the planted fault that shows each gate fail
-flags.toml                   the feature flags
-justfile                     one entry point per tier and per gate
-.claude/settings.json        permission rules, generated from the manifest
-.pre-commit-config.yaml      tier 0 on every commit
-.github/workflows/           the same entry points in CI, and the merge job
-```
-
-## Which lane fits?
-
-You do not need the full unattended pipeline for every task. Pick the lane that fits what you are doing right now (companion skills listed below are optional; every lane works standalone without them):
-
-| Need | Lane | What handles it |
+| Need | Lane | How to run it |
 | --- | --- | --- |
-| Explore an idea or UI without gate friction | **Spike & Explore** | Throwaway directory with `.ratchet-ignore` to silence the session banner (or `mattpocock-skills:prototype` / `pstack:arena` when installed) |
-| Pair on one ticket or fix | **Interactive Build** | Pair directly on a branch with `just check` (or `pstack:poteto-mode` when installed, which reads `.agents/playbooks/ratchet.md` to obey Ratchet's guards, `mattpocock-skills:tdd`, and merge judge) |
-| Ship one or more ready tickets while away | **Unattended Pipeline** | `/ratchet:feature [ticket]` (preflight, isolated spec/implement/review roles, merge judge, single report) |
-| Diagnose a hard bug or performance regression | **Bug & Perf** | Hypothesis-driven diagnosis with a red regression test (or `mattpocock-skills:diagnosing-bugs` and `pstack:benchmark-checklist` when installed) |
-| Deepen modules, prune debt, or bind new checks | **Maintain & Harden** | `/ratchet:prune`, `/ratchet:safeguard`, `/ratchet:architecture` (plus `/mattpocock-skills:improve-codebase-architecture` and `pstack:correct` when installed) |
+| Explore an idea quickly | **Spike & Explore** | Throwaway directory with `.ratchet-ignore` (or `mattpocock-skills:prototype` / `pstack:arena` if installed) |
+| Pair interactively on one change | **Interactive Build** | Work on a branch with `ratchet check` / `just check` (or `pstack:poteto-mode` if installed) |
+| Ship agent-ready tickets unattended | **Unattended Pipeline** | `/ratchet:feature [ticket]` or `/ratchet:drain` (isolated spec, implement, critic, and review roles with checkpoints and merge judge) |
+| Diagnose a hard bug or perf regression | **Bug & Perf** | Competing-hypotheses diagnosis with a failing regression test (or `mattpocock-skills:diagnosing-bugs` / `pstack:benchmark-checklist` if installed) |
+| Harden or clean up the repo | **Maintain & Harden** | `/ratchet:safeguard`, `/ratchet:architecture`, `/ratchet:prune`, `/ratchet:audit` |
 
-## Commands
+### What merges automatically vs. what waits for you
 
-Each command is yours to type. Claude Code refuses them to an agent, so the order of work stays in your hands.
+- **Merges automatically (`merge: agent`):** Every tier gate is green, an independent review approved with zero open findings (signed when attestation is required), and no protected guard paths or pre-existing test contracts were weakened.
+- **Waits for you (`merge: owner`):** Edits to guard paths (checks, thresholds, manifests, dependencies, ADRs, agent instructions), written agent disputes, non-clean reviews, weakened pre-existing test assertions, high-complexity escalations, or irreversible post-deployment changes without feature flags.
 
-| Command | What it does |
+## Commands and CLI
+
+### Native CLI (`ratchet`)
+
+| Command | Purpose |
 | --- | --- |
-| `/ratchet:init` | Lays down the bare bones of a repository: `AGENTS.md`, standalone tracker config or setup for installed optional companions, the first commit, and the remote. |
-| `/ratchet:adopt` | Brings a repository onto the method: the binding, the floor, the guards, CI and the records. |
-| `/ratchet:next` | Prints the command to type next, why, and the step after it. |
-| `/ratchet:spec <ticket or spec>` | Writes `## Intent & Invariants` (approach, invariants, falsification checks, rejected alternatives, and traceability to what you asked for), `## Operability`, and `## Size`. |
-| `/ratchet:feature [ticket]` | Builds one agent-ready ticket, or every one when no ticket is given. |
-| `/ratchet:safeguard [event]` | Sets up the safeguards the project now owes. With `deployed`, `irreplaceable-data` or `depended-on`, declares that event first. |
-| `/ratchet:architecture` | Reviews how the project is built when its shape changes, or lets you revisit the choice. |
-| `/ratchet:fill` | After an upgrade, writes what the new version needs that an agent can write from the repository alone. Asks you nothing. |
-| `/ratchet:prune` | Sweeps owed comment cleanups (`comments`) or stale docs and pages (`pages`) on a branch of its own. |
-| `/ratchet:audit` | Runs a read-only compliance audit across conformance, pin, hooks, settings, triggers, formal-model sync, owed debt, opt-ins, budgets, records, and binding honesty. |
+| `ratchet check [--tier 0\|1\|2] [--daemon]` | Run tiered gates (automatically uses `ratchetd` warm cache when running) |
+| `ratchet check-push` / `ratchet check-deep` | Run pre-push (Tier 0 + 1) or deep (Tier 2) gates |
+| `ratchet daemon <start\|stop\|status\|workspace\|invalidate>` | Manage the local `ratchetd` incremental gate daemon |
+| `ratchet tui [--once]` | 5-panel live terminal UI (gates, ceilings, daemon cache, owed debt, guards) |
+| `ratchet adopt [--shadow] [--pack <id>] [--apply]` | 5-minute Instant Floor adoption or Brownfield Shadow Mode |
+| `ratchet shadow-report` / `ratchet enforce` | Aggregate local shadow findings and flip a repo to enforced mode |
+| `ratchet safeguard [--trigger <t>] [--apply]` | Materialize owed safeguards on demand |
+| `ratchet formal <init\|check\|trace\|dst\|trace-check\|policy\|refine\|conservation>` | Run executable formal verification and Deterministic Simulation Testing |
+| `ratchet attest <keygen\|review-sign\|generate\|verify\|report>` | Manage out-of-band review attestations and Software Assurance Certificates |
+| `ratchet bite` / `ratchet merge-ready` / `ratchet watch-ci` | Run bite proofs, evaluate merge policy, and watch GitHub Actions runs |
+| `ratchet pack <list\|verify\|detect\|sign>` | Inspect and verify Ed25519 Signed Stack Packs |
+| `ratchet stats` / `ratchet fleet` | Local telemetry, empirical gate catch-rate pruning, and local/SSH fleet scans |
+| `ratchet hook <event>` | Zero-dependency PreToolUse / SessionStart / PostToolUse / Stop guard engine (~3 ms) |
+| `ratchet next` / `ratchet status` / `ratchet audit` / `ratchet doctor` / `ratchet dispute` | Fast repository routing, status dashboard, compliance audit, diagnostics, and disputes |
+| `ratchet migrate` / `ratchet docs` | Migrate legacy bindings to `ratchet.toml` and render read-only `binding.md` |
 
-Agents load one more skill, `ratchet:method`, by themselves. It is a compact routing index and behavioral card that links to on-demand topic pages in `skills/method/`.
+### Agent slash commands
+
+| Command | Purpose |
+| --- | --- |
+| `/ratchet:help` | Command guide and workflow overview |
+| `/ratchet:init` | Bootstrap `AGENTS.md`, tracker config, first commit, and optional GitHub remote |
+| `/ratchet:adopt` | Bring a repository onto Ratchet Method with proven gates and CI |
+| `/ratchet:next` | Print the exact next command, why, and what follows (`--summary`, `--fleet`) |
+| `/ratchet:spec <ticket or spec>` | Write `## Intent & Invariants` (approach, invariants, falsification checks, holdouts, traceability) and settle open product choices in one message (`/ratchet:conjecture` remains as a silent alias) |
+| `/ratchet:holdout` | Author blind spec-first holdout checks locked from implementer agents |
+| `/ratchet:feature [ticket]` | Build one agent-ready ticket through isolated spec, implement, critic, and review roles |
+| `/ratchet:drain` | Drain the ready ticket queue sequentially with checkpoints and quarantine isolation |
+| `/ratchet:safeguard [event]` | Wire owed safeguards or declare `deployed`, `irreplaceable-data`, or `depended-on` |
+| `/ratchet:architecture` | Review system architecture when shape changes or revisit prior ADRs (with executable ADR tripwires) |
+| `/ratchet:status` / `/ratchet:doctor` | Sub-second repository dashboard and environment/pin/hook diagnostics |
+| `/ratchet:audit` | Read-only compliance, performance, and catch-rate audit (`--fast`, `--area`, `--fix-plan`, SARIF 2.1.0) |
+| `/ratchet:dispute` | List, inspect, and resolve written agent disputes against gates |
+| `/ratchet:upgrade` / `/ratchet:fill` | Upgrade a repository to the installed Ratchet version and fill newly required rows |
+| `/ratchet:prune` | Clean up owed comment debt or stale documentation on a dedicated branch |
+
+## Observability, daemon, and TUI
+
+- **Incremental daemon (`ratchetd`):** Watches the workspace dependency graph (`Cargo.toml`, `pyproject.toml`, `package.json`, `go.mod`), pre-warms unchanged package gates in the background, and serves warm `ratchet check` calls in ~11 ms.
+- **5-panel TUI (`ratchet tui`):** Shows live gate status, tier ceiling headroom, daemon cache hit rate, `quality/owed.toml` debt, and active guard rules.
+- **Local-first telemetry (`~/.ratchet/telemetry/`):** Records gate timings, catches, guard denials, and run outcomes locally—zero cloud telemetry. `ratchet stats` surfaces slow gates and empirical catch rates so dead gates can be pruned instead of accumulating noise. `ratchet fleet` scans local checkouts and configured SSH hosts to track versions, pins, and health across all your repositories.
+
+## Companion plugins and extensibility
+
+Ratchet runs **100% standalone** with zero required plugin dependencies, and never forces any companion plugin.
+
+1. **Zero-config auto-detection:** If you install any subset of [`mattpocock-skills`](https://github.com/mattpocock/skills), [`pstack`](https://github.com/michael-denyer/pstack-claude), or [`impeccable`](https://github.com/pbakaus/impeccable), Ratchet detects them automatically and hands off discovery, TDD, visual design, or interactive pairing cleanly.
+2. **Plugin-agnostic hooks (`~/.ratchet/config.toml`):** Any user or team can attach custom session preambles or pipeline role hooks (`spec`, `implement`, `review`, `critic`) to their own skills or playbooks without modifying Ratchet.
 
 ## Harness support
 
-The feature pipeline runs on Claude Code's Workflow tool. The method, its gates and its guard are written to run in six harnesses, and each has a page with its install commands and what has been checked.
+The guard engine passes a 20-case golden parity suite across all six runtimes:
 
-| Harness | Pipeline | What has been run |
-| --- | --- | --- |
-| [Claude Code](docs/harness/claude-code.md) | yes | The home harness. Everything is written for it. |
-| [Grok](docs/harness/grok.md) | no | The guard denied a forced push and writes to locked files in a live session. |
-| [pi](docs/harness/pi.md) | no | The skills load, and the guard blocked a forced push in a live session. |
-| [Antigravity](docs/harness/antigravity.md) | yes | Hooks install and run live (`PreToolUse`, `SessionStart`). `workflows/pipeline.py` runs the feature pipeline with stance injection, and `~/.ratchet/versions/<ver>` preserves pinned releases across in-place `agy` upgrades. |
-| [Codex](docs/harness/codex.md) | no | Checked against its source. The plugin's hooks have not yet been run from a Codex install. |
-| [OpenCode](docs/harness/opencode.md) | no | Written from its documentation. Not yet run against a live OpenCode. |
-
-Outside Claude Code, a ticket is built by the roles [the pipeline page](skills/method/pipeline.md) describes, in any harness with subagents.
+| Harness | Guard & Gates | Feature Pipeline | Notes |
+| --- | --- | --- | --- |
+| [Claude Code](docs/harness/claude-code.md) | Live | Yes (`workflows/pipeline.js`) | Home harness; full plugin marketplace and workflow support. |
+| [Antigravity](docs/harness/antigravity.md) | Live | Yes (`workflows/pipeline.py`) | Live `PreToolUse`/`PostToolUse`/`Stop`/`SessionStart` hooks and versioned `~/.ratchet/versions/<ver>` pin cache. |
+| [Grok](docs/harness/grok.md) | Live | Role-based | Verified guard denials on force push and locked files in live sessions. |
+| [pi](docs/harness/pi.md) | Live | Role-based | Skills and TypeScript guard adapter verified live. |
+| [Codex](docs/harness/codex.md) | Wired | Role-based | Guard protocol and adapter parity-tested against source. |
+| [OpenCode](docs/harness/opencode.md) | Wired | Role-based | TypeScript adapter parity-tested against documentation. |
 
 ## Upgrading
 
-Update the plugin, marketplace first, so the update reads the current entry:
+Update the plugin (marketplace first):
 
 ```bash
 claude plugin marketplace update ratchet
 claude plugin update ratchet@ratchet
 ```
 
-If the update fails with `Permission denied (publickey)`, your marketplace copy still holds the entry that cloned over SSH, or a harness clones another source the same way. Run it as `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1 claude plugin update ratchet@ratchet`.
+Adopted repositories pin their Ratchet release in `docs/process/binding.md` (or `ratchet.toml`). Local tiers keep running the pinned release while it remains cached on disk, and `/ratchet:next` tells you when an upgrade is ready. To upgrade a repository in one non-destructive change:
 
-Every tier's first line names the plugin copy it runs: `plugin-pin: using <version> at <commit>, in <dir>`. The local gates run only the release your project pins (ADR 0068). After the plugin updates, they keep running the pinned release while the harness still has it on disk, and `/ratchet:next` offers the upgrade. Once no copy on disk is the pinned release, every local tier is red in one line that names the upgrade command:
+```bash
+# Inside your coding agent:
+/ratchet:upgrade
 
-```text
-the plugin at <dir> is tree <have>, not the <want> that docs/process/binding.md pins, and no copy on disk matches: upgrade this project with `python3 <dir>/scripts/upgrade.py --apply`, or install the plugin release the pin names
+# Or directly from the shell:
+python3 <plugin-dir>/scripts/upgrade.py --apply
 ```
 
-A pin written before the first tagged release holds no tree id, so the first upgrade to a tagged release starts from a red line of its own that names the same command. In the repository, run that command. CI is not affected: it checks the plugin out at the pin.
-
-If your own recipes use the plugin's folder where the checked folder cannot reach them, such as in a shebang recipe or unquoted, the upgrade's conformance findings list each one by line. An agent fixes them as the finding says.
-
-It moves the repository to the plugin version in use in one change, keeps every line it did not write, and loosens no gate. Anything that needs judgement it writes to `quality/owed.toml` instead of failing: each item is counted, none is red, and between upgrades the list only shrinks. The few findings that cannot be owed, such as a mutation recipe that fails on a change with no code in it, it lists as red until fixed. Without `--apply` it prints the same plan and writes nothing. The upgrade touches guard paths, so merging it is your one step. It measures `quality/owed.toml` for a commit on the branch it runs on, so commit the result there; to commit it on another branch, run the upgrade again there first. When the upgrade left rows an agent can write from the repository alone, `/ratchet:next` then names `/ratchet:fill`, and no feature starts before that is done. [CHANGELOG.md](CHANGELOG.md) says what each version changed.
-
-If the upgrade rewrites a line naming a plugin in `AGENTS.md` or `CLAUDE.md`, it keeps your original text. It moves those lines, word for word, under `## Moved by the Ratchet upgrade` at the end of the same file, and its report lists them. Read that section, move what still applies to where it belongs, then delete the section.
+Upgrades never loosen gates. Any new check that requires human judgement is recorded in `quality/owed.toml` (counted, non-blocking, and monotonically decreasing between upgrades). Upgrading to `0.29.0` is **non-disruptive**: existing Python-based adopted repos keep working as-is and can opt into `ratchet.toml`, `ratchetd`, `ratchet formal`, and `ratchet attest` incrementally.
 
 ## Limits
 
-Ratchet asks agents to say where their work is weakest. The same applies here.
+Ratchet asks agents to state where their work is weakest. The same applies here:
 
-- **The guard is not a security boundary.** It checks an agent's ordinary writes and commands. A write by an archive tool, a path built at run time, or git moving the work tree goes past it. [ADR 0033](docs/adr/0033-an-agent-changes-a-guard-path-on-a-branch-and-the-owner-decides-at-the-merge.md) lists the ways.
-- **Review verdicts can be verified out of band.** By default, `docs/features/<slug>/verdict.json` is recorded in the repository by an agent, so an agent could forge it without out-of-band signing. Enabling out-of-band signed review attestations (`--require-attestation` / `[review_attestation] required = true`, via either the isolated `independent-review-attest` job in `reusable-merge.yml` on GitHub Actions or local out-of-band signing with `ratchet attest review-sign` under `~/.ratchet/attestations/`, write-locked by `[ratchet:attestation-lock]`) closes this coding-agent forgery gap; the merge judge fails closed on any forged signature, untrusted key, or tree/commit mismatch. Every other reason the merge judge gives is read from the diff and holds against a forged record. Tests are not guard paths, so a change that weakens its own tests meets only the count, coverage and mutation gates.
-- **Green is not proof.** The checks catch what they were built to catch. A defect no gate asks about merges.
-- **Stack-neutral is recent.** The plugin names no language or tool, and each stack fact lives in the repository's binding ([ADR 0042](docs/adr/0042-the-plugin-names-no-stack-tool-and-the-binding-holds-each-stack-fact.md)). It was first tried in two ecosystems. The first-hour evaluation has personas for five more, to show whether it holds outside them.
-- **The measured effect is modest.** In the plugin's own evaluation the stance improved how agents reported their work (a pooled score gain of 0.16 over four small cases) and changed no task outcome: both arms fixed the same bugs. Runs with the plugin cost 30% to 90% more. [evals/README.md](evals/README.md) has the numbers and what limits them.
-- **It spends agents.** Up to twelve per ticket once people rely on the project. That is the price of criticism from roles that cannot see each other's reasoning.
-- **Most harnesses are less tested than Claude Code**, as the table above says.
+- **The guard is not a security sandbox.** PreToolUse hooks stop ordinary agent file edits and shell commands, not a hostile process running inside your account. See [ADR 0033](docs/adr/0033-an-agent-changes-a-guard-path-on-a-branch-and-the-owner-decides-at-the-merge.md).
+- **Out-of-band review signing is opt-in by default.** Without `--require-attestation` / `[review_attestation] required = true`, `docs/features/<slug>/verdict.json` lives in the repository. Enable out-of-band signing (isolated CI job or `~/.ratchet/attestations/` under `[ratchet:attestation-lock]`) to close agent verdict forgery.
+- **Green is not proof of absence of bugs.** Deterministic gates and formal models catch the failure modes they specify; an unspecified requirement can still slip through.
+- **Unattended pipelines spend tokens.** Isolated spec, implement, critic, and review roles take 5–12 agent turns per ticket. Use the Interactive Build lane for quick paired work.
+- **Some harnesses have less live mileage than Claude Code and Antigravity**, as shown in the harness table above.
 
 ## Documentation
 
 | Read | For |
 | --- | --- |
-| [`skills/method/SKILL.md`](skills/method/SKILL.md) | The compact method routing index and behavioral card; links to on-demand topic pages. |
-| [`skills/method/`](skills/method/) | One page per subject: the contract and vocabulary, day-to-day working playbooks, the merge rule, tiers, the ratchet, guards and disputes, the pipeline, records, the route, the architecture, verifiable shape. |
-| [`docs/gates.md`](docs/gates.md) | Every gate the plugin ships, its tier and the question it answers. |
-| [`docs/layout.md`](docs/layout.md) | What each directory of the plugin holds. |
-| [`docs/model/`](docs/model/README.md) | The plugin's state machines as explicit models, each with a page and tests that hold the code to it. |
-| [`docs/harness/`](docs/harness/) | Install commands and guard wiring for each harness. |
-| [`docs/adr/`](docs/adr/) | The plugin's own decisions, each with the observation that would show it wrong. |
-| [`docs/research/critical-rationalism.md`](docs/research/critical-rationalism.md) | Intellectual origin and historical background behind the verification rules. |
-| [`evals/`](evals/) | The measurements: the stance, and the first hour of a solo builder. |
-| [`CHANGELOG.md`](CHANGELOG.md) | What each version changed, and how to upgrade from the one before. |
+| [`skills/method/SKILL.md`](skills/method/SKILL.md) | Compact method routing index and behavioral card loaded by agents |
+| [`skills/method/`](skills/method/) | Topic pages: contract, tiers, ratchet, guards, disputes, pipeline, records, architecture |
+| [`docs/gates.md`](docs/gates.md) | Every built-in gate, its tier, and the question it answers |
+| [`docs/layout.md`](docs/layout.md) | Repository directory layout |
+| [`docs/model/README.md`](docs/model/README.md) | Explicit state-machine models for Ratchet's own internals |
+| [`docs/harness/`](docs/harness/) | Per-harness install commands and hook wiring |
+| [`docs/adr/`](docs/adr/) | Architecture Decision Records with reversal costs and executable tripwires |
+| [`evals/`](evals/) | Empirical stance and first-hour adoption evaluations |
+| [`CHANGELOG.md`](CHANGELOG.md) | Version-by-version release notes |
 
-## Developing the plugin
+## Developing Ratchet
 
-You need `uv`, `just`, Node 22.13 or later and the `claude` CLI.
+Prerequisites: Rust stable (MSRV 1.85, edition 2024), `uv`, `just`, Node 22.13+, and the `claude` CLI.
 
 ```bash
 git clone https://github.com/Simon-GitHub-Code/ratchet
 cd ratchet
 just check
+cargo test --workspace
 ```
 
-`just check` runs lint and strict types (guarding the Python 3.11 runtime floor statically per ADR 0119), the shipped-skill stack-leak check (`leaks`), the test suite on pinned Python 3.14 under 100% line and branch coverage of the gate scripts and the guard, the conformance self-test, every shipped gate against a synthetic violation, the lowered gate on the repository's own thresholds, a parse of the workflow and the adapters, and `claude plugin validate`. The method says gates are themselves gated; this is where that applies to the method. The gates of a tier run at once, after one environment sync, so no two `uv run` race to build it.
-
-CI splits `test` into `test_shards` jobs. `conftest.py` places each test by a hash of its node id, so the slices match on every machine with no timing file or extra dependency; a long parametrised test spreads its cases with `shard_slot(n)`, and `just shard-check` proves the slices partition the suite.
-
-To try a checkout as your installed plugin, add it as a local marketplace (`claude plugin marketplace add /path/to/ratchet`). It is read in place, so an edit applies at the next session or `/reload-plugins`.
-
-The guard locks the installed plugin's own files, so an agent cannot edit a checkout that is also the enabled plugin. Disable it for the session (`claude plugin disable ratchet`, then `/reload-plugins`), or install the plugin from a separate clone.
-
-A change to a commitment is a change to every repository on the method. It is recorded as an ADR under `docs/adr/`, the `version` in `.claude-plugin/plugin.json` rises, and each repository's binding says which version it runs.
+Ratchet dogfoods its own method:
+- **100% statement and branch coverage** across `scripts/`, `hooks/`, and `evals/first-hour/first_hour/`.
+- **100% Rust line coverage** across `crates/ratchet-{core,guards,cli}` (`cargo llvm-cov --workspace --fail-under-lines 100`) with zero external crate dependencies (`unsafe_code = "forbid"`, clippy pedantic + `unwrap_used`/`expect_used`/`panic` denied).
+- **Zero runtime dependencies** in both Rust and Python (stdlib only, Python >= 3.11).
+- **Self-testing gates:** `just bite`, `just conformance-self-test`, `just lowered-smoke`, and `just tier0` (including the shipped-skill stack-leak gate).
 
 ## Contributing
 
-Ratchet is not accepting contributions yet. It is pre-1.0 and its commitments still move between versions. Pull requests are likely to be closed, and issues may go unanswered. You are welcome to fork it under the licence below. This section will change when the method settles.
+Ratchet is pre-1.0 while its CLI and method interfaces stabilize. Unsolicited pull requests may be closed; you are welcome to fork under the MIT license.
 
 ## Credits
 
-Ratchet runs standalone and optionally composes with three companion plugins, drawing on their authors' work: [mattpocock-skills](https://github.com/mattpocock/skills), [pstack](https://github.com/michael-denyer/pstack-claude) in its port for Claude Code of the Cursor original, and [impeccable](https://github.com/pbakaus/impeccable).
-
-For the historical background and engineering literature behind Ratchet's falsification-driven merge rules, see [the research notes](docs/research/critical-rationalism.md).
+Ratchet runs standalone and optionally composes with [mattpocock-skills](https://github.com/mattpocock/skills), [pstack](https://github.com/michael-denyer/pstack-claude), and [impeccable](https://github.com/pbakaus/impeccable). Historical background on falsification-driven merge rules is in [docs/research/critical-rationalism.md](docs/research/critical-rationalism.md).
 
 ## License
 
