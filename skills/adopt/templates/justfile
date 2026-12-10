@@ -128,7 +128,7 @@ tier0_fast_gates := "fmt-check markers-staged suppressions-staged"
 tier0_staged_gates := "fmt-check lint types imports deadcode lint-workflows secrets flags pins limits markers-staged prose snapshots-check ratchet-lowered suppressions-staged comments"
 tier0_gates := tier0_tree_gates + " commits"
 tier1_gates := "test coverage diff-coverage test-counts test-hygiene tests-changed test-stability-changed mutation-changed contracts-check audit supply-chain duplication hotspot-complexity build smoke telemetry flag-states load-smoke amplification-bounds bite api-check wire-compat data-compat doctests sast authz-check log-redaction ssrf-refusal error-envelopes determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults double-parity config-refusal config-doc-parity graceful-stop bundle-budget ui-faults"
-tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers dast pentest telemetry-e2e flags-expired a11y storage-faults crash-persistence resource-bounds query-plans formal bite-all"
+tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers dast pentest telemetry-e2e flags-expired a11y storage-faults crash-persistence resource-bounds query-plans formal dst bite-all"
 push_gates := "tests-changed build contracts-check change-size guard-diff settings-check conformance triggers incidents"
 
 tier1_sharded := "test mutation-changed bite"
@@ -527,6 +527,9 @@ bite-one +gates: _plugin
 
 formal:
     @echo "bind: run the project-local formal verification skill's command"; exit 1
+
+dst:
+    @echo "bind: run deterministic simulation tests with seeded virtual clock and fault schedule (e.g. scripts/dst.py); red when no scenario runs; or later: code:scheduled-work or (code:concurrency and code:outbound-call)"; exit 1
 
 weekly_gates := "audit-all licenses drift load-soak restore-drill prod-probe"
 

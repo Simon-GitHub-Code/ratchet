@@ -144,6 +144,8 @@ def test_pages_lane_activates_for_markdown_and_verdict_json_only(
     )
     assert "crash-persistence" in pages_lane.TIER2_GATES
     assert "crash-persistence" in pages_lane.DEEP_SKIP_GATES
+    assert "dst" in pages_lane.TIER2_GATES
+    assert "dst" in pages_lane.DEEP_SKIP_GATES
 
 
 def test_pages_lane_summary_singular_counts() -> None:

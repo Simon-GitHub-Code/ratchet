@@ -187,13 +187,25 @@ def owed_rows(
         trigger = later_trigger(row.tool)
         if trigger is None:
             continue
-        if not all(fired(part, found, events) for part in application_types.parts(trigger)):
+        matched = next(
+            (
+                clause
+                for clause in application_types.clauses(trigger)
+                if all(fired(part, found, events) for part in clause)
+            ),
+            None,
+        )
+        if matched is None:
             continue
-        kinds = application_types.code_kinds(trigger)
+        kinds = [
+            part.removeprefix(application_types.CODE)
+            for part in matched
+            if part.startswith(application_types.CODE)
+        ]
         if kinds:
             owing.append(Owed(row.question, trigger, kinds[0], len(found[kinds[0]])))
         else:
-            name = trigger.removeprefix(application_types.LIFE)
+            name = matched[0].removeprefix(application_types.LIFE)
             owing.append(Owed(row.question, trigger, name, 0))
     return owing
 
@@ -439,7 +451,7 @@ def _judge(root: Path, base: str) -> tuple[list[str], list[str]]:
     notes: list[str] = []
     history = functools.cache(lambda kind: held_before(root, base, kinds[kind]))
     for kind in kinds:
-        rows = [row for row in owing if application_types.code_kinds(row.trigger)[:1] == [kind]]
+        rows = [row for row in owing if row.name == kind]
         before_count, now = len(at_base[kind]), len(at_head[kind])
         if not rows or now <= before_count:
             continue

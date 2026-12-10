@@ -121,6 +121,7 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
         "formal verification of concurrency": ("code-departs-from-model",),
         "formal verification of untrusted input": ("code-departs-from-model",),
         "formal verification of state": ("code-departs-from-model",),
+        "deterministic simulation": ("clock-skew-bug", "simulated-partition-split"),
     }
     assert (
         SHIPPED.trigger_of("survives storage faults and aborted requests")
@@ -159,6 +160,27 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
     assert SHIPPED.trigger_of("formal verification of concurrency") == "code:concurrency"
     assert SHIPPED.trigger_of("formal verification of untrusted input") == "code:untrusted-input"
     assert SHIPPED.trigger_of("formal verification of state") == "code:state-machine"
+    assert (
+        SHIPPED.trigger_of("deterministic simulation")
+        == "code:scheduled-work or (code:concurrency and code:outbound-call)"
+    )
+    assert "deterministic simulation" in SHIPPED.collections
+    assert application_types.clauses(
+        "code:scheduled-work or (code:concurrency and code:outbound-call)"
+    ) == [["code:scheduled-work"], ["code:concurrency", "code:outbound-call"]]
+    assert application_types.code_kinds(
+        "code:scheduled-work or (code:concurrency and code:outbound-call)"
+    ) == ["scheduled-work", "concurrency", "outbound-call"]
+    for bad_or in (
+        "(code:scheduled-work",
+        "code:scheduled-work)",
+        "((code:scheduled-work))",
+        "()",
+        "code:a(b",
+        "code:scheduled-work and (code:concurrency)",
+        "always or code:scheduled-work",
+    ):
+        assert SHIPPED.trigger_problem(bad_or) is not None, bad_or
     assert set(SHIPPED.proofs) <= SHIPPED.questions
     assert Catalogue({}, {}, frozenset(), proofs={"only proofs": ("x",)}).questions == {
         "only proofs"

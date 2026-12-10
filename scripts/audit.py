@@ -15,6 +15,7 @@ import application_types
 import conformance
 import doctor
 import documents
+import formal as formal_engine
 import formal_model
 import gatelib
 import hooks_installed
@@ -269,24 +270,87 @@ def triggers_section(root: Path) -> Section:
     return Section("triggers", "green", "0 safeguards or architecture reviews owed")
 
 
+def _formal_manifest_issues(
+    root: Path,
+) -> tuple[list[str], list[str], list[str], int, int]:
+    manifest_file = root / formal_engine.MANIFEST_PATH
+    if not manifest_file.is_file():
+        return [], [], [], 0, 0
+    try:
+        models = formal_engine.load_manifest(manifest_file)
+    except formal_engine.FormalError as exc:
+        return [f"invalid {formal_engine.MANIFEST_PATH}: {exc}"], [], [], 0, 0
+    reds: list[str] = []
+    warns: list[str] = []
+    cache = formal_engine.load_cache(root)
+    by_name = {str(rec.get("name", "")): rec for rec in cache.values()}
+    passing = 0
+    for model in models:
+        if not (root / model.spec).is_file():
+            reds.append(f"formal model `{model.name}` missing spec `{model.spec}`")
+            continue
+        if model.planted_fault_spec.strip() and not (root / model.planted_fault_spec).is_file():
+            reds.append(
+                f"formal model `{model.name}` missing planted_fault_spec"
+                f" `{model.planted_fault_spec}`"
+            )
+            continue
+        cached = by_name.get(model.name)
+        if cached is None:
+            warns.append(
+                f"formal model `{model.name}` has no cached run in {formal_engine.CACHE_PATH}"
+            )
+        elif cached.get("passed") is True:
+            passing += 1
+        else:
+            detail = cached.get("detail", "")
+            reds.append(f"formal model `{model.name}` failed last cached run: {detail}")
+    return reds, warns, [m.name for m in models], passing, len(models)
+
+
 def formal_section(root: Path, binding: str, branch: str) -> Section:
     formal = formal_model.read(binding)
-    if formal is None:
+    reds, warns, _names, passing, total = _formal_manifest_issues(root)
+    if formal is None and total == 0 and not reds:
         return Section("formal-model", "green", "no formal model declared")
-    behind = formal_model.behind(root, branch, formal)
+    behind = formal_model.behind(root, branch, formal) if formal is not None else None
     if behind is not None:
         head = f" (head {behind.commit[:12]})" if behind.commit else ""
-        note = (
+        warns.append(
+            f"synced commit {behind.synced[:12]} is behind {branch}{head}: "
             f"update the formal model against `{branch}` and advance `- Synced:` in"
             f" {gatelib.BINDING}"
         )
+    if reds:
+        return Section(
+            "formal-model",
+            "red",
+            f"{len(reds)} formal verification failure(s) ({passing}/{total} passing)",
+            (*reds, *warns),
+        )
+    if warns:
+        if behind is not None and total == 0:
+            head = f" (head {behind.commit[:12]})" if behind.commit else ""
+            note = (
+                f"update the formal model against `{branch}` and advance `- Synced:` in"
+                f" {gatelib.BINDING}"
+            )
+            return Section(
+                "formal-model",
+                "warn",
+                f"synced commit {behind.synced[:12]} is behind {branch}{head}",
+                (note,),
+            )
         return Section(
             "formal-model",
             "warn",
-            f"synced commit {behind.synced[:12]} is behind {branch}{head}",
-            (note,),
+            f"{len(warns)} formal warning(s) ({passing}/{total} passing)",
+            tuple(warns),
         )
-    return Section("formal-model", "green", f"synced at {formal.synced[:12]}")
+    if total > 0:
+        sync_note = f", synced at {formal.synced[:12]}" if formal is not None else ""
+        return Section("formal-model", "green", f"{passing}/{total} model(s) passing{sync_note}")
+    return Section("formal-model", "green", f"synced at {formal.synced[:12]}" if formal else "ok")
 
 
 def owed_section(root: Path) -> Section:

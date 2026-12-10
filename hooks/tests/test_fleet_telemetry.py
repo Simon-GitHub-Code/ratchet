@@ -683,3 +683,96 @@ def test_fleet_delegation_ratchet_run_and_native_parity(
         native_fleet = json.loads(proc_fleet.stdout)
         assert native_fleet["total_repos"] == 1
         assert native_fleet["local_repos"][0]["name"] == "app"
+
+
+def test_formal_telemetry_events_and_cache_ingestion(tmp_path: Path) -> None:
+    ev_pass = fleet.parse_event(
+        json.dumps(
+            {
+                "kind": "formal_run",
+                "repo": "alpha",
+                "model": "mutex",
+                "backend": "state-machine-spec",
+                "passed": True,
+                "states_explored": 14,
+                "cached": True,
+                "duration_s": 0.25,
+            }
+        ),
+        default_ts=100,
+    )
+    ev_fail = fleet.parse_event(
+        json.dumps(
+            {
+                "kind": "formal_run",
+                "repo": "alpha",
+                "model": "lock",
+                "passed": False,
+                "states_explored": None,
+                "cached": None,
+            }
+        ),
+        default_ts=101,
+    )
+    for bad in (
+        {"kind": "formal_run", "repo": "a", "model": "m", "passed": "yes"},
+        {"kind": "formal_run", "repo": "a", "model": "m", "passed": True, "states_explored": -1},
+        {"kind": "formal_run", "repo": "a", "model": "m", "passed": True, "states_explored": True},
+        {"kind": "formal_run", "repo": "a", "model": "m", "passed": True, "cached": "yes"},
+    ):
+        with pytest.raises(fleet.TelemetryFleetError):
+            fleet.parse_event(json.dumps(bad), default_ts=100)
+
+    repo = tmp_path / "repo"
+    (repo / ".ratchet").mkdir(parents=True)
+    cache_path = repo / ".ratchet/formal-cache.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": {
+                    "k1": {
+                        "name": "cache_model",
+                        "backend": "state-machine-spec",
+                        "passed": True,
+                        "states_explored": 8,
+                    },
+                    "k2": "not-a-dict",
+                    "k3": {"name": "", "passed": False},
+                    "k4": {"name": "bad_states", "passed": False, "states_explored": "bad"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_events = fleet.ingest_repo_local(repo, "alpha")
+    stats = fleet.compute_stats([ev_pass, ev_fail, *local_events], repo="alpha", now_ts=200)
+    assert stats["formal_models_total"] == 4
+    assert stats["formal_models_passing"] == 2
+    assert stats["formal_states_explored"] == 22
+    assert stats["formal_cached_runs"] == 3
+    text = fleet.format_stats_text(stats)
+    assert "formal_coverage:" in text
+    assert "2/4 models passing" in text
+
+    cache_path.write_text("{bad", encoding="utf-8")
+    assert fleet.ingest_repo_local(repo, "alpha") == []
+    cache_path.write_text("{}", encoding="utf-8")
+    assert fleet.ingest_repo_local(repo, "alpha") == []
+    assert (
+        fleet.compute_stats(
+            [
+                {
+                    "kind": "formal_run",
+                    "repo": "alpha",
+                    "model": "m",
+                    "passed": True,
+                    "states_explored": "bad",
+                    "cached": False,
+                }
+            ],
+            repo="alpha",
+            now_ts=200,
+        )["formal_states_explored"]
+        == 0
+    )
