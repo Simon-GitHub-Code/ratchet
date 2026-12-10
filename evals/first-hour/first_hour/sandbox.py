@@ -45,6 +45,7 @@ GITCONFIG = """\
 class Layout:
     root: Path
     toolchains: tuple[Path, ...] = ()
+    bare_remote: bool = False
 
     @property
     def app(self) -> Path:
@@ -100,7 +101,13 @@ class Layout:
         return self.bin / "claude-shell"
 
     @property
+    def remote(self) -> Path:
+        return self.root / "origin.git"
+
+    @property
     def writable(self) -> tuple[Path, ...]:
+        if self.bare_remote:
+            return (self.app, self.home, self.tmp, self.remote)
         return (self.app, self.home, self.tmp)
 
     def scope(self) -> policy.Scope:

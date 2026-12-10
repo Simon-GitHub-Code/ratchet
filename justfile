@@ -17,16 +17,16 @@ configured_jobs := `git config --get ratchet.jobs 2>/dev/null || true`
 workers := env_var_or_default("RATCHET_JOBS", if configured_jobs == "" { "auto" } else { configured_jobs })
 
 tier0: sync
-    {{parallel}} -- {{tier0_gates}}
+    python3 scripts/budget.py tier0 --over report --report .ratchet/timing.jsonl -- {{parallel}} -- {{tier0_gates}}
 
 tier1: sync
-    {{parallel}} -- {{tier1_gates}}
+    python3 scripts/budget.py tier1 --over report --report .ratchet/timing.jsonl -- {{parallel}} -- {{tier1_gates}}
 
 check: sync
-    {{parallel}} --first {{tier0_gates}} -- {{tier0_gates}} {{tier1_gates}}
+    python3 scripts/budget.py check --over report --report .ratchet/timing.jsonl -- {{parallel}} --first {{tier0_gates}} -- {{tier0_gates}} {{tier1_gates}}
 
 check-fast: sync
-    {{parallel}} --fail-fast --first {{tier0_gates}} -- {{tier0_gates}} {{tier1_gates}}
+    python3 scripts/budget.py check-fast --over report --report .ratchet/timing.jsonl -- {{parallel}} --fail-fast --first {{tier0_gates}} -- {{tier0_gates}} {{tier1_gates}}
 
 sync:
     uv sync --locked

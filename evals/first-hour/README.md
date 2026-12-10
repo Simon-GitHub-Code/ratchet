@@ -8,9 +8,12 @@ This harness measures what Ratchet asks of a solo builder in their first hour: a
 just first-hour /path/to/ratchet /tmp/first-hour-1
 # the same, without just:
 uv run evals/first-hour/run.py run --plugin /path/to/ratchet --dir /tmp/first-hour-1
+# list or run a shipped scenario (brownfield, standalone, forge-upgrade):
+uv run evals/first-hour/run.py scenarios
+uv run evals/first-hour/run.py run --plugin /path/to/ratchet --dir /tmp/first-hour-1 --scenario standalone
 ```
 
-Options: `--minutes` (default 120), `--usd` (default 40), `--persona` (default `read-later`), `--model` (default `opus`, the product session), `--owner-model` (default `haiku`), `--max-steps` (for a smoke run). The directory must be under the system temp location and empty. A run needs:
+Options: `--minutes` (default 120), `--usd` (default 40), `--persona` (default `read-later`), `--scenario` (optional stem under `scenarios/`), `--model` (default `opus`, the product session), `--owner-model` (default `haiku`), `--max-steps` (for a smoke run). The directory must be under the system temp location and empty. A run needs:
 
 - `bwrap` (bubblewrap) able to make a sandbox as your user;
 - a signed-in `claude` on the path whose sign-in outlives the run by ten minutes (the run gets the current access token and never the refresh token, so it cannot renew it; start any Claude Code session to renew it first, or lower `--minutes`);
@@ -177,7 +180,31 @@ The measurement reducer (over a recorded run and over the dogfood run's logs), t
 
 `first_hour/drive.py` is the exception: it needs the Agent SDK and a signed-in `claude`, so coverage omits it and `ty` skips it. It holds the SDK glue, and it still decides two things a number depends on: when a turn has ended (the last result once no workflow or agent runs behind it, or an idle limit), which sets every step's minutes (an agent id is added from the task events or the background snapshot and cleared only on a terminal status, since the SDK warns that replacing the set with a snapshot can miss an agent moved to the background later), and the session's cost (the highest total the CLI reported for each session). The `probe` subcommand is how its launch is checked. No tier runs a full run: it costs real money and up to two hours.
 
-## Baseline
+## Scenarios
+
+`run.py scenarios` lists the scenario definitions under `scenarios/`. Pass `--scenario <stem>` to `run` or `probe` to configure the initial repository, companion plugins, and bare remote:
+
+| Scenario | Kind | What it exercises |
+| --- | --- | --- |
+| `brownfield` | `brownfield` | Existing legacy codebase (`server.py`, `tests/test_legacy.py`, `pyproject.toml` with partial coverage debt) adopting Ratchet without breaking existing code or tests |
+| `standalone` | `standalone` | Zero companion plugins installed (`ratchet@ratchet` only), verifying Ratchet runs end-to-end standalone |
+| `forge-upgrade` | `forge-upgrade` | Local bare git remote (`origin.git`) simulating PR push, CI, merge to `origin/main`, and upgrading a pinned `0.11.0` binding and CI workflow ref to the current plugin |
+
+## Baseline (v0.28.0)
+
+Recorded in [`baselines/v0.28.0.md`](baselines/v0.28.0.md) and [`baselines/v0.28.0.json`](baselines/v0.28.0.json) alongside the archived `v0.11.0` record ([`baselines/v0.11.0.json`](baselines/v0.11.0.json)). Deterministic harness and plugin gates at `v0.28.0` (`main` base `9eaa5bd2`, Claude Code `2.1.337`, Python `3.14.10`):
+
+| Measure | Value |
+| --- | --- |
+| `claude plugin validate .` warnings | 0 |
+| Shipped skill stack leaks | 0 across 55 files |
+| `conformance.py --self-test` | 201/201 bite; 31.98s -> 7.42s median (4.31x, n=5) |
+| `bite.py` | 54/54 bite; 30.31s -> 8.01s median (3.78x, n=5) |
+| Scenarios verified deterministically | `brownfield`, `standalone`, `forge-upgrade` (all green) |
+| `first_hour/` coverage | 100.0% statement and branch (2457 stmts, 628 branches) |
+| Live-model run | not run offline (`null` cost/minutes; see `v0.11.0` below for last live run) |
+
+## Baseline (v0.11.0)
 
 Ratchet `main` at `a47b55a` (0.11.0), Claude Code 2.1.323, SDK 0.2.181, product model `claude-opus-5-5`, owner model haiku, persona `read-later`, harness `235911f`. Run on 2026-11-13 at a load average near 60 on a shared box.
 

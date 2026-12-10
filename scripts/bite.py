@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
+import concurrent.futures
 import http.server
 import io
 import json
@@ -873,36 +875,108 @@ def verdict(label: str, clean: tuple[int, str], faulty: tuple[int, str]) -> bool
     return False
 
 
-def bite(scratch_dir: Path) -> int:
+DEFAULT_MAX_JOBS = 8
+Result = tuple[str, tuple[int, str], tuple[int, str]]
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        msg = "must be at least 1"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def default_jobs() -> int:
+    return min(os.cpu_count() or 1, DEFAULT_MAX_JOBS)
+
+
+def _matches(label: str, pattern: str | None) -> bool:
+    return pattern is None or pattern.lower() in label.lower()
+
+
+def _run_scenario(
+    scratch_dir: Path, index: int, entry: tuple[str, Gate, Violation, list[str]]
+) -> Result:
+    label, gate, violate, options = entry
+    root = scratch_dir / f"{index:04d}-{label.replace(' ', '-').replace(':', '')}"
+    root.mkdir()
+    scratch(root)
+    clean = run(gate, root, options)
+    violate(root)
+    return label, clean, run(gate, root, options)
+
+
+def _run_service_scenario(url: str, entry: tuple[str, Gate, list[str], list[str]]) -> Result:
+    label, gate, healthy, violating = entry
+    return label, run_service(gate, healthy, url), run_service(gate, violating, url)
+
+
+def bite_worker(task: tuple[str, int, str, str]) -> Result:
+    kind, index, scratch_str, url = task
     with mock.patch.dict(
         os.environ,
         {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
     ):
         os.environ.pop("RATCHET_HOOK_PROBE", None)
         os.environ.pop(project_bite.BITING, None)
-        return scenarios(scratch_dir)
+        if kind == "scenario":
+            return _run_scenario(Path(scratch_str), index, SCENARIOS[index])
+        return _run_service_scenario(url, SERVICE_SCENARIOS[index])
 
 
-def scenarios(scratch_dir: Path) -> int:
-    failures = 0
-    for label, gate, violate, options in SCENARIOS:
-        root = scratch_dir / label.replace(" ", "-").replace(":", "")
-        root.mkdir()
-        scratch(root)
-        clean = run(gate, root, options)
-        violate(root)
-        failures += not verdict(label, clean, run(gate, root, options))
+def bite(scratch_dir: Path, *, jobs: int = 1, pattern: str | None = None) -> int:
+    with mock.patch.dict(
+        os.environ,
+        {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    ):
+        os.environ.pop("RATCHET_HOOK_PROBE", None)
+        os.environ.pop(project_bite.BITING, None)
+        return scenarios(scratch_dir, jobs=jobs, pattern=pattern)
+
+
+def scenarios(scratch_dir: Path, *, jobs: int = 1, pattern: str | None = None) -> int:
+    selected_repo = [
+        (index, entry) for index, entry in enumerate(SCENARIOS) if _matches(entry[0], pattern)
+    ]
+    selected_service = [
+        (index, entry)
+        for index, entry in enumerate(SERVICE_SCENARIOS)
+        if _matches(entry[0], pattern)
+    ]
+    total = len(selected_repo) + len(selected_service)
+    if total == 0:
+        print(f"bite: no scenarios matched {pattern!r}")
+        return 1
     with stub_service() as url:
-        for label, gate, healthy, violating in SERVICE_SCENARIOS:
-            clean = run_service(gate, healthy, url)
-            failures += not verdict(label, clean, run_service(gate, violating, url))
+        if jobs > 1 and total > 1:
+            tasks = [
+                *[("scenario", index, str(scratch_dir), "") for index, _ in selected_repo],
+                *[("service", index, str(scratch_dir), url) for index, _ in selected_service],
+            ]
+            with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
+                results = list(pool.map(bite_worker, tasks))
+        else:
+            results = [
+                *(_run_scenario(scratch_dir, index, entry) for index, entry in selected_repo),
+                *(_run_service_scenario(url, entry) for _, entry in selected_service),
+            ]
+    failures = sum(not verdict(label, clean, faulty) for label, clean, faulty in results)
     return 1 if failures else 0
 
 
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="bite.py")
+    parser.add_argument("-j", "--jobs", type=_positive_int, default=None)
+    parser.add_argument("-k", dest="pattern", default=None)
+    return parser
+
+
 def main(argv: list[str]) -> int:
-    del argv
+    options = build_parser().parse_args(argv[1:])
+    jobs = default_jobs() if options.jobs is None else options.jobs
     with tempfile.TemporaryDirectory() as scratch_dir:
-        return bite(Path(os.path.realpath(scratch_dir)))
+        return bite(Path(os.path.realpath(scratch_dir)), jobs=jobs, pattern=options.pattern)
 
 
 if __name__ == "__main__":

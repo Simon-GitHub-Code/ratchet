@@ -640,8 +640,8 @@ def test_ci_reports_tier0_and_tier1_ceilings_on_every_event_and_caches_timing_lo
 def test_the_plugins_own_ci_reports_a_ceiling_on_every_event_as_the_template_does() -> None:
     own = (PLUGIN_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "  OVER:" not in own
-    assert own.count("--over report --report") == 2
-    assert own.count("budget.py") == 2
+    assert own.count("--over report --report") == 3
+    assert own.count("budget.py") == 3
 
 
 def test_budget_recipe_reads_timing_log_with_set_and_runs_gate_without_it(tmp_path: Path) -> None:

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
+import concurrent.futures
 import contextlib
 import difflib
 import functools
@@ -6957,14 +6959,84 @@ def fill_placeholders(root: Path) -> None:
         target.write_text(text)
 
 
-def self_test(templates: Path, init_templates: Path) -> int:
+DEFAULT_MAX_JOBS = 8
+
+
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        msg = "must be at least 1"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def self_test_jobs() -> int:
+    return min(os.cpu_count() or 1, DEFAULT_MAX_JOBS)
+
+
+def _run_mutation(
+    pristine: Path,
+    scratch: Path,
+    *,
+    index: int,
+    label: str,
+    mutate: Callable[[Path], None],
+) -> tuple[str, bool]:
+    slug = re.sub(r"\W+", "-", label)
+    copy = scratch / f"{index:04d}-{slug}"
+    shutil.copytree(pristine, copy, symlinks=True)
+    mutate(copy)
+    return label, bool(failures(copy))
+
+
+def self_test_worker(task: tuple[str, str, int]) -> tuple[str, bool]:
+    pristine, scratch, index = task
+    label, mutate = mutations()[index]
+    return _run_mutation(Path(pristine), Path(scratch), index=index, label=label, mutate=mutate)
+
+
+def _selected_mutations(pattern: str | None) -> list[tuple[int, str, Callable[[Path], None]]]:
+    needle = pattern.lower() if pattern is not None else None
+    return [
+        (index, label, mutate)
+        for index, (label, mutate) in enumerate(mutations())
+        if needle is None or needle in label.lower()
+    ]
+
+
+def _run_self_test_mutations(
+    pristine: Path,
+    scratch: Path,
+    selected: list[tuple[int, str, Callable[[Path], None]]],
+    *,
+    workers: int,
+) -> list[tuple[str, bool]]:
+    if workers > 1 and len(selected) > 1:
+        tasks = [(str(pristine), str(scratch), index) for index, _, _ in selected]
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(self_test_worker, tasks))
+    return [
+        _run_mutation(pristine, scratch, index=index, label=label, mutate=mutate)
+        for index, label, mutate in selected
+    ]
+
+
+def self_test(
+    templates: Path,
+    init_templates: Path,
+    *,
+    jobs: int | None = None,
+    pattern: str | None = None,
+) -> int:
     def build(target: Path) -> None:
         shutil.copytree(init_templates, target, symlinks=True)
         shutil.copytree(templates, target, symlinks=True, dirs_exist_ok=True)
         fill_placeholders(target)
 
+    workers = self_test_jobs() if jobs is None else jobs
     with tempfile.TemporaryDirectory() as scratch:
-        pristine = Path(scratch) / "pristine"
+        scratch_path = Path(scratch)
+        pristine = scratch_path / "pristine"
         build(pristine)
         found = failures(pristine)
         if found:
@@ -6974,29 +7046,48 @@ def self_test(templates: Path, init_templates: Path) -> int:
             return 1
         print("self-test: pristine templates pass")
 
+        selected = _selected_mutations(pattern)
+        if not selected:
+            print(f"self-test: no mutations matched {pattern!r}")
+            return 1
+
+        results = _run_self_test_mutations(pristine, scratch_path, selected, workers=workers)
         broken = 0
-        for label, mutate in mutations():
-            copy = Path(scratch) / re.sub(r"\W+", "-", label)
-            shutil.copytree(pristine, copy, symlinks=True)
-            mutate(copy)
-            bites = bool(failures(copy))
+        for label, bites in results:
             print(f"self-test: {label}: {'bites' if bites else 'DOES NOT BITE'}")
             broken += 0 if bites else 1
     return 1 if broken else 0
 
 
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="conformance.py")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--incidents", action="store_true")
+    parser.add_argument("-j", "--jobs", type=_positive_int, default=None)
+    parser.add_argument("-k", dest="pattern", default=None)
+    parser.add_argument("root", nargs="?", default=None)
+    return parser
+
+
 def main(argv: list[str]) -> int:
-    if argv[1:2] == ["--self-test"]:
+    options = build_parser().parse_args(argv[1:])
+    if options.self_test:
         skills = Path(__file__).resolve().parents[1] / "skills"
-        return self_test(skills / "adopt/templates", skills / "init/templates")
-    if argv[1:2] == ["--incidents"]:
-        root = Path(argv[2]) if argv[2:] else Path()
+        return self_test(
+            skills / "adopt/templates",
+            skills / "init/templates",
+            jobs=options.jobs,
+            pattern=options.pattern,
+        )
+    if options.incidents:
+        root = Path(options.root) if options.root else Path()
         found = list(check_incidents(root.resolve()))
         for line in found:
             print(line)
         print(f"incidents: {'red' if found else 'green'} ({len(found)} failures)")
         return 1 if found else 0
-    root = Path(argv[1]) if len(argv) > 1 else Path()
+    root = Path(options.root) if options.root else Path()
     return run(root.resolve())
 
 

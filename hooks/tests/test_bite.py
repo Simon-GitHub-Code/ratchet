@@ -132,3 +132,34 @@ def test_run_inside_a_scratch_copy_the_script_still_bites_the_project_bite_gate(
     monkeypatch.setenv("RATCHET_BITING", "1")
     assert bite.main(["bite"]) == 0
     assert "bites" in capsys.readouterr().out
+
+
+def test_bite_supports_jobs_and_pattern_filtering(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert bite.main(["bite", "--jobs", "2", "-k", "hooks-installed"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    assert all("hooks-installed" in line and line.endswith(": bites") for line in lines)
+
+    assert bite.main(["bite", "-j", "1", "-k", "markers"]) == 0
+    assert capsys.readouterr().out == "bite: markers: bites\n"
+
+    assert bite.main(["bite", "-k", "no-such-scenario-xyz"]) == 1
+    assert "no scenarios matched" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit):
+        bite.main(["bite", "--jobs", "0"])
+
+    scenario_dir = tmp_path / "scenario"
+    scenario_dir.mkdir()
+    label, clean, faulty = bite.bite_worker(("scenario", 0, str(scenario_dir), ""))
+    assert label == bite.SCENARIOS[0][0]
+    assert clean[0] == 0
+    assert faulty[0] != 0
+
+    with bite.stub_service() as url:
+        s_label, s_clean, s_faulty = bite.bite_worker(("service", 3, str(scenario_dir), url))
+    assert s_label == bite.SERVICE_SCENARIOS[3][0]
+    assert s_clean[0] == 0
+    assert s_faulty[0] != 0

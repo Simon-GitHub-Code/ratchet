@@ -5,6 +5,7 @@ import pytest
 
 import audit
 import conformance
+import doctor
 import formal_model
 import gatelib
 import hooks_installed
@@ -458,3 +459,18 @@ def test_audit_sarif_fix_plan_and_snapshot_diff(
     bad_snap.write_text('{"sections": "nope"}', encoding="utf-8")
     assert audit.main(["audit.py", "--root", str(tmp_path), "--fast", "--diff", str(bad_snap)]) == 2
     assert "invalid snapshot format" in capsys.readouterr().err
+
+
+def test_doctor_section_appends_action_when_not_green(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        doctor,
+        "check_hook_latency",
+        lambda _r, _p: doctor.CheckResult(
+            "hook-latency", "warn", "slow", ("guard=80ms",), "run /ratchet:doctor"
+        ),
+    )
+    section = audit.hook_latency_section(tmp_path, PLUGIN)
+    assert section.status == "warn"
+    assert section.items == ("guard=80ms", "next: run /ratchet:doctor")

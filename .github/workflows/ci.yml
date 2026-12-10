@@ -11,6 +11,8 @@ permissions:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  RATCHET_RUN: ${{ github.run_id }}
 # Why: a ceiling in quality/thresholds.toml is the wall clock of one job. Each shard job of
 # `test` is held to its gate's ceiling, not the sum of its shards.
 jobs:
@@ -23,13 +25,14 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       skip: ${{ steps.check.outputs.skip }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with: { fetch-depth: 2 }
+        with: { fetch-depth: 0 }
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,52 +42,38 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'echo "skip=$skip" >> "$GITHUB_OUTPUT"; [ -n "${tmp:-}" ] && rm -rf "$tmp"' EXIT
           [ -n "$tmp" ] || exit 0
-          [ "${GITHUB_RUN_ATTEMPT:-}" = "1" ] || exit 0
-          base="$(git rev-parse --verify -q HEAD^1 2>/dev/null)" || exit 0
-          tree="$(git rev-parse --verify -q HEAD^{tree} 2>/dev/null)" || exit 0
-          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=pull_request&status=completed&per_page=20" > "$tmp/runs.json" || exit 0
-          ids="$(python3 - "$tmp/runs.json" <<'PY'
-          import datetime as dt, json, sys
-          data = json.load(open(sys.argv[1], encoding="utf-8"))
-          now = dt.datetime.now(dt.UTC)
-          out = []
-          for run in data.get("workflow_runs", []):
-              if run.get("conclusion") != "success":
-                  continue
-              stamp = run.get("updated_at") or run.get("run_started_at") or ""
-              try:
-                  ts = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-              except ValueError:
-                  continue
-              age = (now - ts).total_seconds()
-              if -60 <= age <= 3600 and isinstance(run.get("id"), int):
-                  out.append(str(run["id"]))
-              if len(out) >= 5:
-                  break
-          print("\n".join(out))
-          PY
-          )"
-          for run_id in $ids; do
-            dir="$tmp/run-$run_id"
-            mkdir -p "$dir"
-            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name proven --dir "$dir" 2>/dev/null || continue
-            if python3 - "$dir/proven.json" "$base" "$tree" <<'PY'
-          import json, sys
-          data = json.load(open(sys.argv[1], encoding="utf-8"))
-          ok = (
-              data.get("schema") == 1
-              and data.get("lane") in {"full", "pages"}
-              and data.get("base") == sys.argv[2]
-              and data.get("tree") == sys.argv[3]
-          )
-          raise SystemExit(0 if ok else 1)
-          PY
-            then
-              echo "proven: skip: PR run $run_id already proved tree ${tree:0:12} on base ${base:0:12}"
-              skip=true
-              break
-            fi
-          done
+          head="$(git rev-parse --verify -q HEAD^2 2>/dev/null || true)"
+          if [ -z "$head" ]; then
+            head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '.[0].head.sha // empty' 2>/dev/null)" || head=""
+          fi
+          [ -n "$head" ] || exit 0
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${head}&event=pull_request&status=completed&per_page=100" > "$tmp/runs.json" || exit 0
+          python3 scripts/already_proven.py select \
+            --root . \
+            --repository "$GITHUB_REPOSITORY" \
+            --base-branch "$GITHUB_REF_NAME" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --head "$head" \
+            --runs "$tmp/runs.json" \
+            --output "$tmp/select.out" || exit 0
+          run_id="$(sed -n 's/^run_id=//p' "$tmp/select.out" | head -n 1)"
+          [ -n "$run_id" ] || exit 0
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" > "$tmp/run.json" || exit 0
+          mkdir -p "$tmp/proven" "$tmp/timings" || exit 0
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name proven --dir "$tmp/proven" || exit 0
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --pattern "timing-*" --dir "$tmp/timings" || exit 0
+          python3 scripts/already_proven.py judge \
+            --root . \
+            --repository "$GITHUB_REPOSITORY" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --head "$head" \
+            --run "$tmp/run.json" \
+            --proven "$tmp/proven/proven.json" \
+            --timings "$tmp/timings" \
+            --output "$tmp/judge.out" || exit 0
+          if grep -qx "skip=true" "$tmp/judge.out" 2>/dev/null; then
+            skip=true
+          fi
   # Why: a pull request of records and pages alone runs only the tests that read the pages it
   # changes (`scripts/lane.py` holds the mapping), under the same job names, so a required check
   # still reports. The classifier is read from the base, so a change to it cannot pick its own
@@ -166,7 +155,9 @@ jobs:
         if: needs.lane.outputs.lane == 'full'
       - run: uv sync --frozen
         if: needs.lane.outputs.lane == 'full'
-      - run: python3 scripts/budget.py gates --over report --report .ratchet/timing.jsonl -- python3 scripts/parallel.py --runner just --report .ratchet/timing.jsonl -- lint types leaks parse-workflow parse-adapters conformance-self-test lowered-smoke bite
+      - run: python3 scripts/budget.py tier0 --over report --report .ratchet/timing.jsonl -- python3 scripts/parallel.py --runner just --report .ratchet/timing.jsonl -- lint types leaks parse-workflow parse-adapters
+        if: needs.lane.outputs.lane == 'full'
+      - run: python3 scripts/budget.py gates --over report --report .ratchet/timing.jsonl -- python3 scripts/parallel.py --runner just --report .ratchet/timing.jsonl -- conformance-self-test lowered-smoke bite
         if: needs.lane.outputs.lane == 'full'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'
@@ -239,22 +230,10 @@ jobs:
         if: needs.lane.outputs.lane == 'pages' && needs.lane.outputs.tests != ''
         env:
           TESTS: ${{ needs.lane.outputs.tests }}
-      - if: github.event_name == 'pull_request'
-        env:
-          LANE: ${{ needs.lane.outputs.lane }}
-        run: |
-          mkdir -p .ratchet
-          python3 - <<'PY'
-          import json, os, pathlib, subprocess
-          base = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^1"], text=True).strip()
-          tree = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^{tree}"], text=True).strip()
-          pathlib.Path(".ratchet/proven.json").write_text(
-              json.dumps({"schema": 1, "lane": os.environ["LANE"], "base": base, "tree": tree}) + "\n",
-              encoding="utf-8",
-          )
-          PY
+      - if: github.event_name == 'pull_request' && needs.lane.outputs.lane == 'full'
+        run: python3 scripts/already_proven.py record --out .ratchet/proven.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && needs.lane.outputs.lane == 'full'
         with: { name: proven, path: .ratchet/proven.json }
   # Why: a test that falls in no shard, or in two, makes a green run a lie about the suite.
   shard-partition:
@@ -289,9 +268,9 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.npm
-          key: npm-claude-${{ runner.os }}
+          key: npm-claude-${{ runner.os }}-2.1.337
         if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_plugin.py') || contains(needs.lane.outputs.tests, 'test_conformance_companions.py')
-      - run: npm install -g @anthropic-ai/claude-code
+      - run: npm install -g @anthropic-ai/claude-code@2.1.337
         if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_plugin.py') || contains(needs.lane.outputs.tests, 'test_conformance_companions.py')
       - run: claude plugin validate .
         if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_plugin.py') || contains(needs.lane.outputs.tests, 'test_conformance_companions.py')

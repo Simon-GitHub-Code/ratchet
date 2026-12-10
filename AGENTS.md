@@ -2,6 +2,10 @@
 
 This repository holds the `ratchet` plugin itself: harness-enforced PreToolUse guards, zero-dependency gate scripts, workflow definitions, skills, and adoption templates.
 
+This repository follows the Ratchet method.
+
+- **What must be true before a merge?** `ratchet`: load the `ratchet:method` skill before any work. It is the contract this file assumes: tiered deterministic gates, a ratchet that only rises, guard paths the harness protects, disputes, records and the feature pipeline. This file holds only what the method leaves to the project.
+
 ## Entry points
 
 - `just tier0` — fast static shape checks (`lint`, `types`, `validate`, `parse-workflow`, `parse-adapters`).
