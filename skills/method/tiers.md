@@ -69,7 +69,7 @@ In the `pre-commit` hook (`tier0-staged`), tier 0 splits into per-file or staged
 | Is anything secret in the commit, the tree or the history? | a secret scanner |
 | Is every feature flag declared once, owned, off when new and due for removal? | the method's flags gate over `flags.toml`, one `[[flag]]` table per flag: `key`, `owner`, `default`, a `remove-by` date or `permanent = true`, and a `reason` of twenty characters or more |
 | Is every dependency, action and image pinned exactly, and every CI job least-privileged? | lockfile matches the manifest with no floating range; actions and images pinned by digest; workflow permissions declared and minimal |
-| Is every unit within its size and complexity limits? | the linter's function cognitive/cyclomatic complexity and nesting rules plus a fitness test, paired with generous runaway product function (~100–120 lines) and file (~1,200–1,500 lines) guards with tests exempt from line cliffs (ADR 0108, ADR 0120); the binding holds the numbers |
+| Is every unit within its size and complexity limits? | the linter's cognitive/cyclomatic complexity, nesting depth, coupling, cohesion, and parameter-count rules plus a fitness test, with no hard raw function-length or file-length cliffs (ADR 0108, ADR 0120, ADR 0124); the binding holds the numbers |
 | Did the count of TODO, FIXME, HACK and XXX markers rise? | counted at the merge base and at head, never stored |
 | Is every comment a directive a tool reads? | the method's comments gate over the binding's lister: a comment only on a line a Suppressions kind matches, a doc comment only in a library's published interface; what existed at adoption is owed until it is gone |
 | Does prose use the glossary too? | a prose linter carrying the _Avoid_ lists over docs and comments |
@@ -115,7 +115,7 @@ In the `pre-commit` hook (`tier0-staged`), tier 0 splits into per-file or staged
 | Does the shipped artefact or base image carry a known vulnerability? | an image or artefact scanner, over the built image when the deliverable is one |
 | How much of the code is typed, and did it fall? | type coverage, ratcheted, for gradually typed languages |
 | How much of a library's published interface is documented, and did it fall? | documentation coverage, ratcheted |
-| Is the change within the size budget? | files and lines against the merge base, a ceiling the binding holds; the method's own records, the owed ledger, generated lockfiles and their snapshots are not counted, and a moved file counts by its changed lines |
+| Is the change within the size budget? | soft complexity-weighted (`decision_points`) and architectural-breadth (`architecture_parts`) escalation against the merge base (`[ceilings.change]` in `quality/thresholds.toml`; ADR 0124): never fails CI red on size, routes deployed net-positive changes past the ceiling to `merge: owner`, and automatically exempts net-negative refactors and pre-`life:deployed` builds; the method's own records, the owed ledger, generated artefacts, whole-file recorded outputs, lockfiles, and snapshots are not counted |
 | Did a guard path change? | the method's guard diff, against the manifest at base and head |
 | Do the permission rules still mirror the manifest? | the method's settings check |
 | Does the repository still carry the method? | the method's conformance gate |

@@ -71,7 +71,7 @@ MANIFEST = (
 )
 THRESHOLDS = (
     '[python.coverage.core]\npaths = ["src/**"]\nabsolute = true\n\n'
-    "[ceilings.change]\nproduct_files = 1\nproduct_lines = 2\ntest_lines = 100\n"
+    "[ceilings.change]\ndecision_points = 2\narchitecture_parts = 1\n"
 )
 TICKET_PATH = ".scratch/thing/issues/01-add-the-thing.md"
 TICKET = (
@@ -301,10 +301,12 @@ def change_config(root: Path) -> None:
     write(root, "lint.toml", "strict = false\n")
 
 
-def two_files(root: Path) -> None:
-    write(root, "src/b.py", "y = 1\ny = 2\n")
-    write(root, "src/c.py", "z = 1\n")
-    commit(root, "feat(core): two files")
+def malformed_change_ceiling(root: Path) -> None:
+    write(
+        root,
+        "quality/thresholds.toml",
+        THRESHOLDS.replace("decision_points = 2", "decision_points = -1"),
+    )
 
 
 def bad_subject(root: Path) -> None:
@@ -362,7 +364,11 @@ def fuzz_lister_crashes(root: Path) -> None:
 
 
 def lowered_threshold(root: Path) -> None:
-    write(root, "quality/thresholds.toml", THRESHOLDS.replace("lines = 2", "lines = 3"))
+    write(
+        root,
+        "quality/thresholds.toml",
+        THRESHOLDS.replace("decision_points = 2", "decision_points = 3"),
+    )
     commit(root, "chore(quality): raise the ceiling")
 
 
@@ -464,8 +470,13 @@ def merge_judge(argv: list[str]) -> int:
 
 
 def over_autonomous_size(root: Path) -> None:
-    write(root, "src/b.py", "B = 1\nC = 2\nD = 3\n")
-    commit(root, "feat(core): over autonomous line ceiling")
+    write(
+        root,
+        "src/b.py",
+        "def f(a, b, c):\n    if a:\n        return 1\n    if b:\n        return 2\n"
+        "    if c:\n        return 3\n    return 0\n",
+    )
+    commit(root, "feat(core): over autonomous decision-point ceiling")
     merge_ready.write_record(root, json.dumps(VERDICT))
     commit(root, "docs(core): the verdict record")
 
@@ -639,7 +650,7 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
     ("pins", pins.main, unpin, []),
     ("prose", prose.main, avoided_word, []),
     ("snapshots-check", snapshots.main, change_config, ["--check"]),
-    ("change-size", change_size.main, two_files, []),
+    ("change-size: malformed ceiling", change_size.main, malformed_change_ceiling, []),
     ("commits", commits.main, bad_subject, []),
     ("coverage", coverage_groups.main, uncovered, []),
     ("coverage: an LCOV report", coverage_groups.main, uncovered_in_lcov, IN_LCOV),

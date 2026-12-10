@@ -5201,14 +5201,13 @@ def legacy_change_ceiling(data: dict[str, object]) -> bool:
 
 def moved_change_ceiling(text: str | None) -> str:
     text = text or ""
-    fresh = tomllib.loads(template_file("quality/thresholds.toml"))["ceilings"]["change"]
     table = tomllib.loads(text).get("ceilings", {}).get("change", {})
     return change_size.with_ceilings(
         text,
         (
-            table.get("files", fresh["product_files"]),
-            table.get("lines", fresh["product_lines"]),
-            table.get("test_lines", fresh["test_lines"]),
+            table.get("files", 40),
+            table.get("lines", 2500),
+            table.get("test_lines", 10000),
         ),
     )
 
@@ -6000,7 +5999,7 @@ def upgrade_mutations() -> list[Mutation]:
         ),
         (
             "thresholds whose change ceiling still counts tests",
-            rewrite("quality/thresholds.toml", "product_files", "files"),
+            rewrite("quality/thresholds.toml", "decision_points", "files"),
         ),
         (
             "binding without a Test paths section",

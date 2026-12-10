@@ -6,11 +6,17 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+import application_types
+import architecture
 import expect_outputs
 import gatelib
 import markdown_text
 import owed
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 from ratchet_guards import dependencies
@@ -42,6 +48,8 @@ KEYS = (
     "test_lines",
     "product_files_hard",
     "product_lines_hard",
+    "decision_points",
+    "architecture_parts",
 )
 LEGACY = {"product_files": "files", "product_lines": "lines"}
 HARD_PAIRS = (
@@ -52,6 +60,17 @@ NO_ROW = (
     "change-size: the binding has no filled `## Test paths` section, so every changed line counts"
     " as product; write the globs of this repository's test files there, or `none: <reason>`"
 )
+_STRIP = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])*'"
+    r"|`(?:\\.|[^`\\])*`"
+    r"|/\*.*?\*/"
+    r"|//.*$"
+    r"|#.*$"
+)
+_DECISION = re.compile(
+    r"\b(?:else\s+if|if|elif|for|while|match|case|catch|except)\b|&&|\|\||\?\?|\?"
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +79,18 @@ class Size:
     product_lines: int = 0
     test_files: int = 0
     test_lines: int = 0
+    product_deleted: int = 0
+    decision_points_added: int = 0
+    decision_points_removed: int = 0
+    parts_touched: int = 0
+
+    @property
+    def net_product_lines(self) -> int:
+        return self.product_lines - self.product_deleted
+
+    @property
+    def decision_points_delta(self) -> int:
+        return self.decision_points_added - self.decision_points_removed
 
 
 @dataclass(frozen=True)
@@ -69,6 +100,8 @@ class Ceilings:
     test_lines: int | None = None
     product_files_hard: int | None = None
     product_lines_hard: int | None = None
+    decision_points: int | None = None
+    architecture_parts: int | None = None
 
     def recorded(self) -> bool:
         found = (
@@ -77,16 +110,24 @@ class Ceilings:
             self.test_lines,
             self.product_files_hard,
             self.product_lines_hard,
+            self.decision_points,
+            self.architecture_parts,
         )
         return any(value is not None for value in found)
 
-    @property
-    def hard_product_files(self) -> int | None:
-        return self.product_files if self.product_files_hard is None else self.product_files_hard
 
-    @property
-    def hard_product_lines(self) -> int | None:
-        return self.product_lines if self.product_lines_hard is None else self.product_lines_hard
+def decision_points(line: str) -> int:
+    return len(_DECISION.findall(_STRIP.sub(" ", line)))
+
+
+def is_deployed(binding: str | None) -> bool:
+    return bool(binding and "deployed" in application_types.life_events(binding))
+
+
+def is_net_negative_refactor(size: Size) -> bool:
+    return (
+        size.product_files > 0 and size.net_product_lines <= 0 and size.decision_points_delta <= 0
+    )
 
 
 def not_counted(
@@ -188,6 +229,17 @@ def test_globs(root: Path, base: str) -> list[str] | None:
     return test_paths(gatelib.show(root, base, str(gatelib.BINDING)))[0]
 
 
+def touched_parts(binding: str | None, product_paths: Iterable[str]) -> list[str]:
+    paths = tuple(product_paths)
+    if not paths:
+        return []
+    return [
+        name
+        for name, globs in architecture.part_paths(binding)
+        if any(gatelib.matches(path, list(globs)) for path in paths)
+    ]
+
+
 def _changes(
     root: Path, base: str, head: str | None = None
 ) -> list[tuple[str, str, str, str | None]]:
@@ -206,33 +258,106 @@ def _changes(
     return found
 
 
+def _diff_decision_points(
+    root: Path,
+    base: str,
+    head: str | None,
+    *,
+    counted_product: set[str],
+) -> tuple[int, int]:
+    if not counted_product:
+        return 0, 0
+    args = [
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "-U0",
+        "--find-renames",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        base,
+    ]
+    if head is not None:
+        args.append(head)
+    out = gatelib.git(root, *args) or ""
+    added = removed = 0
+    old_path: str | None = None
+    new_path: str | None = None
+    active = False
+    for line in out.splitlines():
+        if line.startswith("diff --git "):
+            old_path, new_path, active = None, None, False
+        elif line.startswith("@@ "):
+            target = new_path if new_path is not None else old_path
+            active = target in counted_product
+        elif active and line.startswith("+"):
+            added += decision_points(line[1:])
+        elif active and line.startswith("-"):
+            removed += decision_points(line[1:])
+        elif not active and line.startswith("--- a/"):
+            old_path = line.removeprefix("--- a/")
+        elif not active and line.startswith("+++ b/"):
+            new_path = line.removeprefix("+++ b/")
+    return added, removed
+
+
 def measure(root: Path, base: str, head: str | None = None) -> Size:
     binding = gatelib.show(root, base, str(gatelib.BINDING))
     tests = test_paths(binding)[0] or []
     excluded = [*generated_paths(binding)[0], *recorded_output_globs(binding)]
-    product, test = [0, 0], [0, 0]
+    product_files = product_lines = product_deleted = 0
+    test_files = test_lines = 0
+    dp_added = 0
+    tracked_product: set[str] = set()
+    all_product: set[str] = set()
     contract = dependencies.parse(binding)
 
     def skipped(path: str) -> bool:
         return not_counted(path, contract, excluded)
 
-    def add(path: str, lines: int) -> None:
-        kind = test if gatelib.matches(path, tests) else product
-        kind[0] += 1
-        kind[1] += lines
-
-    for added, _deleted, path, old in _changes(root, base, head):
+    for added, deleted, path, old in _changes(root, base, head):
         if skipped(path) and (old is None or skipped(old)):
             continue
-        add(path, int(added) if added != "-" else 0)
+        added_lines = int(added) if added != "-" else 0
+        deleted_lines = int(deleted) if deleted != "-" else 0
+        if gatelib.matches(path, tests):
+            test_files += 1
+            test_lines += added_lines
+        else:
+            product_files += 1
+            product_lines += added_lines
+            product_deleted += deleted_lines
+            tracked_product.add(path)
+            all_product.add(path)
     if head is None:
         untracked = (
             gatelib.git(root, "ls-files", "--others", "--exclude-standard", "-z", ":/") or ""
         )
         for path in (p for p in untracked.split("\0") if p and not skipped(p)):
             text = gatelib.read_text(root / path)
-            add(path, len(text.splitlines()) if text is not None else 0)
-    return Size(product[0], product[1], test[0], test[1])
+            lines = text.splitlines() if text is not None else []
+            if gatelib.matches(path, tests):
+                test_files += 1
+                test_lines += len(lines)
+            else:
+                product_files += 1
+                product_lines += len(lines)
+                dp_added += sum(decision_points(line) for line in lines)
+                all_product.add(path)
+    diff_added, diff_removed = _diff_decision_points(
+        root, base, head, counted_product=tracked_product
+    )
+    return Size(
+        product_files=product_files,
+        product_lines=product_lines,
+        test_files=test_files,
+        test_lines=test_lines,
+        product_deleted=product_deleted,
+        decision_points_added=dp_added + diff_added,
+        decision_points_removed=diff_removed,
+        parts_touched=len(touched_parts(binding, all_product)),
+    )
 
 
 def _limit(value: object) -> int | None:
@@ -266,57 +391,24 @@ def malformed(root: Path) -> list[str]:
             problems.append(
                 f"ceilings.change.{hard_key}: {hard} is below ceilings.change.{soft_key} ({soft})"
             )
+    problems.extend(generated_paths(gatelib.read_text(root / gatelib.BINDING))[1])
     return problems
 
 
-def over(size: Size, limits: Ceilings) -> list[str]:
+def over_autonomous(size: Size, limits: Ceilings, *, deployed: bool = True) -> list[str]:
+    if not deployed or is_net_negative_refactor(size):
+        return []
     measured = (
-        (
-            "product files",
-            "changed",
-            size.product_files,
-            limits.hard_product_files,
-            limits.product_files_hard is not None,
-        ),
-        (
-            "product lines",
-            "added",
-            size.product_lines,
-            limits.hard_product_lines,
-            limits.product_lines_hard is not None,
-        ),
-        ("test lines", "added", size.test_lines, limits.test_lines, False),
+        ("decision points", "added", size.decision_points_added, limits.decision_points),
+        ("architecture parts", "touched", size.parts_touched, limits.architecture_parts),
+        ("product files", "changed", size.product_files, limits.product_files),
+        ("product lines", "added", size.product_lines, limits.product_lines),
     )
     return [
-        f"{name}: {value} {unit}, {'hard ' if is_hard else ''}ceiling {limit}"
-        for name, unit, value, limit, is_hard in measured
-        if limit is not None and value > limit
+        f"{name}: {value} {unit}, over autonomous ceiling {ceiling}"
+        for name, unit, value, ceiling in measured
+        if ceiling is not None and value > ceiling
     ]
-
-
-def over_autonomous(size: Size, limits: Ceilings) -> list[str]:
-    measured = (
-        (
-            "product files",
-            "changed",
-            size.product_files,
-            limits.product_files,
-            limits.product_files_hard,
-        ),
-        (
-            "product lines",
-            "added",
-            size.product_lines,
-            limits.product_lines,
-            limits.product_lines_hard,
-        ),
-    )
-    items: list[str] = []
-    for name, unit, value, soft, hard in measured:
-        if soft is not None and value > soft:
-            cap = f" (hard ceiling {hard})" if hard is not None else ""
-            items.append(f"{name}: {value} {unit}, over autonomous ceiling {soft}{cap}")
-    return items
 
 
 def is_adoption(root: Path, base: str, head: str | None = None) -> bool:
@@ -366,19 +458,24 @@ def exemption(root: Path, base: str) -> str | None:
 
 def with_ceilings(
     text: str,
-    ceilings: tuple[int, int, int],
+    ceilings: tuple[int | None, int | None, int | None] = (None, None, None),
     *,
     hard: tuple[int | None, int | None] = (None, None),
+    decision_points: int | None = None,
+    architecture_parts: int | None = None,
 ) -> str:
     files, lines, tests = ceilings
     files_hard, lines_hard = hard
-    rows = [CEILINGS_TABLE, f"product_files = {files}"]
-    if files_hard is not None:
-        rows.append(f"product_files_hard = {files_hard}")
-    rows.append(f"product_lines = {lines}")
-    if lines_hard is not None:
-        rows.append(f"product_lines_hard = {lines_hard}")
-    rows.append(f"test_lines = {tests}")
+    pairs = (
+        ("decision_points", decision_points),
+        ("architecture_parts", architecture_parts),
+        ("product_files", files),
+        ("product_files_hard", files_hard),
+        ("product_lines", lines),
+        ("product_lines_hard", lines_hard),
+        ("test_lines", tests),
+    )
+    rows = [CEILINGS_TABLE, *(f"{key} = {value}" for key, value in pairs if value is not None)]
     body = "\n".join(rows) + "\n"
     pattern = re.compile(r"^\[ceilings\.change\]\n(?:[^\[\n][^\n]*\n|\n)*", re.MULTILINE)
     if pattern.search(text):
@@ -388,68 +485,109 @@ def with_ceilings(
 
 def record(
     root: Path,
-    ceilings: tuple[int, int, int],
+    ceilings: tuple[int | None, int | None, int | None] = (None, None, None),
     *,
     hard: tuple[int | None, int | None] = (None, None),
+    decision_points: int | None = None,
+    architecture_parts: int | None = None,
 ) -> int:
     files, lines, tests = ceilings
     files_hard, lines_hard = hard
     path = root / gatelib.THRESHOLDS
     path.parent.mkdir(parents=True, exist_ok=True)
     current = path.read_text(encoding="utf-8") if path.is_file() else ""
-    path.write_text(with_ceilings(current, ceilings, hard=hard), encoding="utf-8")
-    files_part = f"{files} product files" + (
-        f" (hard {files_hard})" if files_hard is not None else ""
+    path.write_text(
+        with_ceilings(
+            current,
+            ceilings,
+            hard=hard,
+            decision_points=decision_points,
+            architecture_parts=architecture_parts,
+        ),
+        encoding="utf-8",
     )
-    lines_part = f"{lines} product lines" + (
-        f" (hard {lines_hard})" if lines_hard is not None else ""
-    )
-    print(f"change-size: ceilings recorded, {files_part}, {lines_part}, {tests} test lines")
+    items: list[str] = []
+    if decision_points is not None:
+        items.append(f"{decision_points} decision points")
+    if architecture_parts is not None:
+        items.append(f"{architecture_parts} architecture parts")
+    if files is not None:
+        items.append(
+            f"{files} product files" + (f" (hard {files_hard})" if files_hard is not None else "")
+        )
+    if lines is not None:
+        items.append(
+            f"{lines} product lines" + (f" (hard {lines_hard})" if lines_hard is not None else "")
+        )
+    if tests is not None:
+        items.append(f"{tests} test lines")
+    print(f"change-size: ceilings recorded, {', '.join(items)}")
     return 0
 
 
-def _describe_limit(soft: int | None, hard: int | None) -> str:
-    if soft is not None and hard is not None and hard > soft:
-        return f"autonomous ceiling {soft}, hard ceiling {hard}"
-    effective = soft if hard is None else hard
-    return "no ceiling" if effective is None else f"ceiling {effective}"
+def _describe_metric(value: int, label: str, ceiling: int | None) -> str:
+    cap = "no ceiling" if ceiling is None else f"ceiling {ceiling}"
+    return f"{value} {label} ({cap})"
 
 
 def describe(size: Size, limits: Ceilings) -> str:
-    test_limit = "no ceiling" if limits.test_lines is None else f"ceiling {limits.test_lines}"
-    return (
-        f"change-size: {size.product_files} product files"
-        f" ({_describe_limit(limits.product_files, limits.product_files_hard)}),"
-        f" {size.product_lines} product lines"
-        f" ({_describe_limit(limits.product_lines, limits.product_lines_hard)}),"
-        f" {size.test_lines} test lines ({test_limit}) added"
-    )
+    files_cap = "" if limits.product_files is None else f" (ceiling {limits.product_files})"
+    lines_cap = "" if limits.product_lines is None else f", ceiling {limits.product_lines}"
+    parts = [
+        _describe_metric(
+            size.decision_points_added,
+            f"decision points added (delta {size.decision_points_delta:+d})",
+            limits.decision_points,
+        ),
+        _describe_metric(
+            size.parts_touched,
+            "architecture parts touched",
+            limits.architecture_parts,
+        ),
+        f"{size.product_files} product files{files_cap}",
+        f"{size.product_lines} product lines added ({size.net_product_lines:+d} net{lines_cap})",
+        f"{size.test_lines} test lines added",
+    ]
+    return "change-size: " + ", ".join(parts)
 
 
 def _set_ceilings(parser: argparse.ArgumentParser, root: Path, options: argparse.Namespace) -> int:
     given = (options.product_files, options.product_lines, options.test_lines)
-    if any(value is None for value in given):
-        parser.error("--set needs --product-files N, --product-lines N and --test-lines N")
     hard = (options.product_files_hard, options.product_lines_hard)
-    if (hard[0] is not None and hard[0] < given[0]) or (hard[1] is not None and hard[1] < given[1]):
+    primary = (options.decision_points, options.architecture_parts)
+    if all(value is None for value in (*primary, *given)):
+        parser.error(
+            "--set needs at least one ceiling (e.g. --decision-points N --architecture-parts N)"
+        )
+    if (hard[0] is not None and (given[0] is None or hard[0] < given[0])) or (
+        hard[1] is not None and (given[1] is None or hard[1] < given[1])
+    ):
         parser.error("hard ceilings cannot be below autonomous ceilings")
-    return record(root, (given[0], given[1], given[2]), hard=hard)
+    return record(
+        root,
+        given,
+        hard=hard,
+        decision_points=options.decision_points,
+        architecture_parts=options.architecture_parts,
+    )
 
 
-def _judge(root: Path, base: str, *, size: Size, limits: Ceilings) -> int:
+def _judge(root: Path, base: str, *, size: Size, limits: Ceilings, deployed: bool) -> int:
     if reason := exemption(root, base):
         print(f"change-size: {reason}")
         return 0
-    if reasons := over(size, limits):
+    if not deployed:
+        print("change-size: pre-deployed (no life:deployed in binding); size reported only")
+        return 0
+    if is_net_negative_refactor(size):
         print(
-            "change-size: split the change into smaller slices; do not compress formatting,"
-            " weaken tests, or line-golf product code or tests to squeeze under the ceiling"
+            f"change-size: net-negative refactor (net {size.net_product_lines:+d} product lines,"
+            f" {size.decision_points_delta:+d} decision points); exempt"
         )
-        return gatelib.report("change-size", reasons, base)
-    for warning in over_autonomous(size, limits):
+        return 0
+    for warning in over_autonomous(size, limits, deployed=True):
         print(
-            f"change-size: warning: {warning}; passes green, requires owner merge"
-            " (do not split or trim while within hard ceiling)"
+            f"change-size: warning: {warning}; passes green, escalates to merge: owner (ADR 0124)"
         )
     return gatelib.report("change-size", [], base)
 
@@ -459,11 +597,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--root", default=".")
     parser.add_argument("--base")
     parser.add_argument("--set", action="store_true")
+    parser.add_argument("--decision-points", type=int)
+    parser.add_argument("--architecture-parts", type=int)
     parser.add_argument("--product-files", type=int)
     parser.add_argument("--product-files-hard", type=int)
     parser.add_argument("--product-lines", type=int)
     parser.add_argument("--product-lines-hard", type=int)
     parser.add_argument("--test-lines", type=int)
+    parser.add_argument("--enforce-pre-deployed", action="store_true")
     options = parser.parse_args(argv[1:])
     root = Path(options.root).resolve()
     if options.set:
@@ -474,18 +615,20 @@ def main(argv: list[str]) -> int:
     if base is None:
         print("change-size: no base commit yet")
         return 0
+    binding = gatelib.show(root, base, str(gatelib.BINDING))
     size = measure(root, base)
     limits = ceilings(root)
     print(describe(size, limits))
-    if test_globs(root, base) is None:
+    if test_paths(binding)[0] is None:
         print(NO_ROW)
     if not limits.recorded():
         print(
-            "change-size: no ceiling recorded; `--set --product-files N --product-lines N"
-            " --test-lines N` records them"
+            "change-size: no ceiling recorded; `--set --decision-points N"
+            " --architecture-parts N` records them"
         )
         return 0
-    return _judge(root, base, size=size, limits=limits)
+    deployed = options.enforce_pre_deployed or is_deployed(binding)
+    return _judge(root, base, size=size, limits=limits, deployed=deployed)
 
 
 if __name__ == "__main__":

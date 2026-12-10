@@ -146,22 +146,8 @@ def test_a_speed_section_that_lists_nothing_gains_the_shard_count_below_its_text
 
 
 THRESHOLDS = "quality/thresholds.toml"
-LIVE_CEILING = (
-    "[ceilings.change]\n"
-    "product_files = 40\n"
-    "product_files_hard = 80\n"
-    "product_lines = 2500\n"
-    "product_lines_hard = 5000\n"
-    "test_lines = 10000\n"
-)
-COMMENTED_CEILING = (
-    "# [ceilings.change]\n"
-    "# product_files = 40\n"
-    "# product_files_hard = 80\n"
-    "# product_lines = 2500\n"
-    "# product_lines_hard = 5000\n"
-    "# test_lines = 10000\n"
-)
+LIVE_CEILING = "[ceilings.change]\ndecision_points = 100\narchitecture_parts = 4\n"
+COMMENTED_CEILING = "# [ceilings.change]\n# decision_points = 100\n# architecture_parts = 4\n"
 OLDER_CEILING = "[ceilings.change]\nfiles = 40\nlines = 1500\n"
 
 

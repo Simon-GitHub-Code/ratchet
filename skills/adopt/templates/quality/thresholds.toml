@@ -1,6 +1,3 @@
 [ceilings.change]
-product_files = 40
-product_files_hard = 80
-product_lines = 2500
-product_lines_hard = 5000
-test_lines = 10000
+decision_points = 100
+architecture_parts = 4

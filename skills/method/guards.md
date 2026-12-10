@@ -201,7 +201,7 @@ When the merge base or default-branch tip declares `- Stakes: high-consequence` 
 
 ### Over the autonomous change-size ceiling
 
-When `quality/thresholds.toml` at the merge base records `[ceilings.change]`, a change whose added hand-written product lines or touched product files exceed `product_lines` or `product_files` (measured from the merge base's `## Test paths`, `## Recorded outputs`, and lockfiles; excluding verified safeguard bindings) returns `size` and waits for the owner's merge (ADR 0104). When `product_lines_hard` or `product_files_hard` is set above the autonomous ceiling, changes in that band pass `change-size` with a warning instead of failing red, while changes above the hard ceiling still fail `change-size` red.
+When `quality/thresholds.toml` at the merge base records `[ceilings.change]` and the binding declares `deployed` under `- Life events:`, a net-positive change whose added product decision points (`decision_points`), touched declared `## Architecture` parts (`architecture_parts`), or optional legacy `product_lines` / `product_files` exceed the ceiling (measured from the merge base's `## Test paths`, `## Recorded outputs`, and lockfiles; excluding verified safeguard bindings) returns `size` and waits for the owner's merge (ADR 0104, ADR 0124). `change-size` itself passes green with a warning and never fails CI red on raw lines, files, decision points, or touched parts. Net-negative refactors (`net_product_lines <= 0` and `decision_points_delta <= 0`) and pre-`life:deployed` greenfield builds are exempt automatically.
 
 ### A dispute
 

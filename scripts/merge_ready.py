@@ -1535,6 +1535,14 @@ def stakes_reasons(change: Change) -> list[Reason]:
     ]
 
 
+def is_deployed(change: Change) -> bool:
+    return any(
+        change_size.is_deployed(text)
+        for text in (change.before(BINDING), change.tip(BINDING))
+        if text is not None
+    )
+
+
 def size_reasons(change: Change) -> list[Reason]:
     text = change.before(THRESHOLDS)
     if text is None:
@@ -1550,9 +1558,9 @@ def size_reasons(change: Change) -> list[Reason]:
     return [
         Reason(
             "size",
-            f"{item}; the owner merges changes past the autonomous ceiling (ADR 0104)",
+            f"{item}; the owner merges changes past the autonomous ceiling (ADR 0124)",
         )
-        for item in change_size.over_autonomous(size, limits)
+        for item in change_size.over_autonomous(size, limits, deployed=is_deployed(change))
     ]
 
 

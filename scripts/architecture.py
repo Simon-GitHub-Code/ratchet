@@ -84,6 +84,22 @@ def composition_root_problems(binding: str) -> list[str]:
     return []
 
 
+def part_paths(binding: str | None) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not binding:
+        return ()
+    table = markdown_text.table(binding, SECTION)
+    if table is None or table.header != COLUMNS:
+        return ()
+    parts: list[tuple[str, tuple[str, ...]]] = []
+    for name, path, _uses in table.rows:
+        if not name or name.startswith(PLACEHOLDER) or path.startswith(PLACEHOLDER):
+            continue
+        globs = tuple(item.strip() for item in markdown_text.ticked(path) if item.strip())
+        if globs:
+            parts.append((name, globs))
+    return tuple(parts)
+
+
 def _part_problems(binding: str) -> list[str]:
     table = markdown_text.table(binding, SECTION)
     rows = [] if table is None or table.header != COLUMNS else list(table.rows)

@@ -194,9 +194,9 @@ def change_size_note(root: Path) -> str:
     if not thresholds.is_file():
         return ""
     raw = thresholds.read_text(encoding="utf-8", errors="replace")
-    if "_hard" not in raw:
+    if "ceilings" not in raw:
         return ""
-    import tomllib  # noqa: PLC0415 # -- only needed when hard ceilings are configured
+    import tomllib  # noqa: PLC0415 # -- only needed when ceilings are configured
 
     try:
         data = tomllib.loads(raw)
@@ -206,30 +206,21 @@ def change_size_note(root: Path) -> str:
     table = ceilings.get("change") if isinstance(ceilings, dict) else None
     if not isinstance(table, dict):
         return ""
-    pairs = (
-        (
-            _int_ceiling(table, "product_lines", "lines"),
-            _int_ceiling(table, "product_lines_hard"),
-            "added hand-written product lines",
-        ),
-        (
-            _int_ceiling(table, "product_files", "files"),
-            _int_ceiling(table, "product_files_hard"),
-            "product files",
-        ),
+    metrics = (
+        (_int_ceiling(table, "decision_points"), "added decision points"),
+        (_int_ceiling(table, "architecture_parts"), "touched architecture parts"),
+        (_int_ceiling(table, "product_lines", "lines"), "added product lines"),
+        (_int_ceiling(table, "product_files", "files"), "product files"),
     )
-    parts = [
-        f"{soft} autonomous / {hard} hard {label}"
-        for soft, hard, label in pairs
-        if soft is not None and hard is not None and hard > soft
-    ]
+    parts = [f"{limit} {label}" for limit, label in metrics if limit is not None]
     if not parts:
         return ""
     return (
-        f"Change size (ADR 0104): {', '.join(parts)}. "
-        "Do not split, trim, or refuse coherent work to stay under the autonomous ceiling; "
-        "changes between autonomous and hard pass change-size with a warning and route to "
-        "owner merge."
+        f"Change size (ADR 0124): soft escalation at {', '.join(parts)}. "
+        "`change-size` never fails CI red on raw lines, files, decision points, or parts; "
+        "changes past these ceilings route to owner merge (`merge: owner`) once `deployed`, "
+        "while net-negative refactors and pre-`deployed` builds are exempt. "
+        "Do not split, trim, or line-golf coherent work to chase raw line counts."
     )
 
 

@@ -559,7 +559,9 @@ def test_change_size_does_not_count_snapshots_or_mise_locks(tmp_path: Path, caps
     )
     assert change_size.measure(root, "main") == change_size.Size(1, 2)
     assert run(change_size, root) == 0
-    assert "1 product files (ceiling 2), 2 product lines (ceiling 5)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 product files (ceiling 2)" in out
+    assert "2 product lines added (+2 net, ceiling 5)" in out
 
 
 def owed_entries(count: int) -> str:
@@ -587,7 +589,9 @@ def test_change_size_does_not_count_the_ledger_of_owed_findings(
     commit(root, "chore(method): bind the comments lister")
     assert change_size.measure(root, "main") == change_size.Size(1, 1), "the code, no ledger line"
     assert run(change_size, root) == 0
-    assert "1 product files (ceiling 2), 1 product lines (ceiling 5)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 product files (ceiling 2)" in out
+    assert "1 product lines added (+1 net, ceiling 5)" in out
 
 
 def test_change_size_does_not_count_the_lockfiles_the_merge_bases_binding_names(
@@ -627,11 +631,20 @@ def test_change_size_counts_a_moved_file_by_its_changed_lines(tmp_path: Path) ->
     (root / "docs/features/f/spec.md").rename(root / "docs/features/f/plan.md")
     (root / "docs/features/f/plan.md").rename(root / "plan.txt")
     commit(root, "refactor(core): move a")
-    assert change_size.measure(root, "main") == change_size.Size(2, 1), "the edit, no record"
+    assert change_size.measure(root, "main") == change_size.Size(2, 1, product_deleted=1), (
+        "the edit, no record"
+    )
 
 
 def test_change_size_measures_against_the_ceiling(tmp_path: Path, capsys: Out) -> None:
-    root = repository(tmp_path, {"a.txt": "1\n2\n", "bin": "x"})
+    root = repository(
+        tmp_path,
+        {
+            "docs/process/binding.md": "# Binding\n\n- Life events: deployed\n",
+            "a.txt": "1\n2\n",
+            "bin": "x",
+        },
+    )
     assert run(change_size, root) == 0
     assert "no base commit yet" in capsys.readouterr().out
     commit(root, "feat(core): second")
@@ -640,7 +653,9 @@ def test_change_size_measures_against_the_ceiling(tmp_path: Path, capsys: Out) -
     write(root, "new.txt", "n\n")
     (root / "bin").write_bytes(b"\x00\x01")
     (root / "blob").write_bytes(b"\x00\x01")
-    assert change_size.measure(root, "main") == change_size.Size(4, 3), "binaries are files"
+    assert change_size.measure(root, "main") == change_size.Size(4, 3, product_deleted=1), (
+        "binaries are files"
+    )
     assert run(change_size, root) == 0
     assert "no ceiling recorded" in capsys.readouterr().out
     assert (
@@ -648,14 +663,16 @@ def test_change_size_measures_against_the_ceiling(tmp_path: Path, capsys: Out) -
             change_size,
             root,
             "--set",
-            "--product-files",
-            "2",
-            "--product-lines",
-            "10",
-            "--test-lines",
-            "50",
+            "--decision-points",
+            "100",
+            "--architecture-parts",
+            "4",
         )
         == 0
+    )
+    assert "100 decision points, 4 architecture parts" in capsys.readouterr().out
+    assert change_size.ceilings(root) == change_size.Ceilings(
+        decision_points=100, architecture_parts=4
     )
     assert (
         run(
@@ -672,13 +689,16 @@ def test_change_size_measures_against_the_ceiling(tmp_path: Path, capsys: Out) -
         == 0
     )
     assert change_size.ceilings(root) == change_size.Ceilings(3, 10, 50)
-    assert run(change_size, root) == 1
-    assert "product files: 5 changed, ceiling 3" in capsys.readouterr().out, "the new file counts"
+    assert run(change_size, root) == 0
+    out = capsys.readouterr().out
+    assert "change-size: warning: product files: 5 changed, over autonomous ceiling 3" in out
+    assert "escalates to merge: owner" in out
     commit(root, "chore(method): adopt the ratchet method")
     assert run(change_size, root) == 0
     assert "exempt" in capsys.readouterr().out
     commit(root, "feat(core): more")
-    assert run(change_size, root) == 1
+    assert run(change_size, root) == 0
+    assert "change-size: warning: product files: 5 changed" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         run(change_size, root, "--set")
 
@@ -687,7 +707,7 @@ def test_change_size_exempts_safeguard_only_when_it_binds_a_later_row(
     tmp_path: Path, capsys: Out
 ) -> None:
     binding = (
-        "# Binding\n\n## Gates\n\n"
+        "# Binding\n\n- Life events: deployed\n\n## Gates\n\n"
         "| Question | Tool | Tier | Threshold source | Entry point |\n"
         "| --- | --- | --- | --- | --- |\n"
         "| load smoke | later: code:entry-point | 1 | | `just load-smoke` |\n"
@@ -702,7 +722,10 @@ def test_change_size_exempts_safeguard_only_when_it_binds_a_later_row(
     branch(root)
     write(root, "a.txt", "1\n2\n3\n4\n5\n6\n")
     commit(root, "chore(method): safeguard spoofed without binding")
-    assert run(change_size, root) == 1, "spoofing the commit subject without binding stays red"
+    assert run(change_size, root) == 0
+    assert "change-size: warning:" in capsys.readouterr().out, (
+        "spoofing the commit subject without binding still escalates"
+    )
 
     write(
         root,
@@ -710,7 +733,10 @@ def test_change_size_exempts_safeguard_only_when_it_binds_a_later_row(
         binding.replace("later: code:entry-point", "none: skipped"),
     )
     commit(root, "chore(method): safeguard none is not bound")
-    assert run(change_size, root) == 1, "moving later: to none: is not a safeguard binding"
+    assert run(change_size, root) == 0
+    assert "change-size: warning:" in capsys.readouterr().out, (
+        "moving later: to none: is not a safeguard binding"
+    )
 
     write(
         root,
@@ -719,10 +745,15 @@ def test_change_size_exempts_safeguard_only_when_it_binds_a_later_row(
     )
     commit(root, "chore(method): safeguard entry-point")
     assert run(change_size, root) == 0
-    assert "the safeguard binding is exempt" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "the safeguard binding is exempt" in out
+    assert "warning:" not in out
 
     commit(root, "feat(core): mixed commit")
-    assert run(change_size, root) == 1, "mixing a feature commit revokes the safeguard exemption"
+    assert run(change_size, root) == 0
+    assert "change-size: warning:" in capsys.readouterr().out, (
+        "mixing a feature commit revokes the safeguard exemption"
+    )
 
 
 def test_change_size_ceilings_are_rewritten_in_place() -> None:
@@ -734,11 +765,32 @@ def test_change_size_ceilings_are_rewritten_in_place() -> None:
     ), "the older keys go with the table"
     assert change_size.with_ceilings("", (3, 4, 5)) == after
     assert change_size.with_ceilings("[x]\ny = 1\n", (3, 4, 5)) == f"[x]\ny = 1\n\n{after}"
-    size, limits = change_size.Size(2, 2, 0, 9), change_size.Ceilings(None, 1, 8)
-    assert change_size.over(size, limits) == [
-        "product lines: 2 added, ceiling 1",
-        "test lines: 9 added, ceiling 8",
+    assert (
+        change_size.with_ceilings("", decision_points=100, architecture_parts=4)
+        == "[ceilings.change]\ndecision_points = 100\narchitecture_parts = 4\n"
+    )
+    size = change_size.Size(
+        product_files=2,
+        product_lines=2,
+        decision_points_added=12,
+        parts_touched=5,
+    )
+    limits = change_size.Ceilings(None, 1, 8, decision_points=10, architecture_parts=4)
+    assert change_size.over_autonomous(size, limits, deployed=True) == [
+        "decision points: 12 added, over autonomous ceiling 10",
+        "architecture parts: 5 touched, over autonomous ceiling 4",
+        "product lines: 2 added, over autonomous ceiling 1",
     ]
+    assert change_size.over_autonomous(size, limits, deployed=False) == []
+    refactor = change_size.Size(
+        product_files=90,
+        product_lines=20,
+        product_deleted=50,
+        decision_points_added=12,
+        decision_points_removed=15,
+        parts_touched=6,
+    )
+    assert change_size.over_autonomous(refactor, limits, deployed=True) == []
 
 
 def test_change_size_ignores_non_integer_ceilings(tmp_path: Path) -> None:
@@ -750,6 +802,10 @@ def test_change_size_ignores_non_integer_ceilings(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "case",
     [
+        ("decision_points = -1", "ceilings.change.decision_points"),
+        ("decision_points = true", "ceilings.change.decision_points"),
+        ("architecture_parts = 1.5", "ceilings.change.architecture_parts"),
+        ("architecture_parts = -2", "ceilings.change.architecture_parts"),
         ("product_files = 9.5", "ceilings.change.product_files"),
         ("test_lines = true", "ceilings.change.test_lines"),
         ("test_lines = -1", "ceilings.change.test_lines"),
@@ -791,7 +847,11 @@ def test_change_size_on_the_default_branch_reports_a_merge_it_cannot_reopen(
     tmp_path: Path, capsys: Out
 ) -> None:
     root = repository(
-        tmp_path, {"quality/thresholds.toml": "[ceilings.change]\nfiles = 1\nlines = 1\n"}
+        tmp_path,
+        {
+            "docs/process/binding.md": "# Binding\n\n- Life events: deployed\n",
+            "quality/thresholds.toml": "[ceilings.change]\nfiles = 1\nlines = 1\n",
+        },
     )
     branch(root, "feature/1-big")
     write(root, "a.py", "a = 1\nb = 2\nc = 3\n")
@@ -801,17 +861,29 @@ def test_change_size_on_the_default_branch_reports_a_merge_it_cannot_reopen(
     assert run(change_size, root) == 0
     assert "already judged" in capsys.readouterr().out
     write(root, "b.py", "x = 1\ny = 2\n")
-    assert run(change_size, root) == 1, "uncommitted work on the default branch is still judged"
+    assert run(change_size, root) == 0
+    assert "change-size: warning:" in capsys.readouterr().out, (
+        "uncommitted work on the default branch is still judged"
+    )
     commit(root, "feat(core): direct")
-    assert run(change_size, root) == 1, "a direct commit on the default branch is still judged"
+    assert run(change_size, root) == 0
+    assert "change-size: warning:" in capsys.readouterr().out, (
+        "a direct commit on the default branch is still judged"
+    )
 
 
-BINDING_WITH_ROW = "# Binding\n\n## Test paths\n\nWhy.\n\n- Tests: {row}\n\n## Limits\n"
+BINDING_WITH_ROW = (
+    "# Binding\n\n- Life events: deployed\n\n## Test paths\n\nWhy.\n\n- Tests: {row}\n\n## Limits\n"
+)
 CEILINGS = "[ceilings.change]\nproduct_files = 2\nproduct_lines = 5\ntest_lines = 20\n"
 
 
 def sized(tmp_path: Path, row: str | None) -> Path:
-    binding = BINDING_WITH_ROW.format(row=row) if row is not None else "# Binding\n\n## Limits\n"
+    binding = (
+        BINDING_WITH_ROW.format(row=row)
+        if row is not None
+        else "# Binding\n\n- Life events: deployed\n\n## Limits\n"
+    )
     root = repository(
         tmp_path, {"docs/process/binding.md": binding, "quality/thresholds.toml": CEILINGS}
     )
@@ -842,17 +914,19 @@ def test_a_change_cannot_widen_what_it_exempts_by_writing_the_test_paths_row_its
     assert change_size.test_globs(root, "main") is None
 
 
-def test_change_size_is_red_on_product_lines_and_on_a_runaway_of_tests_alone(
+def test_change_size_warns_green_on_product_lines_and_never_fails_on_test_lines(
     tmp_path: Path, capsys: Out
 ) -> None:
     root = sized(tmp_path, "`tests/**`, `**/*.test.ts`")
     write(root, "src/b.py", "".join(f"p{n} = 1\n" for n in range(3)))
-    assert run(change_size, root) == 1
-    assert "product lines: 6 added, ceiling 5" in capsys.readouterr().out
+    assert run(change_size, root) == 0
+    out = capsys.readouterr().out
+    assert "change-size: warning: product lines: 6 added, over autonomous ceiling 5" in out
+    assert "escalates to merge: owner" in out
     (root / "src/b.py").unlink()
     write(root, "tests/test_b.py", "".join(f"u{n} = 1\n" for n in range(9)))
-    assert run(change_size, root) == 1
-    assert "test lines: 21 added, ceiling 20" in capsys.readouterr().out
+    assert run(change_size, root) == 0
+    assert "warning:" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("row", [None, "<globs of the tests>", "", "tests/**", "none: no"])
@@ -862,10 +936,10 @@ def test_change_size_counts_everything_as_product_without_a_filled_row(
     root = sized(tmp_path, row)
     assert change_size.test_globs(root, "main") is None
     assert change_size.measure(root, "main") == change_size.Size(3, 15)
-    assert run(change_size, root) == 1
+    assert run(change_size, root) == 0
     out = capsys.readouterr().out
     assert "no filled `## Test paths` section" in out
-    assert "product files: 3 changed, ceiling 2" in out
+    assert "change-size: warning: product files: 3 changed, over autonomous ceiling 2" in out
 
 
 def test_change_size_reads_none_as_no_test_paths_and_says_nothing_is_missing(
@@ -902,7 +976,7 @@ def test_change_size_counts_added_lines_only_and_excludes_generated_and_recorded
     tmp_path: Path, capsys: Out
 ) -> None:
     binding = (
-        "# Binding\n\n## Test paths\n\n"
+        "# Binding\n\n- Life events: deployed\n\n## Test paths\n\n"
         "- Tests: `tests/**`\n"
         "- Generated: `contracts/**/*.json`\n\n"
         "## Recorded outputs\n\n"
@@ -928,10 +1002,14 @@ def test_change_size_counts_added_lines_only_and_excludes_generated_and_recorded
     write(root, "snapshots/out.txt", "".join(f"row {n}\n" for n in range(300)))
     write(root, "src/inline.py", "expect(1)\n")
     commit(root, "refactor(core): shrink code and regenerate artefacts")
-    assert change_size.measure(root, "main") == change_size.Size(2, 3)
-    assert change_size.measure(root, "main", "HEAD") == change_size.Size(2, 3)
+    expected = change_size.Size(2, 3, product_deleted=40)
+    assert change_size.measure(root, "main") == expected
+    assert change_size.measure(root, "main", "HEAD") == expected
     assert run(change_size, root) == 0
-    assert "2 product files (ceiling 2), 3 product lines (ceiling 5)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "2 product files (ceiling 2)" in out
+    assert "3 product lines added (-37 net, ceiling 5)" in out
+    assert "net-negative refactor" in out
 
 
 def test_change_size_generated_paths_validation_and_merge_base_immutability(tmp_path: Path) -> None:
@@ -965,6 +1043,13 @@ def test_change_size_generated_paths_validation_and_merge_base_immutability(tmp_
     write(
         root,
         "docs/process/binding.md",
+        "# B\n\n## Test paths\n\n- Tests: `tests/**`\n- Generated: `*`\n",
+    )
+    assert run(change_size, root) == 1, "malformed - Generated: glob fails red"
+
+    write(
+        root,
+        "docs/process/binding.md",
         "# B\n\n## Test paths\n\n- Tests: `tests/**`\n- Generated: `src/**`\n",
     )
     write(root, "src/big.py", "".join(f"x{n} = {n}\n" for n in range(10)))
@@ -973,45 +1058,102 @@ def test_change_size_generated_paths_validation_and_merge_base_immutability(tmp_
     )
 
 
-def test_change_size_two_tier_warns_between_autonomous_and_hard_ceilings_and_blocks_past_hard(
+ARCH_BINDING = (
+    "# Binding\n\n- Life events: {events}\n\n## Architecture\n\n"
+    "| Part | Path | May depend on |\n"
+    "| --- | --- | --- |\n"
+    "| <part> | <glob> | nothing |\n"
+    "| empty | no-backticks | nothing |\n"
+    "| core | `src/core/**` | nothing |\n"
+    "| api | `src/api/**` | core |\n"
+    "| web | `src/web/**` | api |\n\n"
+    "## Test paths\n\n- Tests: `tests/**`\n"
+)
+
+
+def test_change_size_counts_decision_points_and_architecture_parts_and_warns_green(
     tmp_path: Path, capsys: Out
 ) -> None:
-    thresholds = (
-        "[ceilings.change]\n"
-        "product_files = 1\n"
-        "product_files_hard = 3\n"
-        "product_lines = 4\n"
-        "product_lines_hard = 10\n"
-        "test_lines = 20\n"
-    )
+    assert change_size.decision_points("x = 1") == 0
+    assert change_size.decision_points('msg = "if a && b ? c : d"  # for while') == 0
+    assert change_size.decision_points("s = 'elif catch' // match case") == 0
+    assert change_size.decision_points("/* if || && */ foo_if = endif") == 0
+    assert change_size.decision_points("`if && ?`") == 0
+    assert change_size.decision_points("if a && b || c:") == 3
+    assert change_size.decision_points("else if (x ? y : z ?? w) {") == 3
+    assert change_size.decision_points("elif x: for i in y: while z: match a: case 1:") == 5
+    assert change_size.decision_points("try {} catch (e) {} except ValueError:") == 2
+    assert change_size.touched_parts(None, []) == []
+    assert change_size.touched_parts("# B\n", ["src/a.py"]) == []
+
+    thresholds = "[ceilings.change]\ndecision_points = 3\narchitecture_parts = 2\n"
     root = repository(
-        tmp_path,
+        tmp_path / "deployed",
         {
-            "docs/process/binding.md": BINDING_WITH_ROW.format(row="`tests/**`"),
+            "docs/process/binding.md": ARCH_BINDING.format(events="deployed"),
             "quality/thresholds.toml": thresholds,
+            "src/core/old.py": (
+                "def old(a, b):\n    if a:\n        return 1\n    if b:\n        return 2\n"
+            ),
+            "src/core/drop.py": "def drop(x):\n    if x:\n        return 1\n    return 0\n",
         },
     )
     branch(root)
-    write(root, "src/a.py", "".join(f"a{n} = {n}\n" for n in range(6)))
-    write(root, "src/b.py", "b = 1\n")
+    write(
+        root,
+        "src/core/old.py",
+        "def old(a, b, c, d):\n    if a:\n        return 1\n    elif b:\n        return 2\n"
+        "    for x in c:\n        while d:\n            return x\n",
+    )
+    (root / "src/core/drop.py").unlink()
+    commit(root, "feat(core): add branches and remove drop")
+    write(root, "src/api/route.py", "def handle(x):\n    return 1 if x else 0\n")
+    write(root, "src/web/view.py", "VIEW = 1\n")
+    write(root, "tests/test_view.py", "if True:\n    assert 1\n")
+    measured = change_size.measure(root, "main")
+    assert measured.parts_touched == 3
+    assert measured.decision_points_added == 4
+    assert measured.decision_points_removed == 2
+    assert measured.decision_points_delta == 2
     assert run(change_size, root) == 0
     out = capsys.readouterr().out
-    assert "autonomous ceiling 1, hard ceiling 3" in out
-    assert "autonomous ceiling 4, hard ceiling 10" in out
-    assert "change-size: warning: product files: 2 changed, over autonomous ceiling 1" in out
-    assert "change-size: warning: product lines: 7 added, over autonomous ceiling 4" in out
-    assert "requires owner merge" in out
-    assert "do not split or trim while within hard ceiling" in out
+    assert "4 decision points added (delta +2) (ceiling 3)" in out
+    assert "3 architecture parts touched (ceiling 2)" in out
+    assert "change-size: warning: decision points: 4 added, over autonomous ceiling 3" in out
+    assert "change-size: warning: architecture parts: 3 touched, over autonomous ceiling 2" in out
+    assert "passes green, escalates to merge: owner (ADR 0124)" in out
 
-    write(root, "src/c.py", "".join(f"c{n} = {n}\n" for n in range(5)))
-    write(root, "src/d.py", "d = 1\n")
-    assert run(change_size, root) == 1
-    out = capsys.readouterr().out
-    assert "product files: 4 changed, hard ceiling 3" in out
-    assert "product lines: 13 added, hard ceiling 10" in out
-    assert "split the change into smaller slices" in out
-    assert "weaken tests" in out
-    assert "line-golf product code or tests" in out
+
+def test_change_size_exempts_pre_deployed_unless_enforced(tmp_path: Path, capsys: Out) -> None:
+    thresholds = "[ceilings.change]\ndecision_points = 3\narchitecture_parts = 2\n"
+    pre = repository(
+        tmp_path / "pre-deployed",
+        {
+            "docs/process/binding.md": ARCH_BINDING.format(events="none"),
+            "quality/thresholds.toml": thresholds,
+        },
+    )
+    branch(pre)
+    write(
+        pre,
+        "src/core/a.py",
+        "if a:\n    pass\nelif b:\n    pass\nfor x in y:\n    pass\nwhile z:\n    pass\n",
+    )
+    write(pre, "src/api/b.py", "B = 1\n")
+    write(pre, "src/web/c.py", "C = 1\n")
+    assert run(change_size, pre) == 0
+    pre_out = capsys.readouterr().out
+    assert "pre-deployed" in pre_out
+    assert "warning:" not in pre_out
+
+    assert run(change_size, pre, "--enforce-pre-deployed") == 0
+    enforced_out = capsys.readouterr().out
+    assert "change-size: warning: decision points: 4 added, over autonomous ceiling 3" in (
+        enforced_out
+    )
+    assert "change-size: warning: architecture parts: 3 touched, over autonomous ceiling 2" in (
+        enforced_out
+    )
 
 
 def test_change_size_rejects_hard_ceiling_below_autonomous_ceiling_and_supports_set_hard(
