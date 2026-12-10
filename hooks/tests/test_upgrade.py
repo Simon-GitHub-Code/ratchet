@@ -1723,3 +1723,27 @@ def test_a_repository_with_only_an_offered_finding_reports_zero_owed(
     assert conformance.OWN_JOB_LIST in out
     assert "0 items are owed, 0 red, and 1 offered;" in verdict(out)
     assert "The project owes" not in plain(out)
+
+
+def test_upgrade_records_legacy_bite_missing_expect_as_owed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = repos.repository(tmp_path / "repo")
+    shutil.copytree(pristine(), root, symlinks=True, dirs_exist_ok=True)
+    bites = root / "quality/bites.toml"
+    bites.write_text(
+        bites.read_text(encoding="utf-8").replace('expect = "a fault"\n', "", 1),
+        encoding="utf-8",
+    )
+    repos.git(root, "add", "-A")
+    repos.git(root, "commit", "-q", "-m", "chore: legacy bite without expect")
+    assert any("has no 'expect' diagnostic pattern" in line for line in conformance.failures(root))
+    repos.branch(root, "upgrade")
+    capsys.readouterr()
+    assert upgrade.main(["upgrade.py", "--root", str(root), "--apply"]) == 0
+    entries = owed.read(root).entries
+    assert any(
+        entry.rule == "bites" and "has no 'expect' diagnostic pattern" in entry.problem
+        for entry in entries
+    )
+    assert conformance.run(root) == 0

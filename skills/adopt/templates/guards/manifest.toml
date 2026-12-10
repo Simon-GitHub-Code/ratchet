@@ -94,6 +94,17 @@ paths = [
 ]
 
 [[group]]
+name = "test-contracts"
+reason = "Contract, regression, acceptance and ground-truth tests lock in promised behaviour: an agent adds new files or appends new test cases, and modifying or deleting existing contract tests or ground-truth fixtures goes to the owner."
+edit = "append"
+paths = [
+    "tests/contracts/**",
+    "tests/regressions/**",
+    "tests/acceptance/**",
+    "tests/ground-truth/**",
+]
+
+[[group]]
 name = "decisions"
 reason = "The agent instructions, the glossary map, the design records, the process documents and the skills' records (tracker, labels, doc layout) are the standards every review judges against."
 paths = [

@@ -115,6 +115,15 @@ SHIPPED = re.compile(r"`ratchet` plugin `[^`]+`(?: and `[^`]+`)*")
 FORMAT_QUESTION = "format"
 RECORD_CHECK_SLUG = "ratchet-verdict-format-check"
 RECORD_CHECK_NAME = "accepts verdict record"
+DEFAULT_FORBIDDEN_CRASHES: tuple[str, ...] = (
+    "SyntaxError",
+    "IndentationError",
+    "ImportError",
+    "ModuleNotFoundError",
+    "command not found",
+    "No such file or directory",
+    "Permission denied",
+)
 REJECTED_RECORD = (
     "the format gate rejects the record the record step writes"
     " (docs/features/<slug>/verdict.json); leave docs/features/*/verdict.json out of the"
@@ -695,7 +704,7 @@ def refusal(
 class Bite:
     gate: str
     name: str
-    expect: str
+    expect: str | tuple[str, ...]
     fault: Fault
     args: tuple[str, ...] = ()
     commit: bool = False
@@ -705,6 +714,8 @@ class Bite:
     stage: bool = False
     weight: int | None = None
     reads: tuple[str, ...] = ()
+    forbid: tuple[str, ...] = ()
+    allow_crash: bool = False
 
     @property
     def narrowed(self) -> bool:
@@ -818,11 +829,32 @@ def flag_weight(table: dict[str, object]) -> int | None:
     return value
 
 
+def read_expect(table: dict[str, object]) -> str | tuple[str, ...]:
+    if "expect" not in table:
+        return ""
+    value = table["expect"]
+    if isinstance(value, str):
+        if not value.strip():
+            message = "'expect' is a non-empty string or a non-empty list of non-empty strings"
+            raise ValueError(message)
+        return value
+    if (
+        isinstance(value, list)
+        and value
+        and all(isinstance(item, str) and item.strip() for item in value)
+    ):
+        return tuple(value)
+    message = "'expect' is a non-empty string or a non-empty list of non-empty strings"
+    raise ValueError(message)
+
+
 def read_bite(table: dict[str, object]) -> Bite:
     keys = {
         "gate",
         "name",
         "expect",
+        "forbid",
+        "allow_crash",
         "args",
         "stage",
         "commit",
@@ -843,15 +875,17 @@ def read_bite(table: dict[str, object]) -> Bite:
         message = "a bite sets 'stage' or 'commit', not both"
         raise ValueError(message)
     alone = flag_bool(table, "alone")
+    allow_crash = flag_bool(table, "allow_crash")
     weight = flag_weight(table)
     reads = strings(table, "reads")
     if "reads" in table and not reads:
         message = "'reads' names no path"
         raise ValueError(message)
+    forbid = strings(table, "forbid")
     bite = Bite(
         gate=text(table, "gate"),
         name=text(table, "name"),
-        expect=text(table, "expect"),
+        expect=read_expect(table),
         fault=read_fault(table),
         args=strings(table, "args"),
         commit=commit,
@@ -861,6 +895,8 @@ def read_bite(table: dict[str, object]) -> Bite:
         stage=stage,
         weight=weight,
         reads=reads,
+        forbid=forbid,
+        allow_crash=allow_crash,
     )
     if bite.narrowed and bite.whole:
         message = "a bite narrows its gate with 'args' or says in 'whole' why it cannot, not both"
@@ -907,6 +943,8 @@ def misplaced(root: Path, rows: Sequence[Row], bites: Sequence[Bite]) -> Iterato
         if (bite.gate, bite.name) in seen:
             yield f"gate '{bite.gate}' has two bites named '{bite.name}'"
         seen.add((bite.gate, bite.name))
+        if not _expect_patterns(bite.expect):
+            yield f"bite '{bite.name}' of gate '{bite.gate}' has no 'expect' diagnostic pattern"
         if isinstance(bite.fault, Patch) and not (root / bite.fault.path).is_file():
             yield f"bite '{bite.name}' applies {bite.fault.path}, which is missing"
 
@@ -1261,6 +1299,7 @@ class Verdict(Enum):
     COULD_NOT_JUDGE_BEFORE = f"COULD NOT JUDGE BEFORE THE FAULT (exit {gatelib.UNJUDGED})"
     COULD_NOT_JUDGE = f"COULD NOT JUDGE (exit {gatelib.UNJUDGED})"
     OTHER_REASON = "RED FOR ANOTHER REASON"
+    FALSE_BITE = "FALSE BITE"
     NOT_PLANTED = "THE FAULT WAS NOT PLANTED"
     NOT_PROVEN = "NOT PROVEN"
     TIMED_OUT = "TIMED OUT"
@@ -1367,6 +1406,61 @@ def before_verdict(before: Run) -> Verdict:
     return Verdict.RED_BEFORE
 
 
+def _expect_patterns(expect: str | tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(expect, str):
+        return (expect,) if expect else ()
+    return expect
+
+
+def _pattern_matches(output: str, green: str, pattern: str) -> tuple[int, int]:
+    seen, before = output.count(pattern), green.count(pattern)
+    if seen or before:
+        return seen, before
+    try:
+        compiled = re.compile(pattern)
+    except re.error:
+        return 0, 0
+    return len(compiled.findall(output)), len(compiled.findall(green))
+
+
+def _forbidden_match(output: str, patterns: Sequence[str]) -> str | None:
+    for pattern in patterns:
+        if pattern in output:
+            return pattern
+        try:
+            if re.search(pattern, output) is not None:
+                return pattern
+        except re.error:
+            continue
+    return None
+
+
+def _false_bite(bite: Bite, output: str) -> Outcome | None:
+    if not bite.allow_crash:
+        crash = _forbidden_match(output, DEFAULT_FORBIDDEN_CRASHES)
+        if crash is not None:
+            why = f"FALSE BITE: accidental crash matched '{crash}'"
+            return Outcome(bite, Verdict.FALSE_BITE, f"{why}\n{tail(output)}")
+    forbidden = _forbidden_match(output, bite.forbid)
+    if forbidden is not None:
+        why = f"FALSE BITE: forbidden output matched '{forbidden}'"
+        return Outcome(bite, Verdict.FALSE_BITE, f"{why}\n{tail(output)}")
+    return None
+
+
+def _expect_failure(bite: Bite, green: str, output: str) -> Outcome | None:
+    for pattern in _expect_patterns(bite.expect):
+        seen, before = _pattern_matches(output, green, pattern)
+        if seen <= before:
+            why = (
+                f"the gate is red, and '{pattern}' is in its output as often as when it is green"
+                if seen
+                else f"the gate is red, and its output lacks '{pattern}'"
+            )
+            return Outcome(bite, Verdict.OTHER_REASON, f"{why}\n{tail(output)}")
+    return None
+
+
 def judge(bite: Bite, green: str, planted: Run) -> Outcome:
     code, output = planted.code, planted.output
     if planted.timed_out:
@@ -1377,15 +1471,11 @@ def judge(bite: Bite, green: str, planted: Run) -> Outcome:
     if code == gatelib.UNJUDGED:
         why = f"the gate could not judge with the fault planted (exit {gatelib.UNJUDGED})"
         return Outcome(bite, Verdict.COULD_NOT_JUDGE, f"{why}\n{tail(output)}")
-    seen, before = output.count(bite.expect), green.count(bite.expect)
-    if seen > before:
-        return Outcome(bite, Verdict.BITES)
-    why = (
-        f"the gate is red, and '{bite.expect}' is in its output as often as when it is green"
-        if seen
-        else f"the gate is red, and its output lacks '{bite.expect}'"
+    return (
+        _false_bite(bite, output)
+        or _expect_failure(bite, green, output)
+        or Outcome(bite, Verdict.BITES)
     )
-    return Outcome(bite, Verdict.OTHER_REASON, f"{why}\n{tail(output)}")
 
 
 def format_record_slug(root: Path) -> str:
