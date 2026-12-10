@@ -141,7 +141,7 @@ def test_shipped_stance_card_and_cold_start_drop_by_at_least_seventy_percent() -
 
     card = session.stance(PLUGIN_ROOT)
     card_bytes = len(card.encode("utf-8"))
-    method_bytes = len((PLUGIN_ROOT / session.METHOD_SKILL).read_bytes())
+    method_bytes = len((PLUGIN_ROOT / "skills/method/SKILL.md").read_bytes())
 
     assert card_bytes <= session.STANCE_BUDGET_BYTES
     assert card_bytes <= int(baseline_stance * 0.25)
