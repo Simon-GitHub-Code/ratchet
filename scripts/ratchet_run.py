@@ -81,6 +81,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     ),
     "forge-runs": ("forge_runs.py", (), "Inspect CI run status and loop budgets on the forge"),
     "gate-cache": ("gate_cache.py", (), "Run a local gate with content-addressed caching"),
+    "high-assurance": (
+        "high_assurance_checks.py",
+        (),
+        "Run built-in error-envelope, wire-compat, SSRF, and bundle-budget checks",
+    ),
     "hooks-install": ("hooks_install.py", (), "Install commit hooks for the repository"),
     "hooks-installed": ("hooks_installed.py", (), "Verify commit hooks are installed and answer"),
     "incidents": ("conformance.py", ("--incidents", "."), "Check incident records against bites"),

@@ -127,6 +127,7 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | changed-code mutation | the mutation tool, judged by `ratchet` plugin `scripts/mutation_survivors.py` | 1 | `quality/mutation-register.toml` | `just mutation-changed` |
 | contract drift | | 1 | | `just contracts-check` |
 | shipped-dependency audit | | 1 | any advisory fails | `just audit` |
+| supply-chain install and integrity hygiene | | 1 | install-script allowlist, lockfile integrity digests, and new-package cooldown or transitive fan-out escalation | `just supply-chain` |
 | duplication | | 1 | whole-repo ceiling and diff-scoped zero new product clones (35-50+ tokens), exempting Test paths | `just duplication` |
 | hotspot complexity did not rise | | 1 | merge base peak and total cognitive complexity on high-churn hotspot files | `just hotspot-complexity` |
 | build | | 1 | | `just build` |
@@ -140,14 +141,19 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | refuses bad configuration | | 1 | | `just config-refusal` |
 | documented flags and env vars match code | | 1 | every documented CLI flag, environment variable, and default matches code | `just config-doc-parity` |
 | shuts down gracefully | | 1 | the seconds it may take to exit | `just graceful-stop` |
+| client bundle within budget | | 1 | built client bundle byte ceilings in the Limits section below (`scripts/high_assurance_checks.py check-bundle-budget`) | `just bundle-budget` |
+| zero console, hydration, and keyboard-trap faults | | 1 | zero console, page, hydration, or 4xx/5xx errors, keyboard-only focus reachability, and Unicode/DST boundary checks | `just ui-faults` |
 | every changed gate still bites | `ratchet` plugin `scripts/project_bite.py --changed` | 1 | `quality/bites.toml` | `just bite` |
 | public surface changed on purpose | | 1 | `quality/snapshots/` | `just api-check` |
+| semantic and forward wire compatibility | | 1 | breaking changes require a major bump and N-1 readers ignore additive unknown fields (`scripts/high_assurance_checks.py check-wire-compat`) | `just wire-compat` |
 | old data still loads | | 1 | | `just data-compat` |
 | rolls back safely | | 1 | | `just rollback` |
 | documentation examples run | | 1 | | `just doctests` |
 | static security analysis | | 1 | | `just sast` |
 | authorization and tenant isolation | | 1 | | `just authz-check` |
 | sensitive data kept out of logs | | 1 | | `just log-redaction` |
+| outbound SSRF refusal | | 1 | private, loopback, link-local, and cloud-metadata targets refused (`scripts/high_assurance_checks.py check-ssrf-target`) | `just ssrf-refusal` |
+| error envelopes hide internals | | 1 | sanitized error envelopes with cryptographic hygiene and zero leaked stack traces, internal paths, or secrets (`scripts/high_assurance_checks.py check-error-envelope`) | `just error-envelopes` |
 | execution determinism and replay | | 1 | | `just determinism` |
 | exact-value and unit safety | | 1 | | `just exact-values` |
 | differential oracle agreement | | 1 | | `just oracle` |
@@ -181,6 +187,7 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | no flag past its removal date | `ratchet` plugin `scripts/flags.py --expired` | 2 | `flags.toml` | `just flags-expired` |
 | accessibility | | 2 | | `just a11y` |
 | survives storage faults and aborted requests | | 2 | | `just storage-faults` |
+| crash-consistent local persistence | | 2 | `ENOSPC`, torn-write, and truncated-prefix crash recovery | `just crash-persistence` |
 | resists adversarial resource exhaustion | | 2 | | `just resource-bounds` |
 | query plan holds at scale | | 2 | | `just query-plans` |
 | formal verification | | 2 | the project-local verification skill | `just formal` |

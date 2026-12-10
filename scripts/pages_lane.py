@@ -40,6 +40,7 @@ CODE_RUNTIME_TIER1_GATES: frozenset[str] = frozenset(
         "mutation-changed",
         "contracts-check",
         "audit",
+        "supply-chain",
         "duplication",
         "hotspot-complexity",
         "build",
@@ -49,10 +50,13 @@ CODE_RUNTIME_TIER1_GATES: frozenset[str] = frozenset(
         "load-smoke",
         "amplification-bounds",
         "api-check",
+        "wire-compat",
         "data-compat",
         "sast",
         "authz-check",
         "log-redaction",
+        "ssrf-refusal",
+        "error-envelopes",
         "determinism",
         "exact-values",
         "oracle",
@@ -67,6 +71,8 @@ CODE_RUNTIME_TIER1_GATES: frozenset[str] = frozenset(
         "double-parity",
         "config-refusal",
         "graceful-stop",
+        "bundle-budget",
+        "ui-faults",
     }
 )
 
@@ -88,6 +94,7 @@ TIER2_GATES: frozenset[str] = frozenset(
         "flags-expired",
         "a11y",
         "storage-faults",
+        "crash-persistence",
         "resource-bounds",
         "query-plans",
         "formal",

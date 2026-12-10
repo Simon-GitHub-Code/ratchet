@@ -127,8 +127,8 @@ tier0_tree_gates := "fmt-check lint types imports deadcode lint-workflows secret
 tier0_fast_gates := "fmt-check markers-staged suppressions-staged"
 tier0_staged_gates := "fmt-check lint types imports deadcode lint-workflows secrets flags pins limits markers-staged prose snapshots-check ratchet-lowered suppressions-staged comments"
 tier0_gates := tier0_tree_gates + " commits"
-tier1_gates := "test coverage diff-coverage test-counts test-hygiene tests-changed test-stability-changed mutation-changed contracts-check audit duplication hotspot-complexity build smoke telemetry flag-states load-smoke amplification-bounds bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults double-parity config-refusal config-doc-parity graceful-stop"
-tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers dast pentest telemetry-e2e flags-expired a11y storage-faults resource-bounds query-plans formal bite-all"
+tier1_gates := "test coverage diff-coverage test-counts test-hygiene tests-changed test-stability-changed mutation-changed contracts-check audit supply-chain duplication hotspot-complexity build smoke telemetry flag-states load-smoke amplification-bounds bite api-check wire-compat data-compat doctests sast authz-check log-redaction ssrf-refusal error-envelopes determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults double-parity config-refusal config-doc-parity graceful-stop bundle-budget ui-faults"
+tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers dast pentest telemetry-e2e flags-expired a11y storage-faults crash-persistence resource-bounds query-plans formal bite-all"
 push_gates := "tests-changed build contracts-check change-size guard-diff settings-check conformance triggers incidents"
 
 tier1_sharded := "test mutation-changed bite"
@@ -343,6 +343,9 @@ contracts-check:
 audit:
     @echo "bind: audit shipped dependencies"; exit 1
 
+supply-chain:
+    @echo "bind: enforce install-script allowlist, lockfile integrity digests, and new-package cooldown or transitive fan-out escalation; or later: code:dependency"; exit 1
+
 duplication:
     @echo "bind: clone detector over product code (exempting Test paths) enforcing both the whole-repo ceiling and diff-scoped zero new product clones (35-50+ tokens)"; exit 1
 
@@ -394,8 +397,17 @@ config-doc-parity:
 graceful-stop: _plugin
     {{booted}} --graceful 10 -- {{plugin_py}} "{{ratchet_plugin}}/scripts/load_smoke.py" --until-stopped --url "bind: METHOD URL STATUS BODY of a route that takes a body and reads all of it before it answers, on port {port}"
 
+bundle-budget:
+    @echo "bind: check built client bundle sizes against byte ceilings (e.g. scripts/high_assurance_checks.py check-bundle-budget); or later: code:user-interface"; exit 1
+
+ui-faults:
+    @echo "bind: assert zero console, page, hydration, or 4xx/5xx errors, keyboard-only focus-trap reachability, and Unicode/DST boundary checks; red when no surface is checked; or later: code:user-interface"; exit 1
+
 api-check:
     @echo "bind: snapshot the public surface and diff; a change needs a version bump or changelog line"; exit 1
+
+wire-compat:
+    @echo "bind: classify SemVer breaking changes and verify N-1 readers ignore additive unknown fields (e.g. scripts/high_assurance_checks.py check-wire-compat); or later: code:public-interface"; exit 1
 
 data-compat:
     @echo "bind: load golden fixtures from earlier versions; apply and reverse migrations"; exit 1
@@ -411,6 +423,12 @@ authz-check:
 
 log-redaction:
     @echo "bind: runtime log, error and telemetry redaction tests; red when no check runs"; exit 1
+
+ssrf-refusal:
+    @echo "bind: refuse outbound targets resolving to private, loopback, link-local, or cloud-metadata addresses (e.g. scripts/high_assurance_checks.py check-ssrf-target); red when no target or test runs; or later: code:outbound-call and code:untrusted-input"; exit 1
+
+error-envelopes:
+    @echo "bind: verify sanitized error envelopes and cryptographic hygiene with zero leaked stack traces, internal paths, or secrets (e.g. scripts/high_assurance_checks.py check-error-envelope); red when no sample or test runs; or later: code:entry-point"; exit 1
 
 determinism:
     @echo "bind: ambient non-determinism bans and deterministic replay tests; or none: standard stakes"; exit 1
@@ -490,6 +508,9 @@ a11y:
 
 storage-faults:
     @echo "bind: storage fault injection (e.g. scripts/tcp_fault_proxy.py) and mid-flight client-abort tests; red when no fault scenario runs"; exit 1
+
+crash-persistence:
+    @echo "bind: ENOSPC, torn-write, and truncated-prefix crash recovery tests for local persistence; red when no recovery scenario runs; or later: code:stored-format"; exit 1
 
 resource-bounds:
     @echo "bind: adversarial worst-case input complexity and memory ceiling checks; red when no target runs"; exit 1

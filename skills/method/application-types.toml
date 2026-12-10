@@ -173,6 +173,14 @@ n-plus-one-query = "a list or batch path issues per-item storage or outbound cal
 fake-diverges-from-adapter = "an in-memory test double diverges from the shared contract behaviour verified against the real adapter"
 vacuous-or-skipped-test = "a test case is silently skipped outside declared off-CI markers or executes with zero assertions"
 undocumented-or-stale-config-flag = "a documented CLI flag, environment variable, or default diverges from what the code reads"
+torn-write-corrupts-state = "a simulated ENOSPC, torn write, or truncated prefix during local persistence leaves corrupted or unreadable state on recovery"
+unallowlisted-install-script = "a dependency with an unallowlisted install script, missing lockfile integrity digest, or unreviewed new-package cooldown or transitive fan-out spike passes supply-chain hygiene"
+breaking-surface-without-major = "a breaking removal or incompatible type change on a published surface or wire schema lands without a major version bump"
+unknown-field-breaks-prior-reader = "an N-1 reader rejects or misparses a payload carrying an additive unknown field emitted by version N"
+ssrf-private-ip-allowed = "an outbound request target resolving to a private, loopback, link-local, or cloud-metadata address is allowed instead of refused"
+stack-trace-leaked-in-response = "an error response leaks a stack trace, internal file path, secret pattern, or weak cryptographic detail instead of returning a sanitized error envelope"
+bundle-budget-exceeded = "a built client bundle or asset exceeds its declared byte budget"
+console-error-or-focus-trap = "a rendered user-interface surface emits a console, page, hydration, or 4xx/5xx error, traps keyboard-only focus, or fails a Unicode or DST boundary check"
 
 [[question]]
 name = "lint, near-all rules"
@@ -304,6 +312,19 @@ collection = true
 proofs = ["forced-colors", "reduced-motion"]
 
 [[question]]
+name = "client bundle within budget"
+trigger = "code:user-interface"
+applies-to = ["web-ui", "app"]
+proofs = ["bundle-budget-exceeded"]
+
+[[question]]
+name = "zero console, hydration, and keyboard-trap faults"
+trigger = "code:user-interface"
+applies-to = ["web-ui", "app"]
+collection = true
+proofs = ["console-error-or-focus-trap"]
+
+[[question]]
 name = "coverage, absolute and ratcheted"
 directives = true
 trigger = "code:source"
@@ -355,6 +376,20 @@ trigger = "code:entry-point and code:access-control"
 high-consequence-trigger = "code:entry-point"
 collection = true
 proofs = ["secret-logged"]
+
+[[question]]
+name = "outbound SSRF refusal"
+applies-to = ["service", "app", "cli", "job"]
+trigger = "code:outbound-call and code:untrusted-input"
+collection = true
+proofs = ["ssrf-private-ip-allowed"]
+
+[[question]]
+name = "error envelopes hide internals"
+applies-to = ["service", "web-ui", "app", "cli", "job"]
+trigger = "code:entry-point"
+collection = true
+proofs = ["stack-trace-leaked-in-response"]
 
 [[question]]
 name = "execution determinism and replay"
@@ -423,8 +458,18 @@ name = "shipped-dependency audit"
 trigger = "code:dependency"
 
 [[question]]
+name = "supply-chain install and integrity hygiene"
+trigger = "code:dependency"
+proofs = ["unallowlisted-install-script"]
+
+[[question]]
 name = "public surface changed on purpose"
 trigger = "code:public-interface"
+
+[[question]]
+name = "semantic and forward wire compatibility"
+trigger = "code:public-interface"
+proofs = ["breaking-surface-without-major", "unknown-field-breaks-prior-reader"]
 
 [[question]]
 name = "documentation coverage, ratcheted"
@@ -492,6 +537,12 @@ trigger = "life:deployed and code:stored-format"
 high-consequence-trigger = "code:stored-format"
 collection = true
 proofs = ["transient-storage-fault", "aborted-request-leaks-lock"]
+
+[[question]]
+name = "crash-consistent local persistence"
+trigger = "code:stored-format"
+collection = true
+proofs = ["torn-write-corrupts-state"]
 
 [[question]]
 name = "resists adversarial resource exhaustion"

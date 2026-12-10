@@ -83,6 +83,16 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
         "test doubles match real adapters": ("fake-diverges-from-adapter",),
         "no skipped or assertion-free tests": ("vacuous-or-skipped-test",),
         "documented flags and env vars match code": ("undocumented-or-stale-config-flag",),
+        "crash-consistent local persistence": ("torn-write-corrupts-state",),
+        "supply-chain install and integrity hygiene": ("unallowlisted-install-script",),
+        "semantic and forward wire compatibility": (
+            "breaking-surface-without-major",
+            "unknown-field-breaks-prior-reader",
+        ),
+        "outbound SSRF refusal": ("ssrf-private-ip-allowed",),
+        "error envelopes hide internals": ("stack-trace-leaked-in-response",),
+        "client bundle within budget": ("bundle-budget-exceeded",),
+        "zero console, hydration, and keyboard-trap faults": ("console-error-or-focus-trap",),
         "telemetry emitted": ("outside-the-seam",),
         "changed flags off and on": ("broken-flag-state",),
         "load smoke": ("erroring-route",),
@@ -600,4 +610,41 @@ def test_tier1_verification_wins_questions_and_triggers() -> None:
         "app",
         "cli",
         "job",
+    }
+
+
+def test_high_assurance_verification_questions_and_triggers() -> None:
+    assert SHIPPED.trigger_of("crash-consistent local persistence") == "code:stored-format"
+    assert SHIPPED.trigger_of("supply-chain install and integrity hygiene") == "code:dependency"
+    assert SHIPPED.trigger_of("semantic and forward wire compatibility") == "code:public-interface"
+    assert (
+        SHIPPED.trigger_of("outbound SSRF refusal") == "code:outbound-call and code:untrusted-input"
+    )
+    assert SHIPPED.trigger_of("error envelopes hide internals") == "code:entry-point"
+    assert SHIPPED.trigger_of("client bundle within budget") == "code:user-interface"
+    assert (
+        SHIPPED.trigger_of("zero console, hydration, and keyboard-trap faults")
+        == "code:user-interface"
+    )
+    assert {
+        "crash-consistent local persistence",
+        "outbound SSRF refusal",
+        "error envelopes hide internals",
+        "zero console, hydration, and keyboard-trap faults",
+    } <= SHIPPED.collections
+    assert SHIPPED.asked_of("crash-consistent local persistence") == set(SHIPPED.types)
+    assert SHIPPED.asked_of("supply-chain install and integrity hygiene") == set(SHIPPED.types)
+    assert SHIPPED.asked_of("semantic and forward wire compatibility") == set(SHIPPED.types)
+    assert SHIPPED.asked_of("outbound SSRF refusal") == {"service", "app", "cli", "job"}
+    assert SHIPPED.asked_of("error envelopes hide internals") == {
+        "service",
+        "web-ui",
+        "app",
+        "cli",
+        "job",
+    }
+    assert SHIPPED.asked_of("client bundle within budget") == {"web-ui", "app"}
+    assert SHIPPED.asked_of("zero console, hydration, and keyboard-trap faults") == {
+        "web-ui",
+        "app",
     }

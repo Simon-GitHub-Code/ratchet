@@ -113,6 +113,12 @@ def test_pages_lane_activates_for_markdown_and_verdict_json_only(
             "hotspot-complexity",
             "amplification-bounds",
             "double-parity",
+            "supply-chain",
+            "wire-compat",
+            "ssrf-refusal",
+            "error-envelopes",
+            "bundle-budget",
+            "ui-faults",
             "graceful-stop",
         ],
         decision,
@@ -124,12 +130,20 @@ def test_pages_lane_activates_for_markdown_and_verdict_json_only(
         "hotspot-complexity",
         "amplification-bounds",
         "double-parity",
+        "supply-chain",
+        "wire-compat",
+        "ssrf-refusal",
+        "error-envelopes",
+        "bundle-budget",
+        "ui-faults",
         "graceful-stop",
     ]
     assert (
         pages_lane.summary(decision, skipped)
-        == "pages-lane: pages-only change (2 files); skipped 6 code/runtime tier-1 gates"
+        == "pages-lane: pages-only change (2 files); skipped 12 code/runtime tier-1 gates"
     )
+    assert "crash-persistence" in pages_lane.TIER2_GATES
+    assert "crash-persistence" in pages_lane.DEEP_SKIP_GATES
 
 
 def test_pages_lane_summary_singular_counts() -> None:
