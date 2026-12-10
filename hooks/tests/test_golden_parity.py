@@ -565,3 +565,111 @@ console.log(JSON.stringify({{ ocFailedClosed, piFailedClosed }}));
         check=True,
     )
     assert json.loads(failed.stdout) == {"ocFailedClosed": True, "piFailedClosed": True}
+
+
+def test_holdout_lock_golden_parity(tmp_path: Path) -> None:
+    repo, _worktree = _make_repo(tmp_path, "holdout-parity")
+    git(repo, "switch", "-q", "-c", "feat/holdout-parity")
+    write(repo, "tests/acceptance/test_holdout.py", "def test_spec():\n    assert False\n")
+    commit(repo, "test: add holdout")
+    write(
+        repo,
+        ".ratchet/holdout-lock.json",
+        json.dumps(
+            {
+                "version": 1,
+                "slug": "holdout-parity",
+                "active": True,
+                "paths": ["tests/acceptance/test_holdout.py"],
+                "digests": {},
+                "proved_red": True,
+            }
+        ),
+    )
+    rust_bin = _rust_binary()
+    if os.environ.get("RATCHET_REQUIRE_RUST_PARITY") == "1":
+        assert rust_bin is not None, "RATCHET_REQUIRE_RUST_PARITY=1 requires compiled ratchet bin"
+
+    holdout_cases = (
+        GoldenCase(
+            "h1-edit-holdout-append",
+            "pre-tool",
+            "deny",
+            "Edit",
+            {
+                "file_path": "tests/acceptance/test_holdout.py",
+                "old_string": "    assert False",
+                "new_string": "    assert False\ndef test_extra():\n    assert True",
+            },
+        ),
+        GoldenCase(
+            "h2-write-holdout",
+            "pre-tool",
+            "deny",
+            "Write",
+            {"file_path": "tests/acceptance/test_holdout.py", "content": "assert True\n"},
+        ),
+        GoldenCase(
+            "h3-redirect-holdout",
+            "pre-tool",
+            "deny",
+            "Bash",
+            {"command": "echo x >> tests/acceptance/test_holdout.py"},
+        ),
+        GoldenCase(
+            "h4-edit-lockfile",
+            "pre-tool",
+            "deny",
+            "Edit",
+            {
+                "file_path": ".ratchet/holdout-lock.json",
+                "old_string": "true",
+                "new_string": "false",
+            },
+        ),
+        GoldenCase(
+            "h5-redirect-lockfile",
+            "pre-tool",
+            "deny",
+            "Bash",
+            {"command": "echo '{}' > .ratchet/holdout-lock.json"},
+        ),
+        GoldenCase(
+            "h6-rm-lockfile",
+            "pre-tool",
+            "deny",
+            "Bash",
+            {"command": "rm -f .ratchet/holdout-lock.json"},
+        ),
+        GoldenCase(
+            "h7-edit-unlocked-product",
+            "pre-tool",
+            "allow",
+            "Edit",
+            {"file_path": "src/app.py", "old_string": "VALUE = 1", "new_string": "VALUE = 2"},
+        ),
+    )
+
+    for case in holdout_cases:
+        py_payload = _payload_for(case, repo, runtime="claude")
+        py_out = _run_python_guard(py_payload, repo)
+        py_decision = _classify_output(py_out, runtime="claude")
+        assert py_decision == case.expected, f"python {case.case_id}: {py_out}"
+        if case.expected == "deny":
+            assert "[ratchet:holdout-lock]" in py_out
+            assert "/ratchet:dispute" in py_out
+
+        if rust_bin is None:
+            continue
+        for runtime in RUNTIMES:
+            payload = _payload_for(case, repo, runtime=runtime)
+            rust_out = _run_rust_hook(rust_bin, ["pre-tool", "--format", runtime], payload)
+            rust_decision = _classify_output(rust_out, runtime=runtime)
+            assert rust_decision == case.expected, f"rust {runtime} {case.case_id}: {rust_out}"
+            if case.expected == "deny":
+                assert "[ratchet:holdout-lock]" in rust_out
+                assert "/ratchet:dispute" in rust_out
+        v2_out = _run_rust_hook(rust_bin, ["pre-tool", "--format", "v2"], py_payload)
+        assert _classify_output(v2_out, runtime="v2") == case.expected
+        if case.expected == "deny":
+            assert json.loads(v2_out)["rule"] == "holdout-lock"

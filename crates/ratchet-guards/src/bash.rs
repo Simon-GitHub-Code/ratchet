@@ -5,6 +5,7 @@ use ratchet_core::git::{MAIN_BRANCHES, default_branch_names, find_repo_root};
 
 use crate::Verdict;
 use crate::locator::{Hit, RepoGuardContext, expand_word};
+use crate::manifest::HOLDOUT_LOCK_GROUP;
 use crate::rules::make_verdict;
 use crate::shell::{SimpleCommand, is_env_assignment, parse_shell};
 
@@ -96,7 +97,9 @@ fn emit_write_verdicts(
     verdicts: &mut Vec<Verdict>,
 ) {
     for hit in hits {
-        let rule = if hit.group.is_locked() || hit.group.is_additive_locked() {
+        let rule = if hit.group.name == HOLDOUT_LOCK_GROUP {
+            "holdout-lock"
+        } else if hit.group.is_locked() || hit.group.is_additive_locked() {
             "guard-path-write"
         } else if ctx.lands_now(&hit.canonical) {
             "guard-path-default"

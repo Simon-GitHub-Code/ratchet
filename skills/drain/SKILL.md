@@ -45,8 +45,10 @@ Run every command below from the repository's own checkout, on the default branc
 
    ```
    name: "ratchet:pipeline"
-   args: { "ref": "<ticket>", "branch": "<branch>", "base": "<base>", "root": "<worktree>", "preflight": "${CLAUDE_PLUGIN_ROOT}/scripts/feature_preflight.py", "namedGates": <the open's named_gates> }
+   args: { "ref": "<ticket>", "branch": "<branch>", "base": "<base>", "root": "<worktree>", "preflight": "${CLAUDE_PLUGIN_ROOT}/scripts/feature_preflight.py", "holdout": true, "namedGates": <the open's named_gates> }
    ```
+
+   Each drained ticket runs the always-on Blind Spec-Test Author (`holdout`) stage before `implement`, write-locking its red-proved holdout tests in `.ratchet/holdout-lock.json` (`[ratchet:holdout-lock]`) and verifying their SHA-256 digests after `implement` finishes.
 
    **A run that errors.** An agent that dies ends the run in a thrown error ("resume the run to retry") and no result.
    - First run `D check <ticket> --root .`, with no `--final`, since a role can still commit in the resume. On any exit but 0, settle it as [The publish check](#the-publish-check) says, and do not resume.

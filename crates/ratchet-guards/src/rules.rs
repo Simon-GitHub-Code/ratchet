@@ -15,6 +15,12 @@ struct RuleSpec {
 #[allow(clippy::too_many_lines)]
 fn rule_spec(rule: &str) -> RuleSpec {
     match rule {
+        "holdout-lock" => RuleSpec {
+            decision: Decision::Deny,
+            because: "modifies or deletes an active blind holdout test or its lockfile",
+            way_out: "Do not edit or weaken locked holdout tests or remove .ratchet/holdout-lock.json. Fix the implementation so the holdout tests pass, or if the spec itself is wrong, stop and file a dispute via `/ratchet:dispute` (docs/disputes/NNNN-<slug>.md).",
+            owner_ask: false,
+        },
         "guard-path-default" => RuleSpec {
             decision: Decision::Deny,
             because: "changes a guard path where the commit lands on the default branch, which no merge judge reads",
@@ -212,6 +218,7 @@ mod tests {
     #[test]
     fn renders_all_rule_messages_and_picks_strictest() {
         let rules = [
+            "holdout-lock",
             "guard-path-default",
             "guard-path-locked",
             "guard-path-write",

@@ -1,0 +1,211 @@
+[pack]
+id = "go"
+version = "1.0.0"
+schema_version = 1
+description = "First-party Go modules signed stack pack with Tier 0-2 and high-assurance gates"
+detect_files = ["go.mod"]
+detect_lockfiles = ["go.sum"]
+cache_keys = ["go.sum", "go.mod"]
+junit_flags = ["-json"]
+
+[[gate]]
+name = "format"
+question = "Is every file in one canonical form?"
+tier = "0"
+command = "test -z \"$(gofmt -l .)\""
+timeout_seconds = 30
+paths = ["**/*.go"]
+tool = "gofmt"
+
+[[gate]]
+name = "lint"
+question = "Does the code break any rule a linter can state?"
+tier = "0"
+command = "golangci-lint run ./..."
+timeout_seconds = 90
+paths = ["**/*.go", "go.mod", "go.sum"]
+tool = "golangci-lint"
+
+[[gate]]
+name = "types"
+question = "Is every type and static construct valid?"
+tier = "0"
+command = "go vet ./..."
+timeout_seconds = 60
+paths = ["**/*.go", "go.mod", "go.sum"]
+tool = "go-vet"
+
+[[gate]]
+name = "secrets"
+question = "Is anything secret in the commit, tree, or history?"
+tier = "0"
+command = "gitleaks detect --no-banner --redact"
+timeout_seconds = 30
+paths = ["**"]
+tool = "gitleaks"
+
+[[gate]]
+name = "test"
+question = "Does the code do what its tests claim?"
+tier = "1"
+command = "go test -race -shuffle=on -count=1 ./..."
+timeout_seconds = 300
+shards = 4
+paths = ["**/*.go", "go.mod", "go.sum"]
+tool = "go-test"
+
+[[gate]]
+name = "coverage"
+question = "How much did the tests reach, and did the reach fall?"
+tier = "1"
+command = "go test -race -coverprofile=coverage.out ./... && go tool cover -func=coverage.out"
+timeout_seconds = 300
+paths = ["**/*.go", "go.mod"]
+tool = "go-cover"
+
+[[gate]]
+name = "audit"
+question = "Does anything shipped carry a known advisory?"
+tier = "1"
+command = "govulncheck ./..."
+timeout_seconds = 120
+paths = ["go.mod", "go.sum"]
+tool = "govulncheck"
+
+[[gate]]
+name = "persistence"
+question = "Does old persisted data still load and enforce schema integrity?"
+tier = "1"
+command = "go test -race ./internal/persistence/..."
+timeout_seconds = 180
+paths = ["internal/persistence/**/*.go", "migrations/**"]
+tool = "go-test"
+
+[[gate]]
+name = "wire-compat"
+question = "Do the published interfaces and wire schemas match the code?"
+tier = "1"
+command = "go test -race ./internal/contracts/..."
+timeout_seconds = 180
+paths = ["internal/contracts/**/*.go", "schemas/**"]
+tool = "go-test"
+
+[[gate]]
+name = "ssrf-envelope"
+question = "Do HTTP boundaries reject SSRF targets and enforce typed error envelopes?"
+tier = "1"
+command = "go test -race ./internal/http/..."
+timeout_seconds = 180
+paths = ["internal/http/**/*.go"]
+tool = "go-test"
+
+[[gate]]
+name = "mutation"
+question = "Would the tests notice if the changed code were wrong?"
+tier = "2"
+command = "go-mutesting ./..."
+timeout_seconds = 900
+paths = ["**/*.go"]
+tool = "go-mutesting"
+
+[[gate]]
+name = "supply-chain"
+question = "Are module checksums and known vulnerabilities verified?"
+tier = "2"
+command = "go mod verify && govulncheck ./..."
+timeout_seconds = 120
+paths = ["go.mod", "go.sum"]
+tool = "govulncheck"
+
+[[gate]]
+name = "fuzz"
+question = "Do parsers and boundary decoders hold under fuzzing?"
+tier = "2"
+command = "go test -fuzz=Fuzz -fuzztime=30s ./..."
+timeout_seconds = 600
+paths = ["**/*.go"]
+tool = "go-fuzz"
+
+[[trigger]]
+application_type = "service"
+globs = ["cmd/**/*.go", "internal/**/*.go", "migrations/**/*.sql"]
+gates = ["format", "lint", "types", "test", "coverage", "persistence", "wire-compat", "ssrf-envelope"]
+
+[[trigger]]
+application_type = "cli"
+globs = ["cmd/**/*.go", "internal/**/*.go", "go.mod"]
+gates = ["format", "lint", "types", "test", "coverage", "wire-compat"]
+
+[[trigger]]
+application_type = "library"
+globs = ["**/*.go", "go.mod"]
+gates = ["format", "lint", "types", "test", "coverage", "wire-compat", "mutation", "fuzz"]
+
+[[bite]]
+gate = "format"
+name = "format-bite"
+proof = "unformatted-spacing"
+expect = ".go"
+fault_kind = "append_line"
+target_glob = "**/*.go"
+
+[[bite]]
+gate = "lint"
+name = "lint-bite"
+proof = "unchecked-error"
+expect = "errcheck"
+fault_kind = "append_line"
+target_glob = "**/*.go"
+
+[[bite]]
+gate = "types"
+name = "types-bite"
+proof = "vet-mismatch"
+expect = "cannot"
+fault_kind = "append_line"
+target_glob = "**/*.go"
+
+[[bite]]
+gate = "test"
+name = "test-bite"
+proof = "invert-assertion"
+expect = "FAIL"
+fault_kind = "replace_first"
+target_glob = "**/*_test.go"
+
+[[bite]]
+gate = "coverage"
+name = "coverage-bite"
+proof = "untested-branch"
+expect = "total:"
+fault_kind = "append_line"
+target_glob = "**/*.go"
+
+[[bite]]
+gate = "persistence"
+name = "persistence-bite"
+proof = "schema-integrity"
+expect = "FAIL"
+fault_kind = "replace_first"
+target_glob = "migrations/**"
+
+[[bite]]
+gate = "wire-compat"
+name = "wire-compat-bite"
+proof = "breaking-wire-field"
+expect = "FAIL"
+fault_kind = "replace_first"
+target_glob = "schemas/**"
+
+[[bite]]
+gate = "ssrf-envelope"
+name = "ssrf-envelope-bite"
+proof = "loopback-ssrf-allowed"
+expect = "FAIL"
+fault_kind = "replace_first"
+target_glob = "internal/http/**/*.go"
+
+[helpers]
+formal = "go test -race -run TestProperty ./..."
+browser = "none"
+anti_tautology = "golangci-lint run --enable-only staticcheck,testifylint ./..."

@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -13,6 +14,13 @@ from ratchet_guards.early import (
 from ratchet_guards.globs import matches, normalised, regex
 
 MANIFEST_PATH = "guards/manifest.toml"
+HOLDOUT_LOCK_PATH = ".ratchet/holdout-lock.json"
+HOLDOUT_LOCK_GROUP = "holdout-lock"
+HOLDOUT_LOCK_REASON = (
+    "Active blind spec-first holdout tests and their lockfile are write-locked while "
+    "implementing; if the spec itself is wrong, stop and file a dispute via /ratchet:dispute."
+)
+HOLDOUT_LOCK_SOURCE = f"Locked by {HOLDOUT_LOCK_PATH}."
 TEST_CONTRACTS_GROUP = "test-contracts"
 GROUND_TRUTH_GROUP = "ground-truth"
 ADDITIVE_LOCKED_GROUPS = frozenset({TEST_CONTRACTS_GROUP, GROUND_TRUTH_GROUP})
@@ -306,6 +314,43 @@ def _overlaps(pattern: str, group: Group) -> bool:
 
 def with_plugin_group(manifest: Manifest, plugin_root: Path) -> Manifest:
     return Manifest((plugin_group(plugin_root), *manifest.groups), manifest.doors)
+
+
+def _holdout_pattern(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or cleaned.startswith("/") or ".." in PurePosixPath(cleaned).parts:
+        return None
+    return cleaned
+
+
+def parse_holdout_lock(text: str | None) -> Manifest | None:
+    if text is None:
+        return None
+    try:
+        document: object = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(document, dict) or document.get("active") is not True:
+        return None
+    patterns: list[str] = [HOLDOUT_LOCK_PATH]
+    raw_paths = document.get("paths")
+    if isinstance(raw_paths, list):
+        for entry in raw_paths:
+            pattern = _holdout_pattern(entry)
+            if pattern is not None and pattern not in patterns:
+                patterns.append(pattern)
+    group = Group(
+        HOLDOUT_LOCK_GROUP,
+        HOLDOUT_LOCK_REASON,
+        tuple(patterns),
+        EditRule.DENY,
+        source=HOLDOUT_LOCK_SOURCE,
+    )
+    return Manifest((group,))
 
 
 def _text(table: dict[str, object], key: str, kind: str = "group") -> str:
