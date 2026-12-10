@@ -1,0 +1,1820 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::config::{CONFIG_FILENAME, GateConfig, RatchetConfig, glob_matches};
+use crate::git::{git_dirs, read_head};
+use crate::json::JsonValue;
+use crate::toml::{TomlValue, parse_toml};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+}
+
+pub trait CommandExecutor {
+    fn run_shell(&self, command: &str, cwd: &Path) -> CommandOutput;
+    fn run_program(&self, program: &str, args: &[&str], cwd: &Path) -> CommandOutput;
+}
+
+pub struct SystemExecutor;
+
+impl CommandExecutor for SystemExecutor {
+    fn run_shell(&self, command: &str, cwd: &Path) -> CommandOutput {
+        self.run_program("bash", &["-euo", "pipefail", "-c", command], cwd)
+    }
+
+    fn run_program(&self, program: &str, args: &[&str], cwd: &Path) -> CommandOutput {
+        let start = Instant::now();
+        let output = Command::new(program).args(args).current_dir(cwd).output();
+        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match output {
+            Ok(out) => CommandOutput {
+                exit_code: out.status.code().unwrap_or(1),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                duration_ms,
+            },
+            Err(err) => CommandOutput {
+                exit_code: 127,
+                stdout: String::new(),
+                stderr: err.to_string(),
+                duration_ms,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckFilter {
+    pub tiers: Vec<String>,
+    pub gate: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRunResult {
+    pub name: String,
+    pub tier: String,
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub over_ceiling: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckReport {
+    pub passed: bool,
+    pub total_ms: u64,
+    pub results: Vec<GateRunResult>,
+    pub ceiling_warnings: Vec<String>,
+}
+
+impl CheckReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let items = self
+            .results
+            .iter()
+            .map(|r| {
+                JsonValue::Object(vec![
+                    (String::from("name"), JsonValue::Str(r.name.clone())),
+                    (String::from("tier"), JsonValue::Str(r.tier.clone())),
+                    (String::from("command"), JsonValue::Str(r.command.clone())),
+                    (String::from("passed"), JsonValue::Bool(r.passed)),
+                    (
+                        String::from("exit_code"),
+                        JsonValue::I64(i64::from(r.exit_code)),
+                    ),
+                    (String::from("duration_ms"), JsonValue::U64(r.duration_ms)),
+                    (
+                        String::from("over_ceiling"),
+                        JsonValue::Bool(r.over_ceiling),
+                    ),
+                ])
+            })
+            .collect();
+        let warnings = self
+            .ceiling_warnings
+            .iter()
+            .cloned()
+            .map(JsonValue::Str)
+            .collect();
+        JsonValue::Object(vec![
+            (String::from("passed"), JsonValue::Bool(self.passed)),
+            (String::from("total_ms"), JsonValue::U64(self.total_ms)),
+            (String::from("results"), JsonValue::Array(items)),
+            (String::from("ceiling_warnings"), JsonValue::Array(warnings)),
+        ])
+        .to_json()
+    }
+
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        for res in &self.results {
+            let status = if res.passed { "PASS" } else { "FAIL" };
+            let _ = writeln!(
+                out,
+                "[{status}] tier {} {} ({}ms)",
+                res.tier, res.name, res.duration_ms
+            );
+            if !res.passed && !res.stderr.trim().is_empty() {
+                let _ = writeln!(out, "  {}", res.stderr.trim());
+            }
+        }
+        for warn in &self.ceiling_warnings {
+            let _ = writeln!(out, "WARN: {warn}");
+        }
+        let verdict = if self.passed { "ok" } else { "failed" };
+        let _ = writeln!(
+            out,
+            "ratchet check: {verdict} ({} gates, {}ms)",
+            self.results.len(),
+            self.total_ms
+        );
+        out
+    }
+}
+
+fn tier_rank(tier: &str) -> u8 {
+    match tier {
+        "0" => 0,
+        "1" => 1,
+        "2" => 2,
+        _ => 3,
+    }
+}
+
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn run_gates(
+    config: &RatchetConfig,
+    root: &Path,
+    filter: &CheckFilter,
+    executor: &dyn CommandExecutor,
+) -> CheckReport {
+    let mut selected: Vec<&GateConfig> = config
+        .gates
+        .iter()
+        .filter(|g| {
+            if let Some(ref wanted) = filter.gate {
+                &g.name == wanted
+            } else {
+                filter.tiers.iter().any(|t| t == &g.tier)
+            }
+        })
+        .collect();
+    selected.sort_by_key(|g| tier_rank(&g.tier));
+
+    let mut results = Vec::new();
+    let mut ceiling_warnings = Vec::new();
+    let mut tier_totals: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut total_ms = 0u64;
+    let mut all_passed = true;
+
+    for gate in selected {
+        let out = executor.run_shell(&gate.command, root);
+        let passed = out.exit_code == 0;
+        if !passed {
+            all_passed = false;
+        }
+        total_ms = total_ms.saturating_add(out.duration_ms);
+        *tier_totals.entry(gate.tier.as_str()).or_insert(0) += out.duration_ms;
+
+        let limit_secs = config
+            .ceilings
+            .per_gate
+            .get(&gate.name)
+            .copied()
+            .or_else(|| gate.timeout_seconds.map(|s| s as f64));
+        let over_ceiling = limit_secs.is_some_and(|secs| (out.duration_ms as f64) > secs * 1000.0);
+        if over_ceiling && let Some(secs) = limit_secs {
+            ceiling_warnings.push(format!(
+                "gate '{}' took {}ms exceeding ceiling {}s",
+                gate.name, out.duration_ms, secs
+            ));
+        }
+
+        results.push(GateRunResult {
+            name: gate.name.clone(),
+            tier: gate.tier.clone(),
+            command: gate.command.clone(),
+            passed,
+            exit_code: out.exit_code,
+            duration_ms: out.duration_ms,
+            over_ceiling,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        });
+    }
+
+    for (tier, ceiling) in [
+        ("0", config.ceilings.tier0_seconds),
+        ("1", config.ceilings.tier1_seconds),
+        ("2", config.ceilings.tier2_seconds),
+    ] {
+        if let (Some(ms), Some(secs)) = (tier_totals.get(tier), ceiling)
+            && (*ms as f64) > secs * 1000.0
+        {
+            ceiling_warnings.push(format!("tier {tier} took {ms}ms exceeding ceiling {secs}s"));
+        }
+    }
+
+    CheckReport {
+        passed: all_passed,
+        total_ms,
+        results,
+        ceiling_warnings,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BiteFault {
+    Write { path: String, content: String },
+    Replace(Vec<(String, String, String)>),
+    Remove(Vec<String>),
+    Patch(String),
+}
+
+impl BiteFault {
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Write { .. } => "write",
+            Self::Replace(_) => "replace",
+            Self::Remove(_) => "remove",
+            Self::Patch(_) => "patch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BiteSpec {
+    pub gate: String,
+    pub name: String,
+    pub expect: Vec<String>,
+    pub forbid: Vec<String>,
+    pub allow_crash: bool,
+    pub fault: BiteFault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BiteOutcome {
+    pub gate: String,
+    pub name: String,
+    pub fault_kind: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BiteReport {
+    pub passed: bool,
+    pub outcomes: Vec<BiteOutcome>,
+}
+
+impl BiteReport {
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        for item in &self.outcomes {
+            let status = if item.passed { "BIT" } else { "MISS" };
+            let _ = writeln!(
+                out,
+                "[{status}] {} :: {} ({}) - {}",
+                item.gate, item.name, item.fault_kind, item.detail
+            );
+        }
+        let summary = if self.passed { "ok" } else { "failed" };
+        let _ = writeln!(
+            out,
+            "ratchet bite: {summary} ({} bites)",
+            self.outcomes.len()
+        );
+        out
+    }
+}
+
+fn parse_bite_expect(tbl: &BTreeMap<String, TomlValue>) -> Vec<String> {
+    match tbl.get("expect") {
+        Some(TomlValue::Str(s)) if !s.trim().is_empty() => vec![s.clone()],
+        Some(v) => v.as_string_list().unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+fn parse_bite_fault(tbl: &BTreeMap<String, TomlValue>) -> Option<BiteFault> {
+    if let Some(w) = tbl.get("write").and_then(TomlValue::as_table) {
+        let path = w.get("path").and_then(TomlValue::as_str)?.to_owned();
+        let content = match w.get("content") {
+            Some(TomlValue::Str(s)) => s.clone(),
+            Some(v) => v.as_string_list()?.join(""),
+            None => return None,
+        };
+        return Some(BiteFault::Write { path, content });
+    }
+    if let Some(r) = tbl.get("replace") {
+        let mut swaps = Vec::new();
+        let entries: Vec<&BTreeMap<String, TomlValue>> = match r {
+            TomlValue::Table(t) => vec![t],
+            TomlValue::Array(arr) => arr.iter().filter_map(TomlValue::as_table).collect(),
+            _ => return None,
+        };
+        for entry in entries {
+            let path = entry.get("path").and_then(TomlValue::as_str)?.to_owned();
+            let old = entry.get("old").and_then(TomlValue::as_str)?.to_owned();
+            let new = entry.get("new").and_then(TomlValue::as_str)?.to_owned();
+            swaps.push((path, old, new));
+        }
+        if !swaps.is_empty() {
+            return Some(BiteFault::Replace(swaps));
+        }
+    }
+    if let Some(rm) = tbl.get("remove").and_then(TomlValue::as_string_list)
+        && !rm.is_empty()
+    {
+        return Some(BiteFault::Remove(rm));
+    }
+    if let Some(p) = tbl.get("patch").and_then(TomlValue::as_str) {
+        return Some(BiteFault::Patch(p.to_owned()));
+    }
+    None
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn io_err(err: std::io::Error) -> String {
+    err.to_string()
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn load_bites(root: &Path) -> Result<Vec<BiteSpec>, String> {
+    let path = root.join("quality/bites.toml");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&path).map_err(io_err)?;
+    let parsed = parse_toml(&text).map_err(|e| format!("quality/bites.toml: {e}"))?;
+    let mut specs = Vec::new();
+    let Some(items) = parsed.get("bite").and_then(TomlValue::as_array) else {
+        return Ok(specs);
+    };
+    for item in items {
+        let Some(tbl) = item.as_table() else {
+            continue;
+        };
+        let gate = tbl
+            .get("gate")
+            .and_then(TomlValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let name = tbl
+            .get("name")
+            .and_then(TomlValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let Some(fault) = parse_bite_fault(tbl) else {
+            return Err(format!("bite '{name}' is missing a valid fault"));
+        };
+        specs.push(BiteSpec {
+            gate,
+            name,
+            expect: parse_bite_expect(tbl),
+            forbid: tbl
+                .get("forbid")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default(),
+            allow_crash: tbl
+                .get("allow_crash")
+                .and_then(TomlValue::as_bool)
+                .unwrap_or(false),
+            fault,
+        });
+    }
+    Ok(specs)
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(io_err)?;
+    let entries = fs::read_dir(src).map_err(io_err)?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if matches!(name.as_ref(), ".git" | "target" | ".venv" | "node_modules") {
+            continue;
+        }
+        out.push((entry.path(), dst.join(&file_name)));
+    }
+    for (from, to) in out {
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(io_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_fault(sandbox: &Path, fault: &BiteFault) -> Result<(), String> {
+    match fault {
+        BiteFault::Write { path, content } => {
+            let target = sandbox.join(path);
+            let parent = target.parent().unwrap_or(sandbox);
+            fs::create_dir_all(parent).map_err(io_err)?;
+            fs::write(&target, content).map_err(io_err)
+        }
+        BiteFault::Replace(swaps) => {
+            for (path, old, new) in swaps {
+                let target = sandbox.join(path);
+                let text = fs::read_to_string(&target).map_err(io_err)?;
+                if !text.contains(old.as_str()) {
+                    return Err(format!("replace target not found in {path}"));
+                }
+                fs::write(&target, text.replacen(old.as_str(), new, 1)).map_err(io_err)?;
+            }
+            Ok(())
+        }
+        BiteFault::Remove(paths) => {
+            for rel in paths {
+                let target = sandbox.join(rel);
+                if target.is_file() {
+                    fs::remove_file(&target).map_err(io_err)?;
+                }
+            }
+            Ok(())
+        }
+        BiteFault::Patch(patch_rel) => {
+            let patch_path = sandbox.join(patch_rel);
+            if !patch_path.is_file() {
+                return Err(format!("missing patch file {patch_rel}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn make_temp_sandbox(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!("ratchet-bite-{tag}-{}-{nanos}", std::process::id()))
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn run_bites(
+    config: &RatchetConfig,
+    root: &Path,
+    gate_filter: Option<&str>,
+    list_only: bool,
+    executor: &dyn CommandExecutor,
+) -> Result<BiteReport, String> {
+    let bites = load_bites(root)?;
+    let filtered: Vec<BiteSpec> = bites
+        .into_iter()
+        .filter(|b| gate_filter.is_none_or(|g| b.gate == g))
+        .collect();
+    if list_only {
+        let outcomes = filtered
+            .into_iter()
+            .map(|b| BiteOutcome {
+                gate: b.gate,
+                name: b.name,
+                fault_kind: String::from(b.fault.kind()),
+                passed: true,
+                detail: String::from("listed"),
+            })
+            .collect();
+        return Ok(BiteReport {
+            passed: true,
+            outcomes,
+        });
+    }
+    let gate_map: BTreeMap<&str, &GateConfig> =
+        config.gates.iter().map(|g| (g.name.as_str(), g)).collect();
+    let mut outcomes = Vec::new();
+    let mut all_passed = true;
+    for (idx, bite) in filtered.iter().enumerate() {
+        let Some(gate) = gate_map.get(bite.gate.as_str()) else {
+            all_passed = false;
+            outcomes.push(BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed: false,
+                detail: format!("gate '{}' not found in ratchet.toml", bite.gate),
+            });
+            continue;
+        };
+        let sandbox = make_temp_sandbox(&format!("{idx}"));
+        let setup = copy_tree(root, &sandbox).and_then(|()| apply_fault(&sandbox, &bite.fault));
+        let outcome = if let Err(err) = setup {
+            BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed: false,
+                detail: err,
+            }
+        } else {
+            let res = executor.run_shell(&gate.command, &sandbox);
+            let combined = format!("{}\n{}", res.stdout, res.stderr);
+            let (passed, detail) = evaluate_bite_output(bite, res.exit_code, &combined);
+            BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed,
+                detail,
+            }
+        };
+        let _ = fs::remove_dir_all(&sandbox);
+        if !outcome.passed {
+            all_passed = false;
+        }
+        outcomes.push(outcome);
+    }
+    Ok(BiteReport {
+        passed: all_passed,
+        outcomes,
+    })
+}
+
+fn evaluate_bite_output(bite: &BiteSpec, exit_code: i32, combined: &str) -> (bool, String) {
+    if exit_code == 0 {
+        return (
+            false,
+            String::from("gate passed on planted fault (did not bite)"),
+        );
+    }
+    for forbidden in &bite.forbid {
+        if combined.contains(forbidden.as_str()) {
+            return (
+                false,
+                format!("output matched forbidden pattern '{forbidden}'"),
+            );
+        }
+    }
+    if !bite.allow_crash
+        && bite.expect.is_empty()
+        && (combined.contains("Traceback (most recent call last)")
+            || combined.contains("panicked at"))
+    {
+        return (
+            false,
+            String::from("gate crashed instead of emitting expected diagnostic"),
+        );
+    }
+    for expected in &bite.expect {
+        if !combined.contains(expected.as_str()) {
+            return (
+                false,
+                format!("output missing expected diagnostic '{expected}'"),
+            );
+        }
+    }
+    (true, format!("bit with exit code {exit_code}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeReadyReport {
+    pub ready: bool,
+    pub merge_policy: String,
+    pub touched_guards: Vec<String>,
+    pub gate_count: usize,
+    pub reasons: Vec<String>,
+}
+
+impl MergeReadyReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        JsonValue::Object(vec![
+            (String::from("ready"), JsonValue::Bool(self.ready)),
+            (
+                String::from("merge_policy"),
+                JsonValue::Str(self.merge_policy.clone()),
+            ),
+            (
+                String::from("touched_guards"),
+                JsonValue::Array(
+                    self.touched_guards
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
+            ),
+            (
+                String::from("gate_count"),
+                JsonValue::U64(self.gate_count as u64),
+            ),
+            (
+                String::from("reasons"),
+                JsonValue::Array(self.reasons.iter().cloned().map(JsonValue::Str).collect()),
+            ),
+        ])
+        .to_json()
+    }
+
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let verdict = if self.ready {
+            "agent-merge-ready"
+        } else {
+            "owner-review-required"
+        };
+        let mut out = format!(
+            "merge-ready: {verdict} (policy={}, gates={})\n",
+            self.merge_policy, self.gate_count
+        );
+        for reason in &self.reasons {
+            let _ = writeln!(out, "  - {reason}");
+        }
+        out
+    }
+}
+
+#[must_use]
+pub fn evaluate_merge_ready(
+    config: &RatchetConfig,
+    root: &Path,
+    base: &str,
+    head: &str,
+    executor: &dyn CommandExecutor,
+) -> MergeReadyReport {
+    let range = format!("{base}...{head}");
+    let diff = executor.run_program("git", &["diff", "--name-only", &range], root);
+    let mut changed_files: Vec<String> = if diff.exit_code == 0 {
+        diff.stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        let fallback = executor.run_program("git", &["diff", "--name-only", base, head], root);
+        fallback
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    changed_files.sort();
+
+    let mut touched_guards = BTreeSet::new();
+    for file in &changed_files {
+        for guard in &config.guards {
+            if guard.paths.iter().any(|p| glob_matches(p, file)) {
+                touched_guards.insert(format!("{}:{file}", guard.name));
+            }
+        }
+    }
+
+    let mut reasons = Vec::new();
+    if config.project.merge == "owner" {
+        reasons.push(String::from("project.merge policy is set to 'owner'"));
+    }
+    if !touched_guards.is_empty() {
+        reasons.push(format!(
+            "diff touches {} guarded path(s)",
+            touched_guards.len()
+        ));
+    }
+    if config.gates.is_empty() {
+        reasons.push(String::from("no gates defined in ratchet.toml"));
+    }
+
+    let ready = reasons.is_empty();
+    MergeReadyReport {
+        ready,
+        merge_policy: config.project.merge.clone(),
+        touched_guards: touched_guards.into_iter().collect(),
+        gate_count: config.gates.len(),
+        reasons,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchCiReport {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[must_use]
+pub fn run_watch_ci(
+    branch: Option<&str>,
+    repo: Option<&str>,
+    root: &Path,
+    executor: &dyn CommandExecutor,
+) -> WatchCiReport {
+    let mut args = vec!["run", "list", "--limit", "5"];
+    if let Some(b) = branch {
+        args.push("--branch");
+        args.push(b);
+    }
+    if let Some(r) = repo {
+        args.push("--repo");
+        args.push(r);
+    }
+    let list = executor.run_program("gh", &args, root);
+    if list.exit_code != 0 {
+        return WatchCiReport {
+            ok: false,
+            message: format!("gh run list failed: {}", list.stderr.trim()),
+        };
+    }
+    let trimmed = list.stdout.trim();
+    if trimmed.is_empty() {
+        return WatchCiReport {
+            ok: true,
+            message: String::from("watch-ci: no workflow runs found"),
+        };
+    }
+    WatchCiReport {
+        ok: true,
+        message: format!("watch-ci:\n{trimmed}"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextRecommendation {
+    pub action: String,
+    pub reason: String,
+}
+
+impl NextRecommendation {
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        format!("next: {}\nwhy: {}\n", self.action, self.reason)
+    }
+}
+
+#[must_use]
+pub fn recommend_next(root: &Path) -> NextRecommendation {
+    let config_path = root.join(CONFIG_FILENAME);
+    let legacy_binding = root.join("docs/process/binding.md");
+    if !config_path.is_file() {
+        if legacy_binding.is_file() {
+            return NextRecommendation {
+                action: String::from("ratchet migrate --apply"),
+                reason: String::from("legacy docs/process/binding.md found without ratchet.toml"),
+            };
+        }
+        return NextRecommendation {
+            action: String::from("adopt ratchet and create ratchet.toml"),
+            reason: String::from("no ratchet.toml or legacy binding found"),
+        };
+    }
+    let open_disputes = list_disputes(root)
+        .into_iter()
+        .filter(|d| d.status == "open")
+        .count();
+    if open_disputes > 0 {
+        return NextRecommendation {
+            action: String::from("ratchet dispute --list"),
+            reason: format!("{open_disputes} open dispute(s) in docs/disputes/"),
+        };
+    }
+    let owed_count = count_owed_items(root);
+    if owed_count > 0 {
+        return NextRecommendation {
+            action: String::from("resolve owed items in quality/owed.toml"),
+            reason: format!("{owed_count} owed item(s) recorded"),
+        };
+    }
+    let features_dir = root.join("docs/features");
+    if let Ok(entries) = fs::read_dir(&features_dir)
+        && let Some(active) = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .next()
+    {
+        return NextRecommendation {
+            action: format!("continue feature '{active}' and run ratchet check"),
+            reason: format!("active feature directory docs/features/{active}"),
+        };
+    }
+    if let Some(dirs) = git_dirs(root)
+        && let Some(head) = read_head(&dirs.git_dir)
+        && let Some(branch) = head.branch()
+        && matches!(branch, "main" | "master")
+    {
+        return NextRecommendation {
+            action: String::from("create a feature branch off main"),
+            reason: format!("currently on default branch '{branch}'"),
+        };
+    }
+    NextRecommendation {
+        action: String::from("ratchet check"),
+        reason: String::from("workspace is ready for gate verification"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFinding {
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditReport {
+    pub ok: bool,
+    pub findings: Vec<AuditFinding>,
+}
+
+impl AuditReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let items = self
+            .findings
+            .iter()
+            .map(|f| {
+                JsonValue::Object(vec![
+                    (String::from("severity"), JsonValue::Str(f.severity.clone())),
+                    (String::from("message"), JsonValue::Str(f.message.clone())),
+                ])
+            })
+            .collect();
+        JsonValue::Object(vec![
+            (String::from("ok"), JsonValue::Bool(self.ok)),
+            (String::from("findings"), JsonValue::Array(items)),
+        ])
+        .to_json()
+    }
+
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        for f in &self.findings {
+            let _ = writeln!(out, "[{}] {}", f.severity, f.message);
+        }
+        let verdict = if self.ok { "ok" } else { "failed" };
+        let _ = writeln!(
+            out,
+            "ratchet audit: {verdict} ({} findings)",
+            self.findings.len()
+        );
+        out
+    }
+}
+
+#[must_use]
+pub fn run_audit(root: &Path) -> AuditReport {
+    let mut findings = Vec::new();
+    let cfg_path = root.join(CONFIG_FILENAME);
+    let cfg = match RatchetConfig::load(&cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            findings.push(AuditFinding {
+                severity: String::from("error"),
+                message: err.to_string(),
+            });
+            return AuditReport {
+                ok: false,
+                findings,
+            };
+        }
+    };
+
+    if cfg.gates.is_empty() {
+        findings.push(AuditFinding {
+            severity: String::from("error"),
+            message: String::from("ratchet.toml declares no [[gate]] entries"),
+        });
+    }
+
+    let manifest_path = root.join("guards/manifest.toml");
+    if manifest_path.is_file()
+        && let Ok(text) = fs::read_to_string(&manifest_path)
+        && let Ok(parsed) = parse_toml(&text)
+        && let Some(groups) = parsed.get("group").and_then(TomlValue::as_array)
+    {
+        let covered: BTreeSet<&str> = cfg
+            .guards
+            .iter()
+            .flat_map(|g| g.paths.iter().map(String::as_str))
+            .collect();
+        for group in groups {
+            if let Some(paths) = group.get("paths").and_then(TomlValue::as_string_list) {
+                for p in paths {
+                    if !covered.contains(p.as_str()) {
+                        findings.push(AuditFinding {
+                            severity: String::from("error"),
+                            message: format!(
+                                "guard path '{p}' from guards/manifest.toml is missing in ratchet.toml"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(bites) = load_bites(root)
+        && !bites.is_empty()
+    {
+        let bit_gates: BTreeSet<&str> = bites.iter().map(|b| b.gate.as_str()).collect();
+        for gate in &cfg.gates {
+            if matches!(gate.tier.as_str(), "0" | "1") && !bit_gates.contains(gate.name.as_str()) {
+                findings.push(AuditFinding {
+                    severity: String::from("warn"),
+                    message: format!("gate '{}' has no [[bite]] in quality/bites.toml", gate.name),
+                });
+            }
+        }
+    }
+
+    let ok = !findings.iter().any(|f| f.severity == "error");
+    AuditReport { ok, findings }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let items = self
+            .checks
+            .iter()
+            .map(|c| {
+                JsonValue::Object(vec![
+                    (String::from("name"), JsonValue::Str(c.name.clone())),
+                    (String::from("ok"), JsonValue::Bool(c.ok)),
+                    (String::from("detail"), JsonValue::Str(c.detail.clone())),
+                ])
+            })
+            .collect();
+        JsonValue::Object(vec![
+            (String::from("ok"), JsonValue::Bool(self.ok)),
+            (String::from("checks"), JsonValue::Array(items)),
+        ])
+        .to_json()
+    }
+
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        for c in &self.checks {
+            let tag = if c.ok { "OK" } else { "FAIL" };
+            let _ = writeln!(out, "[{tag}] {}: {}", c.name, c.detail);
+        }
+        out
+    }
+}
+
+#[must_use]
+pub fn run_doctor(root: &Path, executor: &dyn CommandExecutor) -> DoctorReport {
+    let mut checks = Vec::new();
+    let git_out = executor.run_program("git", &["--version"], root);
+    checks.push(DoctorCheck {
+        name: String::from("git"),
+        ok: git_out.exit_code == 0,
+        detail: if git_out.exit_code == 0 {
+            git_out.stdout.trim().to_owned()
+        } else {
+            String::from("git not found")
+        },
+    });
+    let cfg_path = root.join(CONFIG_FILENAME);
+    let (cfg_ok, cfg_detail, has_guards) = match RatchetConfig::load(&cfg_path) {
+        Ok(c) => (
+            true,
+            format!(
+                "schema v{} ({} gates)",
+                c.project.schema_version,
+                c.gates.len()
+            ),
+            !c.guards.is_empty(),
+        ),
+        Err(err) => (false, err.to_string(), false),
+    };
+    checks.push(DoctorCheck {
+        name: String::from("ratchet.toml"),
+        ok: cfg_ok,
+        detail: cfg_detail,
+    });
+    let manifest_exists = root.join("guards/manifest.toml").is_file();
+    checks.push(DoctorCheck {
+        name: String::from("guards"),
+        ok: has_guards || manifest_exists,
+        detail: if has_guards {
+            String::from("configured in ratchet.toml")
+        } else if manifest_exists {
+            String::from("configured in legacy guards/manifest.toml")
+        } else {
+            String::from("no guard rules found")
+        },
+    });
+    checks.push(DoctorCheck {
+        name: String::from("binary"),
+        ok: true,
+        detail: format!("ratchet {} ({})", crate::VERSION, crate::TARGET),
+    });
+    let ok = checks.iter().all(|c| c.ok);
+    DoctorReport { ok, checks }
+}
+
+fn count_owed_items(root: &Path) -> usize {
+    let owed_path = root.join("quality/owed.toml");
+    let Ok(text) = fs::read_to_string(&owed_path) else {
+        return 0;
+    };
+    let Ok(parsed) = parse_toml(&text) else {
+        return 0;
+    };
+    parsed
+        .get("item")
+        .and_then(TomlValue::as_array)
+        .map_or(0, <[TomlValue]>::len)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusReport {
+    pub project: String,
+    pub schema_version: u32,
+    pub branch: String,
+    pub tier0_gates: usize,
+    pub tier1_gates: usize,
+    pub tier2_gates: usize,
+    pub off_ci_gates: usize,
+    pub guards: usize,
+    pub owed: usize,
+}
+
+impl StatusReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        JsonValue::Object(vec![
+            (
+                String::from("project"),
+                JsonValue::Str(self.project.clone()),
+            ),
+            (
+                String::from("schema_version"),
+                JsonValue::U64(u64::from(self.schema_version)),
+            ),
+            (String::from("branch"), JsonValue::Str(self.branch.clone())),
+            (
+                String::from("tier0_gates"),
+                JsonValue::U64(self.tier0_gates as u64),
+            ),
+            (
+                String::from("tier1_gates"),
+                JsonValue::U64(self.tier1_gates as u64),
+            ),
+            (
+                String::from("tier2_gates"),
+                JsonValue::U64(self.tier2_gates as u64),
+            ),
+            (
+                String::from("off_ci_gates"),
+                JsonValue::U64(self.off_ci_gates as u64),
+            ),
+            (String::from("guards"), JsonValue::U64(self.guards as u64)),
+            (String::from("owed"), JsonValue::U64(self.owed as u64)),
+        ])
+        .to_json()
+    }
+
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        format!(
+            "project: {} (schema v{})\nbranch: {}\ngates: tier0={} tier1={} tier2={} off-ci={}\nguards: {}\nowed: {}\n",
+            self.project,
+            self.schema_version,
+            self.branch,
+            self.tier0_gates,
+            self.tier1_gates,
+            self.tier2_gates,
+            self.off_ci_gates,
+            self.guards,
+            self.owed,
+        )
+    }
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn run_status(root: &Path) -> Result<StatusReport, String> {
+    let cfg = RatchetConfig::load(&root.join(CONFIG_FILENAME)).map_err(|e| e.to_string())?;
+    let branch = git_dirs(root)
+        .and_then(|d| read_head(&d.git_dir))
+        .and_then(|h| h.branch().map(str::to_owned))
+        .unwrap_or_else(|| String::from("detached"));
+    let count_tier = |t: &str| cfg.gates.iter().filter(|g| g.tier == t).count();
+    Ok(StatusReport {
+        project: cfg.project.name,
+        schema_version: cfg.project.schema_version,
+        branch,
+        tier0_gates: count_tier("0"),
+        tier1_gates: count_tier("1"),
+        tier2_gates: count_tier("2"),
+        off_ci_gates: count_tier("off-ci"),
+        guards: cfg.guards.len(),
+        owed: count_owed_items(root),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisputeRecord {
+    pub slug: String,
+    pub path: String,
+    pub status: String,
+    pub title: String,
+}
+
+#[must_use]
+pub fn list_disputes(root: &Path) -> Vec<DisputeRecord> {
+    let dir = root.join("docs/disputes");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let slug = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        let title = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("# ").map(str::to_owned))
+            .unwrap_or_else(|| slug.clone());
+        let status = text
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("- Status:")
+                    .map(|v| v.trim().to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| String::from("open"));
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        out.push(DisputeRecord {
+            slug,
+            path: rel,
+            status,
+            title,
+        });
+    }
+    out
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn create_dispute(root: &Path, slug: &str, reason: &str) -> Result<PathBuf, String> {
+    let clean_slug: String = slug
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if clean_slug.trim_matches('-').is_empty() {
+        return Err(String::from(
+            "dispute slug must contain alphanumeric characters",
+        ));
+    }
+    let dir = root.join("docs/disputes");
+    fs::create_dir_all(&dir).map_err(io_err)?;
+    let next_num = list_disputes(root).len() + 1;
+    let file_path = dir.join(format!("{next_num:04}-{clean_slug}.md"));
+    let body = format!(
+        "# Dispute: {clean_slug}\n\n- Status: open\n- Raised by: agent\n\n## Reason\n\n{reason}\n\n## Resolution\n\nPending owner decision.\n"
+    );
+    fs::write(&file_path, body).map_err(io_err)?;
+    Ok(file_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{
+        BiteFault, CheckFilter, CommandExecutor, CommandOutput, SystemExecutor, create_dispute,
+        evaluate_merge_ready, list_disputes, load_bites, recommend_next, run_audit, run_bites,
+        run_doctor, run_gates, run_status, run_watch_ci,
+    };
+    use crate::config::{CONFIG_FILENAME, RatchetConfig};
+
+    struct MockExecutor {
+        responses: RefCell<VecDeque<CommandOutput>>,
+    }
+
+    impl MockExecutor {
+        fn new(items: Vec<CommandOutput>) -> Self {
+            Self {
+                responses: RefCell::new(items.into()),
+            }
+        }
+
+        fn next(&self) -> CommandOutput {
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                })
+        }
+    }
+
+    impl CommandExecutor for MockExecutor {
+        fn run_shell(&self, _command: &str, _cwd: &Path) -> CommandOutput {
+            self.next()
+        }
+
+        fn run_program(&self, _program: &str, _args: &[&str], _cwd: &Path) -> CommandOutput {
+            self.next()
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ratchet-runner-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn sample_config() -> RatchetConfig {
+        let src = r#"
+[project]
+name = "demo"
+ratchet_version = "0.28.1"
+schema_version = 1
+lifecycle = "draft"
+merge = "agent"
+
+[[gate]]
+name = "lint"
+question = "lint"
+tier = "0"
+command = "echo lint"
+timeout_seconds = 1
+
+[[gate]]
+name = "test"
+question = "test"
+tier = "1"
+command = "echo test"
+timeout_seconds = 10
+
+[[gate]]
+name = "fuzz"
+question = "fuzz"
+tier = "2"
+command = "echo fuzz"
+
+[[gate]]
+name = "drill"
+question = "drill"
+tier = "off-ci"
+command = "echo drill"
+
+[ceilings]
+tier0_seconds = 0.01
+tier1_seconds = 60.0
+
+[ceilings.per_gate]
+lint = 0.01
+
+[[guard]]
+name = "harness"
+mode = "deny"
+paths = [".claude/**"]
+"#;
+        RatchetConfig::parse(src).unwrap_or_default()
+    }
+
+    #[test]
+    fn system_executor_runs_shell_and_handles_missing_binary() {
+        let dir = temp_dir("sysexec");
+        let exec = SystemExecutor;
+        let ok = exec.run_shell("echo hello", &dir);
+        assert_eq!(ok.exit_code, 0);
+        assert_eq!(ok.stdout.trim(), "hello");
+
+        let missing = exec.run_program("nonexistent-ratchet-binary-xyz", &[], &dir);
+        assert_eq!(missing.exit_code, 127);
+        assert_ne!(missing.stderr, "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_gates_checks_tiers_filters_ceilings_and_json() {
+        let dir = temp_dir("gates");
+        let cfg = sample_config();
+        let mock = MockExecutor::new(vec![
+            CommandOutput {
+                exit_code: 0,
+                stdout: String::from("ok"),
+                stderr: String::new(),
+                duration_ms: 50,
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::from("test failed"),
+                duration_ms: 5,
+            },
+        ]);
+        let report = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![String::from("0"), String::from("1")],
+                gate: None,
+            },
+            &mock,
+        );
+        assert!(!report.passed);
+        assert_eq!(report.results.len(), 2);
+        assert!(report.results[0].over_ceiling);
+        assert_eq!(report.ceiling_warnings.len(), 2);
+        assert!(report.to_json().contains("\"passed\":false"));
+        let txt = report.format_text();
+        assert!(txt.contains("[PASS] tier 0 lint"));
+        assert!(txt.contains("[FAIL] tier 1 test"));
+        assert!(txt.contains("test failed"));
+        assert!(txt.contains("WARN:"));
+
+        let single = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![],
+                gate: Some(String::from("drill")),
+            },
+            &MockExecutor::new(vec![]),
+        );
+        assert!(single.passed);
+        assert_eq!(single.results.len(), 1);
+        assert!(single.format_text().contains("ratchet check: ok"));
+
+        let deep = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![
+                    String::from("off-ci"),
+                    String::from("2"),
+                    String::from("1"),
+                    String::from("0"),
+                ],
+                gate: None,
+            },
+            &MockExecutor::new(vec![]),
+        );
+        assert_eq!(deep.results[0].name, "lint");
+        assert_eq!(deep.results[2].name, "fuzz");
+        assert_eq!(deep.results[3].name, "drill");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_bites_exercises_all_fault_kinds_list_and_verdicts() {
+        let dir = temp_dir("bites");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("quality/bites"));
+        let _ = fs::create_dir_all(dir.join(".git"));
+        let _ = fs::write(dir.join("src/app.txt"), "clean\n");
+        let _ = fs::write(dir.join("src/drop.txt"), "bye\n");
+        let _ = fs::write(dir.join("quality/bites/a.patch"), "diff\n");
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            r#"
+[[bite]]
+gate = "lint"
+name = "w1"
+expect = "bad"
+forbid = ["never-seen"]
+write = { path = "src/new.txt", content = ["a", "b"] }
+
+[[bite]]
+gate = "lint"
+name = "r1"
+expect = ["oops"]
+forbid = ["secret"]
+replace = { path = "src/app.txt", old = "clean", new = "dirty" }
+
+[[bite]]
+gate = "lint"
+name = "rm1"
+remove = ["src/drop.txt"]
+
+[[bite]]
+gate = "lint"
+name = "p1"
+allow_crash = true
+patch = "quality/bites/a.patch"
+
+[[bite]]
+gate = "missing"
+name = "m1"
+write = { path = "src/x.txt", content = "x" }
+"#,
+        );
+        let cfg = sample_config();
+        let listed = run_bites(&cfg, &dir, Some("lint"), true, &MockExecutor::new(vec![]));
+        assert!(listed.is_ok());
+        let listed_rep = listed.ok();
+        assert_eq!(listed_rep.as_ref().map(|r| r.outcomes.len()), Some(4));
+        assert!(
+            listed_rep
+                .map_or_default(|r| r.format_text())
+                .contains("ratchet bite: ok")
+        );
+
+        let mock = MockExecutor::new(vec![
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::from("bad"),
+                stderr: String::new(),
+                duration_ms: 1,
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::from("oops secret"),
+                stderr: String::new(),
+                duration_ms: 1,
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::from("Traceback (most recent call last)"),
+                duration_ms: 1,
+            },
+            CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            },
+        ]);
+        let run = run_bites(&cfg, &dir, None, false, &mock);
+        assert!(run.is_ok());
+        let run_rep = run.ok();
+        assert_eq!(run_rep.as_ref().map(|r| r.passed), Some(false));
+        let outcomes = run_rep.as_ref().map_or(&[][..], |r| r.outcomes.as_slice());
+        assert!(outcomes[0].passed);
+        assert!(!outcomes[1].passed);
+        assert!(!outcomes[2].passed);
+        assert!(!outcomes[3].passed);
+        assert!(!outcomes[4].passed);
+        assert!(
+            run_rep
+                .map_or_default(|r| r.format_text())
+                .contains("[MISS]")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_bites_reports_fault_setup_and_diagnostic_errors() {
+        let dir = temp_dir("bites-err");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::write(dir.join("src/app.txt"), "clean\n");
+        let cfg = sample_config();
+
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            r#"
+[[bite]]
+gate = "lint"
+name = "missing-diag"
+expect = "wanted"
+replace = [{ path = "src/app.txt", old = "notfound", new = "x" }]
+
+[[bite]]
+gate = "lint"
+name = "bad-patch"
+patch = "quality/bites/missing.patch"
+
+[[bite]]
+gate = "lint"
+name = "no-match-diag"
+expect = "wanted"
+write = { path = "src/x.txt", content = "x" }
+
+[[bite]]
+gate = "lint"
+name = "missing-file-replace"
+replace = { path = "src/missing.txt", old = "a", new = "b" }
+
+[[bite]]
+gate = "lint"
+name = "remove-missing"
+remove = ["src/never-existed.txt"]
+"#,
+        );
+        let run2 = run_bites(
+            &cfg,
+            &dir,
+            None,
+            false,
+            &MockExecutor::new(vec![
+                CommandOutput {
+                    exit_code: 1,
+                    stdout: String::from("other"),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+                CommandOutput {
+                    exit_code: 1,
+                    stdout: String::from("panicked at main"),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+            ]),
+        );
+        assert!(run2.is_ok());
+        let run2_rep = run2.ok();
+        assert_eq!(run2_rep.as_ref().map(|r| r.passed), Some(false));
+        assert_eq!(run2_rep.as_ref().map(|r| r.outcomes.len()), Some(5));
+
+        for bad_bite in [
+            "bad = [\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nwrite = { content = \"a\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nwrite = { path = \"a\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nwrite = { path = \"a\", content = 1 }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nreplace = 1\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nreplace = []\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nreplace = { old = \"a\", new = \"b\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nreplace = { path = \"a\", new = \"b\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nreplace = { path = \"a\", old = \"b\" }\n",
+        ] {
+            let _ = fs::write(dir.join("quality/bites.toml"), bad_bite);
+            assert!(load_bites(&dir).is_err());
+        }
+        let _ = fs::write(dir.join("quality/bites.toml"), "other = 1\n");
+        assert_eq!(load_bites(&dir), Ok(vec![]));
+        let _ = fs::write(dir.join("quality/bites.toml"), "bite = [1]\n");
+        assert_eq!(load_bites(&dir), Ok(vec![]));
+        let _ = fs::write(dir.join("quality/bites.toml"), "bad = [\n");
+        assert!(run_bites(&cfg, &dir, None, false, &MockExecutor::new(vec![])).is_err());
+        let _ = fs::remove_file(dir.join("quality/bites.toml"));
+        assert_eq!(load_bites(&dir), Ok(vec![]));
+        assert_eq!(BiteFault::Remove(vec![]).kind(), "remove");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_ready_watch_ci_next_audit_doctor_status_and_disputes() {
+        let dir = temp_dir("commands");
+        let cfg = sample_config();
+
+        let mr_ok = evaluate_merge_ready(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MockExecutor::new(vec![CommandOutput {
+                exit_code: 0,
+                stdout: String::from("src/app.rs\n"),
+                stderr: String::new(),
+                duration_ms: 1,
+            }]),
+        );
+        assert!(mr_ok.ready);
+        assert!(mr_ok.format_text().contains("agent-merge-ready"));
+        assert!(mr_ok.to_json().contains("\"ready\":true"));
+
+        let mut owner_cfg = cfg.clone();
+        owner_cfg.project.merge = String::from("owner");
+        owner_cfg.gates.clear();
+        let mr_block = evaluate_merge_ready(
+            &owner_cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MockExecutor::new(vec![
+                CommandOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: String::from("err"),
+                    duration_ms: 1,
+                },
+                CommandOutput {
+                    exit_code: 0,
+                    stdout: String::from(".claude/settings.json\n"),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+            ]),
+        );
+        assert!(!mr_block.ready);
+        assert_eq!(mr_block.reasons.len(), 3);
+        assert!(mr_block.format_text().contains("owner-review-required"));
+
+        let ci_fail = run_watch_ci(
+            Some("feat"),
+            Some("owner/repo"),
+            &dir,
+            &MockExecutor::new(vec![CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::from("no auth"),
+                duration_ms: 1,
+            }]),
+        );
+        assert!(!ci_fail.ok);
+        let ci_empty = run_watch_ci(None, None, &dir, &MockExecutor::new(vec![]));
+        assert!(ci_empty.ok);
+        assert!(ci_empty.message.contains("no workflow runs"));
+        let ci_ok = run_watch_ci(
+            None,
+            None,
+            &dir,
+            &MockExecutor::new(vec![CommandOutput {
+                exit_code: 0,
+                stdout: String::from("completed success ci\n"),
+                stderr: String::new(),
+                duration_ms: 1,
+            }]),
+        );
+        assert!(ci_ok.ok);
+        assert!(ci_ok.message.contains("completed success"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_audit_doctor_status_and_disputes_cover_states() {
+        let dir = temp_dir("state-cmds");
+        let cfg = sample_config();
+        let mut owner_cfg = cfg.clone();
+        owner_cfg.gates.clear();
+
+        assert!(recommend_next(&dir).format_text().contains("adopt ratchet"));
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(dir.join("docs/process/binding.md"), "# Binding\n");
+        assert!(recommend_next(&dir).action.contains("migrate"));
+
+        let doc_fail = run_doctor(
+            &dir,
+            &MockExecutor::new(vec![CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            }]),
+        );
+        assert!(!doc_fail.ok);
+        assert!(doc_fail.format_text().contains("[FAIL]"));
+        assert!(doc_fail.to_json().contains("\"ok\":false"));
+        assert!(!run_audit(&dir).ok);
+        assert!(
+            run_audit(&dir)
+                .format_text()
+                .contains("ratchet audit: failed")
+        );
+        assert!(run_status(&dir).is_err());
+
+        let _ = fs::write(dir.join(CONFIG_FILENAME), cfg.to_toml());
+        assert_eq!(
+            run_status(&dir).ok().map(|s| s.branch),
+            Some(String::from("detached"))
+        );
+        let _ = fs::create_dir_all(dir.join(".git"));
+        let _ = fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n");
+        assert!(recommend_next(&dir).action.contains("feature branch"));
+
+        let _ = fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feat/x\n");
+        assert_eq!(recommend_next(&dir).action, "ratchet check");
+
+        let _ = fs::create_dir_all(dir.join("docs/features/auth"));
+        assert!(recommend_next(&dir).action.contains("auth"));
+        let _ = fs::remove_dir_all(dir.join("docs/features"));
+
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::write(dir.join("quality/owed.toml"), "invalid = [\n");
+        assert_eq!(recommend_next(&dir).action, "ratchet check");
+        let _ = fs::write(dir.join("quality/owed.toml"), "[[item]]\nrule = \"x\"\n");
+        assert!(recommend_next(&dir).action.contains("owed"));
+
+        assert!(create_dispute(&dir, "---", "bad").is_err());
+        let created = create_dispute(&dir, "Gate Flake", "False positive on lint");
+        assert!(created.is_ok());
+        let _ = fs::write(
+            dir.join("docs/disputes/0002-plain.md"),
+            "body without headers\n",
+        );
+        let _ = fs::create_dir_all(dir.join("docs/disputes/unreadable.md"));
+        assert_eq!(list_disputes(&dir).len(), 2);
+        assert!(recommend_next(&dir).action.contains("dispute"));
+
+        let st = run_status(&dir);
+        assert!(st.is_ok());
+        let st_val = st.ok();
+        assert_eq!(
+            st_val.as_ref().map(|s| (s.branch.as_str(), s.owed)),
+            Some(("feat/x", 1))
+        );
+        assert!(
+            st_val
+                .as_ref()
+                .map_or_default(super::StatusReport::to_json)
+                .contains("\"project\":\"demo\"")
+        );
+        assert!(
+            st_val
+                .map_or_default(|s| s.format_text())
+                .contains("tier0=1")
+        );
+
+        let _ = fs::create_dir_all(dir.join("guards"));
+        let _ = fs::write(
+            dir.join("guards/manifest.toml"),
+            "[[group]]\nname = \"ok\"\npaths = [\".claude/**\"]\n[[group]]\nname = \"extra\"\npaths = [\"secret/**\"]\n[[group]]\nname = \"nopaths\"\n",
+        );
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nwrite = { path = \"x\", content = \"y\" }\n",
+        );
+        let audit_err = run_audit(&dir);
+        assert!(!audit_err.ok);
+        assert!(audit_err.to_json().contains("secret/**"));
+        assert!(audit_err.format_text().contains("[warn]"));
+
+        let _ = fs::remove_file(dir.join("guards/manifest.toml"));
+        let _ = fs::write(dir.join("quality/bites.toml"), "bad = [\n");
+        assert!(run_bites(&cfg, &dir, None, false, &MockExecutor::new(vec![])).is_err());
+        let _ = fs::remove_file(dir.join("quality/bites.toml"));
+        assert!(run_audit(&dir).ok);
+
+        let _ = fs::write(dir.join(CONFIG_FILENAME), owner_cfg.to_toml());
+        assert!(!run_audit(&dir).ok);
+
+        let doc_ok = run_doctor(
+            &dir,
+            &MockExecutor::new(vec![CommandOutput {
+                exit_code: 0,
+                stdout: String::from("git version 2.40\n"),
+                stderr: String::new(),
+                duration_ms: 1,
+            }]),
+        );
+        assert!(doc_ok.ok);
+
+        let _ = fs::write(
+            dir.join(CONFIG_FILENAME),
+            "[project]\nname = \"nog\"\nschema_version = 1\n",
+        );
+        let _ = fs::write(
+            dir.join("guards/manifest.toml"),
+            "[[group]]\nname = \"g\"\npaths = [\"a\"]\n",
+        );
+        let doc_legacy = run_doctor(&dir, &MockExecutor::new(vec![]));
+        assert!(doc_legacy.ok);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

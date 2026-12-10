@@ -1,0 +1,928 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config::{
+    ArchitectureConfig, ArchitecturePart, CURRENT_SCHEMA_VERSION, CeilingsConfig, ConfigError,
+    FormalConfig, GateConfig, GuardConfig, ProjectConfig, RatchetConfig, SuiteConfig,
+};
+use crate::toml::{TomlValue, parse_toml};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MigrationReport {
+    pub config: RatchetConfig,
+    pub toml: String,
+    pub gates_count: usize,
+    pub guards_count: usize,
+    pub thresholds_count: usize,
+    pub bites_count: usize,
+    pub written_path: Option<PathBuf>,
+}
+
+fn extract_backticks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let item = after[..end].trim();
+        if !item.is_empty() {
+            out.push(item.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn section_lines<'a>(markdown: &'a str, heading: &str) -> Vec<&'a str> {
+    let mut active = false;
+    let mut out = Vec::new();
+    let level = heading.bytes().take_while(|b| *b == b'#').count();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed == heading {
+            active = true;
+            continue;
+        }
+        if active && trimmed.starts_with('#') {
+            let cur_level = trimmed.bytes().take_while(|b| *b == b'#').count();
+            if cur_level <= level && trimmed.as_bytes().get(cur_level) == Some(&b' ') {
+                break;
+            }
+        }
+        if active {
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn parse_markdown_table(lines: &[&str]) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut saw_header = false;
+    let mut saw_sep = false;
+    for raw in lines {
+        let line = raw.trim();
+        if !line.starts_with('|') {
+            if saw_sep {
+                break;
+            }
+            continue;
+        }
+        let inner = line.trim_start_matches('|').trim_end_matches('|');
+        let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_owned()).collect();
+        if !saw_header {
+            saw_header = true;
+            continue;
+        }
+        if !saw_sep {
+            if cells
+                .iter()
+                .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '))
+            {
+                saw_sep = true;
+            }
+            continue;
+        }
+        rows.push(cells);
+    }
+    rows
+}
+
+fn parse_justfile_recipes(text: &str) -> (BTreeMap<String, String>, BTreeMap<String, Vec<String>>) {
+    let mut recipes = BTreeMap::new();
+    let mut vars = BTreeMap::new();
+    let mut current_name: Option<String> = None;
+    let mut current_body: Vec<String> = Vec::new();
+    let flush = |name: &mut Option<String>,
+                 body: &mut Vec<String>,
+                 recipes: &mut BTreeMap<String, String>| {
+        if let Some(n) = name.take() {
+            if !body.is_empty() {
+                recipes.insert(n, body.join(" && "));
+            }
+            body.clear();
+        }
+    };
+    for line in text.lines() {
+        if line.starts_with("    ") || line.starts_with('\t') {
+            if current_name.is_some() {
+                let cmd = line.trim().trim_start_matches('@').trim();
+                if !cmd.is_empty() {
+                    current_body.push(cmd.to_owned());
+                }
+            }
+            continue;
+        }
+        flush(&mut current_name, &mut current_body, &mut recipes);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once(":=") {
+            let key = lhs.trim();
+            let val = rhs.trim().trim_matches('"').trim_matches('\'');
+            let tokens: Vec<String> = val.split_whitespace().map(str::to_owned).collect();
+            vars.insert(key.to_owned(), tokens);
+            continue;
+        }
+        if let Some((head, _)) = trimmed.split_once(':') {
+            let candidate = head.split_whitespace().next().unwrap_or("");
+            if !candidate.is_empty()
+                && !candidate.starts_with('[')
+                && candidate
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                current_name = Some(candidate.to_owned());
+            }
+        }
+    }
+    flush(&mut current_name, &mut current_body, &mut recipes);
+    (recipes, vars)
+}
+
+fn parse_binding_project(root: &Path, binding: &str) -> ProjectConfig {
+    let mut project = ProjectConfig {
+        name: root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("project")
+            .to_owned(),
+        ..ProjectConfig::default()
+    };
+    for raw in binding.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("- Ratchet plugin:") {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if !token.is_empty() && !token.starts_with('<') {
+                token.clone_into(&mut project.ratchet_version);
+            }
+        } else if let Some(rest) = line.strip_prefix("- Default branch:") {
+            if let Some(branch) = extract_backticks(rest).into_iter().next() {
+                project.default_branch = branch;
+            }
+        } else if let Some(rest) = line.strip_prefix("- Application types:") {
+            if !rest.contains('<') {
+                project.application_types = extract_backticks(rest);
+            }
+        } else if let Some(rest) = line.strip_prefix("- Life events:")
+            && rest.contains("deployed")
+        {
+            project.lifecycle = String::from("deployed");
+        } else if let Some(rest) = line.strip_prefix("- Merge:")
+            && rest.to_ascii_lowercase().contains("owner-only")
+        {
+            project.merge = String::from("owner");
+        }
+    }
+    project.schema_version = CURRENT_SCHEMA_VERSION;
+    project
+}
+
+fn parse_binding_architecture(binding: &str) -> ArchitectureConfig {
+    let lines = section_lines(binding, "## Architecture");
+    let rows = parse_markdown_table(&lines);
+    let mut layers = Vec::new();
+    let mut parts = Vec::new();
+    for row in rows {
+        if row.len() < 3 {
+            continue;
+        }
+        let name = row[0].trim();
+        if name.is_empty() || name.starts_with('<') {
+            continue;
+        }
+        let paths = extract_backticks(&row[1]);
+        let deps_raw = row[2].trim();
+        let depends_on = if deps_raw.eq_ignore_ascii_case("nothing")
+            || deps_raw.eq_ignore_ascii_case("none")
+            || deps_raw.is_empty()
+        {
+            Vec::new()
+        } else {
+            deps_raw
+                .split(',')
+                .map(|s| s.trim().trim_matches('`').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        layers.push(name.to_owned());
+        parts.push(ArchitecturePart {
+            name: name.to_owned(),
+            paths,
+            depends_on,
+            layer: name.to_owned(),
+        });
+    }
+    ArchitectureConfig { layers, parts }
+}
+
+fn parse_gate_reads(binding: &str) -> BTreeMap<String, Vec<String>> {
+    let mut reads = BTreeMap::new();
+    for raw in section_lines(binding, "## What each gate reads") {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let Some((gate, rhs)) = rest.split_once(':') else {
+            continue;
+        };
+        let paths = extract_backticks(rhs);
+        let list = if paths.is_empty() {
+            rhs.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            paths
+        };
+        if !list.is_empty() {
+            reads.insert(gate.trim().to_owned(), list);
+        }
+    }
+    reads
+}
+
+fn parse_shards_count(binding: &str) -> Option<u32> {
+    for raw in section_lines(binding, "## Speed") {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("- Shards:")
+            && let Ok(n) = rest.trim().parse::<u32>()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn resolve_gate_command(
+    entry_point: &str,
+    gate_name: &str,
+    recipes: &BTreeMap<String, String>,
+) -> String {
+    if let Some(body) = recipes.get(gate_name)
+        && !body.contains("{{")
+        && !body.contains("RATCHET_PLUGIN")
+    {
+        return body.clone();
+    }
+    entry_point.to_owned()
+}
+
+fn parse_binding_gates(
+    binding: &str,
+    recipes: &BTreeMap<String, String>,
+    vars: &BTreeMap<String, Vec<String>>,
+) -> Vec<GateConfig> {
+    let lines = section_lines(binding, "## Gates");
+    let rows = parse_markdown_table(&lines);
+    let reads = parse_gate_reads(binding);
+    let default_shards = parse_shards_count(binding);
+    let mut sharded: BTreeSet<String> = BTreeSet::new();
+    for key in ["tier1_sharded", "tier2_sharded"] {
+        if let Some(list) = vars.get(key) {
+            for item in list {
+                sharded.insert(item.clone());
+            }
+        }
+    }
+    let mut gates = Vec::new();
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        if row.len() < 5 {
+            continue;
+        }
+        let question = row[0].trim();
+        let tool = row[1].trim();
+        let tier_raw = row[2].trim();
+        let entry_raw = row[4].trim();
+        if tool.is_empty()
+            || tool.starts_with("none")
+            || tool.starts_with("later:")
+            || question.starts_with('<')
+        {
+            continue;
+        }
+        let entry_point = extract_backticks(entry_raw)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| entry_raw.to_owned());
+        let gate_name = entry_point
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .to_owned();
+        if gate_name.is_empty() || !seen.insert(gate_name.clone()) {
+            continue;
+        }
+        let tier = match tier_raw {
+            "0" | "1" | "2" | "off-ci" => tier_raw.to_owned(),
+            _ => String::from("off-ci"),
+        };
+        let command = resolve_gate_command(&entry_point, &gate_name, recipes);
+        let shards = if sharded.contains(&gate_name) {
+            default_shards
+        } else {
+            None
+        };
+        let paths = reads.get(&gate_name).cloned().unwrap_or_default();
+        gates.push(GateConfig {
+            name: gate_name,
+            question: question.to_owned(),
+            tier,
+            command,
+            timeout_seconds: None,
+            shards,
+            paths,
+            tool: tool.to_owned(),
+        });
+    }
+    gates
+}
+
+fn parse_binding_suites(binding: &str, gates: &[GateConfig]) -> Vec<SuiteConfig> {
+    let lines = section_lines(binding, "### Suites");
+    let rows = parse_markdown_table(&lines);
+    let gate_tiers: BTreeMap<&str, &str> = gates
+        .iter()
+        .map(|g| (g.name.as_str(), g.tier.as_str()))
+        .collect();
+    let mut suites = Vec::new();
+    for row in rows {
+        if row.len() < 4 {
+            continue;
+        }
+        let name = row[0].trim();
+        if name.is_empty() || name.starts_with('<') || name.starts_with("none") {
+            continue;
+        }
+        let gate_cmd = extract_backticks(&row[1])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| row[1].clone());
+        let gate_name = gate_cmd.split_whitespace().last().unwrap_or("");
+        let tier = gate_tiers.get(gate_name).copied().unwrap_or("1").to_owned();
+        let paths = extract_backticks(&row[2]);
+        let run_files = extract_backticks(&row[3])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| gate_cmd.clone());
+        suites.push(SuiteConfig {
+            name: name.to_owned(),
+            off_ci: tier == "off-ci",
+            tier,
+            command: run_files,
+            paths,
+        });
+    }
+    suites
+}
+
+fn parse_binding_formal(binding: &str) -> Vec<FormalConfig> {
+    let lines = section_lines(binding, "## Formal verification");
+    let mut specs = Vec::new();
+    for raw in lines {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("- Model:")
+            && !rest.contains('<')
+        {
+            specs = extract_backticks(rest);
+        }
+    }
+    specs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, spec)| FormalConfig {
+            name: format!("formal-{}", idx + 1),
+            tool: String::from("formal"),
+            spec,
+            command: String::from("just formal"),
+        })
+        .collect()
+}
+
+fn flatten_thresholds(prefix: &str, value: &TomlValue, out: &mut BTreeMap<String, f64>) {
+    if let Some(num) = value.as_f64() {
+        out.insert(prefix.to_owned(), num);
+    } else if let Some(tbl) = value.as_table() {
+        for (k, v) in tbl {
+            let next = format!("{prefix}.{k}");
+            flatten_thresholds(&next, v, out);
+        }
+    }
+}
+
+fn parse_legacy_thresholds(
+    text: &str,
+    gates: &mut [GateConfig],
+) -> Result<(CeilingsConfig, usize), ConfigError> {
+    let root = parse_toml(text).map_err(ConfigError::Parse)?;
+    let mut ceilings = CeilingsConfig::default();
+    let mut count = 0usize;
+    if let Some(ceil_tbl) = root.get("ceilings").and_then(TomlValue::as_table) {
+        if let Some(sec_tbl) = ceil_tbl.get("seconds").and_then(TomlValue::as_table) {
+            for (k, v) in sec_tbl {
+                if let Some(num) = v.as_f64() {
+                    count += 1;
+                    match k.as_str() {
+                        "tier0" => ceilings.tier0_seconds = Some(num),
+                        "tier1" => ceilings.tier1_seconds = Some(num),
+                        "tier2" => ceilings.tier2_seconds = Some(num),
+                        _ => {
+                            ceilings.per_gate.insert(k.clone(), num);
+                            if num >= 0.0 {
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                let secs = num as u64;
+                                for gate in gates.iter_mut() {
+                                    if gate.name == *k {
+                                        gate.timeout_seconds = Some(secs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(chg_tbl) = ceil_tbl.get("change").and_then(TomlValue::as_table) {
+            if let Some(dp) = chg_tbl
+                .get("decision_points")
+                .and_then(TomlValue::as_i64)
+                .and_then(|n| u64::try_from(n).ok())
+            {
+                ceilings.decision_points = Some(dp);
+                count += 1;
+            }
+            if let Some(ap) = chg_tbl
+                .get("architecture_parts")
+                .and_then(TomlValue::as_i64)
+                .and_then(|n| u64::try_from(n).ok())
+            {
+                ceilings.architecture_parts = Some(ap);
+                count += 1;
+            }
+        }
+        for (k, v) in ceil_tbl {
+            if k != "seconds" && k != "change" {
+                let before = ceilings.thresholds.len();
+                flatten_thresholds(&format!("ceilings.{k}"), v, &mut ceilings.thresholds);
+                count += ceilings.thresholds.len() - before;
+            }
+        }
+    }
+    for (k, v) in &root {
+        if k != "ceilings" {
+            let before = ceilings.thresholds.len();
+            flatten_thresholds(k, v, &mut ceilings.thresholds);
+            count += ceilings.thresholds.len() - before;
+        }
+    }
+    Ok((ceilings, count))
+}
+
+fn parse_legacy_guards(text: &str) -> Result<Vec<GuardConfig>, ConfigError> {
+    let root = parse_toml(text).map_err(ConfigError::Parse)?;
+    let mut guards = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(groups) = root.get("group").and_then(TomlValue::as_array) {
+        for item in groups {
+            let Some(tbl) = item.as_table() else {
+                continue;
+            };
+            let name = tbl
+                .get("name")
+                .and_then(TomlValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if name.is_empty() || !seen.insert(name.clone()) {
+                continue;
+            }
+            let reason = tbl
+                .get("reason")
+                .and_then(TomlValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let paths = tbl
+                .get("paths")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default();
+            let mode = match tbl.get("edit").and_then(TomlValue::as_str) {
+                Some("deny") => String::from("deny"),
+                Some("append") => String::from("additive"),
+                _ => String::from("immutable"),
+            };
+            guards.push(GuardConfig {
+                name,
+                reason,
+                paths,
+                mode,
+            });
+        }
+    }
+    if let Some(doors) = root.get("door").and_then(TomlValue::as_array) {
+        for item in doors {
+            let Some(tbl) = item.as_table() else {
+                continue;
+            };
+            let raw_name = tbl.get("name").and_then(TomlValue::as_str).unwrap_or("");
+            if raw_name.is_empty() {
+                continue;
+            }
+            let name = if seen.contains(raw_name) {
+                format!("door-{raw_name}")
+            } else {
+                raw_name.to_owned()
+            };
+            seen.insert(name.clone());
+            let reason = tbl
+                .get("reason")
+                .and_then(TomlValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let paths = tbl
+                .get("paths")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default();
+            guards.push(GuardConfig {
+                name,
+                reason,
+                paths,
+                mode: String::from("immutable"),
+            });
+        }
+    }
+    Ok(guards)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn io_to_config_err(err: std::io::Error) -> ConfigError {
+    ConfigError::Io(err.to_string())
+}
+
+fn read_file_text(path: &Path) -> Result<String, ConfigError> {
+    fs::read_to_string(path).map_err(io_to_config_err)
+}
+
+fn count_bites(root: &Path) -> Result<usize, ConfigError> {
+    let bites_path = root.join("quality/bites.toml");
+    if !bites_path.is_file() {
+        return Ok(0);
+    }
+    let text = read_file_text(&bites_path)?;
+    let parsed = parse_toml(&text).map_err(ConfigError::Parse)?;
+    Ok(parsed
+        .get("bite")
+        .and_then(TomlValue::as_array)
+        .map_or(0, <[TomlValue]>::len))
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn migrate_directory(
+    from_dir: &Path,
+    apply: bool,
+    output: Option<&Path>,
+) -> Result<MigrationReport, ConfigError> {
+    let binding_path = from_dir.join("docs/process/binding.md");
+    let binding = read_file_text(&binding_path)?;
+    let just_path = from_dir.join("justfile");
+    let (recipes, vars) = if just_path.is_file() {
+        let just_text = read_file_text(&just_path)?;
+        parse_justfile_recipes(&just_text)
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
+    let project = parse_binding_project(from_dir, &binding);
+    let architecture = parse_binding_architecture(&binding);
+    let mut gates = parse_binding_gates(&binding, &recipes, &vars);
+    let suites = parse_binding_suites(&binding, &gates);
+    let formal = parse_binding_formal(&binding);
+
+    let thresholds_path = from_dir.join("quality/thresholds.toml");
+    let (ceilings, thresholds_count) = if thresholds_path.is_file() {
+        let text = read_file_text(&thresholds_path)?;
+        parse_legacy_thresholds(&text, &mut gates)?
+    } else {
+        (CeilingsConfig::default(), 0)
+    };
+
+    let manifest_path = from_dir.join("guards/manifest.toml");
+    let guards = if manifest_path.is_file() {
+        let text = read_file_text(&manifest_path)?;
+        parse_legacy_guards(&text)?
+    } else {
+        Vec::new()
+    };
+
+    let bites_count = count_bites(from_dir)?;
+
+    let config = RatchetConfig {
+        project,
+        architecture,
+        gates,
+        ceilings,
+        guards,
+        suites,
+        formal,
+        opt_ins: BTreeMap::new(),
+        companions: BTreeMap::new(),
+    };
+    config.validate().map_err(ConfigError::Validation)?;
+    let toml = config.to_toml();
+    let _reparsed = RatchetConfig::parse(&toml)?;
+
+    let written_path = if apply {
+        let dest = output.map_or_else(
+            || from_dir.join(crate::config::CONFIG_FILENAME),
+            Path::to_path_buf,
+        );
+        fs::write(&dest, &toml).map_err(io_to_config_err)?;
+        Some(dest)
+    } else {
+        None
+    };
+
+    Ok(MigrationReport {
+        gates_count: config.gates.len(),
+        guards_count: config.guards.len(),
+        thresholds_count,
+        bites_count,
+        config,
+        toml,
+        written_path,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::migrate_directory;
+    use crate::config::RatchetConfig;
+
+    fn temp_fixture(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ratchet-migrate-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn write_morpheus_fixture(root: &Path) {
+        let _ = fs::create_dir_all(root.join("docs/process"));
+        let _ = fs::create_dir_all(root.join("quality"));
+        let _ = fs::create_dir_all(root.join("guards"));
+        let _ = fs::write(
+            root.join("docs/process/binding.md"),
+            r"# Binding
+
+## Runner
+
+- Ratchet plugin: 0.28.1 at 0123456789abcdef0123456789abcdef01234567 tree 0123456789abcdef0123456789abcdef01234567
+
+## Forge
+
+- Default branch: `main`
+- Merge: owner-only
+
+## Architecture
+
+| Part | Path | May depend on |
+| --- | --- | --- |
+| domain | `src/domain/**` | nothing |
+| api | `src/api/**`, `web/**` | domain |
+
+## Gates
+
+- Application types: `service`, `web-ui`, `cli`
+- Life events: deployed
+
+| Question | Tool | Tier | Threshold source | Entry point |
+| --- | --- | --- | --- | --- |
+| lint | linter | 0 | config | `just lint` |
+| tests | runner | 1 | thresholds | `just test` |
+| deep | fuzzer | 2 | config | `just fuzz` |
+| weekly drill | drill | weekly | config | `just restore-drill` |
+| skipped | none: not a library | 1 | | `just doctests` |
+| deferred | later: code:outbound-call | 1 | | `just faults` |
+
+## What each gate reads
+
+- lint: `config/lint.toml`
+- test: tests/config.toml
+
+## Formal verification
+
+- Model: `formal/state.spec`
+- Mirrors: `src/domain/**`
+
+### Suites
+
+| Suite | Gate | Files | Run files |
+| --- | --- | --- | --- |
+| unit | `just test` | `tests/unit/**` | `just test-unit` |
+| none: no e2e | `just e2e` | | |
+
+## Speed
+
+- Shards: 4
+",
+        );
+        let _ = fs::write(
+            root.join("justfile"),
+            r#"# recipes
+tier1_sharded := "test"
+
+lint:
+    @echo lint-ok
+
+test:
+    echo test-ok
+
+fuzz:
+    echo {{VAR}}
+"#,
+        );
+        let _ = fs::write(
+            root.join("quality/thresholds.toml"),
+            r"[ceilings.seconds]
+tier0 = 30
+tier1 = 120
+tier2 = 600
+lint = 15
+test = 90
+
+[ceilings.change]
+decision_points = 120
+architecture_parts = 5
+
+[ceilings.extra]
+clones = 0
+
+[coverage]
+core = 100.0
+web = 88.5
+",
+        );
+        let _ = fs::write(
+            root.join("guards/manifest.toml"),
+            r#"[[group]]
+name = "harness"
+reason = "Protects harness"
+edit = "deny"
+paths = [".claude/**"]
+
+[[group]]
+name = "records"
+reason = "Append only"
+edit = "append"
+paths = ["docs/adr/**", "GLOSSARY.md"]
+
+[[group]]
+name = "ratchets"
+reason = "Thresholds"
+paths = ["quality/**"]
+
+[[door]]
+name = "one-way"
+reason = "Migrations"
+paths = ["migrations/**"]
+
+[[door]]
+name = "ratchets"
+reason = "Door collision test"
+paths = ["schema/**"]
+"#,
+        );
+        let _ = fs::write(
+            root.join("quality/bites.toml"),
+            r#"[[bite]]
+gate = "lint"
+name = "planted-lint"
+expect = "lint-fail"
+write = { path = "src/bad.txt", content = "bad" }
+"#,
+        );
+    }
+
+    #[test]
+    fn migrates_multi_stack_morpheus_fixture_preserving_everything() {
+        let dir = temp_fixture("morpheus");
+        write_morpheus_fixture(&dir);
+
+        let dry = migrate_directory(&dir, false, None);
+        assert!(dry.is_ok());
+        assert!(dry.ok().and_then(|r| r.written_path).is_none());
+        assert!(!dir.join("ratchet.toml").exists());
+
+        let applied = migrate_directory(&dir, true, None);
+        assert!(applied.is_ok());
+        let rep_summary = applied.ok().map(|r| (r.written_path, r.bites_count));
+        assert_eq!(rep_summary, Some((Some(dir.join("ratchet.toml")), 1)));
+        assert!(dir.join("ratchet.toml").is_file());
+        assert!(dir.join("docs/process/binding.md").is_file());
+        assert!(dir.join("quality/bites.toml").is_file());
+
+        let loaded = RatchetConfig::load(&dir.join("ratchet.toml"));
+        assert!(loaded.is_ok());
+        let cfg = loaded.unwrap_or_default();
+        assert_eq!(cfg.project.ratchet_version, "0.28.1");
+        assert_eq!(cfg.project.lifecycle, "deployed");
+        assert_eq!(cfg.project.merge, "owner");
+        assert_eq!(
+            cfg.project.application_types,
+            vec!["service", "web-ui", "cli"]
+        );
+        assert_eq!(cfg.architecture.parts.len(), 2);
+        assert_eq!(cfg.architecture.parts[1].depends_on, vec!["domain"]);
+        assert_eq!(cfg.gates.len(), 4);
+        assert_eq!(cfg.gates[0].command, "echo lint-ok");
+        assert_eq!(cfg.gates[0].timeout_seconds, Some(15));
+        assert_eq!(cfg.gates[0].paths, vec!["config/lint.toml"]);
+        assert_eq!(cfg.gates[1].shards, Some(4));
+        assert_eq!(cfg.gates[1].paths, vec!["tests/config.toml"]);
+        assert_eq!(cfg.gates[2].command, "just fuzz");
+        assert_eq!(cfg.gates[3].tier, "off-ci");
+        assert_eq!(cfg.ceilings.tier0_seconds, Some(30.0));
+        assert_eq!(cfg.ceilings.tier1_seconds, Some(120.0));
+        assert_eq!(cfg.ceilings.tier2_seconds, Some(600.0));
+        assert_eq!(cfg.ceilings.decision_points, Some(120));
+        assert_eq!(cfg.ceilings.architecture_parts, Some(5));
+        assert_eq!(cfg.ceilings.thresholds.get("coverage.core"), Some(&100.0));
+        assert_eq!(cfg.ceilings.thresholds.get("coverage.web"), Some(&88.5));
+        assert_eq!(
+            cfg.ceilings.thresholds.get("ceilings.extra.clones"),
+            Some(&0.0)
+        );
+        assert_eq!(cfg.guards.len(), 5);
+        assert_eq!(cfg.guards[0].mode, "deny");
+        assert_eq!(cfg.guards[1].mode, "additive");
+        assert_eq!(cfg.guards[2].mode, "immutable");
+        assert_eq!(cfg.guards[4].name, "door-ratchets");
+        assert_eq!(cfg.suites.len(), 1);
+        assert_eq!(cfg.formal.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_minimal_repo_and_reports_missing_binding() {
+        let dir = temp_fixture("minimal");
+        assert!(migrate_directory(&dir, false, None).is_err());
+
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "# Binding\n\n## Gates\n\n| Question | Tool | Tier | Threshold source | Entry point |\n| --- | --- | --- | --- | --- |\n| ok | tool | 0 | | `echo ok` |\n",
+        );
+        let custom_out = dir.join("custom.toml");
+        let rep = migrate_directory(&dir, true, Some(&custom_out));
+        assert!(rep.is_ok());
+        assert!(custom_out.is_file());
+
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::create_dir_all(dir.join("guards"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "# Binding\n\n- Ratchet plugin: <X.Y.Z>\n- Default branch: none\n- Application types: <placeholder>\n\n## Architecture\n\n| Part | Path | May depend on |\n| not-sep | a | b |\n| --- | --- | --- |\n| bad |\n| <placeholder> | `a` | nothing |\n| ok | `` `unclosed | nothing |\n\n## Gates\n\n| Question | Tool | Tier | Threshold source | Entry point |\n| --- | --- | --- |\n| short |\n| dup1 | t | 0 | | just ok |\n| dup2 | t | 0 | | `just ok` |\n\n## What each gate reads\n\n- no-colon\n- empty:\n- ok: `a`\n\n### Suites\n\n| Suite | Gate | Files | Run files |\n| --- | --- | --- |\n| short |\n| plain | just ok | `tests/**` | plain-run |\n",
+        );
+        let _ = fs::write(
+            dir.join("justfile"),
+            "    indented_without_recipe\nplain_line_without_colon\nempty_recipe:\n    @\n[attr]:\n    echo skip\nok:\n    echo ok\n",
+        );
+        let _ = fs::write(
+            dir.join("quality/thresholds.toml"),
+            "[ceilings.seconds]\nok = \"not-a-num\"\nneg = -1.0\n[ceilings.change]\nother = 1\n[other]\nflag = true\n",
+        );
+        let _ = fs::write(
+            dir.join("guards/manifest.toml"),
+            "group = [1, { name = \"\" }, { name = \"g\", paths = [\"a\"] }]\ndoor = [1, { name = \"\" }]\n",
+        );
+        assert!(migrate_directory(&dir, false, None).is_err());
+
+        let _ = fs::write(
+            dir.join("quality/thresholds.toml"),
+            "[ceilings]\nother_sec = 1\n[other]\nflag = true\n",
+        );
+        let _ = fs::write(dir.join("guards/manifest.toml"), "other = 1\n");
+        let edge = migrate_directory(&dir, false, None);
+        assert!(edge.is_ok());
+
+        let _ = fs::write(
+            dir.join("quality/thresholds.toml"),
+            "[coverage]\na = 100.0\n",
+        );
+        assert!(migrate_directory(&dir, false, None).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
