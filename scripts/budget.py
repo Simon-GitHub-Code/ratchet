@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, cast
 
+import gatelib
 import loop_budget
 import machine
 import runrecord
@@ -203,7 +204,7 @@ def seconds_ceilings(text: str) -> dict[str, float]:
 
 def scoped_seconds_ceilings(text: str, *, ci: bool | None = None) -> dict[str, float]:
     table = _ceilings_table(text)
-    in_ci = bool(os.environ.get("CI")) if ci is None else ci
+    in_ci = gatelib.is_ci() if ci is None else ci
     override = _finite_numbers(table.get("ci_seconds" if in_ci else "local_seconds"))
     return {**_finite_numbers(table.get("seconds")), **override}
 
@@ -552,7 +553,7 @@ def apply_set(
     new = lowered_ceiling(ceiling_of(text, key), max(runs), headroom)
     if new is not None:
         thresholds.parent.mkdir(parents=True, exist_ok=True)
-        thresholds.write_text(with_ceiling(text, key, new), encoding="utf-8")
+        gatelib.atomic_write(thresholds, with_ceiling(text, key, new))
         print(f"ratchet-budget: {CEILINGS_TABLE}.{key} set to {new:g}")
 
 
@@ -577,7 +578,7 @@ def set_work_ceiling(
     if new is not None:
         text = with_work_ceiling(text, gate, count=count, value=new)
         thresholds.parent.mkdir(parents=True, exist_ok=True)
-        thresholds.write_text(text, encoding="utf-8")
+        gatelib.atomic_write(thresholds, text)
         print(f"ratchet-budget: {WORK_CEILINGS_PREFIX}.{gate}.{count} set to {new:g}")
     return text
 

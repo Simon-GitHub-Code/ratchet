@@ -13,11 +13,14 @@ if TYPE_CHECKING:
 EMPTY_BODIES = {"none", "n/a", "na", "tbd", "todo", "-", "?"}
 MIN_BODY = 20
 TABLE_ROW = re.compile(r"^\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|")
-CELL_SPLIT = re.compile(r"(?<!\\)\|")
 RULE_CELL = re.compile(r"(:?)-+(:?)")
 SECTION_START = "## "
+HEADING = re.compile(r"^(#{1,6}) ")
+FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+MAX_FENCE_INDENT = 3
 MIN_WIDTH = 3
 MIN_TABLE_LINES = 2
+MIN_PAIR_CELLS = 2
 
 
 def strip_comment(line: str) -> str:
@@ -30,18 +33,46 @@ def strip_comment(line: str) -> str:
     return text
 
 
+def _fence_mask(lines: Sequence[str]) -> tuple[bool, ...]:
+    masked = [False] * len(lines)
+    fence: str | None = None
+    opened = 0
+    for index, line in enumerate(lines):
+        if fence is None:
+            if match := FENCE_OPEN.match(line):
+                fence = match.group(1)
+                opened = index
+        else:
+            stripped = line.lstrip(" ")
+            if (
+                len(line) - len(stripped) <= MAX_FENCE_INDENT
+                and stripped.startswith(fence)
+                and not stripped.lstrip(fence[0]).strip()
+            ):
+                for pos in range(opened, index + 1):
+                    masked[pos] = True
+                fence = None
+    return tuple(masked)
+
+
+def _heading_level(line: str) -> int:
+    match = HEADING.match(line)
+    return len(match.group(1)) if match else 0
+
+
 @functools.lru_cache(maxsize=64)
-def _parsed(text: str) -> tuple[tuple[str, ...], dict[str, tuple[int, ...]]]:
+def _parsed(text: str) -> tuple[tuple[str, ...], dict[str, tuple[int, ...]], tuple[bool, ...]]:
     lines = tuple(text.split("\n"))
+    fenced = _fence_mask(lines)
     by_heading: dict[str, list[int]] = {}
     for index, line in enumerate(lines):
-        if line.startswith("#"):
+        if not fenced[index] and HEADING.match(line):
             by_heading.setdefault(strip_comment(line), []).append(index)
-    return lines, {heading: tuple(indices) for heading, indices in by_heading.items()}
+    return lines, {heading: tuple(indices) for heading, indices in by_heading.items()}, fenced
 
 
-def _headings_at(lines: Sequence[str], heading: str) -> list[int]:
-    return [i for i, line in enumerate(lines) if strip_comment(line) == heading]
+def _headings_at(lines: Sequence[str], heading: str, fenced: Sequence[bool]) -> list[int]:
+    return [i for i, line in enumerate(lines) if not fenced[i] and strip_comment(line) == heading]
 
 
 def has_section(text: str, heading: str) -> bool:
@@ -49,8 +80,10 @@ def has_section(text: str, heading: str) -> bool:
 
 
 def section(text: str, heading: str) -> str:
-    lines, index = _parsed(text)
-    bodies = ["\n".join(lines[at + 1 : _section_end(lines, at)]) for at in index.get(heading, ())]
+    lines, index, fenced = _parsed(text)
+    bodies = [
+        "\n".join(lines[at + 1 : _section_end(lines, at, fenced)]) for at in index.get(heading, ())
+    ]
     return "".join(f"\n{body}" for body in bodies)
 
 
@@ -60,12 +93,20 @@ def empty_body(text: str, heading: str) -> bool:
 
 
 def table_cells(body: str) -> list[tuple[str, str]]:
-    matches = [TABLE_ROW.match(line) for line in body.splitlines()]
-    rules = [match is not None and set(match.group(1)) <= set("-: ") for match in matches]
+    lines = body.splitlines()
+    fenced = _fence_mask(lines)
+    parsed = [
+        _cells(line) if not fenced[i] and line.startswith("|") else None
+        for i, line in enumerate(lines)
+    ]
+    rows = [
+        row if row is not None and len(row) >= MIN_PAIR_CELLS and row[0] else None for row in parsed
+    ]
+    rules = [row is not None and set(row[0]) <= set("-: ") for row in rows]
     return [
-        (match.group(1), match.group(2))
-        for i, match in enumerate(matches)
-        if match is not None and not rules[i] and not (i + 1 < len(rules) and rules[i + 1])
+        (row[0], row[1])
+        for i, row in enumerate(rows)
+        if row is not None and not rules[i] and not (i + 1 < len(rules) and rules[i + 1])
     ]
 
 
@@ -113,7 +154,22 @@ def _fit(cell: str, width: int, align: str) -> str:
 
 def _cells(line: str) -> tuple[str, ...]:
     inner = line.strip().removeprefix("|").removesuffix("|")
-    return tuple(cell.strip() for cell in CELL_SPLIT.split(inner))
+    cells: list[str] = []
+    start = 0
+    in_code = False
+    index = 0
+    while index < len(inner):
+        char = inner[index]
+        if char == "`":
+            in_code = not in_code
+        elif char == "\\" and not in_code and index + 1 < len(inner):
+            index += 1
+        elif char == "|" and not in_code:
+            cells.append(inner[start:index].strip())
+            start = index + 1
+        index += 1
+    cells.append(inner[start:].strip())
+    return tuple(cells)
 
 
 def _clean(line: str) -> bool:
@@ -128,15 +184,19 @@ def _align(rule: re.Match[str]) -> str:
     return "left" if left else "right" if right else "none"
 
 
-def _heading_at(lines: Sequence[str], heading: str) -> int | None:
-    return next(iter(_headings_at(lines, heading)), None)
+def _heading_at(lines: Sequence[str], heading: str, fenced: Sequence[bool]) -> int | None:
+    return next(iter(_headings_at(lines, heading, fenced)), None)
 
 
-def _section_end(lines: Sequence[str], heading_index: int) -> int:
-    return next(
-        (i for i in range(heading_index + 1, len(lines)) if lines[i].startswith(SECTION_START)),
-        len(lines),
-    )
+def _section_end(lines: Sequence[str], heading_index: int, fenced: Sequence[bool]) -> int:
+    level = _heading_level(lines[heading_index])
+    for i in range(heading_index + 1, len(lines)):
+        if fenced[i]:
+            continue
+        other = _heading_level(lines[i])
+        if 2 <= other <= level:  # noqa: PLR2004 # -- level-1 headings do not close level-2 sections
+            return i
+    return len(lines)
 
 
 def _table_at(lines: Sequence[str], first: int, end: int) -> Table | None:
@@ -155,28 +215,30 @@ def _table_at(lines: Sequence[str], first: int, end: int) -> Table | None:
 
 
 def table(text: str, heading: str) -> Table | None:
-    lines, index = _parsed(text)
+    lines, index, fenced = _parsed(text)
     for at in index.get(heading, ()):
-        end = _section_end(lines, at)
-        first = next((i for i in range(at + 1, end) if lines[i].startswith("|")), None)
+        end = _section_end(lines, at, fenced)
+        first = next(
+            (i for i in range(at + 1, end) if not fenced[i] and lines[i].startswith("|")), None
+        )
         if first is not None:
             return _table_at(lines, first, end)
     return None
 
 
 def tables(text: str, heading: str) -> list[Table]:
-    lines, index = _parsed(text)
+    lines, index, fenced = _parsed(text)
     found: list[Table] = []
     for at in index.get(heading, ()):
-        end = _section_end(lines, at)
+        end = _section_end(lines, at, fenced)
         line = at + 1
         while line < end:
-            if not lines[line].startswith("|"):
+            if fenced[line] or not lines[line].startswith("|"):
                 line += 1
                 continue
             made = _table_at(lines, line, end)
             found += [made] if made else []
-            while line < end and lines[line].startswith("|"):
+            while line < end and not fenced[line] and lines[line].startswith("|"):
                 line += 1
     return found
 
@@ -186,8 +248,11 @@ TICKED = re.compile(r"`([^`\n]+)`")
 
 
 def bullets(body: str) -> dict[str, str]:
+    lines = body.split("\n")
+    fenced = _fence_mask(lines)
+    plain = "\n".join(line for line, inside in zip(lines, fenced, strict=True) if not inside)
     found: dict[str, str] = {}
-    for label, value in BULLET.findall(body):
+    for label, value in BULLET.findall(plain):
         found.setdefault(label.strip(), strip_comment(value))
     return found
 
@@ -207,9 +272,10 @@ def padded(text: str, heading: str) -> str:
 
 def padded_tables(text: str) -> str:
     lines = text.split("\n")
+    fenced = _fence_mask(lines)
     at = 0
     while at < len(lines):
-        if not lines[at].startswith("|"):
+        if fenced[at] or not lines[at].startswith("|"):
             at += 1
             continue
         found = _table_at(lines, at, len(lines))
@@ -217,7 +283,7 @@ def padded_tables(text: str) -> str:
             lines[found.first : found.last] = found.render(found.rows)
             at = found.last
             continue
-        while at < len(lines) and lines[at].startswith("|"):
+        while at < len(lines) and not fenced[at] and lines[at].startswith("|"):
             at += 1
     return "\n".join(lines)
 
@@ -302,7 +368,12 @@ def with_section(heading: str, block: str, template_order: Sequence[str]) -> Wan
         if not text.strip():
             return block.rstrip("\n") + "\n"
         lines = text.split("\n")
-        at = {name: i for name in template_order if (i := _heading_at(lines, name)) is not None}
+        fenced = _fence_mask(lines)
+        at = {
+            name: i
+            for name in template_order
+            if (i := _heading_at(lines, name, fenced)) is not None
+        }
         if heading in at:
             return text
         keys = sorted(at, key=at.__getitem__)
@@ -312,7 +383,7 @@ def with_section(heading: str, block: str, template_order: Sequence[str]) -> Wan
             blank = [""] if start and lines[start - 1].strip() else []
             lines[start:start] = [*blank, *lines_of_block, ""]
             return "\n".join(lines)
-        end = len(lines) if place is None else _section_end(lines, at[keys[place.beside]])
+        end = len(lines) if place is None else _section_end(lines, at[keys[place.beside]], fenced)
         while not lines[end - 1].strip():
             end -= 1
         lines[end:end] = ["", *lines_of_block]

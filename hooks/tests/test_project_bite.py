@@ -2698,6 +2698,19 @@ def test_the_gates_table_is_read_row_by_row_and_a_tool_the_repository_chose_is_b
     ]
     assert rows[0] == project_bite.Row("lint", "a tool", "0", "sh gate lint")
     assert project_bite.gate_rows("# Binding\n\nNo table.\n") == []
+    crlf = (
+        "# Binding\r\n\r\n## Gates   \r\n\r\n"
+        f"{TABLE.replace(chr(10), chr(13) + chr(10))}"
+        "| unit | pytest | 1 | | `just test --all` |\r\n"
+        "| bare | tool | 1 | | `just` |\r\n"
+    )
+    crlf_rows = project_bite.gate_rows(crlf)
+    assert [(r.gate, r.command) for r in crlf_rows] == [
+        ("test", "just test --all"),
+        ("just", "just"),
+    ]
+    start_only = f"## Gates\n\n{TABLE}| unit | pytest | 1 | | `just check --fast` |\n"
+    assert [r.gate for r in project_bite.gate_rows(start_only)] == ["check"]
 
 
 @pytest.mark.parametrize(

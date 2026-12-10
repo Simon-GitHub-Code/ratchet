@@ -205,3 +205,33 @@ def test_measure_handles_binary_file_and_no_limit(tmp_path: Path) -> None:
     assert "file-cap crowding" in only_crowding
     assert "co-change" not in only_crowding
     assert "hotspot" not in only_crowding
+
+
+def test_events_log_aligns_header_reads_legacy_answer_and_locks_concurrent_appends(
+    tmp_path: Path,
+) -> None:
+    assert route.EVENTS_HEADER == drift.EVENTS_HEADER == "date\tevent\tsign\tstatus"
+    root = repository(tmp_path / "repo")
+    write(
+        root,
+        ".ratchet/events.tsv",
+        "date\tevent\tsign\tanswer\n"
+        "2026-12-03\tdrift\thotspot:a.py=5\tdeclined\n"
+        "2026-12-03\tdeployed\tfly.toml\tdeclined\n",
+    )
+    assert drift.declined_scores(root) == {"hotspot:a.py": 5}
+    assert route.declined_signs(root) == {("drift", "hotspot:a.py=5"), ("deployed", "fly.toml")}
+
+    headerless = repository(tmp_path / "headerless")
+    write(headerless, ".ratchet/events.tsv", "2026-12-03\tdrift\thotspot:b.py=7\tdeclined\n")
+    assert drift.declined_scores(headerless) == {"hotspot:b.py": 7}
+
+    fresh = repository(tmp_path / "fresh")
+    drift.append_events(fresh, ["2026-12-03\tdeployed\ta\tdeclined"])
+    drift.append_events(fresh, ["2026-12-03\tdeployed\tb\tdeclined"])
+    lines = (fresh / ".ratchet/events.tsv").read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        "date\tevent\tsign\tstatus",
+        "2026-12-03\tdeployed\ta\tdeclined",
+        "2026-12-03\tdeployed\tb\tdeclined",
+    ]

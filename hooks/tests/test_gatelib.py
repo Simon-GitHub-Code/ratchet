@@ -957,3 +957,42 @@ def test_has_other_local_branches_checks_loose_heads_and_falls_back_on_packed_re
     assert gatelib.has_other_local_branches(root, "main", "feat/extra") is False
     (root / ".git/packed-refs").write_text("# pack-refs\n", encoding="utf-8")
     assert gatelib.has_other_local_branches(root, "main", "feat/extra") is True
+
+
+def test_is_ci_treats_falsy_strings_case_insensitively(monkeypatch: pytest.MonkeyPatch) -> None:
+    for falsy in ("", "0", "false", "FALSE", "No", "  no  "):
+        assert gatelib.is_ci({"CI": falsy}) is False
+    assert gatelib.is_ci({}) is False
+    for truthy in ("1", "true", "TRUE", "yes", "github"):
+        assert gatelib.is_ci({"CI": truthy}) is True
+    monkeypatch.setenv("CI", "false")
+    assert gatelib.is_ci() is False
+    monkeypatch.setenv("CI", "true")
+    assert gatelib.is_ci() is True
+
+
+def test_atomic_write_creates_replaces_preserves_mode_and_cleans_up_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "nested" / "file.txt"
+    gatelib.atomic_write(target, "first\n")
+    assert target.read_text(encoding="utf-8") == "first\n"
+    gatelib.atomic_write(target, "second\n")
+    assert target.read_text(encoding="utf-8") == "second\n"
+
+    fresh = tmp_path / "fresh.bin"
+    gatelib.atomic_write_bytes(fresh, b"a", preserve_mode=True)
+    assert fresh.stat().st_mode & 0o777 == 0o644
+    fresh.chmod(0o755)
+    gatelib.atomic_write_bytes(fresh, b"b", preserve_mode=True)
+    assert fresh.stat().st_mode & 0o777 == 0o755
+
+    def fail_replace(_self: Path, _target: Path) -> Path:
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(PermissionError):
+        gatelib.atomic_write(target, "third\n")
+    monkeypatch.undo()
+    assert target.read_text(encoding="utf-8") == "second\n"
+    assert [p.name for p in target.parent.iterdir()] == ["file.txt"]

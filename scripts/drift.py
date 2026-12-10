@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -18,11 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 from ratchet_guards import globs
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
 EVENT = "drift"
 EVENTS_LOG = "events.tsv"
 EVENTS_HEADER = "date\tevent\tsign\tstatus"
+LEGACY_EVENTS_HEADER = "date\tevent\tsign\tanswer"
+EVENTS_HEADERS = frozenset({EVENTS_HEADER, LEGACY_EVENTS_HEADER})
+EVENTS_COLUMNS = 4
 DECLINED = "declined"
 
 DEFAULT_WINDOW = 15
@@ -258,12 +263,33 @@ def measure(root: Path, *, window: int = DEFAULT_WINDOW) -> Report:
     return Report(total, tuple(cochanges), tuple(hotspots), crowding)
 
 
+def read_events(root: Path) -> list[list[str]]:
+    lines = (gatelib.read_text(root / gatelib.STATE / EVENTS_LOG) or "").splitlines()
+    if not lines:
+        return []
+    body = lines[1:] if lines[0] in EVENTS_HEADERS else lines
+    return [cells for row in body if len(cells := row.split("\t")) == EVENTS_COLUMNS]
+
+
+def append_events(root: Path, rows: Iterable[str]) -> None:
+    log = gatelib.state_dir(root) / EVENTS_LOG
+    with log.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(EVENTS_HEADER + "\n")
+            for row in rows:
+                handle.write(row + "\n")
+            handle.flush()
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def declined_scores(root: Path) -> dict[str, int]:
-    rows = (gatelib.read_text(root / gatelib.STATE / EVENTS_LOG) or "").splitlines()[1:]
     scores: dict[str, int] = {}
-    for row in rows:
-        cells = row.split("\t")
-        if len(cells) != len(EVENTS_HEADER.split("\t")) or cells[1] != EVENT:
+    for cells in read_events(root):
+        if cells[1] != EVENT:
             continue
         key, sep, raw = cells[2].rpartition("=")
         if sep and raw.isdigit():
@@ -319,12 +345,10 @@ def decline(root: Path, *, today: str, window: int = DEFAULT_WINDOW) -> int:
     if not fresh:
         print("route: no structural-drift tripwire is active, so there is nothing to decline")
         return 2
-    log = gatelib.state_dir(root) / EVENTS_LOG
-    if not log.is_file():
-        log.write_text(EVENTS_HEADER + "\n", encoding="utf-8")
-    with log.open("a", encoding="utf-8") as lines:
-        for key, score in sorted(fresh.items()):
-            lines.write(f"{today}\t{EVENT}\t{key}={score}\t{DECLINED}\n")
+    append_events(
+        root,
+        (f"{today}\t{EVENT}\t{key}={score}\t{DECLINED}" for key, score in sorted(fresh.items())),
+    )
     print("route: `drift` is snoozed until a new signal appears or an existing one worsens")
     return 0
 

@@ -126,7 +126,11 @@ def read_body(handler: BaseHTTPRequestHandler) -> bytes:
         body = b"".join(chunks)
     else:
         body = handler.rfile.read(int(handler.headers.get("Content-Length", "0")))
-    return gzip.decompress(body) if "gzip" in handler.headers.get("Content-Encoding", "") else body
+    return (
+        gzip.decompress(body)
+        if "gzip" in handler.headers.get("Content-Encoding", "").lower()
+        else body
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -137,16 +141,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         kind = self.headers.get("Content-Type", "")
+        is_json = "json" in kind.lower()
         try:
             body = read_body(self)
-            blocks = json_blocks(signal, body) if "json" in kind else proto_blocks(body)
+            blocks = json_blocks(signal, body) if is_json else proto_blocks(body)
         except (ValueError, OSError, EOFError, zlib.error) as error:
-            receiver.rejected.append(f"{signal}: an export could not be read: {error}")
+            with receiver.lock:
+                receiver.rejected.append(f"{signal}: an export could not be read: {error}")
             self.send_error(400)
             return
         with receiver.lock:
             receiver.blocks[signal].extend(blocks)
-        reply = b"{}" if "json" in kind else b""
+        reply = b"{}" if is_json else b""
         self.send_response(200)
         self.send_header("Content-Type", kind or "application/x-protobuf")
         self.send_header("Content-Length", str(len(reply)))
@@ -167,6 +173,7 @@ class Receiver(ThreadingHTTPServer):
     def judge(self, required: list[str], service: str) -> list[str]:
         with self.lock:
             seen = {name: list(self.blocks[name]) for name in required}
+            rejected = list(self.rejected)
         problems: list[str] = []
         for name, blocks in seen.items():
             if not blocks:
@@ -176,7 +183,7 @@ class Receiver(ThreadingHTTPServer):
             elif not any(who == service and count for who, count in blocks):
                 named = sorted({who or "(no service.name)" for who, _ in blocks})
                 problems.append(f"{name}: arrived for service.name {named}, expected {service!r}")
-        return [*problems, *self.rejected] if problems else []
+        return [*problems, *rejected]
 
 
 def exporter_env(port: int) -> dict[str, str]:

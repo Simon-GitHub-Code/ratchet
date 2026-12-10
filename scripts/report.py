@@ -129,7 +129,7 @@ def held(record: Path) -> tuple[str, str, int, str] | None:
 
 
 def _reuse_disabled() -> bool:
-    return bool(os.environ.get("CI") or os.environ.get("RATCHET_BITING"))
+    return gatelib.is_ci() or bool(os.environ.get("RATCHET_BITING"))
 
 
 def _can_reuse(
@@ -190,7 +190,7 @@ def obtain(
             payload: dict[str, object] = {"run": run, "content": content, "status": status}
             if scope:
                 payload["scope"] = scope
-            record.write_text(json.dumps(payload), encoding="utf-8")
+            gatelib.atomic_write(record, json.dumps(payload))
             if run:
                 runrecord.append(
                     root / runrecord.TIMING,

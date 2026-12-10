@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
+import shlex
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import gatelib
 import project_bite
@@ -95,25 +98,74 @@ def _file_count(total: int, impacted_count: int) -> str:
     return f"{total} selected file{plural} ({impacted_count} by impact)"
 
 
-def run_suite(root: Path, suite: suites.Suite, files: list[str], *, impacted_count: int = 0) -> int:
+class SuiteResult(NamedTuple):
+    status: int
+    lines: list[str]
+    stdout: bytes
+    stderr: bytes
+
+
+def run_suite(
+    root: Path, suite: suites.Suite, files: list[str], *, impacted_count: int = 0
+) -> SuiteResult:
     count = _file_count(len(files), impacted_count)
     if not suite.run:
-        print(
+        note = (
             f"changed_tests: {suite.name}: {count} not run, since the suite cannot run by file:"
             f" {suite.reason}; `{suite.gate}` runs it whole"
         )
-        return 0
-    print(f"changed_tests: {suite.name}: running {count} through `{suite.run}`")
-    argv = [*suite.run.split(), *files]
+        return SuiteResult(0, [note], b"", b"")
+    lines = [f"changed_tests: {suite.name}: running {count} through `{suite.run}`"]
+    argv = [*shlex.split(suite.run), *files]
     try:
-        status = subprocess.run(argv, cwd=root, check=False).returncode
+        completed = subprocess.run(argv, cwd=root, capture_output=True, check=False)
     except OSError as error:
-        print(f"changed_tests: {suite.name}: cannot run {argv[0]}: {error}")
-        return 127
+        lines.append(f"changed_tests: {suite.name}: cannot run {argv[0]}: {error}")
+        return SuiteResult(127, lines, b"", b"")
+    status = completed.returncode
     if status < 0:
-        print(f"changed_tests: {suite.name}: killed by {signal.Signals(-status).name}")
-        return 128 - status
-    return status
+        lines.append(f"changed_tests: {suite.name}: killed by {signal.Signals(-status).name}")
+        return SuiteResult(128 - status, lines, completed.stdout, completed.stderr)
+    return SuiteResult(status, lines, completed.stdout, completed.stderr)
+
+
+def _emit_suite(result: SuiteResult) -> None:
+    for line in result.lines:
+        print(line)
+    if result.stdout:
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.buffer.flush()
+    if result.stderr:
+        sys.stderr.buffer.write(result.stderr)
+        sys.stderr.buffer.flush()
+
+
+def _run_matched(
+    root: Path,
+    scoped: list[suites.Suite],
+    by_suite: dict[str, list[str]],
+    *,
+    impact_counts: dict[str, int],
+) -> tuple[int, int]:
+    matched = [
+        (suite, files, impact_counts.get(suite.name, 0))
+        for suite in scoped
+        if (files := by_suite[suite.name])
+    ]
+    if not matched:
+        return 0, 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(matched)) as pool:
+        results = list(
+            pool.map(
+                lambda item: run_suite(root, item[0], item[1], impacted_count=item[2]),
+                matched,
+            )
+        )
+    status = 0
+    for result in results:
+        _emit_suite(result)
+        status = status or result.status
+    return len(matched), status
 
 
 def refuse(problems: list[str]) -> int:
@@ -155,13 +207,7 @@ def main(argv: list[str]) -> int:
     )
     if clashes or impact_clashes:
         return refuse([*clashes, *impact_clashes])
-    status = 0
-    ran = 0
-    for suite in scoped:
-        if files := by_suite[suite.name]:
-            ran += 1
-            result = run_suite(root, suite, files, impacted_count=impact_counts.get(suite.name, 0))
-            status = status or result
+    ran, status = _run_matched(root, scoped, by_suite, impact_counts=impact_counts)
     if not ran:
         names = ", ".join(suite.name for suite in scoped) or "none"
         print(f"changed_tests: green: no test file of the suites in scope ({names}) changed")

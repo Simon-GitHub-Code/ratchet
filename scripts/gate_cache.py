@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import json
 import os
@@ -11,16 +10,37 @@ import shlex
 import stat
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO, cast
+
+import gatelib
+import runrecord
 
 RACY_NS = 2_000_000_000
-SKIP_DIRS = frozenset({".git", "__pycache__"})
+SKIP_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        "node_modules",
+        ".venv",
+        ".venv-floor",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".ratchet",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+    }
+)
 SAFE_KEY = re.compile(r"[^A-Za-z0-9_.-]+")
-FALSY = frozenset({"", "0", "false", "no"})
 DEFAULT_CACHE_DIR = Path(".ratchet/gate-cache")
+MAX_CACHED_BYTES = 256 * 1024
+CACHE_RECORD = "gate-cache"
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,14 +51,13 @@ class CacheSpec:
     inputs: tuple[str, ...] = ()
     env_vars: tuple[str, ...] = ()
     version_cmds: tuple[str, ...] = ()
-
-
-def _truthy_env(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() not in FALSY
+    report: Path | None = None
 
 
 def bypassed() -> bool:
-    return _truthy_env("CI") or _truthy_env("RATCHET_NO_GATE_CACHE")
+    return gatelib.is_ci() or (
+        os.environ.get("RATCHET_NO_GATE_CACHE", "").strip().lower() not in gatelib.FALSY_ENV
+    )
 
 
 def parse_input_spec(spec: str) -> tuple[str, tuple[str, ...]]:
@@ -116,13 +135,17 @@ def _version_stamps(root: Path, commands: tuple[str, ...]) -> list[list[object]]
     stamps: list[list[object]] = []
     for raw in commands:
         argv = shlex.split(raw)
-        completed = subprocess.run(
-            argv,
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as error:
+            stamps.append([raw, None, "", str(error)])
+            continue
         stamps.append([raw, completed.returncode, completed.stdout, completed.stderr])
     return stamps
 
@@ -141,17 +164,7 @@ def load_cache(path: Path) -> dict[str, object]:
 
 
 def write_cache(path: Path, payload: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-        tmp.replace(path)
-    except OSError:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
+    gatelib.atomic_write(path, json.dumps(payload))
 
 
 def _fingerprint(
@@ -171,9 +184,82 @@ def _fingerprint(
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _tee_stream(
+    pipe: IO[bytes],
+    target: IO[bytes],
+    captured: bytearray,
+    *,
+    limit: int,
+) -> None:
+    while chunk := pipe.read(8192):
+        target.write(chunk)
+        target.flush()
+        remaining = limit - len(captured)
+        if remaining > 0:
+            captured.extend(chunk[:remaining])
+
+
+def _run_streaming(
+    command: list[str], cwd: Path, *, limit: int = MAX_CACHED_BYTES
+) -> tuple[int, bytes, bytes]:
+    out_buf = bytearray()
+    err_buf = bytearray()
+    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        out_pipe = cast("IO[bytes]", proc.stdout)
+        err_pipe = cast("IO[bytes]", proc.stderr)
+        t_out = threading.Thread(
+            target=_tee_stream,
+            args=(out_pipe, sys.stdout.buffer, out_buf),
+            kwargs={"limit": limit},
+        )
+        t_err = threading.Thread(
+            target=_tee_stream,
+            args=(err_pipe, sys.stderr.buffer, err_buf),
+            kwargs={"limit": limit},
+        )
+        t_out.start()
+        t_err.start()
+        t_out.join()
+        t_err.join()
+        code = proc.wait()
+    return code, bytes(out_buf), bytes(err_buf)
+
+
+def _replay_output(cached: dict[str, object]) -> None:
+    out_text = cached.get("stdout")
+    err_text = cached.get("stderr")
+    if isinstance(out_text, str) and out_text:
+        sys.stdout.write(out_text)
+        sys.stdout.flush()
+    if isinstance(err_text, str) and err_text:
+        sys.stderr.write(err_text)
+        sys.stderr.flush()
+
+
+def _record_timing(spec: CacheSpec, *, outcome: str, seconds: float, status: int) -> None:
+    if spec.report is None:
+        return
+    runrecord.append(
+        spec.report,
+        {
+            "kind": CACHE_RECORD,
+            "key": spec.key,
+            "outcome": outcome,
+            "seconds": round(seconds, 3),
+            "status": status,
+            **runrecord.stamp(spec.root),
+        },
+        root=spec.root,
+        who="gate_cache",
+    )
+
+
 def run_cached(spec: CacheSpec, command: list[str]) -> int:
+    started = time.monotonic()
     if bypassed():
-        return subprocess.run(command, cwd=spec.root, check=False).returncode
+        code = subprocess.run(command, cwd=spec.root, check=False).returncode
+        _record_timing(spec, outcome="bypass", seconds=time.monotonic() - started, status=code)
+        return code
     path = _cache_path(spec.cache_dir, spec.key)
     cached = load_cache(path)
     raw_stat = cached.get("stat")
@@ -182,40 +268,24 @@ def run_cached(spec: CacheSpec, command: list[str]) -> int:
     versions = _version_stamps(spec.root, spec.version_cmds)
     fp = _fingerprint(spec, command=command, inputs_hash=inputs_hash, versions=versions)
     if cached.get("fingerprint") == fp:
-        out_text = cached.get("stdout")
-        err_text = cached.get("stderr")
-        if isinstance(out_text, str) and out_text:
-            sys.stdout.write(out_text)
-            sys.stdout.flush()
-        if isinstance(err_text, str) and err_text:
-            sys.stderr.write(err_text)
-            sys.stderr.flush()
+        _replay_output(cached)
+        _record_timing(spec, outcome="hit", seconds=time.monotonic() - started, status=0)
         return 0
-    completed = subprocess.run(
-        command,
-        cwd=spec.root,
-        capture_output=True,
-        check=False,
-    )
-    if completed.stdout:
-        sys.stdout.buffer.write(completed.stdout)
-        sys.stdout.buffer.flush()
-    if completed.stderr:
-        sys.stderr.buffer.write(completed.stderr)
-        sys.stderr.buffer.flush()
-    if completed.returncode == 0:
+    code, stdout_bytes, stderr_bytes = _run_streaming(command, spec.root, limit=MAX_CACHED_BYTES)
+    if code == 0:
         write_cache(
             path,
             {
                 "fingerprint": fp,
-                "stdout": completed.stdout.decode("utf-8", errors="replace"),
-                "stderr": completed.stderr.decode("utf-8", errors="replace"),
+                "stdout": stdout_bytes.decode("utf-8", errors="replace"),
+                "stderr": stderr_bytes.decode("utf-8", errors="replace"),
                 "stat": next_stat,
             },
         )
     else:
         path.unlink(missing_ok=True)
-    return completed.returncode
+    _record_timing(spec, outcome="miss", seconds=time.monotonic() - started, status=code)
+    return code
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -223,6 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--key", required=True)
     parser.add_argument("--root", type=Path, default=Path())
     parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--report", type=Path)
     parser.add_argument("--input", dest="inputs", action="append", default=[])
     parser.add_argument("--env", dest="env_vars", action="append", default=[])
     parser.add_argument("--version-cmd", dest="version_cmds", action="append", default=[])
@@ -242,6 +313,11 @@ def main(argv: list[str]) -> int:
         if args.cache_dir is not None and args.cache_dir.is_absolute()
         else root / (args.cache_dir or DEFAULT_CACHE_DIR)
     )
+    report = (
+        None
+        if args.report is None
+        else (args.report if args.report.is_absolute() else root / args.report)
+    )
     spec = CacheSpec(
         root=root,
         cache_dir=cache_dir,
@@ -249,6 +325,7 @@ def main(argv: list[str]) -> int:
         inputs=tuple(args.inputs),
         env_vars=tuple(args.env_vars),
         version_cmds=tuple(args.version_cmds),
+        report=report,
     )
     return run_cached(spec, command)
 

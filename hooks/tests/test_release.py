@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -410,3 +411,11 @@ def test_help_prints_the_whole_description(capsys: pytest.CaptureFixture[str]) -
     shown = capsys.readouterr().out
     assert "Cutting a release:" in shown
     assert "install the plugin at the previous" in shown
+
+
+def test_pyproject_version_matches_plugin_manifest() -> None:
+    manifest_ver = json.loads((PLUGIN_ROOT / MANIFEST).read_text("utf-8"))["version"]
+    pyproject_ver = tomllib.loads((PLUGIN_ROOT / "pyproject.toml").read_text("utf-8"))["project"][
+        "version"
+    ]
+    assert pyproject_ver == manifest_ver

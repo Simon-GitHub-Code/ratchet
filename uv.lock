@@ -336,7 +336,7 @@ wheels = [
 
 [[package]]
 name = "ratchet"
-version = "0.15.0"
+version = "0.26.0"
 source = { virtual = "." }
 
 [package.dev-dependencies]

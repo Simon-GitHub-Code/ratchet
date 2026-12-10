@@ -87,8 +87,8 @@ FILL = "/ratchet:fill"
 ARCHITECTURE = "/ratchet:architecture"
 ARCHITECTURE_RULE = "architecture"
 PRUNE = "/ratchet:prune"
-EVENTS_LOG = "events.tsv"
-EVENTS_HEADER = "date\tevent\tsign\tanswer"
+EVENTS_LOG = drift.EVENTS_LOG
+EVENTS_HEADER = drift.EVENTS_HEADER
 DECLINED = "declined"
 CHANGES = ".scratch/changes"
 BLOCKED_RUN = ": blocked run"
@@ -1161,9 +1161,7 @@ def prune_step(root: Path, instead: Step, default_branch: str) -> Step | None:
 
 
 def declined_signs(root: Path) -> set[tuple[str, str]]:
-    rows = (gatelib.read_text(root / gatelib.STATE / EVENTS_LOG) or "").splitlines()[1:]
-    cells = [row.split("\t") for row in rows]
-    return {(c[1], c[2]) for c in cells if len(c) == len(EVENTS_HEADER.split("\t"))}
+    return {(c[1], c[2]) for c in drift.read_events(root)}
 
 
 def event_proposals(root: Path) -> list[str]:
@@ -1188,12 +1186,10 @@ def decline(root: Path, event: str) -> int:
     if not signs:
         print(f"route: no sign of `{event}` is proposed, so there is nothing to decline")
         return 2
-    log = gatelib.state_dir(root) / EVENTS_LOG
-    if not log.is_file():
-        log.write_text(EVENTS_HEADER + "\n", encoding="utf-8")
-    with log.open("a", encoding="utf-8") as lines:
-        for sign in signs:
-            lines.write(f"{questions.today()}\t{event}\t{sign}\t{DECLINED}\n")
+    drift.append_events(
+        root,
+        (f"{questions.today()}\t{event}\t{sign}\t{DECLINED}" for sign in signs),
+    )
     print(f"route: `{event}` is not proposed again until a new sign of it appears")
     return 0
 

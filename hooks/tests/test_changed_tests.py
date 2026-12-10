@@ -115,7 +115,7 @@ def test_all_runs_every_suite_s_changed_files(tmp_path: Path, just: Path) -> Non
     write(root, "tests/e2e/b_test.txt", "edited\n")
     commit(root, "feat(core): tests")
     assert run(root, "all") == 0
-    assert calls(just) == ["test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"]
+    assert set(calls(just)) == {"test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"}
 
 
 def test_include_tier1_flag_and_check_push_env_keep_tier1_suites(
@@ -126,11 +126,11 @@ def test_include_tier1_flag_and_check_push_env_keep_tier1_suites(
     write(root, "tests/e2e/b_test.txt", "edited\n")
     commit(root, "feat(core): tests")
     assert run(root, "--include-tier1") == 0
-    assert calls(just) == ["test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"]
+    assert set(calls(just)) == {"test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"}
     just.unlink()
     monkeypatch.setenv(changed_tests.CHECK_PUSH_ENV, "1")
     assert run(root) == 0
-    assert calls(just) == ["test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"]
+    assert set(calls(just)) == {"test-files tests/unit/a_test.txt", "e2e tests/e2e/b_test.txt"}
 
 
 def test_a_deleted_file_is_not_run(tmp_path: Path, just: Path, capsys: Out) -> None:
@@ -649,3 +649,39 @@ def test_impact_excludes_deleted_and_includes_untracked_test_files(
     write(root, "src/layout/shell.txt", "changed\n")
     assert run(root) == 0
     assert calls(just) == ["e2e tests/e2e/b_test.txt tests/e2e/fresh_test.txt"]
+
+
+def test_run_suite_splits_quoted_args_and_concurrent_runs_keep_output_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Out
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "just"
+    stub.write_text(
+        '#!/bin/sh\nif [ "$1" = "test-files" ]; then sleep 0.1; fi\n'
+        'printf "out:%s\\n" "$*"\nprintf "err:%s\\n" "$1" >&2\n',
+        encoding="utf-8",
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    quoted = suites.Suite(
+        "unit",
+        "just test",
+        ("tests/unit/**",),
+        'just test-files -k "not slow"',
+        "",
+    )
+    res = changed_tests.run_suite(tmp_path, quoted, ["tests/unit/a_test.txt"])
+    assert res.status == 0
+    assert b"out:test-files -k not slow tests/unit/a_test.txt\n" in res.stdout
+    assert res.stderr == b"err:test-files\n"
+
+    root = project(tmp_path, UNIT, E2E)
+    write(root, "tests/unit/a_test.txt", "edited\n")
+    write(root, "tests/e2e/b_test.txt", "edited\n")
+    commit(root, "feat(core): concurrent suites")
+    assert run(root, "all") == 0
+    captured = capsys.readouterr()
+    assert captured.out.index("out:test-files") < captured.out.index("out:e2e")
+    assert captured.err == "err:test-files\nerr:e2e\n"

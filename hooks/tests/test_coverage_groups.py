@@ -503,3 +503,103 @@ def test_check_unrecorded_honors_ignore_and_skips_declaration_only_files(
     assert expected in out
     for skipped in ("lib.rs", "constants.rs", "types.d.ts", "math_tests.rs", "smoke.rs"):
         assert skipped not in out
+
+
+def test_overlapping_reports_merge_union_coverage_without_double_counting(tmp_path: Path) -> None:
+    thresholds = (
+        '[python.coverage.core]\npaths = ["src/core/**"]\nabsolute = true\n'
+        '[python.coverage.app]\npaths = ["src/app/**"]\nline = 100.0\nbranch = 100.0\n'
+    )
+    root = project(tmp_path, thresholds=thresholds)
+    unit_xml = (
+        f"<coverage><sources><source>{root}</source></sources><packages><package><classes>"
+        '<class filename="src/core/a.py"><lines>'
+        '<line number="1" hits="1"/>'
+        '<line number="2" hits="0" branch="true" condition-coverage="50% (1/2)"/>'
+        "</lines></class>"
+        '<class filename="src/app/b.py"/>'
+        "</classes></package></packages></coverage>"
+    )
+    integ_xml = (
+        f"<coverage><sources><source>{root}</source></sources><packages><package><classes>"
+        '<class filename="src/core/a.py"><lines>'
+        '<line number="1" hits="0"/>'
+        '<line number="2" hits="2" branch="true" condition-coverage="100% (2/2)"/>'
+        "</lines></class>"
+        '<class filename="src/app/b.py"><lines><line hits="1"/></lines></class>'
+        "</classes></package></packages></coverage>"
+    )
+    r1 = root / "unit.xml"
+    r2 = root / "integ.xml"
+    r1.write_text(unit_xml, encoding="utf-8")
+    r2.write_text(integ_xml, encoding="utf-8")
+    assert coverage_groups.problems(root, [r1, r2]) == []
+    tallies: dict[str, coverage_groups.Tally] = {}
+    coverage_groups.measured(r1, root, tallies)
+    coverage_groups.measured(r2, root, tallies)
+    core = tallies["src/core/a.py"]
+    assert (core.lines, core.lines_hit, core.branches, core.branches_hit) == (2, 2, 2, 2)
+    app = tallies["src/app/b.py"]
+    assert (app.lines, app.lines_hit) == (1, 1)
+
+    lcov1 = root / "u.info"
+    lcov2 = root / "i.info"
+    lcov1.write_text(
+        f"SF:{root}/src/core/a.py\nDA:1,1\nDA:2,0\nBRDA:2,0,0,1\nBRDA:2,0,1,0\nend_of_record\n",
+        encoding="utf-8",
+    )
+    lcov2.write_text(
+        f"SF:{root}/src/core/a.py\nDA:1,0\nDA:2,1\nBRDA:2,0,0,0\nBRDA:2,0,1,1\nend_of_record\n",
+        encoding="utf-8",
+    )
+    merged: dict[str, coverage_groups.Tally] = {}
+    coverage_groups.measured(lcov1, root, merged)
+    coverage_groups.measured(lcov2, root, merged)
+    m = merged["src/core/a.py"]
+    assert (m.lines, m.lines_hit, m.branches, m.branches_hit) == (2, 2, 2, 2)
+
+
+def test_check_unrecorded_skips_non_executable_ts_go_and_python_files(tmp_path: Path) -> None:
+    thresholds = '[multi.coverage.core]\npaths = ["pkg/**"]\nabsolute = true\n'
+    root = project(tmp_path, thresholds=thresholds)
+    write(
+        root,
+        "pkg/types.ts",
+        '/* doc */\nimport type { X } from "./x";\n'
+        "export interface User {\n  id: string;\n  meta: { tags: string[] };\n}\n"
+        'export type Role =\n  | "a"\n  | "b";\n'
+        "declare const V: string;\n// tail\n",
+    )
+    write(root, "pkg/comments.js", "// nothing runnable\n/* block */\n")
+    write(root, "pkg/doc.go", "/* Package pkg docs. */\n// line\npackage pkg\n")
+    write(root, "pkg/comment_only.go", "// only comment\n")
+    write(
+        root,
+        "pkg/stubs.py",
+        '"""Module doc."""\nfrom __future__ import annotations\nimport typing\n'
+        "from typing import TYPE_CHECKING\npass\n"
+        "if TYPE_CHECKING:\n    class Foo:\n        x: int\n"
+        "if typing.TYPE_CHECKING:\n    y = 1\n",
+    )
+    write(root, "pkg/run.ts", "export type Id = string\nexport const ok = 1;\n")
+    write(root, "pkg/else_branch.py", "if TYPE_CHECKING:\n    pass\nelse:\n    x = 1\n")
+    write(root, "pkg/broken.py", "def bad(:\n")
+    write(root, "pkg/real.go", "package pkg\nfunc Work() int { return 1 }\n")
+    write(root, "pkg/other.rb", "puts 1\n")
+    info = root / "coverage.info"
+    info.write_text(
+        f"SF:{root}/pkg/run.ts\nDA:2,1\nend_of_record\n"
+        f"SF:{root}/pkg/else_branch.py\nDA:4,1\nend_of_record\n"
+        f"SF:{root}/pkg/broken.py\nDA:1,1\nend_of_record\n"
+        f"SF:{root}/pkg/real.go\nDA:2,1\nend_of_record\n"
+        f"SF:{root}/pkg/other.rb\nDA:1,1\nend_of_record\n",
+        encoding="utf-8",
+    )
+    assert coverage_groups.problems(root, [info], check_unrecorded=True) == []
+    write(root, "pkg/missed.ts", "export const missed = 2;\n")
+    faults = coverage_groups.problems(root, [info], check_unrecorded=True)
+    expected = (
+        "pkg/missed.ts in multi.coverage.core has no recorded executable lines in the coverage"
+        " report"
+    )
+    assert faults == [expected]
