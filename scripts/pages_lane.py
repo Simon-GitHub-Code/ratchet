@@ -98,6 +98,7 @@ TIER2_GATES: frozenset[str] = frozenset(
         "resource-bounds",
         "query-plans",
         "formal",
+        "dst",
         "bite-all",
     }
 )

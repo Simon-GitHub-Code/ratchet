@@ -30,12 +30,37 @@ ALWAYS = "always"
 CODE = "code:"
 LIFE = "life:"
 JOIN = " and "
+OR_JOIN = " or "
 ADR = re.compile(r"\bADR[ -]?(\d{4})\b")
 MIN_REASON = 10
 
 
+def _strip_clause_parens(raw: str) -> str | None:
+    stripped = raw.strip()
+    if stripped.startswith("(") or stripped.endswith(")"):
+        if not (stripped.startswith("(") and stripped.endswith(")")):
+            return None
+        inner = stripped[1:-1].strip()
+        if not inner or "(" in inner or ")" in inner:
+            return None
+        return inner
+    if "(" in stripped or ")" in stripped:
+        return None
+    return stripped
+
+
+def clauses(trigger: str) -> list[list[str]]:
+    parsed_clauses: list[list[str]] = []
+    for raw_clause in trigger.split(OR_JOIN):
+        cleaned = _strip_clause_parens(raw_clause)
+        if cleaned is None:
+            return []
+        parsed_clauses.append([part.strip() for part in cleaned.split(JOIN)])
+    return parsed_clauses
+
+
 def parts(trigger: str) -> list[str]:
-    return [part.strip() for part in trigger.split(JOIN)]
+    return [part for clause in clauses(trigger) for part in clause]
 
 
 def code_kinds(trigger: str) -> list[str]:
@@ -80,7 +105,10 @@ class Catalogue:
     def trigger_problem(self, trigger: str) -> str | None:
         if trigger == ALWAYS:
             return None
-        if all(self.part_fires_here(part) for part in parts(trigger)):
+        parsed_clauses = clauses(trigger)
+        if parsed_clauses and all(
+            all(self.part_fires_here(part) for part in clause) for clause in parsed_clauses
+        ):
             return None
         return (
             f"'{trigger}' is not `always`, `code:<kind>` or `life:<event>` of this catalogue,"

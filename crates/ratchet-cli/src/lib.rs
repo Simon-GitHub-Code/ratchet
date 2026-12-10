@@ -9,9 +9,14 @@ pub use daemon_cli::run_daemon_main;
 use ratchet_core::adopt::{
     AdoptOptions, SafeguardOptions, adopt_instant_floor, materialize_safeguards,
 };
+use ratchet_core::dst::{DstOptions, run_dst_suite, write_failing_trace};
 use ratchet_core::fleet::{
     FleetScanOptions, SshHostConfig, default_fleet_config_path, default_versions_dir,
     load_fleet_config, scan_fleet,
+};
+use ratchet_core::formal::{
+    CheckOptions, MANIFEST_PATH, init_formal, parse_trace_input, render_mermaid_statechart,
+    render_regression_stub, run_formal_check, write_first_trace,
 };
 use ratchet_core::migrate::migrate_directory;
 use ratchet_core::packs::{
@@ -60,6 +65,7 @@ Commands:
   safeguard [--repo <d>] [--trigger <t>] [--apply] [--json]      Materialize owed safeguards
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
+  formal <init|check|trace|dst> [...]      Run executable formal verification and DST
   stats [--repo <r>] [--dir <d>] [--since-days <n>] [--record-json <j>] [--json]  Show or record telemetry stats
   fleet [--root <d>...] [--host <h>...] [--versions-dir <d>] [--config <p>] [--json]  Scan local and configured remote repos
   version [--json]                         Print CLI version and target
@@ -1579,6 +1585,388 @@ fn run_fleet_command(
     }
 }
 
+fn run_formal_init(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut backend = "tla";
+    let mut name = "model";
+    let mut force = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--backend" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal init: --backend requires a value");
+                    return ExitCode::Usage;
+                };
+                backend = *val;
+                i += 2;
+            }
+            "--name" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal init: --name requires a value");
+                    return ExitCode::Usage;
+                };
+                name = *val;
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet formal init: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    match init_formal(cwd, backend, name, force) {
+        Ok(report) => {
+            if json_mode {
+                write_line(stdout, &report.to_json())
+            } else {
+                write_text(stdout, &report.format_text())
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet formal init: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
+fn run_formal_check_cmd(
+    args: &[&str],
+    cwd: &Path,
+    executor: &dyn CommandExecutor,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut manifest = cwd.join(MANIFEST_PATH);
+    let mut model_filter: Option<String> = None;
+    let mut prover_cmd_override: Option<String> = None;
+    let mut trace_out: Option<PathBuf> = None;
+    let mut no_cache = false;
+    let mut prove_bite = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--manifest" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal check: --manifest requires a path");
+                    return ExitCode::Usage;
+                };
+                manifest = PathBuf::from(val);
+                i += 2;
+            }
+            "--model" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal check: --model requires a name");
+                    return ExitCode::Usage;
+                };
+                model_filter = Some((*val).to_owned());
+                i += 2;
+            }
+            "--prover-cmd" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet formal check: --prover-cmd requires a command"
+                    );
+                    return ExitCode::Usage;
+                };
+                prover_cmd_override = Some((*val).to_owned());
+                i += 2;
+            }
+            "--trace-out" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal check: --trace-out requires a path");
+                    return ExitCode::Usage;
+                };
+                trace_out = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--no-cache" => {
+                no_cache = true;
+                i += 1;
+            }
+            "--prove-bite" => {
+                prove_bite = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet formal check: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let opts = CheckOptions {
+        manifest,
+        model_filter,
+        prover_cmd_override,
+        no_cache,
+        prove_bite,
+    };
+    match run_formal_check(cwd, &opts, executor) {
+        Ok(report) => {
+            if let Some(dest) = trace_out
+                && let Err(err) = write_first_trace(&report, &dest)
+            {
+                let _ = writeln!(stderr, "ratchet formal check: {err}");
+                return ExitCode::Error;
+            }
+            if json_mode {
+                let _ = write_line(stdout, &report.to_json());
+            } else {
+                let _ = write_text(stdout, &report.format_text());
+            }
+            if report.passed {
+                ExitCode::Ok
+            } else {
+                ExitCode::Error
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet formal check: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
+fn run_formal_trace_cmd(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
+    let mut input_path: Option<PathBuf> = None;
+    let mut out_test: Option<PathBuf> = None;
+    let mut lang = "python";
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--input" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal trace: --input requires a path");
+                    return ExitCode::Usage;
+                };
+                input_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--out-test" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal trace: --out-test requires a path");
+                    return ExitCode::Usage;
+                };
+                out_test = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--lang" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal trace: --lang requires a language");
+                    return ExitCode::Usage;
+                };
+                lang = *val;
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet formal trace: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let Some(path) = input_path else {
+        let _ = writeln!(stderr, "ratchet formal trace: missing --input <path>");
+        return ExitCode::Usage;
+    };
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet formal trace: {err}");
+            return ExitCode::Error;
+        }
+    };
+    let trace = match parse_trace_input(&raw) {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet formal trace: {err}");
+            return ExitCode::Error;
+        }
+    };
+    let mermaid = render_mermaid_statechart(&trace);
+    let stub = render_regression_stub(&trace, lang);
+    if let Some(dest) = &out_test {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            let _ = writeln!(stderr, "ratchet formal trace: {err}");
+            return ExitCode::Error;
+        }
+        if let Err(err) = fs::write(dest, &stub) {
+            let _ = writeln!(stderr, "ratchet formal trace: {err}");
+            return ExitCode::Error;
+        }
+    }
+    if json_mode {
+        let payload = JsonValue::Object(vec![
+            (String::from("model"), JsonValue::Str(trace.model)),
+            (
+                String::from("invariant"),
+                trace.invariant.map_or(JsonValue::Null, JsonValue::Str),
+            ),
+            (String::from("mermaid"), JsonValue::Str(mermaid)),
+            (String::from("regression_test"), JsonValue::Str(stub)),
+        ])
+        .to_json();
+        write_line(stdout, &payload)
+    } else {
+        let _ = writeln!(stdout, "```mermaid\n{mermaid}```");
+        write_text(stdout, &stub)
+    }
+}
+
+fn run_formal_dst_cmd(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
+    let mut scenario = String::from("all");
+    let mut seeds = 16_u64;
+    let mut exact_seed: Option<u64> = None;
+    let mut inject_bug = false;
+    let mut trace_out: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--scenario" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal dst: --scenario requires a name");
+                    return ExitCode::Usage;
+                };
+                (*val).clone_into(&mut scenario);
+                i += 2;
+            }
+            "--seeds" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal dst: --seeds requires a number");
+                    return ExitCode::Usage;
+                };
+                let Ok(n) = val.parse::<u64>() else {
+                    let _ = writeln!(stderr, "ratchet formal dst: invalid --seeds '{val}'");
+                    return ExitCode::Usage;
+                };
+                seeds = n;
+                i += 2;
+            }
+            "--seed" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal dst: --seed requires a u64");
+                    return ExitCode::Usage;
+                };
+                let Ok(n) = val.parse::<u64>() else {
+                    let _ = writeln!(stderr, "ratchet formal dst: invalid --seed '{val}'");
+                    return ExitCode::Usage;
+                };
+                exact_seed = Some(n);
+                i += 2;
+            }
+            "--trace-out" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet formal dst: --trace-out requires a path");
+                    return ExitCode::Usage;
+                };
+                trace_out = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--inject-bug" => {
+                inject_bug = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet formal dst: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let opts = DstOptions {
+        scenario,
+        seeds,
+        exact_seed,
+        inject_bug,
+    };
+    match run_dst_suite(&opts) {
+        Ok(report) => {
+            if let Some(dest) = trace_out
+                && let Err(err) = write_failing_trace(&report, &dest)
+            {
+                let _ = writeln!(stderr, "ratchet formal dst: {err}");
+                return ExitCode::Error;
+            }
+            if json_mode {
+                let _ = write_line(stdout, &report.to_json());
+            } else {
+                let _ = write_text(stdout, &report.format_text());
+            }
+            if report.passed {
+                ExitCode::Ok
+            } else {
+                ExitCode::Error
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet formal dst: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
+fn run_formal_command(
+    args: &[&str],
+    cwd: &Path,
+    executor: &dyn CommandExecutor,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    match args {
+        ["init", rest @ ..] => run_formal_init(rest, cwd, stdout, stderr),
+        ["check", rest @ ..] => run_formal_check_cmd(rest, cwd, executor, stdout, stderr),
+        ["trace", rest @ ..] => run_formal_trace_cmd(rest, stdout, stderr),
+        ["dst", rest @ ..] => run_formal_dst_cmd(rest, stdout, stderr),
+        [] => {
+            let _ = writeln!(
+                stderr,
+                "ratchet formal: missing subcommand (init|check|trace|dst)"
+            );
+            ExitCode::Usage
+        }
+        [other, ..] => {
+            let _ = writeln!(stderr, "ratchet formal: unknown subcommand '{other}'");
+            ExitCode::Usage
+        }
+    }
+}
+
 fn run_pack_command(
     args: &[&str],
     cwd: &Path,
@@ -1644,6 +2032,7 @@ pub fn run_in_dir(
         ["safeguard", rest @ ..] => run_safeguard_command(rest, cwd, stdout, stderr),
         ["migrate", rest @ ..] => run_migrate_command(rest, cwd, stdout, stderr),
         ["pack", rest @ ..] => run_pack_command(rest, cwd, stdout, stderr),
+        ["formal", rest @ ..] => run_formal_command(rest, cwd, executor, stdout, stderr),
         ["stats", rest @ ..] => run_stats_command(rest, cwd, stdout, stderr),
         ["fleet", rest @ ..] => run_fleet_command(rest, cwd, executor, stdout, stderr),
         ["daemon", rest @ ..] => daemon_cli::run_daemon_command(rest, cwd, stdout, stderr),
@@ -2827,6 +3216,257 @@ tool = "demo"
         let (e2, _, e2_err) = invoke_dir(&["enforce", "--repo", &repo_s], &dir, &sys);
         assert_eq!(e2, ExitCode::Error);
         assert!(e2_err.contains("not currently in shadow mode"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn formal_and_dst_cli_subcommands_cover_happy_and_error_paths() {
+        let dir = temp_workspace("formal-cli");
+        let sys = SystemExecutor;
+        let ok_exec = StubExec {
+            code: 0,
+            out: String::from("states=10 depth=2"),
+        };
+
+        for bad in [
+            &["formal"][..],
+            &["formal", "bogus"][..],
+            &["formal", "init", "--backend"][..],
+            &["formal", "init", "--name"][..],
+            &["formal", "init", "--extra"][..],
+            &["formal", "check", "--manifest"][..],
+            &["formal", "check", "--model"][..],
+            &["formal", "check", "--prover-cmd"][..],
+            &["formal", "check", "--trace-out"][..],
+            &["formal", "check", "--extra"][..],
+            &["formal", "trace"][..],
+            &["formal", "trace", "--input"][..],
+            &["formal", "trace", "--out-test"][..],
+            &["formal", "trace", "--lang"][..],
+            &["formal", "trace", "--extra"][..],
+            &["formal", "dst", "--scenario"][..],
+            &["formal", "dst", "--seeds"][..],
+            &["formal", "dst", "--seeds", "abc"][..],
+            &["formal", "dst", "--seed"][..],
+            &["formal", "dst", "--seed", "abc"][..],
+            &["formal", "dst", "--trace-out"][..],
+            &["formal", "dst", "--extra"][..],
+        ] {
+            let (c, _, e) = invoke_dir(bad, &dir, &sys);
+            assert_eq!(c, ExitCode::Usage, "expected Usage for {bad:?}");
+            assert_ne!(e, "");
+        }
+
+        let (c, out, _) = invoke_dir(
+            &["formal", "init", "--backend", "tla", "--name", "mutex"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("formal/manifest.toml"));
+
+        let (c, _, _) = invoke_dir(
+            &["formal", "init", "--backend", "tla", "--name", "mutex"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "init",
+                "--backend",
+                "tla",
+                "--name",
+                "mutex",
+                "--force",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"backend\":\"tla\""));
+
+        let manifest_s = dir
+            .join("formal/manifest.toml")
+            .to_string_lossy()
+            .into_owned();
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "check",
+                "--manifest",
+                &manifest_s,
+                "--model",
+                "mutex",
+                "--prove-bite",
+                "--json",
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"bite_verified\":true"));
+
+        let (c, out, _) = invoke_dir(
+            &["formal", "check", "--prover-cmd", "my-prover", "--no-cache"],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("PASS"));
+
+        let bad_spec = dir.join("formal/mutex.toml");
+        let _ = fs::write(
+            &bad_spec,
+            "[init]\nx = 0\n[[action]]\nname = \"boom\"\nguard = \"true\"\nupdates = [\"x = x + 1\"]\n[[invariant]]\nname = \"stay_zero\"\nexpr = \"x == 0\"\n",
+        );
+        let trace_file = dir.join("trace/out.json");
+        let trace_s = trace_file.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &["formal", "check", "--no-cache", "--trace-out", &trace_s],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        assert!(out.contains("stateDiagram-v2"));
+
+        let blocker = dir.join("blocker");
+        let _ = fs::write(&blocker, "x");
+        let blocker_trace = blocker.join("t.json").to_string_lossy().into_owned();
+        let (c, _, _) = invoke_dir(
+            &[
+                "formal",
+                "check",
+                "--no-cache",
+                "--trace-out",
+                &blocker_trace,
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        let (c, _, _) = invoke_dir(
+            &["formal", "check", "--manifest", "/nonexistent/m.toml"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+
+        let stub_out = dir.join("tests/test_stub.py");
+        let stub_s = stub_out.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "trace",
+                "--input",
+                &trace_s,
+                "--out-test",
+                &stub_s,
+                "--lang",
+                "python",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("stateDiagram-v2"));
+        assert!(stub_out.is_file());
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal", "trace", "--input", &trace_s, "--lang", "rust", "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"mermaid\""));
+
+        let (c, _, _) = invoke_dir(
+            &["formal", "trace", "--input", "/nonexistent/t.json"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        let bad_trace = dir.join("bad_trace.txt");
+        let _ = fs::write(&bad_trace, "invalid");
+        let bad_trace_s = bad_trace.to_string_lossy().into_owned();
+        let (c, _, _) = invoke_dir(&["formal", "trace", "--input", &bad_trace_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Error);
+        let (c, _, _) = invoke_dir(
+            &[
+                "formal",
+                "trace",
+                "--input",
+                &trace_s,
+                "--out-test",
+                &blocker_trace,
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let (c, _, _) = invoke_dir(
+            &["formal", "trace", "--input", &trace_s, "--out-test", &dir_s],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+
+        let (c, out, _) = invoke_dir(
+            &["formal", "dst", "--scenario", "all", "--seeds", "4"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("ratchet dst: pass"));
+
+        let dst_trace = dir.join("dst/fail.json");
+        let dst_trace_s = dst_trace.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "dst",
+                "--scenario",
+                "clock-skew-bug",
+                "--seed",
+                "1",
+                "--inject-bug",
+                "--trace-out",
+                &dst_trace_s,
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        assert!(out.contains("\"failing_seed\":1"));
+        assert!(dst_trace.is_file());
+
+        let (c, _, _) = invoke_dir(
+            &[
+                "formal",
+                "dst",
+                "--scenario",
+                "clock-skew-bug",
+                "--seed",
+                "1",
+                "--inject-bug",
+                "--trace-out",
+                &blocker_trace,
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        let (c, _, _) = invoke_dir(&["formal", "dst", "--scenario", "unknown"], &dir, &sys);
+        assert_eq!(c, ExitCode::Error);
 
         let _ = fs::remove_dir_all(&dir);
     }

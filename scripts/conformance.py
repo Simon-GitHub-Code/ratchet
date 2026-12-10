@@ -1256,7 +1256,15 @@ def dropped_row(failure: str, question: str, *, trigger: str, fired: Fired) -> F
     row = template_gate_row(question)
     start = (row,)
     always = trigger == application_types.ALWAYS
-    said = [] if always else [fired.part(part) for part in application_types.parts(trigger)]
+    clause_states = (
+        []
+        if always
+        else [
+            [fired.part(part) for part in clause] for clause in application_types.clauses(trigger)
+        ]
+    )
+    said = [item for clause in clause_states for item in clause]
+    any_clause_fired = any(all(state is True for state, _ in clause) for clause in clause_states)
     shown = tuple(why for _, why in said)
     edit = None
     if always:
@@ -1264,7 +1272,7 @@ def dropped_row(failure: str, question: str, *, trigger: str, fired: Fired) -> F
         fix = Agent(start, (bite,))
         if shipped(row) or gate in CARRIED_GATES:
             edit = (f"add the '{question}' row, bound to the plugin's own gate", row)
-    elif {state for state, _ in said} == {True}:
+    elif any_clause_fired:
         fix = Agent(start, (*shown, bite))
         if FORMAL_PROOF in application_types.load().proofs.get(question, ()):
             fill = (
@@ -6377,6 +6385,14 @@ def bite_mutations() -> list[Mutation]:
         (
             "UI faults gate without console-error-or-focus-trap proof",
             reregister('\nproof = "console-error-or-focus-trap"\n', "\n"),
+        ),
+        (
+            "deterministic simulation gate without clock-skew-bug proof",
+            reregister('\nproof = "clock-skew-bug"\n', "\n"),
+        ),
+        (
+            "deterministic simulation gate without simulated-partition-split proof",
+            reregister('\nproof = "simulated-partition-split"\n', "\n"),
         ),
         ("bite that does not say why the gate is red", reregister('expect = "a fault"\n', "")),
         (

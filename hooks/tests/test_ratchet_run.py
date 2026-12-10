@@ -40,6 +40,8 @@ def test_ratchet_run_help_list_version_and_unknown(
         "conformance",
         "criteria-digest",
         "documents",
+        "dst",
+        "formal",
         "guard-diff",
         "high-assurance",
         "merge-ready",
