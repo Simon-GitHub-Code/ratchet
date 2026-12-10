@@ -81,6 +81,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     ),
     "forge-runs": ("forge_runs.py", (), "Inspect CI run status and loop budgets on the forge"),
     "gate-cache": ("gate_cache.py", (), "Run a local gate with content-addressed caching"),
+    "holdout": (
+        "holdout.py",
+        (),
+        "Manage blind spec-first holdout test locks and context",
+    ),
     "hooks-install": ("hooks_install.py", (), "Install commit hooks for the repository"),
     "hooks-installed": ("hooks_installed.py", (), "Verify commit hooks are installed and answer"),
     "incidents": ("conformance.py", ("--incidents", "."), "Check incident records against bites"),
@@ -145,6 +150,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "tier2-projection": ("tier2_projection.py", (), "Project tier 2 suite runtime"),
     "timed": ("timed.py", (), "Run a command in its own process group under a timeout"),
     "triggers": ("triggers.py", (), "Check code triggers for owed safeguards and reviews"),
+    "universe": (
+        "universe.py",
+        (),
+        "Verify every tracked product source file belongs to a declared group or exclusion",
+    ),
     "upgrade": ("upgrade.py", (), "Plan or apply Ratchet plugin upgrades"),
     "watch-ci": ("watch_ci.py", (), "Watch forge CI runs for the active branch"),
     "with-pgroup": ("with_pgroup.py", (), "Run a command in a dedicated process group"),
@@ -184,6 +194,7 @@ SIMPLIFY_ALLOW = frozenset(
         "prose",
         "change-size",
         "bite-one",
+        "universe",
     }
 )
 

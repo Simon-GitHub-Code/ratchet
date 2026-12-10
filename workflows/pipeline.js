@@ -42,6 +42,7 @@ const SETTLED = REJUDGE && REJUDGE.settled && typeof REJUDGE.settled === 'object
 const TICKET_FINDINGS = Array.isArray(ARGS.ticketFindings) ? ARGS.ticketFindings.filter(Boolean) : []
 const DESIGN_APPROVED = ARGS.designApproved === true
 const RESUME = ARGS.resume === true
+const HOLDOUT_CONFIG = ARGS.holdout === true ? {} : (ARGS.holdout && typeof ARGS.holdout === 'object' ? ARGS.holdout : null)
 const CHECKPOINT_SCHEMA = 1
 const CHECKPOINT_HOOK = typeof checkpoint === 'function' ? checkpoint : null
 const TRANSIENT_PATTERN = /\b(?:etimedout|econnreset|econnrefused|eai_again|epipe|502|503|504|rate[\s-]?limit|timed?\s*out|flak(?:y|e)|transient|connection\s+reset|runner\s+lost\s+communication|operation\s+was\s+canceled|could\s+not\s+resolve\s+host|no\s+workflow\s+runs\s+registered|index\.lock|cannot\s+lock\s+ref|non-fast-forward|failed\s+to\s+push\s+some\s+refs)\b/i
@@ -2942,10 +2943,135 @@ const kept = keptFromTicket(check)
 const assumedByRun = assumedCases(check)
 if (kept.length) log(`Ticket check: ${kept.length} promise(s) still left out of the plan, built as the ticket says`)
 if (assumedByRun.length) log(`Ticket check: ${assumedByRun.length} input case(s) still undecided, built with the safe answer`)
+const HOLDOUT_SCHEMA = {
+  type: 'object',
+  required: ['holdoutFiles', 'digests', 'provedRed', 'redOutput', 'locked', 'lockPath'],
+  properties: {
+    holdoutFiles: { type: 'array', items: { type: 'string' }, description: 'black-box holdout test files created under tests/acceptance/ or tests/spec/' },
+    digests: { type: 'object', additionalProperties: { type: 'string' }, description: 'SHA-256 hex digest per holdout file' },
+    provedRed: { type: 'boolean', description: 'true only when holdout tests failed red before implementation with the predicted error' },
+    redOutput: { type: 'string', description: 'exact red-proof failure output excerpt' },
+    locked: { type: 'boolean', description: 'true when scripts/holdout.py lock wrote .ratchet/holdout-lock.json' },
+    lockPath: { type: 'string', description: 'path of the active lockfile (.ratchet/holdout-lock.json)' },
+  },
+}
+
+const HOLDOUT_VERIFY_SCHEMA = {
+  type: 'object',
+  required: ['ok', 'slug', 'verified', 'mismatches', 'output'],
+  properties: {
+    ok: { type: 'boolean' },
+    slug: { type: 'string' },
+    verified: { type: 'array', items: { type: 'object' } },
+    mismatches: { type: 'array', items: { type: 'object' } },
+    output: { type: 'string' },
+  },
+}
+
+function holdoutScriptPath() {
+  if (PREFLIGHT_SCRIPT) return PREFLIGHT_SCRIPT.replace(/feature_preflight\.py$/, 'holdout.py')
+  return '${CLAUDE_PLUGIN_ROOT}/scripts/holdout.py'
+}
+
+function holdoutPrompt(spec) {
+  const configuredInterfaces = Array.isArray(HOLDOUT_CONFIG && HOLDOUT_CONFIG.interfaces)
+    ? HOLDOUT_CONFIG.interfaces.filter(Boolean).map(String)
+    : []
+  const keySignatures = spec && spec.programDesign && Array.isArray(spec.programDesign.keySignatures)
+    ? spec.programDesign.keySignatures.filter(Boolean).map(String)
+    : []
+  const interfaceLines = [
+    ...configuredInterfaces.map(p => `- Interface file: \`${p}\``),
+    ...keySignatures.map(sig => `- Public signature: \`${sig}\``),
+  ]
+  const rootArg = ROOT ? ` --root ${shellWord(ROOT)}` : ''
+  const ifaceArgs = configuredInterfaces.length
+    ? ` --interfaces ${configuredInterfaces.map(shellWord).join(' ')}`
+    : ''
+  const holdoutScript = holdoutScriptPath()
+  return `${PREAMBLE}
+You are the BLIND SPEC-TEST AUTHOR for feature \`${spec.slug}\` on branch \`${BRANCH}\`.
+${commonRules('holdout')}
+STRICT BLINDNESS RULE: You MUST read ONLY the blind context below. Do NOT open, search, or read any implementation source files or work-in-progress drafts.
+
+Allowed inputs ONLY:
+- The ticket: ${REF}
+- GLOSSARY.md
+- docs/adr/
+${interfaceLines.length ? interfaceLines.join('\n') : '- Declared public interface signatures only (zero implementation bodies)'}
+
+Steps:
+1. Build the blind context bundle with:
+   \`${PLUGIN_PY} ${shellWord(holdoutScript)} context --ticket ${shellWord(REF)}${ifaceArgs}${rootArg}\`
+2. Write black-box behavioral holdout tests into \`tests/acceptance/\` or \`tests/spec/\` testing every promised behavior and edge case through public interfaces only.
+3. Prove the holdout tests fail red against \`${BASE}\` with the predicted missing-behavior error, and write-lock them with:
+   \`${PLUGIN_PY} ${shellWord(holdoutScript)} lock --slug ${shellWord(spec.slug)} --paths <holdout-test-files...> --prove-red-cmd "<test-command>" --expect "<predicted-error>"${rootArg} --json\`
+   The lock command refuses to lock if tests already pass green. Once locked, \`.ratchet/holdout-lock.json\` activates the PreToolUse \`[ratchet:holdout-lock]\` write-lock.
+4. Return the locked holdout files, their SHA-256 digests, red-proof excerpt, and lock status.`
+}
+
+function holdoutImplementNote(holdout) {
+  if (!holdout || !Array.isArray(holdout.holdoutFiles) || !holdout.holdoutFiles.length) return ''
+  return `\n\nActive blind holdout tests are write-locked by \`.ratchet/holdout-lock.json\` (\`[ratchet:holdout-lock]\`): ${JSON.stringify(holdout.holdoutFiles)}. Do NOT edit, weaken, or delete them or the lockfile; fix the implementation until they pass, or file a dispute via \`/ratchet:dispute\` if the spec itself is wrong.`
+}
+
+function holdoutVerifyPrompt(spec) {
+  const rootArg = ROOT ? ` --root ${shellWord(ROOT)}` : ''
+  const holdoutScript = holdoutScriptPath()
+  return `${PREAMBLE}
+Verify blind holdout SHA-256 integrity for feature \`${spec.slug}\` by running:
+\`${PLUGIN_PY} ${shellWord(holdoutScript)} verify --slug ${shellWord(spec.slug)}${rootArg} --json\`
+Return the exact JSON fields (\`ok\`, \`slug\`, \`verified\`, \`mismatches\`) plus the command output in \`output\`.`
+}
+
+function holdoutStop(holdout) {
+  const files = holdout && Array.isArray(holdout.holdoutFiles) ? holdout.holdoutFiles.filter(Boolean) : []
+  if (holdout && holdout.provedRed === true && holdout.locked === true && files.length > 0) return null
+  return {
+    verdict: 'blocked',
+    ...FINDINGS_SO_FAR,
+    holdout: holdout || null,
+    requiredByOrchestrator: [
+      'Blind holdout tests must fail red before implementation and be locked via scripts/holdout.py lock (.ratchet/holdout-lock.json)',
+    ],
+  }
+}
+
+function holdoutFailureReason(verify) {
+  if (!verify || verify.ok === true) return ''
+  const bad = Array.isArray(verify.mismatches)
+    ? verify.mismatches.map(m => (m && m.path ? `${m.path} (${m.status || 'mismatch'})` : 'unknown')).join(', ')
+    : ''
+  return bad
+    ? `holdout SHA-256 integrity verification failed: ${bad}`
+    : 'holdout SHA-256 integrity verification failed'
+}
+
 const designGate = designStop(spec)
 if (designGate) {
   saveCheckpoint('blocked-design', STAGES, checkpointState())
   return designGate
+}
+
+let holdout = null
+if (HOLDOUT_CONFIG !== null) {
+  phase('Holdout')
+  holdout = STAGES.holdout && typeof STAGES.holdout === 'object' ? STAGES.holdout : null
+  if (holdout) {
+    log('Resuming from checkpoint: skipping Holdout')
+  } else {
+    holdout = must(
+      await callAgent(holdoutPrompt(spec), { label: 'holdout', phase: 'Holdout', schema: HOLDOUT_SCHEMA }),
+      'holdout',
+    )
+  }
+  const holdoutBlocked = holdoutStop(holdout)
+  if (holdoutBlocked) {
+    saveCheckpoint('blocked-holdout', STAGES, checkpointState())
+    return holdoutBlocked
+  }
+  STAGES.holdout = holdout
+  saveCheckpoint('holdout', STAGES, checkpointState())
 }
 
 phase('Implement')
@@ -2954,11 +3080,21 @@ if (impl) {
   log('Resuming from checkpoint: skipping Implement')
 } else {
   impl = must(
-    await callAgent(implementPrompt(spec, kept.map(k => k.question), assumedByRun), { label: 'implement', phase: 'Implement', schema: BUILD_SCHEMA }),
+    await callAgent(implementPrompt(spec, kept.map(k => k.question), assumedByRun) + holdoutImplementNote(holdout), { label: 'implement', phase: 'Implement', schema: BUILD_SCHEMA }),
     'implement',
   )
 }
-let filesChanged = union(spec.testFiles, impl.filesChanged)
+let holdoutVerify = null
+if (holdout) {
+  holdoutVerify = STAGES.holdoutVerify && typeof STAGES.holdoutVerify === 'object'
+    ? STAGES.holdoutVerify
+    : must(
+      await callAgent(holdoutVerifyPrompt(spec), { label: 'holdout-verify', phase: 'Implement', effort: 'low', schema: HOLDOUT_VERIFY_SCHEMA }),
+      'holdout verify',
+    )
+  STAGES.holdoutVerify = holdoutVerify
+}
+let filesChanged = union(spec.testFiles, holdout ? holdout.holdoutFiles : [], impl.filesChanged)
 let recordedOutputs = union(impl.recordedOutputs)
 let lastVisualVerification = impl.visualVerification || null
 const disputes = [...(impl.disputes || [])]
@@ -3160,6 +3296,8 @@ if (unquoted.length) forcedReasons.push(`spec test files with no quoted failure 
 if (criticSilent(CRITIC, critique)) forcedReasons.push('the critic found nothing and lists nothing attempted')
 const visualGap = missingVisualVerification(spec.touchesUI, lastVisualVerification)
 if (visualGap) forcedReasons.push(visualGap)
+const holdoutGap = holdoutFailureReason(holdoutVerify)
+if (holdoutGap) forcedReasons.push(holdoutGap)
 const verdict = forcedReasons.length ? 'request_changes' : review.verdict
 if (verdict !== review.verdict) log(`Verdict forced to request_changes: ${forcedReasons.join('; ')}`)
 else if (forcedReasons.length) log(`Reviewer and script agree on request_changes: ${forcedReasons.join('; ')}`)
@@ -3220,6 +3358,17 @@ return {
   deployed: DEPLOYED,
   flag: FLAG,
   branch: BRANCH,
+  ...(holdout
+    ? {
+        holdout: {
+          files: holdout.holdoutFiles,
+          digests: holdout.digests || {},
+          provedRed: holdout.provedRed === true,
+          verified: holdoutVerify ? holdoutVerify.ok === true : false,
+          mismatches: holdoutVerify && Array.isArray(holdoutVerify.mismatches) ? holdoutVerify.mismatches : [],
+        },
+      }
+    : {}),
   verdictRecord: verdictRecord({
     slug: SLUG,
     ticket: REF,

@@ -77,6 +77,14 @@ COMMANDS: tuple[CommandDoc, ...] = (
         ("feature", "drain"),
     ),
     CommandDoc(
+        "holdout",
+        "Daily Work",
+        "Author blind spec-first holdout tests, prove them red, and write-lock them.",
+        "/ratchet:holdout <ticket-or-spec>",
+        ("/ratchet:holdout docs/tickets/01-login.md",),
+        ("feature", "drain", "dispute"),
+    ),
+    CommandDoc(
         "feature",
         "Daily Work",
         "Build a single agent-ready ticket end-to-end through the Ratchet pipeline.",
