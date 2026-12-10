@@ -6203,6 +6203,22 @@ def bite_mutations() -> list[Mutation]:
             "hotspot complexity gate without hotspot-complexity-rose proof",
             reregister('\nproof = "hotspot-complexity-rose"\n', "\n"),
         ),
+        (
+            "amplification bounds gate without n-plus-one-query proof",
+            reregister('\nproof = "n-plus-one-query"\n', "\n"),
+        ),
+        (
+            "test-double parity gate without fake-diverges-from-adapter proof",
+            reregister('\nproof = "fake-diverges-from-adapter"\n', "\n"),
+        ),
+        (
+            "test hygiene gate without vacuous-or-skipped-test proof",
+            reregister('\nproof = "vacuous-or-skipped-test"\n', "\n"),
+        ),
+        (
+            "config-doc parity gate without undocumented-or-stale-config-flag proof",
+            reregister('\nproof = "undocumented-or-stale-config-flag"\n', "\n"),
+        ),
         ("bite that does not say why the gate is red", reregister('expect = "a fault"\n', "")),
         (
             "bite with an empty expect pattern list",

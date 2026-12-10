@@ -169,6 +169,10 @@ new-clone-introduced = "a newly added or edited product block duplicating 35 to 
 split-responsibility-module = "a module mixing unrelated responsibilities past the LCOM4 cohesion cap (connected components > ceiling) or efferent coupling (fan-out) cap"
 pass-through-wrapper = "a single-caller cross-file pass-through forwarding wrapper or dead indirection layer that adds no boundary, invariant, or transformation"
 hotspot-complexity-rose = "a change touching a high-churn, high-complexity hotspot file (ranked by commit frequency times complexity) that strictly increases its peak or total cognitive complexity"
+n-plus-one-query = "a list or batch path issues per-item storage or outbound calls that grow linearly with item count instead of staying bounded"
+fake-diverges-from-adapter = "an in-memory test double diverges from the shared contract behaviour verified against the real adapter"
+vacuous-or-skipped-test = "a test case is silently skipped outside declared off-CI markers or executes with zero assertions"
+undocumented-or-stale-config-flag = "a documented CLI flag, environment variable, or default diverges from what the code reads"
 
 [[question]]
 name = "lint, near-all rules"
@@ -235,6 +239,13 @@ name = "load smoke"
 trigger = "code:entry-point"
 applies-to = ["service", "job"]
 proofs = ["erroring-route"]
+
+[[question]]
+name = "bounded query and call amplification"
+applies-to = ["service", "app", "job"]
+trigger = "code:entry-point and code:stored-format"
+collection = true
+proofs = ["n-plus-one-query"]
 
 [[question]]
 name = "documentation examples run"
@@ -305,6 +316,11 @@ trigger = "code:source"
 [[question]]
 name = "test count did not fall"
 trigger = "code:source"
+
+[[question]]
+name = "no skipped or assertion-free tests"
+trigger = "code:source"
+proofs = ["vacuous-or-skipped-test"]
 
 [[question]]
 name = "changed tests run"
@@ -499,9 +515,21 @@ applies-to = ["service", "web-ui", "app", "job"]
 trigger = "code:outbound-call"
 
 [[question]]
+name = "test doubles match real adapters"
+trigger = "code:outbound-call"
+collection = true
+proofs = ["fake-diverges-from-adapter"]
+
+[[question]]
 name = "refuses bad configuration"
 applies-to = ["service", "app", "cli", "job"]
 trigger = "code:config-read"
+
+[[question]]
+name = "documented flags and env vars match code"
+applies-to = ["service", "app", "cli", "job"]
+trigger = "code:config-read"
+proofs = ["undocumented-or-stale-config-flag"]
 
 [[question]]
 name = "shuts down gracefully"

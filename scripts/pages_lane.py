@@ -34,6 +34,7 @@ CODE_RUNTIME_TIER1_GATES: frozenset[str] = frozenset(
         "coverage",
         "diff-coverage",
         "test-counts",
+        "test-hygiene",
         "tests-changed",
         "test-stability-changed",
         "mutation-changed",
@@ -46,6 +47,7 @@ CODE_RUNTIME_TIER1_GATES: frozenset[str] = frozenset(
         "telemetry",
         "flag-states",
         "load-smoke",
+        "amplification-bounds",
         "api-check",
         "data-compat",
         "sast",
@@ -62,6 +64,7 @@ CODE_RUNTIME_TIER1_GATES: frozenset[str] = frozenset(
         "type-coverage",
         "rollback",
         "dependency-faults",
+        "double-parity",
         "config-refusal",
         "graceful-stop",
     }

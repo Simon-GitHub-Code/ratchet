@@ -106,18 +106,29 @@ def test_pages_lane_activates_for_markdown_and_verdict_json_only(
             "prose",
             "conformance",
             "doctests",
+            "config-doc-parity",
             "custom-doc",
             "test",
+            "test-hygiene",
             "hotspot-complexity",
+            "amplification-bounds",
+            "double-parity",
             "graceful-stop",
         ],
         decision,
     )
-    assert kept == ["prose", "conformance", "doctests", "custom-doc"]
-    assert skipped == ["test", "hotspot-complexity", "graceful-stop"]
+    assert kept == ["prose", "conformance", "doctests", "config-doc-parity", "custom-doc"]
+    assert skipped == [
+        "test",
+        "test-hygiene",
+        "hotspot-complexity",
+        "amplification-bounds",
+        "double-parity",
+        "graceful-stop",
+    ]
     assert (
         pages_lane.summary(decision, skipped)
-        == "pages-lane: pages-only change (2 files); skipped 3 code/runtime tier-1 gates"
+        == "pages-lane: pages-only change (2 files); skipped 6 code/runtime tier-1 gates"
     )
 
 

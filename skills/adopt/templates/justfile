@@ -127,7 +127,7 @@ tier0_tree_gates := "fmt-check lint types imports deadcode lint-workflows secret
 tier0_fast_gates := "fmt-check markers-staged suppressions-staged"
 tier0_staged_gates := "fmt-check lint types imports deadcode lint-workflows secrets flags pins limits markers-staged prose snapshots-check ratchet-lowered suppressions-staged comments"
 tier0_gates := tier0_tree_gates + " commits"
-tier1_gates := "test coverage diff-coverage test-counts tests-changed test-stability-changed mutation-changed contracts-check audit duplication hotspot-complexity build smoke telemetry flag-states load-smoke bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults config-refusal graceful-stop"
+tier1_gates := "test coverage diff-coverage test-counts test-hygiene tests-changed test-stability-changed mutation-changed contracts-check audit duplication hotspot-complexity build smoke telemetry flag-states load-smoke amplification-bounds bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults double-parity config-refusal config-doc-parity graceful-stop"
 tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers dast pentest telemetry-e2e flags-expired a11y storage-faults resource-bounds query-plans formal bite-all"
 push_gates := "tests-changed build contracts-check change-size guard-diff settings-check conformance triggers incidents"
 
@@ -331,6 +331,9 @@ diff-coverage:
 test-counts:
     @echo "bind: through changed, collected test count at head, read from the test results that report.py --reader test-counts prints, >= at {base}"; exit 1
 
+test-hygiene:
+    @echo "bind: fail on unexpected skipped tests (e.g. scripts/junit_slice.py --report <report.xml> --check-skipped) and assertion-free tests; or later: code:source"; exit 1
+
 mutation-changed:
     @echo "bind: through changed, mutate the lines changed since {base} using mutation_survivors.py --changed --ranges (or --changed by file where the tool cannot take line ranges), with the `mutation_incremental` option added to the tool's command, shard {{shard}} of {{shards}}; convert its outcomes to the JSON lines mutation_survivors.py --tool <name> --mutants <file> --only ... reads, and judge them with it: zero unregistered survivors"; exit 1
 
@@ -361,6 +364,9 @@ flag-states:
 load-smoke: _plugin
     {{probed}} -- {{plugin_py}} "{{ratchet_plugin}}/scripts/load_smoke.py" --url "bind: METHOD URL STATUS BODY of a route worth overlapping, on port {port}"
 
+amplification-bounds:
+    @echo "bind: assert list and batch paths stay within bounded storage and outbound call counts; red when no path is checked; or later: code:entry-point and code:stored-format"; exit 1
+
 bite: _plugin
     {{plugin_py}} "{{ratchet_plugin}}/scripts/project_bite.py" --changed --shard "${SHARD:-1}/${SHARDS:-1}"
 
@@ -376,8 +382,14 @@ rollback:
 dependency-faults:
     @echo "bind: the outbound-call timeout check and the fault tests; or later: code:outbound-call"; exit 1
 
+double-parity:
+    @echo "bind: run shared contract tests against both in-memory test doubles and real adapters; red when no double is checked; or later: code:outbound-call"; exit 1
+
 config-refusal: _plugin
     {{booted}} --refuses "bind: the name of a setting the deliverable requires"
+
+config-doc-parity:
+    @echo "bind: compare documented CLI flags, environment variables, and defaults against code; or later: code:config-read"; exit 1
 
 graceful-stop: _plugin
     {{booted}} --graceful 10 -- {{plugin_py}} "{{ratchet_plugin}}/scripts/load_smoke.py" --until-stopped --url "bind: METHOD URL STATUS BODY of a route that takes a body and reads all of it before it answers, on port {port}"
