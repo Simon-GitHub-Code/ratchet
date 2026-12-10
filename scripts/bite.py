@@ -31,6 +31,7 @@ import dst
 import feature_preflight
 import flags
 import formal as formal_gate_mod
+import formal_deep as formal_deep_mod
 import gatelib
 import high_assurance_checks
 import hooks_installed
@@ -1104,6 +1105,125 @@ def plant_partition_split_bug(root: Path) -> None:
     write(root, "dst-partition.json", '{"inject_bug": true}\n')
 
 
+DEEP_LOCK_SPEC = (
+    "max_states = 500\n\n"
+    "[init]\nlocked = false\ncount = 0\n\n"
+    '[[action]]\nname = "acquire"\nguard = "locked == false && count < 3"\n'
+    'updates = ["locked = true", "count = count + 1"]\n\n'
+    '[[action]]\nname = "release"\nguard = "locked == true"\n'
+    'updates = ["locked = false"]\n\n'
+    '[[invariant]]\nname = "bounded_count"\nexpr = "count <= 3"\n'
+)
+CLEAN_RUNTIME_TRACE = (
+    '{"step": 0, "action": "Init", "state": {"locked": false, "count": 0}}\n'
+    '{"step": 1, "action": "acquire", "state": {"locked": true, "count": 1}}\n'
+    '{"step": 2, "action": "release", "state": {"locked": false, "count": 1}}\n'
+)
+ILLEGAL_RUNTIME_TRACE = (
+    '{"step": 0, "action": "Init", "state": {"locked": false, "count": 0}}\n'
+    '{"step": 1, "action": "release", "state": {"locked": false, "count": 0}}\n'
+)
+CLEAN_POLICY_SPEC = (
+    'default = "deny"\n\n'
+    '[domains]\nrole = ["anon", "member", "admin"]\nsame_tenant = [false, true]\n'
+    'action = ["read", "delete"]\n\n'
+    '[[rule]]\nname = "admin_same_tenant"\neffect = "allow"\n'
+    "when = 'role == \"admin\" and same_tenant == true'\n\n"
+    '[[rule]]\nname = "member_read_same_tenant"\neffect = "allow"\n'
+    'when = \'role == "member" and same_tenant == true and action == "read"\'\n\n'
+    '[[property]]\nname = "tenant_isolation"\nexpr = "not same_tenant => not allow"\n'
+)
+LEAKY_POLICY_SPEC = CLEAN_POLICY_SPEC.replace(
+    'when = \'role == "member" and same_tenant == true and action == "read"\'',
+    'when = \'role == "member" and action == "read"\'',
+)
+CLEAN_LEDGER_SPEC = (
+    "[accounts]\nalice = { balance = 5000, non_negative = true, nonce = 0 }\n"
+    "bob = { balance = 0, non_negative = true }\n\n"
+    '[[tx]]\nid = "tx-1"\naccount = "alice"\nnonce = 1\n'
+    "expected_exact = 2500\nbooked_minor_units = 2500\n"
+    'entries = [{ account = "alice", delta = -2500 }, { account = "bob", delta = 2500 }]\n'
+)
+LEAKY_LEDGER_SPEC = (
+    "[accounts]\nalice = { balance = 5000, non_negative = true, nonce = 0 }\n"
+    "bob = { balance = 0, non_negative = true }\n\n"
+    '[[tx]]\nid = "tx-leak"\naccount = "alice"\nnonce = 1\n'
+    'expected_exact = "1000/3"\nbooked_minor_units = 333\n'
+    'entries = [{ account = "alice", delta = -333 }, { account = "bob", delta = 333 }]\n'
+)
+
+
+def formal_trace_check_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    spec = root / "formal/deep-lock.toml"
+    trace = root / "formal/runtime.jsonl"
+    if not spec.is_file():
+        write(root, "formal/deep-lock.toml", DEEP_LOCK_SPEC)
+        write(root, "formal/runtime.jsonl", CLEAN_RUNTIME_TRACE)
+    return formal_deep_mod.main(
+        ["formal_deep.py", "trace-check", "--offline", "--spec", str(spec), "--trace", str(trace)]
+    )
+
+
+def plant_illegal_runtime_trace(root: Path) -> None:
+    write(root, "formal/runtime.jsonl", ILLEGAL_RUNTIME_TRACE)
+
+
+def formal_policy_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    spec = root / "formal/policy.toml"
+    if not spec.is_file():
+        write(root, "formal/policy.toml", CLEAN_POLICY_SPEC)
+    return formal_deep_mod.main(["formal_deep.py", "policy", "--offline", "--spec", str(spec)])
+
+
+def plant_policy_escalation_gap(root: Path) -> None:
+    write(root, "formal/policy.toml", LEAKY_POLICY_SPEC)
+
+
+def formal_refine_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    spec = root / "formal/refine-lock.toml"
+    cfg = root / "formal/refine-cfg.json"
+    if not spec.is_file():
+        write(root, "formal/refine-lock.toml", DEEP_LOCK_SPEC)
+        write(root, "formal/refine-cfg.json", '{"drift": null}\n')
+    drift = json.loads(cfg.read_text(encoding="utf-8")).get("drift")
+    extra = ["--inject-drift", str(drift)] if drift else []
+    return formal_deep_mod.main(
+        [
+            "formal_deep.py",
+            "refine",
+            "--offline",
+            "--spec",
+            str(spec),
+            "--seeds",
+            "4",
+            "--steps",
+            "10",
+            *extra,
+        ]
+    )
+
+
+def plant_refine_divergence(root: Path) -> None:
+    write(root, "formal/refine-cfg.json", '{"drift": "release"}\n')
+
+
+def formal_conservation_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    spec = root / "formal/ledger.toml"
+    if not spec.is_file():
+        write(root, "formal/ledger.toml", CLEAN_LEDGER_SPEC)
+    return formal_deep_mod.main(
+        ["formal_deep.py", "conservation", "--offline", "--spec", str(spec)]
+    )
+
+
+def plant_conservation_leak(root: Path) -> None:
+    write(root, "formal/ledger.toml", LEAKY_LEDGER_SPEC)
+
+
 TOOL = "any-tool"
 ANY_TOOL = ["--tool", TOOL, "--mutants", "mutants.jsonl"]
 TICKET_REF = [TICKET_PATH]
@@ -1303,6 +1423,30 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
     ),
     ("dst: clock-skew-bug", dst_clock_skew_gate, plant_clock_skew_bug, []),
     ("dst: simulated-partition-split", dst_partition_gate, plant_partition_split_bug, []),
+    (
+        "formal-trace-check: runtime trace takes an illegal transition",
+        formal_trace_check_gate,
+        plant_illegal_runtime_trace,
+        [],
+    ),
+    (
+        "formal-policy: policy-escalation-gap allows cross-tenant access",
+        formal_policy_gate,
+        plant_policy_escalation_gap,
+        [],
+    ),
+    (
+        "formal-refine: implementation diverges from reference model",
+        formal_refine_gate,
+        plant_refine_divergence,
+        [],
+    ),
+    (
+        "formal-conservation: conservation-leak drops minor units on transfer",
+        formal_conservation_gate,
+        plant_conservation_leak,
+        [],
+    ),
 ]
 
 

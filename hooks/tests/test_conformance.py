@@ -2539,6 +2539,28 @@ def test_bound_authz_and_log_redaction_gates_require_their_proofs(repo: Path) ->
     ]
 
     (repo / registry_path).write_text(original_registry, encoding="utf-8")
+    replace(registry_path, 'proof = "policy-escalation-gap"\n', "")(repo)
+    assert red(repo) == [
+        (
+            "quality/bites.toml: gate 'authz-check' (authorization and tenant isolation) has no"
+            ' [[bite]] with proof = "policy-escalation-gap": an authorization policy change or'
+            " missing predicate allows a forbidden actor, role, or cross-tenant access tuple"
+            " across the policy domain"
+        )
+    ]
+
+    (repo / registry_path).write_text(original_registry, encoding="utf-8")
+    replace(registry_path, 'proof = "conservation-leak"\n', "")(repo)
+    assert red(repo) == [
+        (
+            "quality/bites.toml: gate 'exact-values' (exact-value and unit safety) has no"
+            ' [[bite]] with proof = "conservation-leak": a ledger or exact-quantity calculation'
+            " loses minor units through rounding, floating-point drift, or unbalanced debits and"
+            " credits"
+        )
+    ]
+
+    (repo / registry_path).write_text(original_registry, encoding="utf-8")
     replace(registry_path, 'proof = "secret-logged"\n', "")(repo)
     assert red(repo) == [
         (

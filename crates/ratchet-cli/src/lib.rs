@@ -1,5 +1,6 @@
 mod attest_cmd;
 mod daemon_cli;
+mod formal_deep_cli;
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -67,7 +68,7 @@ Commands:
   safeguard [--repo <d>] [--trigger <t>] [--apply] [--json]      Materialize owed safeguards
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
-  formal <init|check|trace|dst> [...]      Run executable formal verification and DST
+  formal <init|check|trace|dst|trace-check|policy|refine|conservation> [...]  Run executable formal verification and DST
   stats [--repo <r>] [--dir <d>] [--since-days <n>] [--record-json <j>] [--json]  Show or record telemetry stats
   fleet [--root <d>...] [--host <h>...] [--versions-dir <d>] [--config <p>] [--json]  Scan local and configured remote repos
   version [--json]                         Print CLI version and target
@@ -1990,10 +1991,18 @@ fn run_formal_command(
         ["check", rest @ ..] => run_formal_check_cmd(rest, cwd, executor, stdout, stderr),
         ["trace", rest @ ..] => run_formal_trace_cmd(rest, stdout, stderr),
         ["dst", rest @ ..] => run_formal_dst_cmd(rest, stdout, stderr),
+        ["trace-check", rest @ ..] => formal_deep_cli::run_trace_check_cmd(rest, stdout, stderr),
+        ["policy", rest @ ..] => {
+            formal_deep_cli::run_policy_cmd(rest, cwd, executor, stdout, stderr)
+        }
+        ["refine", rest @ ..] => {
+            formal_deep_cli::run_refine_cmd(rest, cwd, executor, stdout, stderr)
+        }
+        ["conservation", rest @ ..] => formal_deep_cli::run_conservation_cmd(rest, stdout, stderr),
         [] => {
             let _ = writeln!(
                 stderr,
-                "ratchet formal: missing subcommand (init|check|trace|dst)"
+                "ratchet formal: missing subcommand (init|check|trace|dst|trace-check|policy|refine|conservation)"
             );
             ExitCode::Usage
         }
@@ -4408,6 +4417,481 @@ paths = ["crates/b/**"]
         for argv in err_cases {
             let (code, _, _) = invoke_dir(argv, &repo, &sys);
             assert_eq!(code, ExitCode::Error, "expected Error for {argv:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_deep_cli_trace_check_subcommand() {
+        let dir = temp_workspace("formal-deep-cli");
+        let sys = SystemExecutor;
+
+        let spec_path = dir.join("lock.toml");
+        let _ = fs::write(
+            &spec_path,
+            "[init]\nlocked = false\ncount = 0\n\
+             [[action]]\nname = \"acquire\"\nguard = \"locked == false && count < 2\"\n\
+             updates = [\"locked = true\", \"count = count + 1\"]\n\
+             [[action]]\nname = \"release\"\nguard = \"locked == true\"\n\
+             updates = [\"locked = false\"]\n\
+             [[invariant]]\nname = \"cap\"\nexpr = \"count <= 2\"\n",
+        );
+        let spec_s = spec_path.to_string_lossy().into_owned();
+
+        let ok_trace = dir.join("ok.jsonl");
+        let _ = fs::write(
+            &ok_trace,
+            "{\"action\":\"Init\",\"state\":{\"locked\":false,\"count\":0}}\n\
+             {\"action\":\"acquire\",\"state\":{\"locked\":true,\"count\":1}}\n",
+        );
+        let ok_trace_s = ok_trace.to_string_lossy().into_owned();
+        let bad_trace = dir.join("bad.jsonl");
+        let _ = fs::write(
+            &bad_trace,
+            "{\"action\":\"Init\",\"state\":{\"locked\":false,\"count\":0}}\n\
+             {\"action\":\"release\",\"state\":{\"locked\":false,\"count\":0}}\n",
+        );
+        let bad_trace_s = bad_trace.to_string_lossy().into_owned();
+        let mmd_out = dir.join("out/drift.mmd");
+        let mmd_s = mmd_out.to_string_lossy().into_owned();
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "trace-check",
+                "--spec",
+                &spec_s,
+                "--trace",
+                &ok_trace_s,
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("trace-check: pass"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "trace-check",
+                "--spec",
+                &spec_s,
+                "--trace",
+                &bad_trace_s,
+                "--out-mermaid",
+                &mmd_s,
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        assert!(out.contains("guard_violation"));
+        assert!(mmd_out.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_deep_cli_trace_check_io_and_parse_errors() {
+        let dir = temp_workspace("formal-deep-trace-err");
+        let sys = SystemExecutor;
+        let spec_path = dir.join("lock.toml");
+        let _ = fs::write(
+            &spec_path,
+            "[init]\nlocked = false\ncount = 0\n[[invariant]]\nname = \"cap\"\nexpr = \"count <= 2\"\n",
+        );
+        let spec_s = spec_path.to_string_lossy().into_owned();
+        let ok_trace = dir.join("ok.jsonl");
+        let _ = fs::write(
+            &ok_trace,
+            "{\"action\":\"Init\",\"state\":{\"locked\":false,\"count\":0}}\n",
+        );
+        let ok_trace_s = ok_trace.to_string_lossy().into_owned();
+        let blocker = dir.join("not-dir");
+        let _ = fs::write(&blocker, "x");
+        let bad_dest = blocker.join("sub/file").to_string_lossy().into_owned();
+        let dir_dest = dir.to_string_lossy().into_owned();
+        let (c, _, _) = invoke_dir(
+            &[
+                "formal",
+                "trace-check",
+                "--spec",
+                &spec_s,
+                "--trace",
+                &ok_trace_s,
+                "--out-mermaid",
+                &bad_dest,
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        let (c, _, _) = invoke_dir(
+            &[
+                "formal",
+                "trace-check",
+                "--spec",
+                &spec_s,
+                "--trace",
+                &ok_trace_s,
+                "--out-mermaid",
+                &dir_dest,
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+
+        let missing_s = dir.join("missing.toml").to_string_lossy().into_owned();
+        let empty_s = dir.join("empty.jsonl").to_string_lossy().into_owned();
+        let _ = fs::write(&empty_s, "");
+        assert_eq!(
+            invoke_dir(
+                &[
+                    "formal",
+                    "trace-check",
+                    "--spec",
+                    &missing_s,
+                    "--trace",
+                    &ok_trace_s
+                ],
+                &dir,
+                &sys
+            )
+            .0,
+            ExitCode::Error
+        );
+        assert_eq!(
+            invoke_dir(
+                &[
+                    "formal",
+                    "trace-check",
+                    "--spec",
+                    &spec_s,
+                    "--trace",
+                    &missing_s
+                ],
+                &dir,
+                &sys
+            )
+            .0,
+            ExitCode::Error
+        );
+        assert_eq!(
+            invoke_dir(
+                &[
+                    "formal",
+                    "trace-check",
+                    "--spec",
+                    &spec_s,
+                    "--trace",
+                    &empty_s
+                ],
+                &dir,
+                &sys
+            )
+            .0,
+            ExitCode::Error
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_deep_cli_policy_subcommand() {
+        let dir = temp_workspace("formal-deep-pol-ref");
+        let sys = SystemExecutor;
+        let stub_unsat = StubExec {
+            code: 0,
+            out: String::from("unsat\n"),
+        };
+        let missing_s = dir.join("missing.toml").to_string_lossy().into_owned();
+
+        let pol_path = dir.join("policy.toml");
+        let _ = fs::write(
+            &pol_path,
+            "default = \"deny\"\n[domains]\nrole = [\"anon\", \"admin\"]\nsame_tenant = [false, true]\n\
+             [[rule]]\nname = \"adm\"\neffect = \"allow\"\nwhen = 'role == \"admin\" and same_tenant'\n\
+             [[property]]\nname = \"iso\"\nexpr = \"not same_tenant => not allow\"\n",
+        );
+        let pol_s = pol_path.to_string_lossy().into_owned();
+        let smt_out = dir.join("out/p.smt2").to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "policy",
+                "--spec",
+                &pol_s,
+                "--compare",
+                &pol_s,
+                "--smt-out",
+                &smt_out,
+                "--solver-cmd",
+                "solver {smt}",
+                "--json",
+            ],
+            &dir,
+            &stub_unsat,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"passed\":true"));
+        let (c, out, _) = invoke_dir(&["formal", "policy", "--spec", &pol_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("policy: pass"));
+
+        let bad_pol = dir.join("bad_pol.toml");
+        let _ = fs::write(&bad_pol, "not = [");
+        let bad_pol_s = bad_pol.to_string_lossy().into_owned();
+        let no_prop_pol = dir.join("no_prop.toml");
+        let _ = fs::write(&no_prop_pol, "[domains]\nx = [true]\n");
+        let no_prop_s = no_prop_pol.to_string_lossy().into_owned();
+        let leak_pol = dir.join("leak_pol.toml");
+        let _ = fs::write(
+            &leak_pol,
+            "default = \"allow\"\n[domains]\nsame_tenant = [false, true]\n\
+             [[property]]\nname = \"iso\"\nexpr = \"not same_tenant => not allow\"\n",
+        );
+        let leak_pol_s = leak_pol.to_string_lossy().into_owned();
+        for cmd in [
+            &["formal", "policy", "--spec", &missing_s][..],
+            &["formal", "policy", "--spec", &bad_pol_s][..],
+            &[
+                "formal",
+                "policy",
+                "--spec",
+                &pol_s,
+                "--compare",
+                &missing_s,
+            ][..],
+            &[
+                "formal",
+                "policy",
+                "--spec",
+                &pol_s,
+                "--compare",
+                &bad_pol_s,
+            ][..],
+            &["formal", "policy", "--spec", &no_prop_s][..],
+            &["formal", "policy", "--spec", &leak_pol_s][..],
+        ] {
+            assert_eq!(invoke_dir(cmd, &dir, &sys).0, ExitCode::Error);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_deep_cli_refine_subcommand() {
+        let dir = temp_workspace("formal-deep-refine");
+        let sys = SystemExecutor;
+        let spec_path = dir.join("lock.toml");
+        let _ = fs::write(
+            &spec_path,
+            "[init]\nlocked = false\ncount = 0\n\
+             [[action]]\nname = \"acquire\"\nguard = \"locked == false && count < 2\"\n\
+             updates = [\"locked = true\", \"count = count + 1\"]\n\
+             [[action]]\nname = \"release\"\nguard = \"locked == true\"\n\
+             updates = [\"locked = false\"]\n\
+             [[invariant]]\nname = \"cap\"\nexpr = \"count <= 2\"\n",
+        );
+        let spec_s = spec_path.to_string_lossy().into_owned();
+        let missing_s = dir.join("missing.toml").to_string_lossy().into_owned();
+        let blocker = dir.join("not-dir");
+        let _ = fs::write(&blocker, "x");
+        let bad_dest = blocker.join("sub/file").to_string_lossy().into_owned();
+        let dir_dest = dir.to_string_lossy().into_owned();
+        let stub_test = dir.join("out/test_refine.py");
+        let stub_test_s = stub_test.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal", "refine", "--spec", &spec_s, "--seeds", "2", "--steps", "4",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("refine: pass"));
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "refine",
+                "--spec",
+                &spec_s,
+                "--seed",
+                "3",
+                "--steps",
+                "8",
+                "--inject-drift",
+                "release",
+                "--out-test",
+                &stub_test_s,
+                "--lang",
+                "python",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        assert!(out.contains("\"failing_seed\":3"));
+        assert!(stub_test.is_file());
+
+        for cmd in [
+            &["formal", "refine", "--spec", &missing_s][..],
+            &["formal", "refine", "--spec", &spec_s, "--seeds", "0"][..],
+            &[
+                "formal",
+                "refine",
+                "--spec",
+                &spec_s,
+                "--impl-cmd",
+                "false",
+                "--seeds",
+                "1",
+            ][..],
+            &[
+                "formal",
+                "refine",
+                "--spec",
+                &spec_s,
+                "--seed",
+                "1",
+                "--inject-drift",
+                "any",
+                "--out-test",
+                &bad_dest,
+            ][..],
+            &[
+                "formal",
+                "refine",
+                "--spec",
+                &spec_s,
+                "--seed",
+                "1",
+                "--inject-drift",
+                "any",
+                "--out-test",
+                &dir_dest,
+            ][..],
+        ] {
+            assert_eq!(invoke_dir(cmd, &dir, &sys).0, ExitCode::Error);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_deep_cli_conservation_and_usage_errors() {
+        let dir = temp_workspace("formal-deep-cons");
+        let sys = SystemExecutor;
+        let missing_s = dir.join("missing.toml").to_string_lossy().into_owned();
+        let bad_pol = dir.join("bad_pol.toml");
+        let _ = fs::write(&bad_pol, "not = [");
+        let bad_pol_s = bad_pol.to_string_lossy().into_owned();
+
+        let ledger_path = dir.join("ledger.toml");
+        let _ = fs::write(
+            &ledger_path,
+            "[accounts]\nalice = 500\nbob = 0\n\
+             [[tx]]\nid = \"t1\"\nentries = [{account = \"alice\", delta = -100}, {account = \"bob\", delta = 100}]\n",
+        );
+        let ledger_s = ledger_path.to_string_lossy().into_owned();
+        let tx_jsonl = dir.join("more.jsonl");
+        let _ = fs::write(
+            &tx_jsonl,
+            "{\"id\":\"t2\",\"entries\":[{\"account\":\"alice\",\"delta\":-50},{\"account\":\"bob\",\"delta\":50}]}\n",
+        );
+        let tx_s = tx_jsonl.to_string_lossy().into_owned();
+        let bad_ledger = dir.join("bad_ledger.toml");
+        let _ = fs::write(
+            &bad_ledger,
+            "[accounts]\nalice = 500\n[[tx]]\nid = \"t1\"\nentries = [{account = \"alice\", delta = -100}, {account = \"bob\", delta = 90}]\n",
+        );
+        let bad_ledger_s = bad_ledger.to_string_lossy().into_owned();
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "formal",
+                "conservation",
+                "--spec",
+                &ledger_s,
+                "--tx",
+                &tx_s,
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"transactions_checked\":2"));
+        let (c, out, _) = invoke_dir(&["formal", "conservation", "--spec", &ledger_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("conservation: pass"));
+
+        for cmd in [
+            &["formal", "conservation", "--spec", &missing_s][..],
+            &[
+                "formal",
+                "conservation",
+                "--spec",
+                &ledger_s,
+                "--tx",
+                &missing_s,
+            ][..],
+            &["formal", "conservation", "--spec", &bad_pol_s][..],
+            &["formal", "conservation", "--spec", &bad_ledger_s][..],
+        ] {
+            assert_eq!(invoke_dir(cmd, &dir, &sys).0, ExitCode::Error);
+        }
+
+        let mut fail_w = FailingWriter;
+        let mut err_buf = Vec::new();
+        assert_eq!(
+            super::formal_deep_cli::run_conservation_cmd(
+                &["--spec", &ledger_s],
+                &mut fail_w,
+                &mut err_buf
+            ),
+            ExitCode::Error
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_deep_cli_usage_errors() {
+        let dir = temp_workspace("formal-deep-usage");
+        let sys = SystemExecutor;
+        for bad_usage in [
+            &["formal", "trace-check"][..],
+            &["formal", "trace-check", "--spec"][..],
+            &["formal", "trace-check", "--trace"][..],
+            &["formal", "trace-check", "--out-mermaid"][..],
+            &["formal", "trace-check", "--bogus"][..],
+            &["formal", "policy"][..],
+            &["formal", "policy", "--spec"][..],
+            &["formal", "policy", "--compare"][..],
+            &["formal", "policy", "--smt-out"][..],
+            &["formal", "policy", "--solver-cmd"][..],
+            &["formal", "policy", "--bogus"][..],
+            &["formal", "refine"][..],
+            &["formal", "refine", "--spec"][..],
+            &["formal", "refine", "--impl-cmd"][..],
+            &["formal", "refine", "--inject-drift"][..],
+            &["formal", "refine", "--seeds"][..],
+            &["formal", "refine", "--seeds", "x"][..],
+            &["formal", "refine", "--seed"][..],
+            &["formal", "refine", "--seed", "x"][..],
+            &["formal", "refine", "--steps"][..],
+            &["formal", "refine", "--steps", "x"][..],
+            &["formal", "refine", "--out-test"][..],
+            &["formal", "refine", "--lang"][..],
+            &["formal", "refine", "--bogus"][..],
+            &["formal", "conservation"][..],
+            &["formal", "conservation", "--spec"][..],
+            &["formal", "conservation", "--tx"][..],
+            &["formal", "conservation", "--bogus"][..],
+        ] {
+            let (code, _, err) = invoke_dir(bad_usage, &dir, &sys);
+            assert_eq!(code, ExitCode::Usage, "expected Usage for {bad_usage:?}");
+            assert_ne!(err, "");
         }
 
         let _ = fs::remove_dir_all(&dir);

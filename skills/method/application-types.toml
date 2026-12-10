@@ -183,6 +183,8 @@ bundle-budget-exceeded = "a built client bundle or asset exceeds its declared by
 console-error-or-focus-trap = "a rendered user-interface surface emits a console, page, hydration, or 4xx/5xx error, traps keyboard-only focus, or fails a Unicode or DST boundary check"
 clock-skew-bug = "a lease, deadline, or scheduled check breaks under a simulated forward or backward virtual-clock jump instead of using monotonic time"
 simulated-partition-split = "a distributed lock or leader protocol permits dual-leader split-brain writes under a simulated network partition"
+policy-escalation-gap = "an authorization policy change or missing predicate allows a forbidden actor, role, or cross-tenant access tuple across the policy domain"
+conservation-leak = "a ledger or exact-quantity calculation loses minor units through rounding, floating-point drift, or unbalanced debits and credits"
 
 [[question]]
 name = "lint, near-all rules"
@@ -369,7 +371,7 @@ name = "authorization and tenant isolation"
 applies-to = ["service", "web-ui", "app", "job"]
 trigger = "code:access-control"
 collection = true
-proofs = ["unprotected-route", "cross-tenant-read"]
+proofs = ["unprotected-route", "cross-tenant-read", "policy-escalation-gap"]
 
 [[question]]
 name = "sensitive data kept out of logs"
@@ -404,7 +406,7 @@ proofs = ["ambient-nondeterminism", "replay-drift"]
 name = "exact-value and unit safety"
 stakes = "high-consequence"
 trigger = "code:exact-quantity"
-proofs = ["imprecise-or-untyped-quantity"]
+proofs = ["imprecise-or-untyped-quantity", "conservation-leak"]
 
 [[question]]
 name = "differential oracle agreement"
