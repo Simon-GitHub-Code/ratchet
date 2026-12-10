@@ -188,21 +188,21 @@ RUNNER = '"$RATCHET_PLUGIN_DIR/scripts/parallel.py" --runner'
 
 
 @pytest.mark.parametrize(
-    ("name", "lists", "flag"),
+    ("name", "lists", "flag", "first_list"),
     [
-        ("tier0", ["tier0_gates"], ""),
-        ("tier0-tree", ["tier0_tree_gates"], ""),
-        ("tier0-staged", ["tier0_staged_gates"], ""),
-        ("tier1", ["tier1_gates"], ""),
-        ("tier2", ["tier2_gates"], ""),
-        ("check", ["tier0_gates", "tier1_gates"], "--budget loop --first"),
-        ("check-fast", ["tier0_gates", "tier1_gates"], "--budget loop --fail-fast --first"),
-        ("check-push", ["tier0_gates", "push_gates"], "--partial --first"),
-        ("check-deep", ["tier0_gates", "tier1_gates", "tier2_gates"], "--first"),
+        ("tier0", ["tier0_gates"], "", ""),
+        ("tier0-tree", ["tier0_tree_gates"], "", ""),
+        ("tier0-staged", ["tier0_staged_gates"], "--fail-fast", "tier0_fast_gates"),
+        ("tier1", ["tier1_gates"], "", ""),
+        ("tier2", ["tier2_gates"], "", ""),
+        ("check", ["tier0_gates", "tier1_gates"], "--budget loop", "tier0_gates"),
+        ("check-fast", ["tier0_gates", "tier1_gates"], "--budget loop --fail-fast", "tier0_gates"),
+        ("check-push", ["tier0_gates", "push_gates"], "--partial", "tier0_gates"),
+        ("check-deep", ["tier0_gates", "tier1_gates", "tier2_gates"], "", "tier0_gates"),
     ],
 )
 def test_every_tier_runs_its_gates_at_once_through_the_runner(
-    name: str, lists: list[str], flag: str
+    name: str, lists: list[str], *, flag: str, first_list: str
 ) -> None:
     needs_just()
     pin, runner, gates = dry_run(name).partition(RUNNER)
@@ -212,8 +212,10 @@ def test_every_tier_runs_its_gates_at_once_through_the_runner(
     assert ("--fail-fast" in said) is ("--fail-fast" in flag)
     assert ("--budget loop" in said) is ("--budget loop" in flag)
     assert ("--partial" in said) is ("--partial" in flag)
-    first_flag = f"--first {' '.join(gate_list('tier0_gates'))}"
-    assert (first_flag in said) is ("--first" in flag)
+    if first_list:
+        assert f"--first {' '.join(gate_list(first_list))}" in said
+    else:
+        assert "--first " not in said
     assert "--report .ratchet/timing.jsonl" in said
     assert said.endswith(" -- " + " ".join(gate for item in lists for gate in gate_list(item)))
 
@@ -224,7 +226,10 @@ def test_tier_zero_is_the_tree_gates_and_the_history_gate() -> None:
     assert "just tier0-staged" in pre_commit
     assert "unset GIT_DIR" in pre_commit
     assert "GIT_INDEX_FILE" not in pre_commit
+    assert "fail_fast: true" in (TEMPLATES / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "bind:" in recipe("fmt")
     staged = gate_list("tier0_staged_gates")
+    assert set(gate_list("tier0_fast_gates")) <= set(staged)
     expected = [
         {"markers": "markers-staged", "suppressions": "suppressions-staged"}.get(g, g)
         for g in gate_list("tier0_tree_gates")

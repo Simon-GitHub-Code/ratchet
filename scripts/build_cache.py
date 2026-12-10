@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import gatelib
 import markdown_text
+import runrecord
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -29,6 +30,10 @@ MIN_TICKED = 3
 REQUIRED = ("gate", "caches", "cold", "warm", "reuse")
 ALLOWED = frozenset((*REQUIRED, "consumers", "env"))
 NONE_REASON = re.compile(r"none:\s*(\S.*)")
+INHERIT_ENV = "RATCHET_INHERIT_CACHE"
+INHERIT_GIT_KEY = "ratchet.inherit-cache"
+TRUTHY = frozenset({"1", "true", "yes", "on"})
+FALSY = frozenset({"0", "false", "no", "off"})
 
 
 class ReuseKind(Enum):
@@ -60,6 +65,16 @@ class BuildSpec:
 class SeedResult:
     kind: ReuseKind
     copied: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+    env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class InheritResult:
+    status: str
+    source: Path | None = None
+    copied: tuple[str, ...] = ()
+    skipped: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
 
@@ -381,6 +396,127 @@ def seed_from_binding(source: Path, dest: Path, *, lane: int = 0) -> SeedResult 
     return seed_worktree(source, dest, spec, lane=lane)
 
 
+def is_inherit_opted_in(worktree: Path) -> bool:
+    raw = os.environ.get(INHERIT_ENV, "").strip().lower()
+    if raw in TRUTHY:
+        return True
+    if raw in FALSY:
+        return False
+    configured = gatelib.git(worktree, "config", "--get", INHERIT_GIT_KEY)
+    return (configured or "").strip().lower() in TRUTHY
+
+
+def _concrete_local_caches(binding_text: str) -> tuple[str, ...]:
+    return tuple(
+        path
+        for path in runrecord.cache_paths(binding_text)
+        if path
+        and not any(ch in path for ch in "*?[")
+        and not path.startswith("/")
+        and ".." not in PurePosixPath(path).parts
+    )
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    left, right = first.resolve(), second.resolve()
+    return left == right or left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def _resolve_inherit_target(
+    text: str, *, lane: int
+) -> tuple[ReusePolicy, tuple[str, ...], dict[str, str]] | None:
+    spec = parse_build_spec(text)
+    if spec is not None:
+        extra_env = {name: _expand_lane(value, lane) for name, value in spec.env}
+        return spec.reuse, spec.cache_paths, extra_env
+    local_caches = _concrete_local_caches(text)
+    if not local_caches:
+        return None
+    return ReusePolicy(kind=ReuseKind.MOVED), local_caches, {}
+
+
+def _inherit_moved(
+    primary: Path,
+    dest: Path,
+    cache_paths: tuple[str, ...],
+    *,
+    extra_env: dict[str, str],
+    force: bool,
+) -> InheritResult:
+    copied: list[str] = []
+    skipped: list[str] = []
+    missing: list[str] = []
+    for rel in cache_paths:
+        src_path, dst_path = _safe_cache_rel(primary, dest, rel)
+        if _paths_overlap(src_path, dst_path):
+            message = f"cache path overlaps between primary and worktree: `{rel}`"
+            raise ValueError(message)
+        if dst_path.exists() and not force:
+            skipped.append(rel)
+            continue
+        if _copy_cache_entry(src_path, dst_path):
+            copied.append(rel)
+        else:
+            missing.append(rel)
+    return InheritResult(
+        status="inherited",
+        source=primary,
+        copied=tuple(copied),
+        skipped=tuple(skipped),
+        missing=tuple(missing),
+        env=extra_env,
+    )
+
+
+def _inherit_from_target(
+    primary: Path,
+    dest: Path,
+    target: tuple[ReusePolicy, tuple[str, ...], dict[str, str]],
+    *,
+    force: bool,
+    lane: int,
+) -> InheritResult:
+    reuse, cache_paths, extra_env = target
+    if reuse.kind is ReuseKind.NONE:
+        return InheritResult(status="disabled", source=primary, env=extra_env)
+    if reuse.kind is ReuseKind.SHARED:
+        raw = Path(_expand_lane(reuse.env_dir, lane)).expanduser()
+        resolved = (raw if raw.is_absolute() else primary / raw).resolve()
+        if not resolved.is_relative_to(primary):
+            resolved.mkdir(parents=True, exist_ok=True)
+        return InheritResult(
+            status="shared",
+            source=primary,
+            env={**extra_env, reuse.env_name: str(resolved)},
+        )
+    return _inherit_moved(primary, dest, cache_paths, extra_env=extra_env, force=force)
+
+
+def inherit_worktree(
+    worktree: Path,
+    *,
+    source: Path | None = None,
+    require_opt_in: bool = False,
+    force: bool = False,
+    lane: int = 0,
+) -> InheritResult:
+    dest = worktree.resolve()
+    if require_opt_in and not is_inherit_opted_in(dest):
+        return InheritResult(status="not-opted-in")
+    primary = source.resolve() if source is not None else _common_checkout(dest)
+    if primary is None:
+        return InheritResult(status="not-a-worktree")
+    if primary == dest:
+        return InheritResult(status="same-checkout", source=primary)
+    text = gatelib.read_text(dest / gatelib.BINDING)
+    if text is None:
+        text = gatelib.read_text(primary / gatelib.BINDING)
+    target = _resolve_inherit_target(text, lane=lane) if text is not None else None
+    if target is None:
+        return InheritResult(status="no-spec", source=primary)
+    return _inherit_from_target(primary, dest, target, force=force, lane=lane)
+
+
 def _is_excluded(rel: str, cache_paths: tuple[str, ...]) -> bool:
     pure = PurePosixPath(rel)
     return any(
@@ -515,18 +651,50 @@ def _cmd_probe(root: Path, command: list[str]) -> int:
     return 0 if result.survived else 1
 
 
+def _cmd_inherit(options: argparse.Namespace) -> int:
+    result = inherit_worktree(
+        options.root,
+        source=options.source,
+        require_opt_in=options.if_opted_in,
+        force=options.force,
+    )
+    if options.env_file is not None and result.env:
+        body = "".join(f"{name}={value}\n" for name, value in sorted(result.env.items()))
+        options.env_file.parent.mkdir(parents=True, exist_ok=True)
+        gatelib.atomic_write(options.env_file, body)
+    if result.status == "inherited":
+        print(
+            f"build_cache: inherit: copied={list(result.copied)}"
+            f" skipped={list(result.skipped)} missing={list(result.missing)}"
+        )
+    elif result.status == "shared":
+        pairs = " ".join(f"{name}={value}" for name, value in sorted(result.env.items()))
+        print(f"build_cache: inherit: shared: {pairs}")
+    else:
+        print(f"build_cache: inherit: {result.status}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="build_cache.py")
     sub = parser.add_subparsers(dest="action", required=True)
     seed_parser = sub.add_parser("seed")
     seed_parser.add_argument("--source", type=Path, required=True)
     seed_parser.add_argument("--dest", type=Path, required=True)
+    inherit_parser = sub.add_parser("inherit")
+    inherit_parser.add_argument("--root", type=Path, default=Path())
+    inherit_parser.add_argument("--source", type=Path, default=None)
+    inherit_parser.add_argument("--if-opted-in", action="store_true")
+    inherit_parser.add_argument("--force", action="store_true")
+    inherit_parser.add_argument("--env-file", type=Path, default=None)
     probe_parser = sub.add_parser("probe")
     probe_parser.add_argument("--root", type=Path, default=Path())
     probe_parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args(argv[1:])
     if options.action == "seed":
         return _cmd_seed(options.source, options.dest)
+    if options.action == "inherit":
+        return _cmd_inherit(options)
     return _cmd_probe(options.root, options.command)
 
 

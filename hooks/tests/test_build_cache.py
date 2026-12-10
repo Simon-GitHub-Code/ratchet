@@ -719,3 +719,165 @@ def test_seed_expands_lane_placeholder_in_shared_and_env(tmp_path: Path) -> None
         kind=build_cache.ReuseKind.SHARED,
         env={"SLOT": "lane-2", "CACHE_DIR": str(expected_dir)},
     )
+
+
+def test_inherit_worktree_opt_in_copies_warm_caches_without_mutating_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(build_cache.INHERIT_ENV, raising=False)
+    primary = repository(
+        tmp_path / "primary",
+        {
+            "docs/process/binding.md": speed_doc(
+                "- Build: gate `build`; caches `.build-cache`, `.missing-cache`;"
+                " cold 88s; warm 3s; reuse moved; env `SLOT=lane-{lane}`"
+            ),
+            ".gitignore": ".build-cache/\n.missing-cache/\n",
+        },
+    )
+    (primary / ".build-cache").mkdir()
+    (primary / ".build-cache/artifact.bin").write_text("warm-v1", encoding="utf-8")
+
+    worktree = tmp_path / "wt-feat"
+    git(primary, "worktree", "add", "-b", "feat/warm", str(worktree))
+
+    assert not build_cache.is_inherit_opted_in(worktree)
+    assert (
+        build_cache.main(["build_cache.py", "inherit", "--root", str(worktree), "--if-opted-in"])
+        == 0
+    )
+    assert capsys.readouterr().out == "build_cache: inherit: not-opted-in\n"
+
+    monkeypatch.setenv(build_cache.INHERIT_ENV, "0")
+    assert not build_cache.is_inherit_opted_in(worktree)
+    monkeypatch.setenv(build_cache.INHERIT_ENV, "1")
+    assert build_cache.is_inherit_opted_in(worktree)
+    monkeypatch.delenv(build_cache.INHERIT_ENV)
+    git(worktree, "config", build_cache.INHERIT_GIT_KEY, "true")
+    assert build_cache.is_inherit_opted_in(worktree)
+
+    env_file = tmp_path / "out/cache.env"
+    assert (
+        build_cache.main(
+            [
+                "build_cache.py",
+                "inherit",
+                "--root",
+                str(worktree),
+                "--if-opted-in",
+                "--env-file",
+                str(env_file),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "copied=['.build-cache'] skipped=[] missing=['.missing-cache']" in out
+    assert (worktree / ".build-cache/artifact.bin").read_text(encoding="utf-8") == "warm-v1"
+    assert env_file.read_text(encoding="utf-8") == "SLOT=lane-0\n"
+
+    (worktree / ".build-cache/artifact.bin").write_text("worktree-edit", encoding="utf-8")
+    assert (primary / ".build-cache/artifact.bin").read_text(encoding="utf-8") == "warm-v1"
+
+    again = build_cache.inherit_worktree(worktree)
+    assert again.status == "inherited"
+    assert again.copied == ()
+    assert again.skipped == (".build-cache",)
+    assert again.missing == (".missing-cache",)
+    assert (worktree / ".build-cache/artifact.bin").read_text(encoding="utf-8") == "worktree-edit"
+
+    forced = build_cache.inherit_worktree(worktree, force=True)
+    assert forced.copied == (".build-cache",)
+    assert (worktree / ".build-cache/artifact.bin").read_text(encoding="utf-8") == "warm-v1"
+
+
+def test_inherit_worktree_handles_shared_none_and_local_caches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    standalone = tmp_path / "plain"
+    standalone.mkdir()
+    assert build_cache.inherit_worktree(standalone).status == "not-a-worktree"
+    assert build_cache.inherit_worktree(standalone, source=standalone).status == "same-checkout"
+
+    primary = tmp_path / "primary"
+    dest = tmp_path / "dest"
+    primary.mkdir()
+    dest.mkdir()
+    assert build_cache.inherit_worktree(dest, source=primary).status == "no-spec"
+
+    (primary / "docs/process").mkdir(parents=True)
+    (primary / "docs/process/binding.md").write_text("# Binding\n", encoding="utf-8")
+    assert build_cache.inherit_worktree(dest, source=primary).status == "no-spec"
+
+    (primary / "docs/process/binding.md").write_text(
+        speed_doc("- Local caches: `.tool-cache`, `*.glob`, `/abs`, `../escape`"),
+        encoding="utf-8",
+    )
+    (primary / ".tool-cache").mkdir()
+    (primary / ".tool-cache/index").write_text("cached", encoding="utf-8")
+    local_res = build_cache.inherit_worktree(dest, source=primary)
+    assert local_res.status == "inherited"
+    assert local_res.copied == (".tool-cache",)
+    assert (dest / ".tool-cache/index").read_text(encoding="utf-8") == "cached"
+
+    (dest / "docs/process").mkdir(parents=True)
+    (dest / "docs/process/binding.md").write_text(
+        speed_doc("- Build: gate `build`; caches none; cold 10s; warm 10s; reuse none: cold only"),
+        encoding="utf-8",
+    )
+    assert build_cache.inherit_worktree(dest, source=primary).status == "disabled"
+
+    ext_shared = tmp_path / "ext-shared"
+    (dest / "docs/process/binding.md").write_text(
+        speed_doc(
+            f"- Build: gate `build`; caches `.out`; cold 20s; warm 2s;"
+            f" reuse shared `SHARED_CACHE={ext_shared}`"
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        build_cache.main(
+            ["build_cache.py", "inherit", "--root", str(dest), "--source", str(primary)]
+        )
+        == 0
+    )
+    assert f"SHARED_CACHE={ext_shared.resolve()}" in capsys.readouterr().out
+    assert ext_shared.is_dir()
+
+
+def test_inherit_worktree_enforces_primary_safety_checks(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    dest = tmp_path / "dest"
+    (dest / "docs/process").mkdir(parents=True)
+    primary.mkdir()
+    (dest / "docs/process/binding.md").write_text(
+        speed_doc(
+            "- Build: gate `build`; caches `.out`; cold 20s; warm 2s;"
+            " reuse shared `SHARED_CACHE=.inside-primary`"
+        ),
+        encoding="utf-8",
+    )
+    inside_res = build_cache.inherit_worktree(dest, source=primary)
+    assert inside_res.status == "shared"
+    assert not (primary / ".inside-primary").exists()
+
+    (dest / "docs/process/binding.md").write_text(
+        speed_doc("- Build: gate `build`; caches `shared-link`; cold 20s; warm 2s; reuse moved"),
+        encoding="utf-8",
+    )
+    shared_real = primary / "shared-link"
+    shared_real.mkdir()
+    (dest / "shared-link").symlink_to(shared_real)
+    with pytest.raises(ValueError, match="escapes tree"):
+        build_cache.inherit_worktree(dest, source=primary)
+
+    assert build_cache._paths_overlap(shared_real, shared_real)  # noqa: SLF001 # -- direct overlap helper proof
+    nested_dest = primary / "nested"
+    nested_dest.mkdir()
+    (nested_dest / "docs/process").mkdir(parents=True)
+    (nested_dest / "docs/process/binding.md").write_text(
+        speed_doc("- Build: gate `build`; caches `nested`; cold 20s; warm 2s; reuse moved"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="overlaps"):
+        build_cache.inherit_worktree(nested_dest, source=primary)

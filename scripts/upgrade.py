@@ -6,6 +6,7 @@ import difflib
 import fcntl
 import json
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ import markdown_text
 import owed
 import plugin_pin
 import ratchet_run
+import runrecord
 import suites
 from conformance import Agent, Auto, Finding, Owner
 
@@ -457,7 +459,61 @@ def available_opt_ins(sandbox: Path) -> tuple[tuple[str, str], ...]:
         )
     opt_ins.extend(_v017_opt_ins(sandbox, justfile))
     opt_ins.extend(_v023_opt_ins(binding, justfile))
+    opt_ins.extend(_v028_opt_ins(sandbox, justfile))
     return tuple(opt_ins)
+
+
+FAST_PUSH_THRESHOLD = 5.0
+FAST_PUSH_RECENT = 10
+
+
+def fast_check_push_candidates(sandbox: Path, justfile: str) -> list[tuple[str, float]]:
+    if not (
+        justfile_text.defines_variable(justfile, "tier1_gates")
+        and justfile_text.defines_variable(justfile, "push_gates")
+        and justfile_text.defines_recipe(justfile, "check-push")
+    ):
+        return []
+    push = frozenset(justfile_text.listed(justfile, "push_gates"))
+    unpromoted = frozenset(
+        gate for gate in justfile_text.listed(justfile, "tier1_gates") if gate not in push
+    )
+    timing = sandbox / runrecord.TIMING
+    if not unpromoted or not timing.is_file():
+        return []
+    times: dict[str, list[float]] = {}
+    for rec in runrecord.read(timing, window=runrecord.TAIL_WINDOW):
+        if "kind" in rec or rec.get("status") not in ("green", "unbounded"):
+            continue
+        if rec.get("exit", 0) != 0:
+            continue
+        key = rec.get("key")
+        seconds = loop_budget.finite_seconds(rec.get("seconds"))
+        if isinstance(key, str) and key in unpromoted and seconds is not None and seconds > 0:
+            times.setdefault(key, []).append(seconds)
+    candidates = [
+        (gate, round(median, 3))
+        for gate, samples in times.items()
+        if (median := statistics.median(samples[-FAST_PUSH_RECENT:])) < FAST_PUSH_THRESHOLD
+    ]
+    return sorted(candidates, key=lambda item: (item[1], item[0]))
+
+
+def _v028_opt_ins(sandbox: Path, justfile: str) -> list[tuple[str, str]]:
+    candidates = fast_check_push_candidates(sandbox, justfile)
+    if not candidates:
+        return []
+    listed = ", ".join(f"`{gate}` ({seconds:.1f}s)" for gate, seconds in candidates)
+    return [
+        (
+            "Fast Tier-1 gates for `check-push`",
+            (
+                f"{listed} average under {FAST_PUSH_THRESHOLD:g}s in `.ratchet/timing.jsonl`"
+                " and are not yet in `push_gates`; consider promoting them into `push_gates`"
+                " in `justfile` so `just check-push` catches them locally before push"
+            ),
+        )
+    ]
 
 
 def _v023_opt_ins(binding: str, justfile: str) -> list[tuple[str, str]]:

@@ -526,3 +526,17 @@ def test_reuse_tree_with_inputs_reuses_across_unrelated_edits_and_reruns_on_scop
     assert report.main(argv) == 0
     capsys.readouterr()
     assert runs(work) == 2
+
+
+def test_obtain_records_lock_wait_seconds_when_wait_env_is_set(
+    work: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wait_file = tmp_path / "wait.log"
+    monkeypatch.setenv(report.RUN, "run-wait")
+    monkeypatch.setenv(report.LOCK_WAIT_ENV, str(wait_file))
+    with ThreadPoolExecutor(2) as pool:
+        statuses = list(pool.map(lambda _: ask(work), range(2)))
+    assert statuses == [0, 0]
+    values = [float(line) for line in wait_file.read_text(encoding="utf-8").splitlines()]
+    assert len(values) == 2
+    assert max(values) >= 0.15

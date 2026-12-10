@@ -279,7 +279,8 @@ def test_a_serial_group_member_after_a_red_one_still_runs(
     red, green = gate(EXIT, 1), gate(SAY, "later", "")
     assert run("--serial", red, green, "--", red, green) == 1
     out = capsys.readouterr().out
-    assert "later\n" in out
+    assert f"parallel: {green}: green in " in out
+    assert "later\n" not in out
     assert f"{red}: red (exit 1)\n" in out
 
 
@@ -486,8 +487,11 @@ def test_fail_fast_does_not_start_the_rest_of_a_serial_group(
 def test_without_fail_fast_a_red_gate_leaves_the_others_to_finish(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert run("--jobs", "1", "--", gate(EXIT, 1), gate(SAY, "ran", "")) == 1
-    assert "ran\n" in capsys.readouterr().out
+    other = gate(SAY, "ran", "")
+    assert run("--jobs", "1", "--", gate(EXIT, 1), other) == 1
+    out = capsys.readouterr().out
+    assert f"parallel: {other}: green in " in out
+    assert "ran\n" not in out
 
 
 def test_the_runner_prefix_and_a_multi_word_entry_reach_the_command(
@@ -767,7 +771,8 @@ def test_a_gate_that_cannot_start_alone_is_red_and_the_next_one_runs(
     assert run("--alone", "no-such-command-here", after, "--", "no-such-command-here", after) == 1
     out = capsys.readouterr().out
     assert "no-such-command-here: red (exit 127)" in out
-    assert "after\n" in out
+    assert f"parallel: {after}: green in " in out
+    assert "after\n" not in out
 
 
 def test_what_a_gate_left_running_is_ended_with_it_and_said(
@@ -2037,7 +2042,8 @@ def test_failed_dependency_skips_transitive_consumers_without_cascading_failures
     )
     assert code == 1
     out = capsys.readouterr().out
-    assert "independent-ran\n" in out
+    assert f"parallel: {independent}: green in " in out
+    assert "independent-ran\n" not in out
     assert "smoke-ran\n" not in out
     assert "deploy-ran\n" not in out
     assert f"parallel: {smoke}: started" not in out
@@ -2167,7 +2173,8 @@ def test_first_stops_before_heavy_gates_on_red_or_unjudged_and_validates_deps(
     assert "heavy-ran\n" not in out
     assert f"parallel: {heavy}: started" not in out
     assert f"parallel: stopped before heavy gates after fast failure: {heavy}\n" in out
-    assert "fast-ok\n" in out
+    assert f"parallel: {fast_ok}: green in " in out
+    assert "fast-ok\n" not in out
     assert out.endswith("parallel: red\n")
 
     fast_unjudged = gate(EXIT, 3)
@@ -2515,3 +2522,188 @@ def test_bite_waits_for_targeted_gates_and_skips_when_one_fails(
     assert parallel.bite_deps(repo, ["lint", "coverage"], existing={}, first=frozenset()) == {}
     monkeypatch.setattr(parallel.project_bite, "changed_gates", lambda _: frozenset({"other"}))
     assert parallel.bite_deps(repo, ["bite", "coverage"], existing={}, first=frozenset()) == {}
+
+
+def test_red_run_suppresses_passing_stdout_unless_verbose(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    passing = gate(SAY, "noisy-passing-output", "")
+    failing = gate("import sys; print('actual-failure-detail'); sys.exit(1)")
+    assert run("--", passing, failing) == 1
+    out = capsys.readouterr().out
+    assert "actual-failure-detail\n" in out
+    assert f"==> {passing} <==" not in out
+    assert "\nnoisy-passing-output\n" not in out
+    assert f"parallel: {passing}: green in " in out
+
+    assert run("--verbose", "--", passing, failing) == 1
+    verbose_out = capsys.readouterr().out
+    assert "actual-failure-detail\n" in verbose_out
+    assert f"==> {passing} <==" in verbose_out
+    assert "\nnoisy-passing-output\n" in verbose_out
+
+
+def test_shared_report_producer_failure_is_emitted_once_across_readers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    producer_log = "FAILED test_big_suite_assertion\n" + ("x" * 200 + "\n") * 5
+    report_line = "report suite: `just suite-report` exited 1; `test` judges the failure\n"
+
+    options = argparse.Namespace(
+        root=tmp_path, jobs=4, fail_fast=False, report=None, alone=[], wide=[], verbose=False
+    )
+    sched_judge_first = parallel.Scheduler(
+        [("test",), ("coverage",), ("diff-coverage",)],
+        [],
+        options,
+        kept=schedule.Schedule(),
+    )
+    for _ in range(3):
+        sched_judge_first.board.take()
+    sched_judge_first.settle(parallel.Finished("test", 5.0, 1, producer_log + report_line))
+    sched_judge_first.settle(parallel.Finished("coverage", 5.1, 1, producer_log + report_line))
+    sched_judge_first.settle(parallel.Finished("diff-coverage", 5.2, 1, report_line))
+    sched_judge_first.flush_settled_output()
+    problems = parallel.closing(sched_judge_first, 5.2)
+    out = capsys.readouterr().out
+    assert out.count("FAILED test_big_suite_assertion") == 1
+    assert "parallel: coverage: blocked by failed producer `just suite-report`" in out
+    assert "parallel: diff-coverage: blocked by failed producer `just suite-report`" in out
+    assert "test: red (exit 1)" in problems
+    assert "coverage: blocked by failed producer `just suite-report`" in problems
+    assert "diff-coverage: blocked by failed producer `just suite-report`" in problems
+
+    sched_reader_first = parallel.Scheduler(
+        [("coverage",), ("test",)],
+        [],
+        options,
+        kept=schedule.Schedule(),
+    )
+    for _ in range(2):
+        sched_reader_first.board.take()
+    sched_reader_first.settle(parallel.Finished("coverage", 5.0, 1, report_line))
+    sched_reader_first.settle(parallel.Finished("test", 5.1, 1, producer_log + report_line))
+    sched_reader_first.flush_settled_output()
+    out_rf = capsys.readouterr().out
+    assert out_rf.count("FAILED test_big_suite_assertion") == 1
+    assert "parallel: coverage: blocked by failed producer `just suite-report`" in out_rf
+
+
+def test_shared_report_producer_failure_fallback_and_judge_absent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    producer_log = "FAILED test_big_suite_assertion\n" + ("x" * 200 + "\n") * 5
+    report_line = "report suite: `just suite-report` exited 1; `test` judges the failure\n"
+    options = argparse.Namespace(
+        root=tmp_path, jobs=4, fail_fast=False, report=None, alone=[], wide=[], verbose=False
+    )
+    sched_fallback = parallel.Scheduler(
+        [("coverage",), ("test",)],
+        [],
+        options,
+        kept=schedule.Schedule(),
+    )
+    sched_fallback.board.take()
+    sched_fallback.settle(parallel.Finished("coverage", 5.0, 1, report_line))
+    sched_fallback.flush_settled_output()
+    out_fb = capsys.readouterr().out
+    assert "==> coverage <==" in out_fb
+    assert "coverage" not in sched_fallback.collapsed_readers
+
+    sched_no_judge = parallel.Scheduler(
+        [("coverage",), ("diff-coverage",)],
+        [],
+        options,
+        kept=schedule.Schedule(),
+    )
+    for _ in range(2):
+        sched_no_judge.board.take()
+    sched_no_judge.settle(parallel.Finished("coverage", 5.0, 1, producer_log + report_line))
+    sched_no_judge.settle(parallel.Finished("diff-coverage", 5.1, 1, producer_log + report_line))
+    sched_no_judge.flush_settled_output()
+    out_nj = capsys.readouterr().out
+    assert out_nj.count("FAILED test_big_suite_assertion") == 1
+    assert "parallel: diff-coverage: blocked by failed producer `just suite-report`" in out_nj
+    assert parallel.parse_report_failure("ordinary failure") is None
+
+
+def test_lock_wait_is_subtracted_from_blame_hints_and_recorded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert parallel.read_lock_wait(None, ceiling=10.0) == 0.0
+    assert parallel.read_lock_wait(tmp_path / "missing.wait", ceiling=10.0) == 0.0
+    wait_path = tmp_path / "gate.wait"
+    wait_path.write_text("bad\n-1.0\nnan\n0.0\n2.5\n1.5\n", encoding="utf-8")
+    assert parallel.read_lock_wait(wait_path, ceiling=3.0) == 3.0
+    assert not wait_path.exists()
+
+    root = tmp_path / "repo"
+    (root / "docs/process").mkdir(parents=True)
+    (root / gatelib.BINDING).write_text(
+        "# Binding\n\n## Gates\n\n"
+        "| Question | Tool | Tier | Threshold source | Entry point |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| tests | runner | 1 | `none` | `just test` |\n"
+        "| cov | covtool | 1 | `none` | `just coverage` |\n"
+        "| lint | linter | 0 | `none` | `just lint` |\n",
+        encoding="utf-8",
+    )
+    report_file = root / ".ratchet/timing.jsonl"
+    options = argparse.Namespace(
+        root=root,
+        jobs=4,
+        fail_fast=False,
+        report=report_file,
+        alone=[],
+        wide=[],
+        verbose=False,
+    )
+    scheduler = parallel.Scheduler(
+        [("test",), ("coverage",), ("lint",)],
+        [],
+        options,
+        kept=schedule.Schedule(),
+    )
+    for _ in range(3):
+        scheduler.board.take()
+    test_done = parallel.Finished("test", 40.0, 0, "", tool=True, lock_wait=0.0)
+    cov_done = parallel.Finished("coverage", 40.4, 0, "", tool=True, lock_wait=39.9)
+    lint_done = parallel.Finished("lint", 2.0, 0, "", tool=True, lock_wait=0.0)
+    assert "(0.5s active, 39.9s report wait)" in cov_done.line()
+    assert "report wait" not in test_done.line()
+    scheduler.settle(test_done)
+    scheduler.settle(cov_done)
+    scheduler.settle(lint_done)
+    capsys.readouterr()
+
+    wall_line = parallel.wall_clock_line(scheduler, 40.4)
+    assert "one gate test (40.0s)" in wall_line
+    assert "coverage" not in wall_line
+    hint = parallel.profile_hint(scheduler)
+    assert hint is not None
+    assert "parallel: test took 40.0s" in hint
+    parallel.closing(scheduler, 40.4)
+    closing_out = capsys.readouterr().out
+    assert "slowest: test 40.0s" in closing_out
+
+    records = [json.loads(line) for line in report_file.read_text(encoding="utf-8").splitlines()]
+    by_key = {rec["key"]: rec for rec in records if "key" in rec}
+    assert by_key["coverage"]["lock_wait_s"] == 39.9
+    assert "lock_wait_s" not in by_key["test"]
+
+
+def test_lock_wait_env_file_roundtrips_end_to_end_in_parallel(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reader_script = (
+        "import os, pathlib, time; "
+        "pathlib.Path(os.environ['RATCHET_REPORT_WAIT_FILE']).write_text('0.08\\n'); "
+        "time.sleep(0.1)"
+    )
+    timing_out = tmp_path / "end2end.jsonl"
+    assert run("--report", str(timing_out), "--", gate(reader_script)) == 0
+    e2e_out = capsys.readouterr().out
+    assert "report wait" in e2e_out
+    e2e_rows = [json.loads(line) for line in timing_out.read_text(encoding="utf-8").splitlines()]
+    gate_row = next(row for row in e2e_rows if "key" in row)
+    assert gate_row["lock_wait_s"] == 0.08

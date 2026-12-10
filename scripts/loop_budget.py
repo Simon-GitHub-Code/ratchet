@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import statistics
 import tomllib
 from dataclasses import dataclass
@@ -24,6 +25,9 @@ MIN_GROWTH_RATIO = 1.1
 MIN_GROWTH_SECONDS = 0.1
 BROAD_SLOWDOWN_GATES = 10
 BROAD_SLOWDOWN_RATIO = 1.15
+SHARD_SKEW_RATIO = 1.3
+MIN_SHARDS_FOR_SKEW = 2
+SHARD_TOKEN = re.compile(r"(?<!\d)(?P<idx>\d+)(?P<sep>/|of)(?P<total>\d+)(?!\d)")
 PASSING_STATUSES = ("green", "unbounded")
 DEEP_HOLD_FLAG = "--deep"
 FORCED_CAUSE = "plugin-pin"
@@ -106,6 +110,15 @@ class GateTime:
     name: str
     seconds: float
     green: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ShardSkew:
+    shard: str
+    seconds: float
+    median: float
+    ratio: float
+    siblings: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,6 +500,52 @@ def broad_slowdown_count(
     )
 
 
+def shard_group_key(name: str) -> str | None:
+    for match in SHARD_TOKEN.finditer(name):
+        idx, total = int(match["idx"]), int(match["total"])
+        if 1 <= idx <= total and total >= MIN_SHARDS_FOR_SKEW:
+            return f"{name[: match.start()]}*{match['sep']}{match['total']}{name[match.end() :]}"
+    return None
+
+
+def shard_skews(gates: Sequence[GateTime], *, ratio: float = SHARD_SKEW_RATIO) -> list[ShardSkew]:
+    grouped: dict[str, list[GateTime]] = {}
+    for gate in gates:
+        group = shard_group_key(gate.name)
+        if group is not None and math.isfinite(gate.seconds) and gate.seconds >= 0:
+            grouped.setdefault(group, []).append(gate)
+    skews: list[ShardSkew] = []
+    for members in grouped.values():
+        if len(members) < MIN_SHARDS_FOR_SKEW:
+            continue
+        median = statistics.median(gate.seconds for gate in members)
+        slowest = max(members, key=lambda gate: gate.seconds)
+        if median > 0 and slowest.seconds > median * ratio:
+            skews.append(
+                ShardSkew(
+                    shard=slowest.name,
+                    seconds=slowest.seconds,
+                    median=median,
+                    ratio=slowest.seconds / median,
+                    siblings=len(members),
+                )
+            )
+    skews.sort(key=lambda item: (item.ratio, item.seconds), reverse=True)
+    return skews
+
+
+def shard_skew_summary(gates: Sequence[GateTime], *, ratio: float = SHARD_SKEW_RATIO) -> str:
+    skews = shard_skews(gates, ratio=ratio)
+    if not skews:
+        return ""
+    parts = [
+        f"{skew.shard} ({skew.seconds:.1f}s vs {skew.median:.1f}s sibling median,"
+        f" {skew.ratio:.2f}x)"
+        for skew in skews
+    ]
+    return f"shard skew: {', '.join(parts)}"
+
+
 def growth_summary(
     gates: Sequence[GateTime],
     medians: Mapping[str, float],
@@ -580,7 +639,8 @@ def format_message(
 ) -> str:
     streak, blame, wall_clock = details
     if isinstance(judgement, Within):
-        return f"loop: within: {reading.seconds:.1f}s of {budget:g}s{forced_note(reading)}"
+        tail = f"; {blame}" if blame else ""
+        return f"loop: within: {reading.seconds:.1f}s of {budget:g}s{forced_note(reading)}{tail}"
     if isinstance(judgement, NotJudged):
         return format_not_judged(budget, reading, judgement.reason, streak=streak)
     return format_over(root, budget, reading, blame=blame, wall_clock=wall_clock)
@@ -607,7 +667,8 @@ def _evaluate_with(
     streak = (
         not_judged_streak(records, judgement.reason) + 1 if isinstance(judgement, NotJudged) else 0
     )
-    blame = ""
+    skew = shard_skew_summary(gates)
+    blame = skew if isinstance(judgement, Within) else ""
     if isinstance(judgement, Over):
         medians, prior_history = gate_medians(records, current_run=run)
         exclude = PROOF_GATE if (forced is not None or options.exclude_proof) else None
@@ -620,6 +681,8 @@ def _evaluate_with(
                     f"{blame}; broad slowdown across {broad} gates (>={pct}% over median)"
                     " suggests noisy runner contention; rerun before tuning"
                 )
+        if skew:
+            blame = f"{blame}; {skew}"
     message = format_message(
         root,
         budget,

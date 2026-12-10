@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -1554,6 +1555,60 @@ def test_v023_available_opt_ins_surfaces_report_reuse_gate_cache_and_junit_slice
         encoding="utf-8",
     )
     assert upgrade.available_opt_ins(repo) == ()
+
+
+def test_v028_available_opt_ins_surfaces_fast_tier1_check_push_candidates(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".ratchet").mkdir(parents=True)
+    justfile_text_body = (
+        'tier0_gates := "lint"\n'
+        'tier1_gates := "tests-changed duplication audit slow-suite"\n'
+        'push_gates := "tests-changed"\n'
+        "check-push: plugin-pin\n    just tier0\n"
+        'gate-helper:\n    python3 "$RATCHET_PLUGIN_DIR/scripts/gate_cache.py" --key lint -- true\n'
+    )
+    (repo / "justfile").write_text(justfile_text_body, encoding="utf-8")
+    assert upgrade.fast_check_push_candidates(repo, justfile_text_body) == []
+
+    timing = repo / ".ratchet/timing.jsonl"
+    timing.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in (
+                {"kind": "tier", "seconds": 1.2, "status": "green", "exit": 0},
+                {"key": "duplication", "seconds": 2.4, "status": "green", "exit": 0},
+                {"key": "duplication", "seconds": 2.8, "status": "unbounded", "exit": 0},
+                {"key": "duplication", "seconds": 0.1, "status": "green", "exit": 1},
+                {"key": "audit", "seconds": 1.5, "status": "green", "exit": 0},
+                {"key": "slow-suite", "seconds": 12.0, "status": "green", "exit": 0},
+                {"key": "tests-changed", "seconds": 1.0, "status": "green", "exit": 0},
+                {"key": "other-gate", "seconds": 0.5, "status": "green", "exit": 0},
+                {"key": "duplication", "seconds": 0.0, "status": "green", "exit": 0},
+                {"key": "duplication", "seconds": 3.0, "status": "failed", "exit": 1},
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert upgrade.fast_check_push_candidates(repo, justfile_text_body) == [
+        ("audit", 1.5),
+        ("duplication", 2.6),
+    ]
+    found = dict(upgrade.available_opt_ins(repo))
+    title = "Fast Tier-1 gates for `check-push`"
+    assert title in found
+    assert "`audit` (1.5s)" in found[title]
+    assert "`duplication` (2.6s)" in found[title]
+    assert "slow-suite" not in found[title]
+
+    all_promoted = justfile_text_body.replace(
+        'push_gates := "tests-changed"',
+        'push_gates := "tests-changed duplication audit slow-suite"',
+    )
+    assert upgrade.fast_check_push_candidates(repo, all_promoted) == []
+    assert upgrade.fast_check_push_candidates(repo, 'tier0_gates := "lint"\n') == []
 
 
 def test_an_offered_finding_is_separated_from_owed_and_matches_conformance(

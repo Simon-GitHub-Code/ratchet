@@ -72,11 +72,12 @@ Every entry point is one command that exits non-zero on any failure. `check` is 
 | bite-one | `just bite-one` |
 | triggers | `just triggers` |
 
-The second table's entry points are conveniences for the roles and the owner, which no gate requires or runs: `check-push` (ADR 0113) runs tier 0 first followed by the fast affected-only and structural tier 1 gates (`push_gates`) for iterative pre-push checks on a forge-backed repository whose sharded CI runs full tier 1 before merge (never a substitute for `check` on a no-forge repository); `test-files <file>...` runs the tests named, or every test, with the runner the Tests section names, bound or not; `start` runs the deliverable for a person and prints where to open it; `ui-preview` (optional; ADR 0109) captures and delivers a visual preview (walkthrough recording or rendered mockup/diagram image) to the owner's configured preview channel, or prints a no-op notice when no notifier is configured.
+The second table's entry points are conveniences for the roles and the owner, which no gate requires or runs: `check-push` (ADR 0113) runs tier 0 first followed by the fast affected-only and structural tier 1 gates (`push_gates`) for iterative pre-push checks on a forge-backed repository whose sharded CI runs full tier 1 before merge (never a substitute for `check` on a no-forge repository); `fmt` runs the formatter in write mode to auto-format the tree before committing; `test-files <file>...` runs the tests named, or every test, with the runner the Tests section names, bound or not; `start` runs the deliverable for a person and prints where to open it; `ui-preview` (optional; ADR 0109) captures and delivers a visual preview (walkthrough recording or rendered mockup/diagram image) to the owner's configured preview channel, or prints a no-op notice when no notifier is configured.
 
 | Convenience | Command |
 | --- | --- |
 | check-push | `just check-push` |
+| fmt | `just fmt` |
 | test-files | `just test-files` |
 | start | `just start` |
 | ui-preview | `just ui-preview` |
