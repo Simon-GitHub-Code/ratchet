@@ -8,10 +8,11 @@ import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import application_types
 import conformance
+import doctor
 import documents
 import formal_model
 import gatelib
@@ -25,9 +26,48 @@ import settings_rules
 import triggers
 import upgrade
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 Status = Literal["green", "warn", "red"]
 DISPUTE_OPEN = re.compile(r"^-\s*Status:\s*open\b", re.IGNORECASE | re.MULTILINE)
 NOT_A_TYPE = re.compile(r"^none:\s*not a\b", re.IGNORECASE)
+SHARD_KEY = re.compile(r"mutation.*shard|shard.*mutation", re.IGNORECASE)
+PATH_TOKEN = re.compile(r"([A-Za-z0-9_./-]+\.(?:md|toml|yml|yaml|json|py|js|ts|sh))")
+SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+SARIF_VERSION = "2.1.0"
+MIN_SHARD_SKEW_RATIO = 2.0
+MIN_SHARD_SKEW_SPREAD = 15.0
+
+AREAS: dict[str, tuple[str, ...]] = {
+    "guards": ("conformance", "hooks", "settings", "incidents", "hook-latency"),
+    "bites": ("conformance", "budgets", "runtime-health"),
+    "speed": ("budgets", "runtime-health", "hook-latency"),
+    "ci": ("plugin-pin", "pin-cache", "hooks", "owed", "opt-ins", "worktrees"),
+    "formal": ("formal-model", "triggers"),
+    "lifecycle": ("life-events", "triggers", "records", "binding-review"),
+}
+
+FIX_ACTIONS: dict[str, str] = {
+    "conformance": "fix conformance failures on a branch and verify with `just check`",
+    "plugin-pin": "run `/ratchet:upgrade` to align the plugin pin and workflow refs",
+    "pin-cache": "run `/ratchet:doctor --repair-pins` (or `/ratchet:upgrade`)",
+    "hooks": "install or repair repository git hooks (`just hooks-install`)",
+    "hook-latency": "investigate slow hook runtime with `/ratchet:doctor`",
+    "settings": "align harness permission rules with `guards/manifest.toml` on a branch",
+    "incidents": "add missing incident regression tests or bites on a branch",
+    "triggers": "run `/ratchet:safeguard` or `/ratchet:architecture` for owed triggers",
+    "life-events": "run `/ratchet:safeguard <event>` or decline with `route.py --decline <event>`",
+    "formal-model": "run `/ratchet:safeguard` to sync the formal model with the default branch",
+    "owed": "run `/ratchet:fill` and clear entries in `quality/owed.toml`",
+    "opt-ins": "review available opt-ins and apply desired updates via `/ratchet:upgrade`",
+    "budgets": "set `[ceilings.loop]` or tighten ceilings with `just budget <gate> --set`",
+    "runtime-health": "narrow slow or flaky gates and rebalance skewed mutation shards",
+    "records": (
+        "resolve open disputes via `/ratchet:dispute` or prune stale pages via `/ratchet:prune`"
+    ),
+    "worktrees": "clean orphan temp worktrees with `git worktree prune` or `git worktree remove`",
+}
 
 
 @dataclass(frozen=True)
@@ -78,6 +118,89 @@ def plugin_pin_section(binding: str, plugin: Path) -> Section:
     if is_red:
         return Section("plugin-pin", "red", "pin mismatch", (line,))
     return Section("plugin-pin", "green", line.removeprefix("plugin-pin: "))
+
+
+def _doctor_to_section(result: doctor.CheckResult) -> Section:
+    status: Status = (
+        "red" if result.status == "fail" else ("warn" if result.status == "warn" else "green")
+    )
+    items = list(result.details)
+    if result.action and status != "green":
+        items.append(f"next: {result.action}")
+    return Section(result.name, status, result.summary, tuple(items))
+
+
+def pin_cache_section(root: Path, plugin: Path) -> Section:
+    return _doctor_to_section(doctor.check_pin_cache(root, plugin))
+
+
+def hook_latency_section(root: Path, plugin: Path, *, probe_hooks: bool = True) -> Section:
+    if not probe_hooks:
+        return Section("hook-latency", "warn", "skipped (--fast / --no-hook-probe)")
+    return _doctor_to_section(doctor.check_hook_latency(root, plugin))
+
+
+def worktrees_section(root: Path) -> Section:
+    return _doctor_to_section(doctor.check_orphan_worktrees(root))
+
+
+def _as_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def runtime_health_section(root: Path) -> Section:
+    records = list(runrecord.read(root / runrecord.TIMING))
+    if not records:
+        return Section("runtime-health", "green", "no timing records yet")
+    slow: list[str] = []
+    tree_exits: dict[tuple[str, str], set[bool]] = {}
+    shard_times: dict[str, float] = {}
+    for rec in records:
+        key = rec.get("key")
+        if not isinstance(key, str) or not key:
+            continue
+        sec_val = _as_float(rec.get("seconds"))
+        ceil_val = _as_float(rec.get("ceiling"))
+        if sec_val is not None and ceil_val is not None and sec_val > ceil_val:
+            slow.append(f"slow gate `{key}`: {sec_val:.1f}s > {ceil_val:g}s")
+        tree = rec.get("tree")
+        exit_code = rec.get("exit")
+        if (
+            isinstance(tree, str)
+            and tree
+            and tree != runrecord.NO_TREE
+            and isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+        ):
+            tree_exits.setdefault((key, tree), set()).add(exit_code == 0)
+        if sec_val is not None and (SHARD_KEY.search(key) or "shard" in rec):
+            shard_times[key] = sec_val
+    flaky = sorted({key for (key, _tree), outcomes in tree_exits.items() if len(outcomes) > 1})
+    items: list[str] = list(dict.fromkeys(slow))
+    items.extend(f"flaky gate `{key}`: passed and failed on the same tree" for key in flaky)
+    if len(shard_times) >= 2:  # noqa: PLR2004 # -- skew requires at least two shards
+        slowest_key = max(shard_times, key=shard_times.__getitem__)
+        fastest_key = min(shard_times, key=shard_times.__getitem__)
+        max_s, min_s = shard_times[slowest_key], shard_times[fastest_key]
+        if (
+            min_s > 0
+            and max_s / min_s >= MIN_SHARD_SKEW_RATIO
+            and max_s - min_s >= MIN_SHARD_SKEW_SPREAD
+        ):
+            items.append(
+                f"mutation shard skew: `{slowest_key}` ({max_s:.1f}s) vs `{fastest_key}`"
+                f" ({min_s:.1f}s, {max_s / min_s:.1f}x)"
+            )
+    if items:
+        return Section(
+            "runtime-health",
+            "warn",
+            f"{len(items)} runtime/perf issue(s)",
+            tuple(items),
+        )
+    return Section("runtime-health", "green", f"{len(records)} timing record(s), healthy")
 
 
 def hooks_section(
@@ -326,38 +449,208 @@ def binding_review_section(binding: str) -> Section:
     )
 
 
+def selected_sections(areas: Sequence[str] | None) -> set[str] | None:
+    if not areas:
+        return None
+    wanted: set[str] = set()
+    for area in areas:
+        wanted.update(AREAS[area])
+    return wanted
+
+
+@dataclass(frozen=True, slots=True)
+class AuditOptions:
+    fast: bool = False
+    areas: tuple[str, ...] = ()
+
+
 def audit(
     root: Path,
     plugin: Path,
     *,
     probe_hooks: bool = True,
     hook_timeout: float | None = None,
+    options: AuditOptions | None = None,
 ) -> list[Section]:
+    opts = options or AuditOptions()
+    wanted = selected_sections(opts.areas)
     binding = gatelib.read_text(root / gatelib.BINDING) or ""
     branch = default_branch(root)
-    bites = project_bite.registry_check(root)
+    run_hooks = probe_hooks and not opts.fast
+    need_conformance = wanted is None or bool(wanted & {"conformance", "opt-ins"})
+    red: list[conformance.Finding] = []
+    offered: list[conformance.Finding] = []
+    unchecked: list[str] = []
     with runrecord.read_once():
-        found = conformance.findings(root, bites=bites)
-        red, held = conformance.owed_split(root, found)
-        offered = [finding for finding in held if finding.identity in conformance.OFFERED]
-        return [
-            conformance_section(red, [str(item) for item in bites.unchecked]),
-            plugin_pin_section(binding, plugin),
-            hooks_section(root, probe_hooks=probe_hooks, hook_timeout=hook_timeout),
-            settings_section(root),
-            incidents_section(root),
-            triggers_section(root),
-            life_events_section(root, binding),
-            formal_section(root, binding, branch),
-            owed_section(root),
-            opt_ins_section(root, offered),
-            budgets_section(root, binding),
-            records_section(root),
-            binding_review_section(binding),
-        ]
+        if need_conformance:
+            bites = project_bite.registry_check(root)
+            found = conformance.findings(root, bites=bites)
+            red, held = conformance.owed_split(root, found)
+            offered = [finding for finding in held if finding.identity in conformance.OFFERED]
+            unchecked = [str(item) for item in bites.unchecked]
+        builders = (
+            ("conformance", lambda: conformance_section(red, unchecked)),
+            ("plugin-pin", lambda: plugin_pin_section(binding, plugin)),
+            ("pin-cache", lambda: pin_cache_section(root, plugin)),
+            (
+                "hooks",
+                lambda: hooks_section(root, probe_hooks=run_hooks, hook_timeout=hook_timeout),
+            ),
+            ("hook-latency", lambda: hook_latency_section(root, plugin, probe_hooks=run_hooks)),
+            ("settings", lambda: settings_section(root)),
+            ("incidents", lambda: incidents_section(root)),
+            ("triggers", lambda: triggers_section(root)),
+            ("life-events", lambda: life_events_section(root, binding)),
+            ("formal-model", lambda: formal_section(root, binding, branch)),
+            ("owed", lambda: owed_section(root)),
+            ("opt-ins", lambda: opt_ins_section(root, offered)),
+            ("budgets", lambda: budgets_section(root, binding)),
+            ("runtime-health", lambda: runtime_health_section(root)),
+            ("records", lambda: records_section(root)),
+            ("worktrees", lambda: worktrees_section(root)),
+            ("binding-review", lambda: binding_review_section(binding)),
+        )
+        return [build() for name, build in builders if wanted is None or name in wanted]
 
 
-def render_text(sections: list[Section]) -> str:
+def build_fix_plan(sections: Sequence[Section]) -> dict[str, object]:
+    ordered = [s for s in sections if s.status == "red"] + [
+        s for s in sections if s.status == "warn"
+    ]
+    steps = [
+        {
+            "priority": "blocking" if sec.status == "red" else "debt",
+            "section": sec.name,
+            "summary": sec.summary,
+            "action": FIX_ACTIONS.get(sec.name, f"resolve findings in `{sec.name}`"),
+        }
+        for sec in ordered
+    ]
+    return {
+        "branch": "chore/ratchet-audit-fixes",
+        "steps": steps,
+        "verify": "run the binding's `check` entry point and re-run `/ratchet:audit`",
+    }
+
+
+def finding_keys(sections: Sequence[Section]) -> set[tuple[str, str, str]]:
+    keys: set[tuple[str, str, str]] = set()
+    for sec in sections:
+        if sec.status == "green":
+            continue
+        if sec.items:
+            for item in sec.items:
+                keys.add((sec.name, sec.status, item))
+        else:
+            keys.add((sec.name, sec.status, sec.summary))
+    return keys
+
+
+def snapshot_keys(raw: object) -> set[tuple[str, str, str]] | None:
+    if not isinstance(raw, dict):
+        return None
+    raw_sections = raw.get("sections")
+    if not isinstance(raw_sections, list):
+        return None
+    keys: set[tuple[str, str, str]] = set()
+    for entry in raw_sections:
+        if not isinstance(entry, dict):
+            return None
+        name = entry.get("name")
+        status = entry.get("status")
+        summary = entry.get("summary")
+        items = entry.get("items", [])
+        if not (
+            isinstance(name, str)
+            and isinstance(status, str)
+            and isinstance(summary, str)
+            and isinstance(items, list)
+        ):
+            return None
+        if status == "green":
+            continue
+        if items:
+            for item in items:
+                keys.add((name, status, str(item)))
+        else:
+            keys.add((name, status, summary))
+    return keys
+
+
+def diff_snapshots(
+    baseline: set[tuple[str, str, str]], current: set[tuple[str, str, str]]
+) -> dict[str, object]:
+    added = sorted(current - baseline)
+    resolved = sorted(baseline - current)
+    unchanged = len(current & baseline)
+    return {
+        "new": [{"section": s, "status": st, "detail": d} for s, st, d in added],
+        "resolved": [{"section": s, "status": st, "detail": d} for s, st, d in resolved],
+        "unchanged": unchanged,
+    }
+
+
+def _artifact_uri(text: str) -> str:
+    match = PATH_TOKEN.search(text)
+    return match.group(1) if match else str(gatelib.BINDING)
+
+
+def render_sarif(sections: Sequence[Section], *, plugin: Path) -> str:
+    version = plugin_pin.version_of(plugin) or "0.0.0"
+    rules = [
+        {
+            "id": f"ratchet/{sec.name}",
+            "name": sec.name,
+            "shortDescription": {"text": f"Ratchet audit section: {sec.name}"},
+        }
+        for sec in sections
+    ]
+    results: list[dict[str, object]] = []
+    for sec in sections:
+        if sec.status == "green":
+            continue
+        level = "error" if sec.status == "red" else "warning"
+        messages = sec.items or (sec.summary,)
+        results.extend(
+            {
+                "ruleId": f"ratchet/{sec.name}",
+                "level": level,
+                "message": {"text": f"{sec.name}: {msg}"},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": _artifact_uri(msg)},
+                        }
+                    }
+                ],
+            }
+            for msg in messages
+        )
+    payload = {
+        "$schema": SARIF_SCHEMA,
+        "version": SARIF_VERSION,
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "ratchet-audit",
+                        "version": version,
+                        "rules": rules,
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def render_text(
+    sections: Sequence[Section],
+    *,
+    fix_plan: dict[str, object] | None = None,
+    diff: dict[str, object] | None = None,
+) -> str:
     reds = sum(section.status == "red" for section in sections)
     warns = sum(section.status == "warn" for section in sections)
     greens = sum(section.status == "green" for section in sections)
@@ -367,22 +660,63 @@ def render_text(sections: list[Section]) -> str:
         tag = f"[{section.status}]"
         lines.append(f"{tag:7s} {section.name}: {section.summary}")
         lines.extend(f"  - {item}" for item in section.items)
+    if diff is not None:
+        new_items = diff["new"] if isinstance(diff["new"], list) else []
+        res_items = diff["resolved"] if isinstance(diff["resolved"], list) else []
+        lines.append(
+            f"\nsnapshot-diff: +{len(new_items)} new, -{len(res_items)} resolved,"
+            f" {diff['unchanged']} unchanged"
+        )
+        lines.extend(
+            f"  + [{item['status']}] {item['section']}: {item['detail']}" for item in new_items
+        )
+        lines.extend(
+            f"  - [{item['status']}] {item['section']}: {item['detail']}" for item in res_items
+        )
+    if fix_plan is not None:
+        steps = fix_plan["steps"] if isinstance(fix_plan["steps"], list) else []
+        lines.append(f"\nfix-plan: branch `{fix_plan['branch']}` ({len(steps)} step(s))")
+        for idx, step in enumerate(steps, start=1):
+            lines.append(f"  {idx}. [{step['priority']}] {step['section']}: {step['action']}")
+        lines.append(f"  verify: {fix_plan['verify']}")
     return "\n".join(lines) + "\n"
 
 
-def render_json(sections: list[Section]) -> str:
+def render_json(
+    sections: Sequence[Section],
+    *,
+    fix_plan: dict[str, object] | None = None,
+    diff: dict[str, object] | None = None,
+) -> str:
     reds = sum(section.status == "red" for section in sections)
     warns = sum(section.status == "warn" for section in sections)
     greens = sum(section.status == "green" for section in sections)
-    payload = {
+    payload: dict[str, object] = {
         "verdict": "red" if reds else "green",
         "counts": {"red": reds, "warn": warns, "green": greens},
         "sections": [section.as_dict() for section in sections],
     }
+    if fix_plan is not None:
+        payload["fix_plan"] = fix_plan
+    if diff is not None:
+        payload["diff"] = diff
     return json.dumps(payload, indent=2) + "\n"
 
 
-def main(argv: list[str]) -> int:
+def _load_diff(
+    diff_path: Path, sections: Sequence[Section]
+) -> tuple[dict[str, object] | None, str]:
+    try:
+        raw: object = json.loads(diff_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return None, f"audit: cannot read snapshot {diff_path}: {error}"
+    baseline = snapshot_keys(raw)
+    if baseline is None:
+        return None, f"audit: invalid snapshot format in {diff_path}"
+    return diff_snapshots(baseline, finding_keys(sections)), ""
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="audit.py",
         description="Run a read-only Ratchet compliance scorecard across the repository.",
@@ -390,21 +724,57 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--root", default=".")
     parser.add_argument("--plugin", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--format", choices=("text", "json", "sarif"), default=None)
     parser.add_argument("--no-hook-probe", action="store_true")
     parser.add_argument("--hook-timeout", type=float, default=None)
+    parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--area", action="append", choices=tuple(AREAS), default=[])
+    parser.add_argument("--fix-plan", action="store_true")
+    parser.add_argument("--snapshot", type=Path, default=None)
+    parser.add_argument("--diff", type=Path, default=None)
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    parser = _build_parser()
     options = parser.parse_args(argv[1:])
     root_path = Path(options.root).resolve()
     plugin_path = Path(options.plugin).resolve()
-    if options.no_hook_probe or options.hook_timeout is not None:
-        sections = audit(
+    has_audit_opts = (
+        options.no_hook_probe
+        or options.hook_timeout is not None
+        or options.fast
+        or bool(options.area)
+    )
+    sections = (
+        audit(
             root_path,
             plugin_path,
             probe_hooks=not options.no_hook_probe,
             hook_timeout=options.hook_timeout,
+            options=AuditOptions(fast=options.fast, areas=tuple(options.area)),
         )
+        if has_audit_opts
+        else audit(root_path, plugin_path)
+    )
+    diff: dict[str, object] | None = None
+    if options.diff is not None:
+        diff, err = _load_diff(options.diff, sections)
+        if err:
+            print(err, file=sys.stderr)
+            return 2
+    plan = build_fix_plan(sections) if options.fix_plan else None
+    if options.snapshot is not None:
+        options.snapshot.parent.mkdir(parents=True, exist_ok=True)
+        gatelib.atomic_write_bytes(options.snapshot, render_json(sections).encode("utf-8"))
+    fmt = options.format or ("json" if options.as_json else "text")
+    if fmt == "sarif":
+        output = render_sarif(sections, plugin=plugin_path)
+    elif fmt == "json":
+        output = render_json(sections, fix_plan=plan, diff=diff)
     else:
-        sections = audit(root_path, plugin_path)
-    print(render_json(sections) if options.as_json else render_text(sections), end="")
+        output = render_text(sections, fix_plan=plan, diff=diff)
+    print(output, end="")
     return 1 if any(section.status == "red" for section in sections) else 0
 
 

@@ -69,14 +69,24 @@ def test_adopt_leaves_the_permission_rules_to_step_8() -> None:
     assert "permission rules come from the work tree's" in step_8
 
 
-def test_the_feature_skill_shortens_a_long_subject_by_a_fixed_rule() -> None:
-    feature = (SKILLS / "feature/SKILL.md").read_text(encoding="utf-8")
-    assert "drop whole words from the end of the slug until it fits" in feature
-    assert "at most 72 characters" in feature
+def test_the_drain_skill_shortens_a_long_subject_by_a_fixed_rule() -> None:
+    drain_skill = (SKILLS / "drain/SKILL.md").read_text(encoding="utf-8")
+    assert "drop whole words from the end of the slug until it fits" in drain_skill
+    assert "at most 72 characters" in drain_skill
     assert commits.MAX_SUBJECT == 72
 
 
 FEATURE = " ".join((SKILLS / "feature/SKILL.md").read_text(encoding="utf-8").split())
+DRAIN = " ".join((SKILLS / "drain/SKILL.md").read_text(encoding="utf-8").split())
+
+
+def test_feature_and_drain_skills_cross_link_each_other() -> None:
+    assert "/ratchet:drain" in FEATURE
+    assert "../drain/SKILL.md" in FEATURE
+    assert "/ratchet:feature" in DRAIN
+    assert "../feature/SKILL.md" in DRAIN
+    assert "--resume" in FEATURE
+    assert "quarantine" in DRAIN.lower()
 
 
 def test_the_feature_skill_parks_the_findings_of_a_run_that_ran_no_review() -> None:
@@ -95,7 +105,7 @@ def test_the_feature_skill_says_the_critic_did_not_run_in_both_modes() -> None:
 
 
 def test_the_drain_closes_the_ticket_from_every_commit() -> None:
-    step = FEATURE.split("2. **Commit.**", 1)[1].split("3. **Bring it up to date.**", 1)[0]
+    step = DRAIN.split("2. **Commit.**", 1)[1].split("3. **Bring it up to date.**", 1)[0]
     assert "The body holds `Closes <ref>`, whether or not the subject was shortened." in step
 
 
@@ -116,26 +126,28 @@ def test_a_red_preflight_on_the_branch_stops_the_build() -> None:
 
 
 def test_the_drain_reads_a_refusal_with_exit_2_as_no_conflict() -> None:
-    assert "When it prints JSON, the JSON decides" in FEATURE
+    assert "When it prints JSON, the JSON decides" in DRAIN
     assert (
         "**Exit 2 from `update`, `close` or `split` with a `drain:` or `merge:` line and no JSON:**"
         " the"
         " command refused before any work on the ticket. Report the line, leave the ticket as it"
-        " is, and go on at step 5 (`D plan`)." in FEATURE
+        " is, and go on at step 5 (`D plan`)." in DRAIN
     )
 
 
 def test_the_drain_stops_on_a_start_that_cannot_be_written_whichever_command_says_so() -> None:
-    opening = FEATURE.split("3. **Start the pipelines.**", 1)[1].split("4. **Settle", 1)[0]
-    refused = FEATURE.split("**Exit 2 from `update`, `close` or `split`", 1)[1].split("\n", 1)[0]
-    checked = FEATURE.split("### The publish check", 1)[1].split("## ", 1)[0]
+    opening = DRAIN.split("3. **Start the pipelines.**", 1)[1].split("4. **Settle", 1)[0]
+    refused = DRAIN.split("**Exit 2 from `update`, `close` or `split`", 1)[1].split("**A close", 1)[
+        0
+    ]
+    checked = DRAIN.split("### The publish check", 1)[1]
     stop = "report that line to the owner word for word"
     assert all(stop in part.lower() for part in (opening, refused, checked))
     assert all("`cannot be written`" in part for part in (opening, refused, checked))
 
 
 def test_the_drain_does_not_close_a_ticket_that_update_says_has_merged() -> None:
-    step = FEATURE.split("3. **Bring it up to date.**", 1)[1].split("4. **Judge it again.**", 1)[0]
+    step = DRAIN.split("3. **Bring it up to date.**", 1)[1].split("4. **Judge it again.**", 1)[0]
     assert (
         "**Exit 1 with `update: <ref> is merged and is not rebased`:** the ticket has landed. Do"
         " not close it. Go on at step 5 (`D plan`); the report lists it under Merged." in step
@@ -216,7 +228,17 @@ def test_init_leaves_the_agent_skills_block_to_the_tracker_setup() -> None:
 
 
 def test_every_ratchet_skill_ends_with_the_route() -> None:
-    for name in ("init", "adopt", "feature", "safeguard", "architecture"):
+    for name in (
+        "init",
+        "adopt",
+        "feature",
+        "drain",
+        "safeguard",
+        "architecture",
+        "upgrade",
+        "doctor",
+        "dispute",
+    ):
         text = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
         assert 'scripts/route.py" --root .' in text, name
 

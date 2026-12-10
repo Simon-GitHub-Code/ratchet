@@ -336,12 +336,13 @@ def test_each_way_of_asking_one_by_one_the_verifier_planted_is_caught(
 
 
 def test_the_feature_skill_asks_a_parked_tickets_questions_in_one_message() -> None:
-    text = " ".join((SKILLS / "feature/SKILL.md").read_text(encoding="utf-8").split())
-    step_7 = text.split("7. **The questions, then the route.**", 1)[1].split(" ## ", 1)[0]
+    drain_text = " ".join((SKILLS / "drain/SKILL.md").read_text(encoding="utf-8").split())
+    step_7 = drain_text.split("7. **The questions, then the route.**", 1)[1].split(" ### ", 1)[0]
     assert "ask every parked ticket's open questions as `feature.open-question`, all in one" in (
         step_7
     )
-    asking = text.split("## Questions for the owner", 1)[1]
+    feature_text = " ".join((SKILLS / "feature/SKILL.md").read_text(encoding="utf-8").split())
+    asking = feature_text.split("## Questions for the owner", 1)[1]
     assert "All of them in one message, each as the spec role wrote it" in asking
 
 

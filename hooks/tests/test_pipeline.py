@@ -1527,8 +1527,8 @@ def test_a_rejudge_holds_the_review_to_the_readings_the_first_run_settled() -> N
     result = ran["result"]
     assert (result["verdict"], result["verdictRecord"]["unresolved"]) == ("approve", [])
     assert result["assumptions"] == first["assumptions"]
-    feature = (PIPELINE.parents[1] / "skills/feature/SKILL.md").read_text(encoding="utf-8")
-    assert '"settled": <the first result\'s settled>' in feature, "the skill passes them back"
+    drain_skill = (PIPELINE.parents[1] / "skills/drain/SKILL.md").read_text(encoding="utf-8")
+    assert '"settled": <the first result\'s settled>' in drain_skill, "the skill passes them back"
     assert "dependencies?, namedGates?, assumptions?, settled?" in PIPELINE.read_text(
         encoding="utf-8"
     )
@@ -1656,9 +1656,9 @@ def test_a_rejudge_reads_the_parent_the_life_events_and_the_flag_the_first_run_r
         spec=SPECIFIED,
     )
     assert void["result"]["flag"] == UNASKED, "once deployed, a no is void"
-    feature = (PIPELINE.parents[1] / "skills/feature/SKILL.md").read_text(encoding="utf-8")
+    drain_skill = (PIPELINE.parents[1] / "skills/drain/SKILL.md").read_text(encoding="utf-8")
     for field in held:
-        assert f'"{field}": <the first result\'s {field}>' in feature, field
+        assert f'"{field}": <the first result\'s {field}>' in drain_skill, field
     assert "settled?, parent?, deployed?, flag? }" in PIPELINE.read_text(encoding="utf-8")
 
 
@@ -1892,11 +1892,12 @@ def test_the_preflight_role_relays_no_named_gates_and_its_report_changes_nothing
 
 def test_the_skill_passes_the_named_gates_of_the_preflight_and_of_the_drain_open() -> None:
     feature = (PIPELINE.parents[1] / "skills/feature/SKILL.md").read_text(encoding="utf-8")
+    drain_skill = (PIPELINE.parents[1] / "skills/drain/SKILL.md").read_text(encoding="utf-8")
     assert "`critic_reason`, `parent`, `deployed`, `flag`, `named_gates`) and exits 1" in feature
     assert '"namedGates": <the preflight\'s named_gates> }' in feature
-    assert '"namedGates": <the open\'s named_gates> }' in feature
-    assert "`branch`, `worktree`, `base` and `named_gates`" in feature
-    assert '"namedGates": <the first result\'s namedGates>' in feature
+    assert '"namedGates": <the open\'s named_gates> }' in drain_skill
+    assert "`branch`, `worktree`, `base` and `named_gates`" in drain_skill
+    assert '"namedGates": <the first result\'s namedGates>' in drain_skill
 
 
 MAJOR = {
