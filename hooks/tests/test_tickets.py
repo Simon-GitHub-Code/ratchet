@@ -176,6 +176,15 @@ def test_a_patch_that_gives_local_tickets_the_status_is_one_ask_that_names_each(
     assert verdict.detail == "04-d.md, 01-a.md get the status `agent:ready`"
     quiet = patch.replace("agent:ready", "needs-info")
     assert called("apply_patch", {"input": quiet}) is None
+    removed_only = (
+        "*** Begin Patch\n"
+        "*** Update File: .scratch/f/issues/01-a.md\n@@\n"
+        "-Status: agent:ready\n"
+        " Context agent:ready\n"
+        "+Status: needs-info\n"
+        "*** End Patch\n"
+    )
+    assert called("apply_patch", {"input": removed_only}) is None
 
 
 def test_without_a_record_the_role_name_is_the_label() -> None:
@@ -227,6 +236,17 @@ def test_the_label_is_the_record_of_the_checkout_holding_the_ticket() -> None:
         (
             "edit_file",
             {"Path": TICKET, "Target": "needs-triage", "Replacement": "agent:ready"},
+            TRIAGED,
+        ),
+        (
+            "edit_file",
+            {
+                "Path": TICKET,
+                "Edits": [
+                    {"Target": "Body.", "Replacement": "Body, sharper."},
+                    {"Target": "needs-triage", "Replacement": "agent:ready"},
+                ],
+            },
             TRIAGED,
         ),
         (

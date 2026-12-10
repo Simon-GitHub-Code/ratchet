@@ -250,6 +250,7 @@ def test_the_guard_judges_a_command_by_the_directory_it_runs_in() -> None:
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
+        ("/elsewhere/.git/hooks/pre-commit", True),
         ("/repo/.git/refs/heads/main", True),
         ("/repo/.git/refs/remotes/origin/main", True),
         ("/repo/.git/refs/replace/abc", True),
@@ -300,6 +301,9 @@ def test_removing_a_checkout_or_its_git_directory() -> None:
 def test_the_git_state_is_guarded_with_no_committed_manifest() -> None:
     bare = make_guard(filesystem=FakeFilesystem(guarded=(), unguarded=(ROOT,)))
     assert rules("echo x > .git/refs/heads/main", bare, cwd=ROOT) == ["guard-path-write"]
+    assert rules("rm -f .git/hooks/pre-commit", bare, cwd=ROOT) == ["guard-path-write"]
+    assert rules("rm -f .git/ratchet-ci-watch.json", bare, cwd=ROOT) == ["guard-path-write"]
+    assert rules("echo '{}' > .git/ratchet-ci-watch.json", bare, cwd=ROOT) == ["guard-path-write"]
     assert rules("echo x > CLAUDE.md", bare, cwd=ROOT) == []
 
 

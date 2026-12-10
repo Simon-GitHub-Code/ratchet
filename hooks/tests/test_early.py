@@ -19,7 +19,12 @@ NAMES = [
     ".claude/agents/critic.md",
     ".gemini/skills/y/SKILL.md",
     ".gemini/rules/style.md",
+    ".gemini/hooks/x",
     ".agents/playbooks/ratchet.md",
+    ".codex/config.toml",
+    ".grok/hooks/x.json",
+    ".opencode/plugins/x.ts",
+    ".pi/agent/x.ts",
 ]
 DEPTHS = ["", ".scratch/feature/", "src/x/", "a/b/c/d/"]
 NESTED = DEPTHS[1:]
@@ -72,6 +77,7 @@ def test_an_instruction_file_is_one_at_any_depth(name: str, depth: str) -> None:
         ".claude/worktrees",
         ".claude/worktrees/stale/src/app.py",
         ".gemini/worktrees/stale/src/app.py",
+        ".codex/worktrees/stale/src/app.py",
         ".agents/notes.md",
         "src/playbooks/ratchet.md",
     ],
@@ -131,6 +137,10 @@ def test_a_glob_in_a_program_that_writes_is_no_instruction_file_it_names() -> No
         ("sub/.Claude", Kind.INSTRUCTIONS),
         (".gemini", Kind.INSTRUCTIONS),
         ("sub/.Gemini", Kind.INSTRUCTIONS),
+        (".codex", Kind.INSTRUCTIONS),
+        (".grok", Kind.INSTRUCTIONS),
+        (".opencode", Kind.INSTRUCTIONS),
+        (".pi", Kind.INSTRUCTIONS),
         (".agents/playbooks", Kind.INSTRUCTIONS),
         ("sub/.Agents/Playbooks", Kind.INSTRUCTIONS),
         (".github/workflows", Kind.WORKFLOW),

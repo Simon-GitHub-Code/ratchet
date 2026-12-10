@@ -454,6 +454,7 @@ def test_the_guard_is_never_looser_than_the_released_guard_and_stricter_only_in_
     released: Path,
 ) -> None:
     commands = _compared()
+    expected_blocked = {c for c, _ in DENIED + ASKED}
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_before = pool.submit(_judge, released, [(c, SPENT + 4 * len(c)) for c in commands])
         f_after = pool.submit(_judge, HEAD, [(command, 0) for command in commands])
@@ -465,7 +466,7 @@ def test_the_guard_is_never_looser_than_the_released_guard_and_stricter_only_in_
             looser += [(command[:120], "released past its budget", new)] if new[0] < 2 else []
         elif new[0] < old[0] or set(old[1]) - set(new[1]):
             looser.append((command[:120], old, new))
-        elif old[0] == 0 < new[0]:
+        elif old[0] == 0 < new[0] and command not in expected_blocked:
             newly.append(_UNQUOTED_DELIMITER.sub(r"<<\1'\2'", command))
     quoted = _judge(HEAD, [(command, 0) for command in newly])
     asked = [command[:120] for command, now in zip(newly, quoted, strict=True) if now and now[0]]

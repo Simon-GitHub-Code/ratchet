@@ -1080,17 +1080,133 @@ def test_antigravity_cli_write_file_and_edit_file_simulate_additive_records() ->
     }
     assert hook.decide(edit_good, guard) is None
 
+    edits_good = {
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": "GLOSSARY.md",
+                "Edits": [
+                    {"Target": "_Avoid_: customer", "Replacement": "_Avoid_: customer, buyer"},
+                    {
+                        "Target": "_Avoid_: mapping, shortlink",
+                        "Replacement": "_Avoid_: mapping, shortlink, alias",
+                    },
+                ],
+            },
+        },
+        "cwd": str(ROOT),
+    }
+    assert hook.decide(edits_good, guard) is None
 
-def test_a_codex_patch_on_a_record_is_refused_on_main_even_as_an_addition() -> None:
-    patch = (
+    edits_bad = {
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": "GLOSSARY.md",
+                "Edits": [
+                    {"Target": "_Avoid_: customer", "Replacement": "_Avoid_: customer, buyer"},
+                    {"Target": "_Avoid_: mapping, shortlink", "Replacement": "_Avoid_: mapping"},
+                ],
+            },
+        },
+        "cwd": str(ROOT),
+    }
+    bad_verdict = hook.decide(edits_bad, guard)
+    assert bad_verdict is not None
+    assert "is not an addition" in bad_verdict.detail
+    assert "drops shortlink" in bad_verdict.detail
+
+
+def test_a_codex_patch_on_a_record_allows_additions_and_refuses_changes_on_main() -> None:
+    filesystem = FakeFilesystem(contents=dict(ON_DISK), merged=dict(MERGED))
+    on_main = make_guard(FakeRepo(branch="main"), filesystem=filesystem)
+    add_adr = (
         "*** Begin Patch\n*** Add File: docs/adr/0004-links-expire.md\n+# A title\n*** End Patch"
     )
-    payload = {"tool_name": "apply_patch", "tool_input": {"command": patch}, "cwd": str(ROOT)}
-    verdict = hook.decide(payload, make_guard(FakeRepo(branch="main")))
-    assert verdict is not None
-    assert verdict.rule == "guard-path-default"
-    assert verdict.detail.startswith("docs/adr/0004-links-expire.md is in guard group 'records'.")
-    assert hook.decide(payload, make_guard()) is None
+    payload = {"tool_name": "apply_patch", "tool_input": {"command": add_adr}, "cwd": str(ROOT)}
+    assert hook.decide(payload, on_main) is None
+    assert hook.decide(payload, make_guard(filesystem=filesystem)) is None
+
+    add_avoid = (
+        "*** Begin Patch\n*** Update File: GLOSSARY.md\n@@\n"
+        "-_Avoid_: customer\n+_Avoid_: customer, buyer\n*** End Patch\n"
+    )
+    assert (
+        hook.decide(
+            {"tool_name": "apply_patch", "tool_input": {"input": add_avoid}, "cwd": str(ROOT)},
+            on_main,
+        )
+        is None
+    )
+
+    drop_avoid = (
+        "*** Begin Patch\n*** Update File: GLOSSARY.md\n@@\n"
+        "-_Avoid_: mapping, shortlink\n+_Avoid_: mapping\n*** End Patch\n"
+    )
+    dropped = hook.decide(
+        {"tool_name": "apply_patch", "tool_input": {"input": drop_avoid}, "cwd": str(ROOT)}, on_main
+    )
+    assert dropped is not None
+    assert dropped.rule == "guard-path-default"
+    assert "drops shortlink" in dropped.detail
+
+    empty_add = "*** Begin Patch\n*** Add File: docs/adr/0004-links-expire.md\n*** End Patch\n"
+    bad_add = hook.decide(
+        {"tool_name": "apply_patch", "tool_input": {"input": empty_add}, "cwd": str(ROOT)}, on_main
+    )
+    assert bad_add is not None
+    assert "cannot tell what this apply_patch call would write" in bad_add.detail
+
+    malformed = "*** Begin Patch\n*** Update File: GLOSSARY.md\nnot a hunk\n*** End Patch\n"
+    bad_upd = hook.decide(
+        {"tool_name": "apply_patch", "tool_input": {"input": malformed}, "cwd": str(ROOT)}, on_main
+    )
+    assert bad_upd is not None
+    assert "cannot tell what this apply_patch call would write" in bad_upd.detail
+
+    ambiguous = (
+        "*** Begin Patch\n*** Update File: GLOSSARY.md\n@@\n-no such line\n+x\n*** End Patch\n"
+    )
+    no_match = hook.decide(
+        {"tool_name": "apply_patch", "tool_input": {"input": ambiguous}, "cwd": str(ROOT)}, on_main
+    )
+    assert no_match is not None
+    assert "cannot tell what this apply_patch call would write" in no_match.detail
+
+    insert_only = "*** Begin Patch\n*** Update File: GLOSSARY.md\n@@\n+extra\n*** End Patch\n"
+    non_empty = hook.decide(
+        {"tool_name": "apply_patch", "tool_input": {"input": insert_only}, "cwd": str(ROOT)},
+        on_main,
+    )
+    assert non_empty is not None
+    assert "cannot tell what this apply_patch call would write" in non_empty.detail
+
+    empty_fs = FakeFilesystem(
+        contents={**ON_DISK, f"{ROOT}/docs/adr/0004-draft.md": ""},
+        merged=dict(MERGED),
+    )
+    fill_empty = (
+        "*** Begin Patch\n*** Update File: docs/adr/0004-draft.md\n@@\n+# Draft\n"
+        "*** End of File\n*** End Patch\n"
+    )
+    assert (
+        hook.decide(
+            {"tool_name": "apply_patch", "tool_input": {"input": fill_empty}, "cwd": str(ROOT)},
+            make_guard(FakeRepo(branch="main"), filesystem=empty_fs),
+        )
+        is None
+    )
+
+    moved = (
+        "*** Begin Patch\n*** Update File: GLOSSARY.md\n"
+        "*** Move to: GLOSSARY-moved.md\n@@\n-_Avoid_: customer\n+_Avoid_: customer\n"
+        "*** End Patch\n"
+    )
+    moved_verdict = hook.decide(
+        {"tool_name": "apply_patch", "tool_input": {"input": moved}, "cwd": str(ROOT)}, on_main
+    )
+    assert moved_verdict is not None
+    assert moved_verdict.rule == "guard-path-default"
 
 
 def fake_git(answers: dict[tuple[str, ...], str | None]) -> records.Git:

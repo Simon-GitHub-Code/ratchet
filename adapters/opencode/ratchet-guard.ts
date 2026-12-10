@@ -6,11 +6,23 @@ const TOOLS: Record<string, string> = { bash: "Bash", edit: "Edit", write: "Writ
 
 type Decision = { permissionDecision?: string; permissionDecisionReason?: string };
 
+function editInput(args: Record<string, unknown>): Record<string, unknown> {
+  const mapped: Record<string, unknown> = { file_path: args.filePath ?? args.path ?? args.file_path };
+  if (args.content !== undefined) mapped.content = args.content;
+  const oldString = args.old_string ?? args.oldString ?? args.oldText;
+  if (oldString !== undefined) mapped.old_string = oldString;
+  const newString = args.new_string ?? args.newString ?? args.newText;
+  if (newString !== undefined) mapped.new_string = newString;
+  const replaceAll = args.replace_all ?? args.replaceAll;
+  if (replaceAll !== undefined) mapped.replace_all = replaceAll;
+  return mapped;
+}
+
 export const RatchetGuard = async ({ directory }: { directory: string }) => ({
   "tool.execute.before": async (input: { tool: string }, output: { args: Record<string, unknown> }) => {
     const tool = TOOLS[input.tool];
     if (!tool) return;
-    const toolInput = tool === "Bash" ? { command: output.args.command } : { file_path: output.args.filePath };
+    const toolInput = tool === "Bash" ? { command: output.args.command } : editInput(output.args);
     const payload = { hook_event_name: "PreToolUse", tool_name: tool, tool_input: toolInput, cwd: directory };
     const result = spawnSync("python3", ["-E", "-s", GUARD], { input: JSON.stringify(payload), encoding: "utf8" });
     const stdout = (result.stdout ?? "").trim();

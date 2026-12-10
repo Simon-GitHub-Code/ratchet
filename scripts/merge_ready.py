@@ -38,6 +38,7 @@ import unproven
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 from ratchet_guards import dependencies, records, splits
 from ratchet_guards.dependency_entry import Entry
+from ratchet_guards.early import is_instruction
 from ratchet_guards.gh import LABELS_RECORD, READY_ROLE, label_for_role
 from ratchet_guards.globs import matches
 from ratchet_guards.manifest import (
@@ -81,10 +82,8 @@ DOCS = "docs/"
 PRUNE_SLUG = "prune-pages"
 PRUNE_SUBJECT = re.compile(r"docs\(prune\)!?:")
 HARNESS = Group("harness", "The manifest says what a guard path is.", (MANIFEST_PATH,))
-INSTRUCTION_FILES = frozenset({"agents.md", "claude.md", "claude.local.md", "gemini.md"})
-INSTRUCTION_DIRECTORY = ".claude"
 INSTRUCTS = "(instructions): an agent reads it as instructions, wherever it sits"
-ADOPTION_WRITES = frozenset({"AGENTS.md", ".claude/settings.json"})
+ADOPTION_WRITES = frozenset({"AGENTS.md", ".claude/settings.json", ".agents/playbooks/ratchet.md"})
 TRACKER_DIRECTORY = ".scratch"
 TRACKER = f"{TRACKER_DIRECTORY}/**/*.md"
 TICKETS = f"{TRACKER_DIRECTORY}/**/issues/*.md"
@@ -382,8 +381,7 @@ def guard_note(change: Change, path: str, group: Group, *, notes: Mapping[str, s
 
 
 def instructs(path: str) -> bool:
-    *folders, name = path.casefold().split("/")
-    return name in INSTRUCTION_FILES or INSTRUCTION_DIRECTORY in folders
+    return is_instruction(path)
 
 
 def guard_reasons(change: Change, manifest: Manifest) -> list[Reason]:

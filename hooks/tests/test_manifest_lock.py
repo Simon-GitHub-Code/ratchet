@@ -125,6 +125,46 @@ def test_a_patch_cannot_delete_or_change_the_manifest_on_a_branch(adopted: Path)
         patch = f"*** Begin Patch\n*** {verb}: {MANIFEST}\n*** End Patch\n"
         said = answer(adopted, "apply_patch", input=patch)
         assert said["permissionDecision"] == "deny"
+    add_group = (
+        f"*** Begin Patch\n*** Update File: {MANIFEST}\n@@\n"
+        ' on = "removal"\n paths = []\n+\n+[[group]]\n+name = "extra"\n'
+        '+reason = "More guard paths."\n+paths = ["extra/**"]\n*** End Patch\n'
+    )
+    assert answer(adopted, "apply_patch", input=add_group) == {}
+    remove_path = (
+        f"*** Begin Patch\n*** Update File: {MANIFEST}\n@@\n"
+        ' paths = [\n-    "justfile",\n     "scripts/**",*** End Patch\n'
+    )
+    assert answer(adopted, "apply_patch", input=remove_path)["permissionDecision"] == "deny"
+
+
+def test_antigravity_edit_file_edits_list_adds_to_manifest_on_a_branch(adopted: Path) -> None:
+    tool_call = {
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": str(adopted / MANIFEST),
+                "Edits": [
+                    {
+                        "Target": unbound("fitness"),
+                        "Replacement": unbound("fitness").replace(
+                            "paths = []", 'paths = ["tests/fitness/**"]'
+                        ),
+                    },
+                    {
+                        "Target": unbound("one-way"),
+                        "Replacement": unbound("one-way").replace(
+                            "paths = []", 'paths = ["db/migrations/**"]'
+                        ),
+                    },
+                ],
+            },
+        },
+        "cwd": str(adopted),
+    }
+    stdout = io.StringIO()
+    assert hook.main(adopted, io.StringIO(json.dumps(tool_call)), stdout, project=adopted) == 0
+    assert json.loads(stdout.getvalue()) == {"decision": "ask"}
 
 
 @pytest.mark.parametrize(

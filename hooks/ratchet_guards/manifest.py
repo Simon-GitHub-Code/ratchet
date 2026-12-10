@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath
 
-from ratchet_guards.early import FEATURE_STARTS, LOG_NAME, PLUGIN_RECORD
+from ratchet_guards.early import CI_WATCH_STATE, FEATURE_STARTS, LOG_NAME, PLUGIN_RECORD
 from ratchet_guards.globs import matches, normalised, regex
 
 MANIFEST_PATH = "guards/manifest.toml"
@@ -63,6 +63,7 @@ GIT_STATE_REASON = (
     "them, so a write to one can switch the guards off, and git writes them itself (ADR 0016)."
 )
 GIT_STATE_PATTERNS = (
+    ".git/hooks/**",
     ".git/refs",
     ".git/refs/**",
     ".git/packed-refs",
@@ -186,6 +187,11 @@ FEATURE_STARTS_REASON = (
     "refuses a commit on the run's branch until the check has passed it, so only the plugin's "
     "scripts write it."
 )
+CI_WATCH_GROUP = "ci-watch"
+CI_WATCH_REASON = (
+    "The CI watch record tracking the push or pull request the stop hook waits on. Only the "
+    "CI watch hook writes it, so an agent cannot clear or forge it."
+)
 GIT_STATE = Manifest(
     (
         Group(GIT_STATE_GROUP, GIT_STATE_REASON, GIT_STATE_PATTERNS, EditRule.DENY, source=""),
@@ -201,6 +207,13 @@ GIT_STATE = Manifest(
             FEATURE_STARTS_GROUP,
             FEATURE_STARTS_REASON,
             (f".git/{FEATURE_STARTS}", f".git/{FEATURE_STARTS}/**"),
+            EditRule.DENY,
+            source="",
+        ),
+        Group(
+            CI_WATCH_GROUP,
+            CI_WATCH_REASON,
+            (f".git/{CI_WATCH_STATE}",),
             EditRule.DENY,
             source="",
         ),
