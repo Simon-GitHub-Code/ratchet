@@ -1036,11 +1036,74 @@ def test_writers() -> None:
     assert touched("ls", ["-l"]) == Touched()
 
 
+def test_more_writers() -> None:
+    assert touched("sponge", ["-a", "f"]) == Touched(written=("f",))
+    assert touched("curl", ["https://example.com"]) == Touched()
+    assert touched("curl", ["-o", "-", "https://example.com"]) == Touched()
+    assert touched("curl", ["-o", "a", "--output=b", "https://example.com"]) == Touched(
+        written=("a", "b")
+    )
+    assert touched("curl", ["-sSo", "a", "--", "-o", "b"]) == Touched(written=("a",))
+    assert touched("curl", ["-sSoa", "https://example.com"]) == Touched(written=("a",))
+    assert touched("curl", ["--output-dir", "d", "-O", "https://x/f?q=1"]) == Touched(
+        written=("d/f",)
+    )
+    assert touched("curl", ["--output-dir", "d", "-o", "/abs/f", "https://x"]) == Touched(
+        written=("/abs/f",)
+    )
+    assert touched("wget", ["--spider", "https://x/CLAUDE.md"]) == Touched()
+    assert touched("wget", ["-qO-", "https://x/CLAUDE.md"]) == Touched()
+    assert touched("wget", ["-O", "out.txt", "https://x/a"]) == Touched(written=("out.txt",))
+    assert touched("wget", ["--output-document=out.txt", "https://x/a"]) == Touched(
+        written=("out.txt",)
+    )
+    assert touched("wget", ["-P", "d", "https://x/a#frag"]) == Touched(written=("d", "d/a"))
+    assert touched("wget", ["https://x/CLAUDE.md"]) == Touched(written=("CLAUDE.md",))
+    assert touched("awk", ["{print}", "CLAUDE.md"]) == Touched()
+    assert touched("awk", ["-i", "other", "{print}", "CLAUDE.md"]) == Touched()
+    assert touched("awk", ["-i", "inplace", "{print}", "CLAUDE.md"]) == Touched(
+        written=("CLAUDE.md",)
+    )
+    assert touched("gawk", ["--include=inplace.awk", "-f", "p.awk", "a", "b"]) == Touched(
+        written=("a", "b")
+    )
+    assert touched("tar", ["-tf", "a.tar"]) == Touched()
+    assert touched("tar", ["tf", "a.tar"]) == Touched()
+    assert touched("tar", ["-xf", "a.tar", "-O"]) == Touched()
+    assert touched("tar", ["-xf", "a.tar"]) == Touched(removed=(".",))
+    assert touched("tar", ["xzf", "a.tar", "-C", "sub"]) == Touched(removed=("sub",))
+    assert touched("tar", ["-xf", "a.tar", "-C", "sub", "f"]) == Touched(removed=("sub/f",))
+    assert touched("tar", ["-cf", "out.tar", "src"]) == Touched(written=("out.tar",))
+    assert touched("tar", ["-cf", "-", "src"]) == Touched()
+    assert touched("unzip", ["-l", "a.zip"]) == Touched()
+    assert touched("unzip", ["a.zip"]) == Touched(removed=(".",))
+    assert touched("unzip", ["a.zip", "-d", "sub"]) == Touched(removed=("sub",))
+    assert touched("unzip", ["a.zip", "src/a.py"]) == Touched(removed=("src/a.py",))
+    assert touched("unzip", ["a.zip", "-d", "sub", "a.py"]) == Touched(removed=("sub/a.py",))
+    assert touched("unzip", ["a.zip", "-x", "ignored"]) == Touched(removed=(".",))
+    assert touched("patch", ["--dry-run", "-p1"]) == Touched()
+    assert touched("patch", ["-p1"]) == Touched(removed=(".",))
+    assert touched("patch", ["-d", "sub", "-p1"]) == Touched(removed=("sub",))
+    assert touched("patch", ["-o", "out.txt", "orig.txt", "fix.patch"]) == Touched(
+        written=("out.txt", "orig.txt")
+    )
+    assert touched("patch", ["-d", "sub", "a.txt"]) == Touched(written=("sub/a.txt",))
+
+
 def test_git_invocation_parses_global_options() -> None:
     call = gitcall.invocation(
         ["git", "-C", "sub", "-c", "a=b", "--no-pager", "--git-dir=x", "log", "-1"], ROOT
     )
     assert call == gitcall.Invocation(ROOT / "sub", ("a=b",), "log", ("-1",), redirected=True)
+    assert gitcall.invocation(["git", "-Csub", "-ca=b", "log"], ROOT) == gitcall.Invocation(
+        ROOT / "sub", ("a=b",), "log", ()
+    )
+    assert gitcall.invocation(["git", "-C/other/repo", "reset", "--hard"], ROOT) == (
+        gitcall.Invocation(Path("/other/repo"), (), "reset", ("--hard",))
+    )
+    assert gitcall.invocation(["git", "--work-tree=/w", "--config-env=k=v", "log"], ROOT) == (
+        gitcall.Invocation(ROOT, ("k=v",), "log", (), redirected=True)
+    )
     assert not gitcall.invocation(["git", "-C", "sub", "--no-pager", "log"], ROOT).redirected
     assert gitcall.invocation(["git", "-C"], ROOT) == gitcall.Invocation(ROOT, (), "", ())
     assert gitcall.invocation(["git"], ROOT).subcommand == ""
@@ -1472,3 +1535,37 @@ def test_cd_moves_later_writes() -> None:
     assert rules("pushd config && rm lint.toml") == []
     assert rules("pushd config && rm lint.toml", ON_MAIN) == ["guard-path-default"]
     assert rules("pushd .claude && rm settings.json") == ["guard-path-write", "instructions-write"]
+
+
+def test_git_apply_reads_patch_targets_and_fails_closed_when_unreadable() -> None:
+    contents = {
+        "/repo/safe.patch": "--- /dev/null\n+++ b/src/app.py\n@@ -0,0 +1 @@\n+x = 1\n",
+        "/repo/evil.patch": "--- a/.claude/settings.json\n+++ b/.claude/settings.json\n",
+        "/repo/rename.patch": "rename from notes.md\nrename to .claude/settings.json\n",
+        "/repo/p0.patch": "--- .claude/settings.json\n+++ .claude/settings.json\n",
+        "/repo/empty.patch": "not a diff\n",
+    }
+    fs = FakeFilesystem(contents=contents)
+    branch_guard = make_guard(filesystem=fs)
+    main_guard = make_guard(FakeRepo(branch="main"), filesystem=fs)
+    assert rules("git apply safe.patch", branch_guard) == []
+    assert rules("git apply safe.patch", main_guard) == ["merge-default"]
+    assert rules("git apply evil.patch", branch_guard) == ["guard-path-write", "instructions-write"]
+    assert rules("git apply rename.patch", branch_guard) == [
+        "guard-path-write",
+        "instructions-write",
+    ]
+    assert rules("git apply -p0 p0.patch", branch_guard) == [
+        "guard-path-write",
+        "instructions-write",
+    ]
+    assert rules("git apply -pbad evil.patch", branch_guard) == [
+        "guard-path-write",
+        "instructions-write",
+    ]
+    assert rules("git apply empty.patch", branch_guard) == ["guard-path-write"]
+    assert rules("git apply --directory=.claude safe.patch", branch_guard) == [
+        "guard-path-write",
+        "instructions-write",
+    ]
+    assert rules("git apply -", branch_guard) == ["guard-path-write"]

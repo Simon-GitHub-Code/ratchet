@@ -1,3 +1,4 @@
+import re
 import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -69,6 +70,13 @@ _NO_VERIFY = "--no-verify"
 _NO_VERIFY_SHORTEST = len("--no-veri")
 _AM_NO_VERIFY_SHORTEST = len("--no-v")
 _AM = Spec("Cp", frozenset({"--directory", "--exclude", "--include", "--whitespace"}))
+_APPLY = Spec(
+    "Cp",
+    frozenset({"--directory", "--exclude", "--include", "--whitespace", "--build-fake-ancestor"}),
+)
+_APPLY_READ_ONLY = frozenset({"--stat", "--numstat", "--summary", "--check", "-h", "--help"})
+_PATCH_DIFF = re.compile(r"^(?:---|\+\+\+) (?P<path>[^\t\n]+)", re.MULTILINE)
+_PATCH_MOVE = re.compile(r"^(?:rename|copy) (?:from|to) (?P<path>.+)$", re.MULTILINE)
 
 
 def _skips_verify(word: str, subcommand: str) -> bool:
@@ -198,6 +206,64 @@ def _reads_config(options: Options) -> bool:
     return bool(options.flags & _READ_CONFIG) or verb == _READ_VERB or len(options.operands) == 1
 
 
+def _stripped_patch_path(raw: str, strip: int) -> str | None:
+    path = raw.strip().strip('"')
+    if path == "/dev/null":
+        return None
+    parts = path.split("/")
+    trimmed = "/".join(parts[strip:]) if len(parts) > strip else path
+    return trimmed or None
+
+
+def _patch_paths(text: str, strip: int) -> list[str]:
+    paths = [
+        cleaned
+        for match in _PATCH_DIFF.finditer(text)
+        if (cleaned := _stripped_patch_path(match.group("path"), strip)) is not None
+    ]
+    paths += [match.group("path").strip().strip('"') for match in _PATCH_MOVE.finditer(text)]
+    return list(dict.fromkeys(paths))
+
+
+def _apply_targets(call: Invocation, options: Options, guard: Guard) -> list[str]:
+    directory = options.values.get("--directory", "").strip("/")
+    prefix = (lambda path: f"{directory}/{path}") if directory else (lambda path: path)
+    ancestor = options.values.get("--build-fake-ancestor")
+    extra = [ancestor] if ancestor else []
+    strip_arg = options.values.get("-p", "1")
+    strip = int(strip_arg) if strip_arg.isdigit() else 1
+    texts = [
+        text
+        for operand in options.operands
+        if operand != "-"
+        and (text := guard.locator.filesystem.read_text(call.cwd / operand)) is not None
+    ]
+    if options.operands and len(texts) == len(options.operands):
+        patched = [prefix(path) for text in texts for path in _patch_paths(text, strip)]
+        if patched:
+            return extra + patched
+    include = options.values.get("--include")
+    if include:
+        return [*extra, prefix(include)]
+    return [*extra, directory or "."]
+
+
+def _apply(call: Invocation, context: Context, guard: Guard) -> list[Verdict]:
+    options = scan(call.args, _APPLY)
+    if "--apply" not in options.flags and options.flags & _APPLY_READ_ONLY:
+        return []
+    verdicts = merges.read_tree(call, context, guard)
+    targets = _apply_targets(call, options, guard)
+    hits = guard.locator.words(targets, call.cwd, destructive=True)
+    by = "git apply"
+    return (
+        verdicts
+        + guard.writes(context, hits, lambda hit: f"{by} {hit.path} ({hit.group.name})")
+        + guard.acting(guard.locator.paths(targets, call.cwd))
+        + guard.unfollowed(context, targets, destructive=True, by=by)
+    )
+
+
 def _paths(call: Invocation, context: Context, guard: Guard) -> list[Verdict]:
     operands = scan(call.args, _PATHS).operands
     hits = guard.locator.words(operands, call.cwd, destructive=True)
@@ -275,6 +341,7 @@ def _all(*rules: Rule) -> Rule:
 _SUBCOMMANDS: dict[str, Rule] = {
     "commit": _all(_commit, _final),
     "am": _all(_am, _final, merges.cherry_pick),
+    "apply": _apply,
     "read-tree": merges.read_tree,
     "commit-tree": _commit_tree,
     "push": _push,

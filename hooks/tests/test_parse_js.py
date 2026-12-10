@@ -95,3 +95,98 @@ def test_a_wrong_command_line_is_a_usage_error(arguments: tuple[str, ...]) -> No
     )
     assert done.returncode == 2
     assert "usage:" in done.stderr
+
+
+def test_opencode_and_pi_adapters_forward_edit_and_write_content(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    assert node
+    from tests.repos import commit, repository, write  # noqa: PLC0415 # -- test-only helper
+    from tests.support import LABELS_RECORD  # noqa: PLC0415 # -- test-only fixture
+
+    glossary = "# Glossary\n\n## Core\n\n**Client**:\nA buyer.\n_Avoid_: customer\n"
+    manifest = (ROOT / "skills/adopt/templates/guards/manifest.toml").read_text(encoding="utf-8")
+    repo = repository(
+        tmp_path / "repo",
+        {
+            "guards/manifest.toml": manifest,
+            "GLOSSARY.md": glossary,
+            ".scratch/f/issues/01-a.md": "# 01\n\nStatus: needs-triage\n",
+        },
+    )
+    write(repo, "docs/agents/triage-labels.md", LABELS_RECORD)
+    commit(repo, "docs: triage labels")
+
+    opencode_copy = tmp_path / "opencode-guard.ts"
+    opencode_copy.write_text(
+        (ROOT / "adapters/opencode/ratchet-guard.ts")
+        .read_text(encoding="utf-8")
+        .replace("__RATCHET_PLUGIN_ROOT__", str(ROOT)),
+        encoding="utf-8",
+    )
+    pi_path = ROOT / "adapters/pi/ratchet-guard.ts"
+
+    driver = f"""
+import {{ pathToFileURL }} from "node:url";
+const {{ RatchetGuard }} = await import(pathToFileURL({str(opencode_copy)!r}).href);
+const {{ default: registerPi }} = await import(pathToFileURL({str(pi_path)!r}).href);
+
+const repo = {str(repo)!r};
+const oc = await RatchetGuard({{ directory: repo }});
+await oc["tool.execute.before"](
+  {{ tool: "edit" }},
+  {{
+    args: {{
+      filePath: "GLOSSARY.md",
+      oldString: "_Avoid_: customer",
+      newString: "_Avoid_: customer, user",
+    }},
+  }},
+);
+let ocTicketBlocked = false;
+try {{
+  await oc["tool.execute.before"](
+    {{ tool: "write" }},
+    {{ args: {{ filePath: ".scratch/f/issues/01-a.md", content: "Status: agent:ready\\n" }} }},
+  );
+}} catch (err) {{
+  ocTicketBlocked = String(err).includes("agent:ready");
+}}
+
+const handlers = {{}};
+registerPi({{ on: (name, fn) => {{ handlers[name] = fn; }} }});
+const piAllow = await handlers.tool_call(
+  {{
+    toolName: "edit",
+    input: {{
+      path: "GLOSSARY.md",
+      oldText: "_Avoid_: customer",
+      newText: "_Avoid_: customer, user",
+    }},
+  }},
+  {{ cwd: repo, hasUI: false }},
+);
+const piAsk = await handlers.tool_call(
+  {{
+    toolName: "edit",
+    input: {{
+      path: ".scratch/f/issues/01-a.md",
+      oldText: "needs-triage",
+      newText: "agent:ready",
+    }},
+  }},
+  {{ cwd: repo, hasUI: false }},
+);
+console.log(JSON.stringify({{ ocTicketBlocked, piAllow: piAllow ?? null, piAsk }}));
+"""
+    done = subprocess.run(  # noqa: S603 # -- a fixed argv, no shell
+        [node, "--no-warnings", "--input-type=module", "-e", driver],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert done.stdout.strip() == (
+        '{"ocTicketBlocked":true,"piAllow":null,'
+        '"piAsk":{"block":true,"reason":"Ratchet: This marks a ticket ready for agents to build '
+        "without you, which is yours to decide (01-a.md gets the status `agent:ready`). Allow it? "
+        'No one can approve this in a session without a UI."}}'
+    )

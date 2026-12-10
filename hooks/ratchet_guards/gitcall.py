@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _GLOBAL_VALUES = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_SHORT_VALUES = ("-C", "-c")
 _CONFIG_VALUES = frozenset({"-c", "--config-env"})
 _REPOSITORIES = frozenset({"--git-dir", "--work-tree", "--namespace"})
 
@@ -16,11 +17,15 @@ class Invocation:
     redirected: bool = False
 
 
-def _joined_config(option: str) -> str | None:
-    if option.startswith("--config-env="):
-        return option.partition("=")[2]
-    if option.startswith("-c") and not option.startswith("--") and len(option) > len("-c"):
-        return option[len("-c") :]
+def _option_value(option: str, rest: list[str]) -> tuple[str, str] | None:
+    if option.startswith("--"):
+        name, equals, value = option.partition("=")
+        if equals:
+            return name, value
+    elif option[:2] in _SHORT_VALUES and len(option) > len("-C"):
+        return option[:2], option[len("-C") :]
+    if option in _GLOBAL_VALUES and rest:
+        return option, rest.pop(0)
     return None
 
 
@@ -31,12 +36,12 @@ def invocation(words: Sequence[str], cwd: Path) -> Invocation:
     while rest and rest[0].startswith("-"):
         option = rest.pop(0)
         redirected = redirected or option.partition("=")[0] in _REPOSITORIES
-        joined = _joined_config(option)
-        if joined is not None:
-            configs.append(joined)
-        elif option in _GLOBAL_VALUES and rest:
-            value = rest.pop(0)
-            cwd = cwd / value if option == "-C" else cwd
-            configs.extend([value] if option in _CONFIG_VALUES else [])
+        parsed = _option_value(option, rest)
+        if parsed is not None:
+            name, value = parsed
+            if name == "-C":
+                cwd = cwd / value
+            elif name in _CONFIG_VALUES:
+                configs.append(value)
     subcommand = rest.pop(0) if rest else ""
     return Invocation(cwd, tuple(configs), subcommand, tuple(rest), redirected)

@@ -1992,6 +1992,13 @@ INSTRUCTION_NAMES = [
     ".claude/commands/c.md",
     ".claude/rules/r.md",
     ".Claude/rules/r.md",
+    ".agents/playbooks/ratchet.md",
+    ".agents/playbooks/custom.md",
+    ".gemini/hooks/x",
+    ".codex/hooks.json",
+    ".grok/hooks/x.json",
+    ".opencode/plugins/x.ts",
+    ".pi/agent/x.ts",
 ]
 DEPTHS = [
     "",
@@ -2311,7 +2318,7 @@ def test_the_adoption_writes_no_instruction_file_the_judge_does_not_know() -> No
         token
         for page in skill.glob("*.md")
         for token in re.findall(r"`([^`\s]+)`", page.read_text(encoding="utf-8"))
-        if merge_ready.instructs(token)
+        if not token.startswith("~/") and merge_ready.instructs(token)
     }
     assert copied | named == merge_ready.ADOPTION_WRITES
 

@@ -15,13 +15,14 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from ratchet_guards import events, shell
+from ratchet_guards.early import CI_WATCH_STATE
 from ratchet_guards.hook import PLUGIN_ROOT, repository_root
 from ratchet_guards.refs import MAIN_BRANCHES
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-STATE_NAME = "ratchet-ci-watch.json"
+STATE_NAME = CI_WATCH_STATE
 LOCK_SUFFIX = ".lock"
 IGNORE_FILE = ".ratchet-ignore"
 TTL_SECONDS = 7200.0

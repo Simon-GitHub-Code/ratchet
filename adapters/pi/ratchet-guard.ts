@@ -18,10 +18,22 @@ function run(script: string, payload: object): { ok: boolean; stdout: string; st
   return { ok: result.status === 0, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
+function editInput(args: Record<string, unknown>): Record<string, unknown> {
+  const mapped: Record<string, unknown> = { file_path: args.path ?? args.filePath ?? args.file_path };
+  if (args.content !== undefined) mapped.content = args.content;
+  const oldString = args.old_string ?? args.oldString ?? args.oldText;
+  if (oldString !== undefined) mapped.old_string = oldString;
+  const newString = args.new_string ?? args.newString ?? args.newText;
+  if (newString !== undefined) mapped.new_string = newString;
+  const replaceAll = args.replace_all ?? args.replaceAll;
+  if (replaceAll !== undefined) mapped.replace_all = replaceAll;
+  return mapped;
+}
+
 function decide(toolName: string, input: Record<string, unknown>, cwd: string): Decision | null {
   const tool = TOOLS[toolName];
   if (!tool) return null;
-  const toolInput = tool === "Bash" ? { command: input.command } : { file_path: input.path };
+  const toolInput = tool === "Bash" ? { command: input.command } : editInput(input);
   const payload = { hook_event_name: "PreToolUse", tool_name: tool, tool_input: toolInput, cwd };
   const result = run(GUARD, payload);
   if (!result.ok && !result.stdout.trim()) {

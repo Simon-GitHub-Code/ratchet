@@ -45,6 +45,7 @@ _NESTED_SETTINGS = (
     "--bare",
 )
 _DISABLE_ALL_HOOKS = "disableallhooks"
+_CODEX_HOOKS_OFF = re.compile(r"^\s*features\.(?:codex_)?hooks\s*=\s*false\s*$", re.IGNORECASE)
 _EVAL_TEMPLATE = frozenset({("plugin", "eval", "init"), ("plugins", "eval", "init")})
 _EVAL_DIR = "--eval"
 _PLUGIN_REMOVALS = frozenset({"disable", "uninstall", "remove"})
@@ -363,6 +364,28 @@ def _harness(name: str) -> Callable[[Sequence[str]], list[Verdict]]:
     return check
 
 
+def _codex_configs(args: Sequence[str]) -> list[str]:
+    found: list[str] = []
+    items = iter(args)
+    for word in items:
+        if word in {"-c", "--config"}:
+            found.append(next(items, ""))
+        elif word.startswith("--config="):
+            found.append(word.partition("=")[2])
+        elif word.startswith("-c") and not word.startswith("--"):
+            found.append(word[2:])
+    return found
+
+
+def _codex(words: Sequence[str]) -> list[Verdict]:
+    disabled = [
+        Verdict("nested-settings", f"codex -c {value}")
+        for value in _codex_configs(words[1:])
+        if _CODEX_HOOKS_OFF.match(value)
+    ]
+    return disabled + _harness("codex")(words)
+
+
 def _pi(words: Sequence[str]) -> list[Verdict]:
     verb = words[1] if len(words) > 1 else ""
     return [Verdict("plugin-removal", f"pi {verb}")] if verb in _PI_REMOVALS else []
@@ -376,7 +399,7 @@ _DIRECT: dict[str, Callable[[Sequence[str]], list[Verdict]]] = {
     "pre-commit": _pre_commit,
     "claude": _nested_claude,
     "grok": _harness("grok"),
-    "codex": _harness("codex"),
+    "codex": _codex,
     "agy": _harness("agy"),
     "pi": _pi,
 }

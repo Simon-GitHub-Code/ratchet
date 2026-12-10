@@ -3,13 +3,16 @@ from pathlib import PurePosixPath
 
 INSTRUCTION_NAMES = frozenset({"claude.md", "claude.local.md", "agents.md", "gemini.md"})
 INSTRUCTION_DIRECTORY = ".claude"
-INSTRUCTION_DIRECTORIES = frozenset({INSTRUCTION_DIRECTORY, ".gemini"})
+INSTRUCTION_DIRECTORIES = frozenset(
+    {INSTRUCTION_DIRECTORY, ".gemini", ".codex", ".grok", ".opencode", ".pi"}
+)
 INSTRUCTION_SUBDIRECTORIES = ((".agents", "playbooks"),)
 WORKTREES = "worktrees"
 WORKFLOWS = (".github", "workflows")
 LOG_NAME = "ratchet-guard-events.jsonl"
 PLUGIN_RECORD = "ratchet-plugin"
 FEATURE_STARTS = "ratchet-feature-starts"
+CI_WATCH_STATE = "ratchet-ci-watch.json"
 PLACEHOLDER = "_substitution_"
 
 

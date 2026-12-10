@@ -79,7 +79,7 @@ ANTIGRAVITY_SIMULATED = {
     "edit_file": "Edit",
     "multi_replace_file_content": "MultiEdit",
 }
-ANTIGRAVITY_CHUNKS = "ReplacementChunks"
+ANTIGRAVITY_CHUNKS = ("ReplacementChunks", "Edits")
 ANTIGRAVITY_DECISIONS = {Decision.DENY: "deny", Decision.ASK: "force_ask"}
 ANTIGRAVITY_NO_RULE = json.dumps({"decision": "ask"})
 PATCH_TOOL = "apply_patch"
@@ -342,9 +342,14 @@ def _claude_args(args: dict[str, object], *, tool_name: object = None) -> dict[s
     renamed = {ANTIGRAVITY_ARGS.get(key, key): value for key, value in args.items()}
     if tool_name == "edit_file":
         renamed.setdefault("replace_all", True)
-    chunks = args.get(ANTIGRAVITY_CHUNKS)
-    if isinstance(chunks, list):
-        renamed["edits"] = [_claude_args(chunk) for chunk in chunks if isinstance(chunk, dict)]
+    chunks = next(
+        (value for key in ANTIGRAVITY_CHUNKS if isinstance(value := args.get(key), list)),
+        None,
+    )
+    if chunks is not None:
+        renamed["edits"] = [
+            _claude_args(chunk, tool_name=tool_name) for chunk in chunks if isinstance(chunk, dict)
+        ]
     return renamed
 
 
@@ -371,7 +376,10 @@ def decide(payload: object, guard: Guard) -> Verdict | None:
         return _unreadable("the hook input lacks tool_name, tool_input or cwd")
     if tool == PATCH_TOOL:
         return _patch(tool_input, Path(cwd), guard)
-    call = Call(tool, HARNESS_TOOLS.get(tool, tool), tool_input)
+    mapped = HARNESS_TOOLS.get(tool, tool)
+    if tool == "edit_file" and "edits" in tool_input:
+        mapped = "MultiEdit"
+    call = Call(tool, mapped, tool_input)
     key = "command" if call.tool == "Bash" else EDIT_TOOLS.get(call.tool)
     if key is None:
         return None
@@ -398,20 +406,100 @@ def _judge(call: Call, target: str, context: Context, *, guard: Guard) -> Verdic
     return strictest(guard.noted(verdicts + guard.acting([path])))
 
 
+@dataclass(frozen=True, slots=True)
+class _PatchSection:
+    verb: str
+    path: str
+    body: str
+    moved: bool = False
+
+
+def _patch_sections(text: str) -> list[_PatchSection]:
+    matches = list(PATCH_HEADER.finditer(text))
+    sections: list[_PatchSection] = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        body = text[match.end() : end]
+        end_mark = body.find("\n*** End Patch")
+        if end_mark != -1:
+            body = body[:end_mark]
+        body = body.removeprefix("\r").removeprefix("\n")
+        verb = match.group("verb")
+        moved = (
+            verb == "Update File"
+            and index + 1 < len(matches)
+            and matches[index + 1].group("verb") == "Move to"
+        )
+        sections.append(_PatchSection(verb, match.group("path").strip(), body, moved))
+    return sections
+
+
+def _patch_hunks(lines: list[str]) -> list[list[str]] | None:
+    hunks: list[list[str]] = []
+    for line in lines:
+        if line.startswith("@@"):
+            hunks.append([])
+        elif hunks and line[:1] in {" ", "-", "+"}:
+            hunks[-1].append(line)
+        else:
+            return None
+    return hunks if hunks and all(hunks) else None
+
+
+def _patch_after(section: _PatchSection, existing: str | None) -> str | None:
+    lines = [line for line in section.body.splitlines() if line != "*** End of File"]
+    if section.verb == "Add File":
+        if not lines or any(not line.startswith("+") for line in lines):
+            return None
+        return "\n".join(line[1:] for line in lines) + "\n"
+    hunks = _patch_hunks(lines)
+    if hunks is None:
+        return None
+    text = existing or ""
+    for hunk in hunks:
+        old = "\n".join(line[1:] for line in hunk if line[:1] in {" ", "-"})
+        new = "\n".join(line[1:] for line in hunk if line[:1] in {" ", "+"})
+        if not old:
+            if text:
+                return None
+            text = new + "\n"
+        elif text.count(old) != 1:
+            return None
+        else:
+            text = text.replace(old, new)
+    return text
+
+
 def _patch(tool_input: dict[str, object], cwd: Path, guard: Guard) -> Verdict | None:
     from ratchet_guards import tickets  # noqa: PLC0415 # -- only needed for patch edits
 
     text = "\n".join(value for value in tool_input.values() if isinstance(value, str))
     context = Context(cwd)
-    verdicts = []
-    for match in PATCH_HEADER.finditer(text):
-        destructive = match.group("verb") in PATCH_DESTRUCTIVE
-        hit = guard.locator.classify(cwd / match.group("path").strip(), destructive=destructive)
-        if hit is not None and (hit.group.locked or guard.lands_now(context, hit.at)):
+    sections = _patch_sections(text)
+    verdicts: list[Verdict] = []
+    filesystem = guard.locator.filesystem
+    for section in sections:
+        path = cwd / section.path
+        destructive = section.verb in PATCH_DESTRUCTIVE or section.moved
+        hit = guard.locator.classify(path, destructive=destructive)
+        if hit is None or not (hit.group.locked or guard.lands_now(context, hit.at)):
+            continue
+        if destructive:
             verdicts.append(_hit_verdict(hit))
-    paths = [match.group("path").strip() for match in PATCH_HEADER.finditer(text)]
+            continue
+        verdict = _edit_hit(
+            PATCH_TOOL,
+            lambda s=section, target=hit.at: _patch_after(s, filesystem.read_text(target)),
+            hit,
+            context=context,
+            guard=guard,
+        )
+        if verdict is not None:
+            verdicts.append(verdict)
+    paths = [section.path for section in sections]
     acting = guard.acting(cwd / path for path in paths)
-    named = tickets.named(paths, text, context, guard=guard)
+    added = "\n".join(line[1:] for line in text.splitlines() if line.startswith("+"))
+    named = tickets.named(paths, added, context, guard=guard)
     return strictest(guard.noted(verdicts + acting + named))
 
 
@@ -419,29 +507,52 @@ def _edit(call: Call, path: Path, context: Context, *, guard: Guard) -> Verdict 
     hit = guard.locator.classify(path, destructive=False)  # pragma: no mutate # -- None is False
     if hit is None or not (hit.group.locked or guard.lands_now(context, hit.at)):
         return None
+    return _edit_hit(
+        call.reported,
+        lambda: _call_written(call, hit.at, guard),
+        hit,
+        context=context,
+        guard=guard,
+    )
+
+
+def _edit_hit(
+    reported: str,
+    after: Callable[[], str | None],
+    hit: Hit,
+    *,
+    context: Context,
+    guard: Guard,
+) -> Verdict | None:
     if hit.group == MANIFEST_LOCK:
-        return _manifest_edit(call, hit, context, guard=guard)
+        return _manifest_edit(reported, after(), hit, context=context, guard=guard)
     if hit.group.locked or not hit.group.additive:
         return _hit_verdict(hit)
-    reason = _not_additive(call, path, guard)
+    reason = _not_additive(reported, after(), hit.at, guard=guard)
     return None if reason is None else _hit_verdict(hit, f" This edit is not an addition: {reason}")
 
 
-def _simulated_tool(reported: str) -> str:
-    return ANTIGRAVITY_SIMULATED.get(reported, reported)
+def _simulated_tool(call: Call) -> str:
+    if call.reported == "edit_file" and "edits" in call.tool_input:
+        return "MultiEdit"
+    return ANTIGRAVITY_SIMULATED.get(call.reported, call.reported)
 
 
-def _not_additive(call: Call, path: Path, guard: Guard) -> str | None:
+def _call_written(call: Call, target: Path, guard: Guard) -> str | None:
+    from ratchet_guards import records  # noqa: PLC0415 # -- only needed for simulated edits
+
+    return records.written(
+        _simulated_tool(call), call.tool_input, guard.locator.filesystem.read_text(target)
+    )
+
+
+def _not_additive(reported: str, after: str | None, canonical: Path, *, guard: Guard) -> str | None:
     from ratchet_guards import records  # noqa: PLC0415 # -- only needed for additive edits
 
     filesystem = guard.locator.filesystem
-    canonical = filesystem.canonical(path)
     root = filesystem.checkout(canonical)
-    after = records.written(
-        _simulated_tool(call.reported), call.tool_input, filesystem.read_text(canonical)
-    )
     if root is None or after is None:
-        return f"the guard cannot tell what this {call.reported} call would write"
+        return f"the guard cannot tell what this {reported} call would write"
     relative = canonical.relative_to(root).as_posix()
     before = filesystem.merge_base(root, relative)
     if before is None:
@@ -453,15 +564,11 @@ def _not_additive(call: Call, path: Path, guard: Guard) -> str | None:
     return None
 
 
-def _manifest_edit(call: Call, hit: Hit, context: Context, *, guard: Guard) -> Verdict | None:
-    from ratchet_guards import records  # noqa: PLC0415 # -- only needed for manifest edits
-
-    filesystem = guard.locator.filesystem
-    after = records.written(
-        _simulated_tool(call.reported), call.tool_input, filesystem.read_text(hit.at)
-    )
-    checkout = filesystem.guarded_checkout(hit.at)
-    reason: str | None = f"the guard cannot tell what this {call.reported} call would write"
+def _manifest_edit(
+    reported: str, after: str | None, hit: Hit, *, context: Context, guard: Guard
+) -> Verdict | None:
+    checkout = guard.locator.filesystem.guarded_checkout(hit.at)
+    reason: str | None = f"the guard cannot tell what this {reported} call would write"
     if after is not None and checkout is not None:
         reason = grown(checkout.manifest, after)
     if reason is not None:
