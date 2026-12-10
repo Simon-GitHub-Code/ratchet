@@ -1,5 +1,6 @@
 import json
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -331,3 +332,251 @@ def test_cross_runtime_plugin_paths_support_codex_pi_grok_and_opencode(tmp_path:
         companions.plugin_root("impeccable", home=opencode_home, environ={"OPENCODE_CONFIG": "x"})
         == oc_plug
     )
+
+
+def test_standalone_config_and_discover_are_silent_with_zero_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.delenv(companions.USER_CONFIG_ENV, raising=False)
+
+    cfg = companions.resolve_config(root=repo, home=home, environ={})
+    assert cfg.worker_preamble == ""
+    assert cfg.preamble_lines == ()
+    assert cfg.roles == {}
+    assert cfg.playbooks == ()
+    assert cfg.warnings == ()
+    assert cfg.user_config is None
+    assert cfg.repo_config is None
+    assert companions.worker_preamble(root=repo, home=home, environ={}) == ""
+    assert companions.stage_roles(root=repo, home=home, environ={}) == {}
+    assert companions.discover_plugins(home=home, environ={}) == {}
+    assert companions.discover_snippet(home=home, environ={}) == ""
+
+    assert companions.main(["companions.py", "--preamble", "--home", str(home)]) == 0
+    assert capsys.readouterr().out == ""
+    assert companions.main(["companions.py", "--roles", "--home", str(home)]) == 0
+    assert json.loads(capsys.readouterr().out) == {}
+    assert companions.main(["companions.py", "--discover", "--home", str(home)]) == 0
+    assert capsys.readouterr().out == ""
+    assert (
+        companions.main(["companions.py", "--config", "--home", str(home), "--root", str(repo)])
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["worker_preamble"] == ""
+    assert payload["roles"] == {}
+    assert payload["warnings"] == []
+    assert payload["user_config"] is None
+    assert payload["repo_config"] is None
+
+
+def _seed_merge_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    acme = home / ".claude/plugins/cache/org/acme/1.2.0"
+    for slug, desc in (
+        ("spec-craft", "Write specs"),
+        ("code-review", "Review diffs"),
+        ("write-tdd", "Build features"),
+        ("fix-bug", "Fix defects"),
+    ):
+        write_skill(acme, slug, desc)
+    (home / ".claude/plugins/cache/not-a-dir").write_text("x", encoding="utf-8")
+    (home / ".claude/plugins/cache/org/not-a-dir").write_text("x", encoding="utf-8")
+    (home / ".claude/plugins/cache/org/ratchet/1.0.0/skills").mkdir(parents=True)
+    (home / ".claude/plugins/cache/org/empty-plug/1.0.0").mkdir(parents=True)
+    (home / ".gemini/config/plugins/agy-extra/skills").mkdir(parents=True)
+    (home / ".gemini/config/plugins/ratchet/skills").mkdir(parents=True)
+    (home / ".gemini/config/plugins/readme.txt").write_text("x", encoding="utf-8")
+    for path, name in (
+        (repo / ".agents/skills/local-holdout/SKILL.md", "local-holdout"),
+        (home / ".claude/skills/user-ui/SKILL.md", "user-ui"),
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: {name}\n---\n", encoding="utf-8")
+    user_worker = home / "rules/worker.md"
+    user_worker.parent.mkdir(parents=True)
+    user_worker.write_text("worker rules\n", encoding="utf-8")
+    repo_worker = repo / "docs/team-worker.md"
+    repo_worker.parent.mkdir(parents=True)
+    repo_worker.write_text("team rules\n", encoding="utf-8")
+    playbook = repo / ".agents/playbooks/ratchet.md"
+    playbook.parent.mkdir(parents=True)
+    playbook.write_text("playbook\n", encoding="utf-8")
+    return home, repo, user_worker, repo_worker
+
+
+def test_user_and_repo_config_merge_preambles_roles_and_graceful_skips(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(companions.USER_CONFIG_ENV, raising=False)
+    home, repo, user_worker, repo_worker = _seed_merge_fixture(tmp_path)
+    (repo / "ratchet.toml").write_text(
+        "[companions]\n"
+        'worker_preamble_files = ["docs/team-worker.md", "docs/missing-advisory.md"]\n'
+        'worker_preamble_lines = ["Repo advisory line", "User inline line"]\n'
+        'playbooks = [".agents/playbooks/ratchet.md", ".agents/playbooks/missing.md"]\n'
+        "[companions.roles]\n"
+        'spec = ["acme:spec-craft", "missing-plugin:spec"]\n'
+        'holdout = "local-holdout"\n'
+        'review = ["acme:code-review", "ghost:audit"]\n'
+        'write = "missing-plugin:nope"\n'
+        'codebase_design = "acme:spec-craft"\n',
+        encoding="utf-8",
+    )
+    user_cfg = home / ".ratchet/config.toml"
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text(
+        'worker_preamble_files = ["~/rules/worker.md", "~", "missing-rel.md"]\n'
+        'worker_preamble_lines = ["User inline line", ""]\n'
+        "[companions.roles]\n"
+        'spec = ["acme:write-tdd", "acme:write-tdd", "missing-user:skill"]\n'
+        'review = ""\n'
+        'critic = ["fix-bug", "uninstalled-plain"]\n'
+        'ui = "user-ui"\n'
+        'tdd = "acme:write-tdd"\n'
+        "code_review = []\n"
+        "bad_type = 42\n",
+        encoding="utf-8",
+    )
+    cfg = companions.resolve_config(root=repo, home=home, environ={})
+    assert cfg.user_config == user_cfg
+    assert cfg.repo_config == repo / "ratchet.toml"
+    assert cfg.preamble_lines == (
+        f"Read {user_worker.resolve()} before anything else.",
+        "User inline line",
+        f"Read {repo_worker.resolve()} before anything else.",
+        "Repo advisory line",
+    )
+    assert cfg.roles["spec"] == ("acme:write-tdd",)
+    assert cfg.roles["holdout"] == ("local-holdout",)
+    assert "review" not in cfg.roles
+    assert "write" not in cfg.roles
+    assert cfg.roles["critic"] == ("fix-bug",)
+    assert cfg.roles["ui"] == ("user-ui",)
+    assert cfg.playbooks == (".agents/playbooks/ratchet.md",)
+    assert any("missing worker preamble file" in w for w in cfg.warnings)
+    assert any("missing-user:skill" in w for w in cfg.warnings)
+    assert any("uninstalled-plain" in w for w in cfg.warnings)
+    assert not any("missing-advisory.md" in w for w in cfg.warnings)
+    assert not any("missing-plugin:spec" in w for w in cfg.warnings)
+    mapped = companions.pipeline_map(root=repo, home=home, environ={})
+    assert (mapped["tdd"], mapped["codebase_design"], mapped["code_review"]) == (
+        "acme:write-tdd",
+        "acme:spec-craft",
+        "",
+    )
+    assert companions.stage_roles(root=repo, home=home, environ={}) == {
+        "spec": ["acme:write-tdd"],
+        "holdout": ["local-holdout"],
+        "critic": ["fix-bug"],
+        "ui": ["user-ui"],
+    }
+    assert companions.resolve_config(home=home, environ={}).roles["ui"] == ("user-ui",)
+
+
+def test_user_config_env_override_malformed_toml_and_json_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, repo, user_worker, _repo_worker = _seed_merge_fixture(tmp_path)
+    override_cfg = tmp_path / "custom-config.toml"
+    override_cfg.write_text('worker_preamble_lines = ["From env override"]\n', encoding="utf-8")
+    monkeypatch.setenv(companions.USER_CONFIG_ENV, str(override_cfg))
+    assert companions.user_config_path(home=home) == override_cfg
+    assert companions.worker_preamble(home=home) == "From env override"
+    assert companions.main(["companions.py", "--preamble", "--home", str(home)]) == 0
+    assert capsys.readouterr().out.strip() == "From env override"
+
+    override_cfg.write_text("not valid = [toml\n", encoding="utf-8")
+    broken = companions.resolve_config(home=home)
+    assert broken.user_config == override_cfg
+    assert any("unreadable TOML" in w for w in broken.warnings)
+
+    override_cfg.write_text('[companions]\nroles = "not-a-table"\n', encoding="utf-8")
+    assert companions.resolve_config(home=home).roles == {}
+
+    monkeypatch.delenv(companions.USER_CONFIG_ENV, raising=False)
+    user_cfg = home / ".ratchet/config.toml"
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text(
+        'worker_preamble_files = ["~/rules/worker.md"]\n'
+        '[companions.roles]\nspec = "acme:write-tdd"\n',
+        encoding="utf-8",
+    )
+    assert (
+        companions.main(["companions.py", "--json", "--home", str(home), "--root", str(repo)]) == 0
+    )
+    as_json = json.loads(capsys.readouterr().out)
+    assert as_json["worker_preamble"] == f"Read {user_worker.resolve()} before anything else."
+    assert as_json["roles"]["spec"] == ["acme:write-tdd"]
+
+
+def test_discover_plugins_and_opt_in_snippet_across_custom_and_legacy_plugins(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "home"
+    acme = home / ".claude/plugins/cache/acme-market/acme/2.0.0"
+    write_skill(acme, "architect-plan", "Sketch architecture")
+    write_skill(acme, "code-review", "Review code")
+    write_skill(acme, "owner-only", "Owner skill", user_only=True)
+    write_skill(acme, "unrelated", "Other tool")
+    worker = acme / "skills/core/worker.md"
+    worker.parent.mkdir(parents=True, exist_ok=True)
+    worker.write_text("Always verify.\n", encoding="utf-8")
+    (acme / "skills/dir-named/worker.md").mkdir(parents=True)
+
+    pstack = home / ".gemini/config/plugins/pstack"
+    write_skill(pstack, "architect", "sketch types module structure")
+
+    bad_override = tmp_path / "no-skills"
+    bad_override.mkdir()
+    good_override = tmp_path / "custom"
+    write_skill(good_override, "frontend-ui", "Design UI")
+    discovered = companions.discover_plugins(
+        home=home,
+        overrides={"bad": bad_override, "custom": good_override},
+        environ={},
+    )
+    assert {"acme", "pstack", "custom"} <= set(discovered)
+    assert "bad" not in discovered
+
+    snippet = companions.discover_snippet(
+        home=home, overrides={"custom": good_override}, environ={}
+    )
+    parsed = tomllib.loads(snippet)
+    assert parsed["worker_preamble_files"] == [str(worker)]
+    assert "acme:architect-plan" in parsed["companions"]["roles"]["spec"]
+    assert "pstack:architect" in parsed["companions"]["roles"]["spec"]
+    assert "acme:code-review" in parsed["companions"]["roles"]["review"]
+    assert "custom:frontend-ui" in parsed["companions"]["roles"]["ui"]
+    assert all(
+        "owner-only" not in s for bucket in parsed["companions"]["roles"].values() for s in bucket
+    )
+    assert companions.main(["companions.py", "--discover", "--home", str(home)]) == 0
+    assert "worker_preamble_files" in capsys.readouterr().out
+
+
+def test_discover_snippet_handles_unmapped_and_roles_only_plugins(tmp_path: Path) -> None:
+    plain_home = tmp_path / "plain-home"
+    write_skill(plain_home / ".gemini/config/plugins/plain", "misc-helper", "General helper")
+    plain_snippet = companions.discover_snippet(home=plain_home, environ={})
+    assert tomllib.loads(plain_snippet) == {"companions": {"roles": {}}}
+    assert "plain" in plain_snippet
+
+    roles_only_home = tmp_path / "roles-only"
+    write_skill(roles_only_home / ".gemini/config/plugins/team", "holdout-check", "Holdout check")
+    roles_only_snippet = companions.discover_snippet(home=roles_only_home, environ={})
+    assert tomllib.loads(roles_only_snippet) == {
+        "companions": {"roles": {"holdout": ["team:holdout-check"]}}
+    }

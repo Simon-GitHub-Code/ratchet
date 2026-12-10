@@ -20,7 +20,7 @@ from ratchet_guards import splits
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-INHERITED = ("## Parent", "## Conjecture", "## Operability")
+INHERITED = ("## Parent", "## Intent & Invariants", "## Conjecture", "## Operability")
 PARENT_TO_LINE_END = re.compile(f"{preflight.PARENT_LINE.pattern}.*", preflight.PARENT_LINE.flags)
 SLUG = re.compile(r"[^a-z0-9]+")
 

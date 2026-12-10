@@ -474,3 +474,82 @@ def test_doctor_section_appends_action_when_not_green(
     section = audit.hook_latency_section(tmp_path, PLUGIN)
     assert section.status == "warn"
     assert section.items == ("guard=80ms", "next: run /ratchet:doctor")
+
+
+def test_adr_tripwires_section_covers_empty_ok_skipped_no_data_tripped_and_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert audit.adr_tripwires_section(tmp_path) == audit.Section(
+        "adr-tripwires", "green", "no ADR tripwires declared"
+    )
+    adr_dir = tmp_path / "docs/adr"
+    adr_dir.mkdir(parents=True)
+    (adr_dir / "0001-mixed.md").write_text(
+        "---\n"
+        "status: accepted\n"
+        "tripwires:\n"
+        "  - kind: telemetry\n"
+        "    metric: gate_p95_seconds\n"
+        "    gate: test\n"
+        '    op: ">"\n'
+        "    threshold: 10.0\n"
+        "  - kind: telemetry\n"
+        "    metric: flake_rate\n"
+        '    op: ">"\n'
+        "    threshold: 0.1\n"
+        "  - kind: command\n"
+        '    command: ["python3", "-c", "print(1)"]\n'
+        "---\n# Mixed\n",
+        encoding="utf-8",
+    )
+    timing = tmp_path / ".ratchet/timing.jsonl"
+    timing.parent.mkdir(parents=True)
+    timing.write_text(json.dumps({"key": "test", "seconds": 2.0, "exit": 0}) + "\n")
+    green = audit.adr_tripwires_section(tmp_path)
+    assert green.status == "green"
+    assert green.summary == "1 ok, 1 no-data, 1 skipped (--run-tripwire-commands)"
+
+    green_ran = audit.adr_tripwires_section(tmp_path, run_commands=True)
+    assert green_ran.status == "green"
+    assert green_ran.summary == "2 ok, 1 no-data"
+
+    (adr_dir / "0002-only-ok.md").write_text(
+        "---\nstatus: accepted\ntripwire:\n  kind: telemetry\n  metric: gate_duration_seconds\n"
+        '  gate: test\n  op: ">"\n  threshold: 10.0\n---\n# Ok\n',
+        encoding="utf-8",
+    )
+    (adr_dir / "0001-mixed.md").unlink()
+    only_ok = audit.adr_tripwires_section(tmp_path)
+    assert only_ok == audit.Section("adr-tripwires", "green", "1 ok")
+
+    (adr_dir / "0003-bad.md").write_text(
+        "---\n"
+        "status: accepted\n"
+        "tripwires:\n"
+        "  - kind: telemetry\n"
+        "    metric: gate_p95_seconds\n"
+        "    gate: test\n"
+        '    op: ">"\n'
+        "    threshold: 1.0\n"
+        "  - kind: nope\n"
+        "---\n# Bad\n",
+        encoding="utf-8",
+    )
+    red = audit.adr_tripwires_section(tmp_path)
+    assert red.status == "red"
+    assert red.summary == "1 tripped, 1 error(s), 1 ok"
+    assert any(item.startswith("refuted (tripped): docs/adr/0003-bad.md:") for item in red.items)
+    assert any(item.startswith("invalid tripwire: docs/adr/0003-bad.md:") for item in red.items)
+
+    code = audit.main(
+        [
+            "audit.py",
+            "--root",
+            str(tmp_path),
+            "--area",
+            "lifecycle",
+            "--run-tripwire-commands",
+        ]
+    )
+    assert code == 1
+    assert "adr-tripwires" in capsys.readouterr().out

@@ -296,6 +296,14 @@ jobs:
         with:
           tool: cargo-llvm-cov
         if: needs.lane.outputs.lane == 'full'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with: { enable-cache: true, cache-dependency-glob: uv.lock }
+        if: needs.lane.outputs.lane == 'full'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 24 }
+        if: needs.lane.outputs.lane == 'full'
+      - run: uv sync --frozen
+        if: needs.lane.outputs.lane == 'full'
       - run: python3 scripts/budget.py rust-lint --over report --report .ratchet/timing.jsonl -- just rust-lint
         if: needs.lane.outputs.lane == 'full'
       - run: python3 scripts/budget.py rust-test --over report --report .ratchet/timing.jsonl -- just rust-test
@@ -332,6 +340,34 @@ jobs:
           median_ms = statistics.median(samples)
           print(f"ratchet --version median={median_ms:.2f}ms output={done.stdout.strip()}")
           assert median_ms < 10.0, f"startup median {median_ms:.2f}ms exceeded 10ms"
+
+          cwd = str(Path.cwd())
+          pre_payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "echo hi"}, "cwd": cwd})
+          sess_payload = json.dumps({"hook_event_name": "SessionStart", "cwd": cwd})
+          with tempfile.TemporaryFile("w+") as pre_in, tempfile.TemporaryFile("w+") as sess_in:
+              pre_in.write(pre_payload)
+              pre_in.flush()
+              sess_in.write(sess_payload)
+              sess_in.flush()
+              pre_samples = []
+              for _ in range(20):
+                  pre_in.seek(0)
+                  t0 = time.perf_counter()
+                  subprocess.run([str(binary), "hook", "pre-tool"], stdin=pre_in, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                  pre_samples.append((time.perf_counter() - t0) * 1000.0)
+              pre_median = statistics.median(pre_samples)
+              print(f"ratchet hook pre-tool (echo hi) median={pre_median:.2f}ms")
+              assert pre_median < 5.0, f"pre-tool median {pre_median:.2f}ms exceeded 5ms"
+
+              sess_samples = []
+              for _ in range(20):
+                  sess_in.seek(0)
+                  t0 = time.perf_counter()
+                  subprocess.run([str(binary), "hook", "session-start"], stdin=sess_in, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                  sess_samples.append((time.perf_counter() - t0) * 1000.0)
+              sess_median = statistics.median(sess_samples)
+              print(f"ratchet hook session-start median={sess_median:.2f}ms")
+              assert sess_median < 20.0, f"session-start median {sess_median:.2f}ms exceeded 20ms"
 
           version = json.loads(Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
           asset = f"ratchet-{version}-linux-x86_64.tar.gz"
@@ -377,6 +413,7 @@ jobs:
                   server.server_close()
                   thread.join(timeout=5)
           PY
+          RATCHET_REQUIRE_RUST_PARITY=1 RATCHET_BIN="$(pwd)/target/release/ratchet" uv run --frozen pytest hooks/tests/test_golden_parity.py
         if: needs.lane.outputs.lane == 'full'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'

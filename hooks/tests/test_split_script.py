@@ -683,3 +683,13 @@ def test_split_and_judge_accept_numbered_and_bullet_acceptance_criteria(tmp_path
     bodies = {child: (tmp_path / child).read_text(encoding="utf-8") for child in children}
     change(tmp_path, bodies, record=False)
     assert judged(tmp_path) == []
+
+
+def test_split_inherits_intent_and_invariants_section() -> None:
+    parent = preflight.local_ticket(
+        PARENT_REF,
+        f"{PARENT}\n## Intent & Invariants\n\nPreserve atomic writes; check fails on partial.\n",
+    )
+    body, _ = split.child_body(parent, split.parts_of(HALVES)[0], waits=[], label="ready-for-agent")
+    assert "## Intent & Invariants" in body
+    assert "Preserve atomic writes" in body

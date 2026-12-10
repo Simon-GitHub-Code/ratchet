@@ -15,11 +15,13 @@ import run_checkpoint
 from tests.repos import branch, commit, repository, write
 from tests.test_pipeline import (
     CHECKED,
+    CRITIQUED,
     IMPLEMENTED,
     PREFLIGHT,
     REJUDGE,
     REVIEW,
     SPECIFIED,
+    _quoted,
     _run,
 )
 
@@ -442,3 +444,191 @@ def test_pipeline_py_blocks_cleanly_when_runtime_or_js_is_missing(
         )
         == PIPELINE_JS.resolve()
     )
+
+
+def _seed_companion_pipeline_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, str]:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    worker = home / "ops/worker.md"
+    worker.parent.mkdir(parents=True)
+    worker.write_text("Worker rules.\n", encoding="utf-8")
+    acme = home / ".gemini/config/plugins/acme"
+    for slug in (
+        "acme-spec",
+        "acme-holdout",
+        "acme-write",
+        "acme-critic",
+        "acme-review",
+        "acme-fix",
+        "acme-ui",
+    ):
+        skill_file = acme / "skills" / slug / "SKILL.md"
+        skill_file.parent.mkdir(parents=True, exist_ok=True)
+        skill_file.write_text(f"---\nname: {slug}\n---\n", encoding="utf-8")
+    (repo / "ratchet.toml").write_text(
+        "[companions.roles]\n"
+        'spec = "ghost:missing-spec"\n'
+        'holdout = "acme:acme-holdout"\n'
+        'write = ["acme:acme-write", "ghost:missing-write"]\n'
+        'critic = "acme:acme-critic"\n'
+        'review = "acme:acme-review"\n'
+        'fix = "acme:acme-fix"\n'
+        'ui = "acme:acme-ui"\n',
+        encoding="utf-8",
+    )
+    user_cfg = home / ".ratchet/config.toml"
+    user_cfg.parent.mkdir(parents=True)
+    user_cfg.write_text(
+        'worker_preamble_files = ["~/ops/worker.md", "~/ops/missing.md"]\n'
+        '[companions.roles]\nspec = "acme:acme-spec"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("RATCHET_USER_CONFIG", str(user_cfg))
+    return repo, f"Read {worker.resolve()} before anything else."
+
+
+def _ui_pipeline_answers() -> dict[str, Any]:
+    ui_verified = {
+        **IMPLEMENTED,
+        "visualVerification": {
+            "applicable": True,
+            "command": "just preview",
+            "surfaces": [
+                {
+                    "target": "/",
+                    "screenshot": "scratch/s.png",
+                    "observation": "Verified layout",
+                }
+            ],
+            "defectsFixed": [],
+        },
+    }
+    owed_finding = _quoted(
+        {**CRITIQUED, "findings": [{"severity": "major", "title": "edge defect"}]}
+    )
+    return {
+        "preflight": {**PREFLIGHT, "critic": True},
+        "spec": {**SPECIFIED, "touchesUI": True},
+        "ticket-check": CHECKED,
+        "implement": ui_verified,
+        "critique": owed_finding,
+        "fix-1": ui_verified,
+        "critique-1": CRITIQUED,
+        "review": REVIEW,
+    }
+
+
+def test_pipeline_js_and_py_inject_worker_preamble_line_1_and_stage_role_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, expected_line1 = _seed_companion_pipeline_env(tmp_path, monkeypatch)
+    workflow_args = {"ref": "4", "branch": "feature/4-thing", "base": "main", "root": str(repo)}
+    answers = _ui_pipeline_answers()
+
+    js_out = _run(workflow_args, **answers)
+    assert js_out["result"]["verdict"] == "approve"
+    for label, prompt in js_out["prompts"].items():
+        assert prompt.splitlines()[0] == expected_line1, label
+        assert "ghost:" not in prompt
+    assert "acme:acme-spec" in js_out["prompts"]["spec"]
+    assert "acme:acme-holdout" in js_out["prompts"]["spec"]
+    assert "acme:acme-holdout" in js_out["prompts"]["ticket-check"]
+    assert "acme:acme-write" in js_out["prompts"]["implement"]
+    assert "acme:acme-ui" in js_out["prompts"]["implement"]
+    assert "acme:acme-critic" in js_out["prompts"]["critique"]
+    assert "acme:acme-fix" in js_out["prompts"]["fix-1"]
+    assert "acme:acme-review" in js_out["prompts"]["review"]
+
+    ns = load_pipeline_module()
+    py_prompts: dict[str, str] = {}
+    py_kwargs: list[dict[str, object]] = []
+
+    async def capture_agent(prompt: str, **kwargs: object) -> object:
+        role = str(kwargs.get("role") or "")
+        py_prompts[role] = prompt
+        py_kwargs.append(dict(kwargs))
+        return answers.get(role)
+
+    py_result = asyncio.run(
+        ns["run_pipeline"](
+            workflow_args,
+            agent=capture_agent,
+            phase=lambda _: None,
+            log=lambda *_: None,
+            pipeline_js=PIPELINE_JS,
+            inject_stance=True,
+            direct_preflight=False,
+        )
+    )
+    assert py_result["verdict"] == "approve"
+    for label, prompt in py_prompts.items():
+        assert prompt.splitlines()[0] == expected_line1, label
+        assert prompt.count(expected_line1) == 1, label
+        assert "## The stance" in prompt, label
+    for call in py_kwargs:
+        assert not (
+            {"allowed_tools", "disallowed_tools", "disable_plugins", "disable_mcp"} & set(call)
+        )
+
+
+def test_pipeline_rejudge_cifix_and_standalone_companion_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, expected_line1 = _seed_companion_pipeline_env(tmp_path, monkeypatch)
+    rejudge_args = {
+        "ref": "4",
+        "branch": "feature/4-thing",
+        "root": str(repo),
+        "rejudge": {**REJUDGE},
+    }
+    rejudge_out = _run(rejudge_args, **{"review-again": REVIEW})
+    assert rejudge_out["prompts"]["review-again"].splitlines()[0] == expected_line1
+    assert "acme:acme-review" in rejudge_out["prompts"]["review-again"]
+
+    ci_args = {
+        "ref": "4",
+        "branch": "feature/4-thing",
+        "root": str(repo),
+        "ciFix": {
+            "slug": "thing",
+            "specPath": "docs/features/thing/spec.md",
+            "failureCard": "Job: test\nStep: run\nAssertionError",
+        },
+    }
+    ci_answer = {
+        "fixed": True,
+        "transientRetryUsed": False,
+        "filesChanged": ["src/a.py"],
+        "checkPasses": True,
+        "checkOutput": "green",
+        "remainingFailureCard": "",
+        "disputes": [],
+        "notes": "fixed",
+    }
+    ci_out = _run(ci_args, **{"ci-fix-1": ci_answer, "review-ci": REVIEW})
+    assert ci_out["prompts"]["ci-fix-1"].splitlines()[0] == expected_line1
+    assert "acme:acme-fix" in ci_out["prompts"]["ci-fix-1"]
+    assert ci_out["prompts"]["review-ci"].splitlines()[0] == expected_line1
+    assert "acme:acme-review" in ci_out["prompts"]["review-ci"]
+
+    empty_home = tmp_path / "standalone-home"
+    empty_home.mkdir()
+    empty_repo = tmp_path / "standalone-repo"
+    empty_repo.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("RATCHET_USER_CONFIG", str(empty_home / ".ratchet/config.toml"))
+    standalone_js = _run(
+        {"ref": "4", "branch": "feature/4-thing", "base": "main", "root": str(empty_repo)},
+        preflight={**PREFLIGHT, "critic": False},
+        spec=SPECIFIED,
+        **{"ticket-check": CHECKED, "implement": IMPLEMENTED, "review": REVIEW},
+    )
+    assert standalone_js["result"]["verdict"] == "approve"
+    joined = "\n".join(standalone_js["prompts"].values())
+    assert "Configured companion skills" not in joined
+    assert "before anything else." not in joined
+    assert "acme:" not in joined

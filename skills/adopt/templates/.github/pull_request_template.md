@@ -13,8 +13,8 @@
 
 **Blast Radius:** <one-word description>
 
-## Conjecture
-What this change claims, and the observation that would show it wrong. Each assumption made where the ticket was silent, with its refuter: the owner counters one here if it is wrong. For a fix: the alternative explanation considered, and the check that eliminated it.
+## Intent & Invariants
+What this change intends to do, the invariants that must hold, and the falsification check or holdout that would catch a failure. List each assumption made where the ticket was silent so the owner can override it here. For a fix: the competing hypotheses considered and the discriminating check that eliminated the others.
 
 ## Operability
 The feature flag that gates the new behaviour and its default, or why there is none (such as the owner's choice to have it appear before deployment). The telemetry added: the span, metric or log that shows this working in production. What the security and load gates ran against it.

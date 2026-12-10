@@ -69,11 +69,14 @@ COMMANDS: tuple[CommandDoc, ...] = (
         ("status", "feature", "drain"),
     ),
     CommandDoc(
-        "conjecture",
+        "spec",
         "Daily Work",
-        "Draft the conjecture, operability block, and size estimate for a spec or ticket.",
-        "/ratchet:conjecture <ticket-or-spec>",
-        ("/ratchet:conjecture #42", "/ratchet:conjecture .scratch/auth/spec.md"),
+        (
+            "Draft Intent & Invariants, falsification checks, operability, and size for a spec"
+            " or ticket."
+        ),
+        "/ratchet:spec <ticket-or-spec>",
+        ("/ratchet:spec #42", "/ratchet:spec .scratch/auth/spec.md"),
         ("feature", "drain"),
     ),
     CommandDoc(
@@ -82,7 +85,7 @@ COMMANDS: tuple[CommandDoc, ...] = (
         "Build a single agent-ready ticket end-to-end through the Ratchet pipeline.",
         "/ratchet:feature <ticket>",
         ("/ratchet:feature #42", "/ratchet:feature .scratch/auth/issues/01-login.md"),
-        ("drain", "conjecture", "next"),
+        ("drain", "spec", "next"),
     ),
     CommandDoc(
         "drain",
@@ -170,8 +173,15 @@ COMMANDS: tuple[CommandDoc, ...] = (
     ),
 )
 
-BY_NAME: dict[str, CommandDoc] = {doc.name: doc for doc in COMMANDS}
-WORKFLOW_MAP = "init -> adopt -> conjecture -> feature / drain -> status & next -> audit / upgrade"
+ALIASES: dict[str, str] = {"conjecture": "spec"}
+BY_NAME: dict[str, CommandDoc] = {
+    **{doc.name: doc for doc in COMMANDS},
+    **{
+        alias: next(doc for doc in COMMANDS if doc.name == target)
+        for alias, target in ALIASES.items()
+    },
+}
+WORKFLOW_MAP = "init -> adopt -> spec -> feature / drain -> status & next -> audit / upgrade"
 
 
 def normalize_command(raw: str) -> str:

@@ -27,7 +27,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 from ratchet_guards import splits
 from ratchet_guards.tickets import TICKET_SUFFIX, TICKETS_DIRECTORY, TRACKER_DIRECTORY
 
+INTENT = "## Intent & Invariants"
 CONJECTURE = "## Conjecture"
+SPEC_HEADINGS = (INTENT, CONJECTURE)
 OPERABILITY = "## Operability"
 SIZE = "## Size"
 OPERABILITY_LINES = (
@@ -98,12 +100,12 @@ Runner = Callable[[Sequence[str]], str | None]
 PRODUCES = {
     "open": "a closed ticket is done or rejected; pick an open one",
     "conjecture": (
-        "the owner adds `## Conjecture` to the ticket, or to its parent spec:"
-        " `/ratchet:conjecture <ticket>` drafts it (the approach, the observation that would"
-        " refute it, the alternatives and the criticism that kills each)"
+        "the owner adds `## Intent & Invariants` (or legacy `## Conjecture`) to the ticket, or to"
+        " its parent spec: `/ratchet:spec <ticket>` drafts it (the approach, invariants,"
+        " falsification check, and rejected alternatives)"
     ),
     "operability": (
-        "`/ratchet:conjecture <ticket>` writes `## Operability` on the ticket, or on its parent"
+        "`/ratchet:spec <ticket>` writes `## Operability` on the ticket, or on its parent"
         " spec for all its tickets, from the binding and the record"
     ),
     "parent": (
@@ -202,7 +204,10 @@ class Ticket:
 
     @property
     def conjecture(self) -> str | None:
-        return section(self.body, CONJECTURE) if CONJECTURE in self.body else None
+        for heading in SPEC_HEADINGS:
+            if heading in self.body:
+                return section(self.body, heading)
+        return None
 
 
 @dataclass(frozen=True)
@@ -247,6 +252,8 @@ class Report:
     start: publish_check.Start | None = None
     named_gates: list[NamedGate] = field(default_factory=list)
     companions: dict[str, str] = field(default_factory=companions.pipeline_map)
+    worker_preamble: str = ""
+    role_skills: dict[str, list[str]] = field(default_factory=dict)
 
     def fail(self, check: str, detail: str, produce: str = "") -> None:
         self.ok = False
@@ -418,18 +425,19 @@ def conjecture_failure(ticket: Ticket, root: Path, gh: Runner) -> str | None:
     if own is not None:
         if states_a_conjecture(own):
             return None
-        return f"{ticket.ref}: `{CONJECTURE}` states no conjecture"
+        heading = INTENT if INTENT in ticket.body else CONJECTURE
+        return f"{ticket.ref}: `{heading}` states no intent or invariants"
     parent_ref = parent_of(ticket, root)
     if parent_ref is None:
-        return f"{ticket.ref} has no `{CONJECTURE}` section and names no parent"
+        return f"{ticket.ref} has no `{INTENT}` section and names no parent"
     parent = read_parent(parent_ref, root, gh)
     if parent is None:
         why = unread(parent_ref, root, "was not found")
-        return f"{ticket.ref} has no `{CONJECTURE}` section; its parent {parent_ref} {why}"
+        return f"{ticket.ref} has no `{INTENT}` section; its parent {parent_ref} {why}"
     inherited = parent.conjecture
     if inherited is not None and states_a_conjecture(inherited):
         return None
-    return f"{ticket.ref} has no `{CONJECTURE}` section and its parent {parent_ref} states none"
+    return f"{ticket.ref} has no `{INTENT}` section and its parent {parent_ref} states none"
 
 
 def binding_text(root: Path) -> str | None:
@@ -539,7 +547,7 @@ def unlinked_part(ticket: Ticket, root: Path, gh: Runner) -> str | None:
     return (
         f"{ticket.ref}: the part names no parent, and the ticket it was split from, {origin_ref},"
         f' names {link.group(1)}; add its line "{link.group()}" to the part, or run'
-        f" `/ratchet:conjecture {ticket.ref}`, which writes it"
+        f" `/ratchet:spec {ticket.ref}`, which writes it"
     )
 
 
@@ -789,7 +797,14 @@ def check_hooks(report: Report, root: Path) -> None:
 
 
 def preflight(ref: str, root: Path, *, base: str, branch: str | None, gh: Runner) -> Report:
-    report = Report(ref=ref, base=base, label=ready_label(root))
+    report = Report(
+        ref=ref,
+        base=base,
+        label=ready_label(root),
+        companions=companions.pipeline_map(root=root),
+        worker_preamble=companions.worker_preamble(root=root),
+        role_skills=companions.stage_roles(root=root),
+    )
     ticket = fetch(ref, root, gh)
     if ticket is None:
         report.fail("ticket", f"{ref}: no such ticket (a number on the tracker, or a file path)")
