@@ -137,6 +137,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "telemetry-sink": ("telemetry_sink.py", (), "Capture and verify OTLP telemetry spans and logs"),
     "test-counts": ("test_counts.py", (), "Verify collected test counts did not fall"),
     "test-stability": ("test_stability.py", (), "Run tests shuffled with fresh seeds"),
+    "test-tamper": (
+        "test_tamper.py",
+        (),
+        "Detect modified or deleted assertions in pre-existing tests",
+    ),
     "tier2-projection": ("tier2_projection.py", (), "Project tier 2 suite runtime"),
     "timed": ("timed.py", (), "Run a command in its own process group under a timeout"),
     "triggers": ("triggers.py", (), "Check code triggers for owed safeguards and reviews"),

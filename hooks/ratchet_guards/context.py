@@ -134,7 +134,7 @@ class Guard:
         seen = replace(context, hidden_switch=False)
         verdicts: list[Verdict] = []
         for hit in hits:
-            if hit.group.locked:
+            if hit.group.locked or hit.group.additive_locked:
                 rule = "guard-path-write"
             elif self.lands_now(seen, hit.at):
                 rule = "guard-path-default"

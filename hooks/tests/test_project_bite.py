@@ -5301,3 +5301,120 @@ def test_dirty_working_tree_additions_become_scratch_base_for_relative_bites(
     (root / "tests/c.txt").write_text("c\n", encoding="utf-8")
     assert prove(root) == 0
     assert "test-counts: deleted test file lowers count: bites" in shown(capsys)
+
+
+def test_diagnostic_matched_bites_reject_crashes_and_support_regex_list_and_forbid(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    crash_bite = project_bite.Bite("lint", "crash", "L001", project_bite.Write("src/a.txt", "x\n"))
+    crash_out = project_bite.judge(
+        crash_bite,
+        "",
+        project_bite.Run(1, "SyntaxError: invalid syntax\nL001\n"),
+    )
+    assert crash_out.verdict is project_bite.Verdict.FALSE_BITE
+    assert "FALSE BITE: accidental crash matched 'SyntaxError'" in crash_out.detail
+
+    allowed_crash = project_bite.Bite(
+        "lint",
+        "syntax",
+        "SyntaxError",
+        project_bite.Write("src/a.txt", "x\n"),
+        allow_crash=True,
+    )
+    assert (
+        project_bite.judge(
+            allowed_crash, "", project_bite.Run(1, "SyntaxError: bad syntax\n")
+        ).verdict
+        is project_bite.Verdict.BITES
+    )
+
+    forbid_literal = project_bite.Bite(
+        "lint",
+        "forbid",
+        "L001",
+        project_bite.Write("src/a.txt", "x\n"),
+        forbid=("panic:",),
+        allow_crash=True,
+    )
+    forbid_out = project_bite.judge(forbid_literal, "", project_bite.Run(1, "panic: boom\nL001\n"))
+    assert forbid_out.verdict is project_bite.Verdict.FALSE_BITE
+    assert "FALSE BITE: forbidden output matched 'panic:'" in forbid_out.detail
+
+    forbid_regex = project_bite.Bite(
+        "lint",
+        "forbid-re",
+        "L001",
+        project_bite.Write("src/a.txt", "x\n"),
+        forbid=("[unclosed", r"ERR-\d{3}"),
+    )
+    assert (
+        project_bite.judge(forbid_regex, "", project_bite.Run(1, "ERR-500\nL001\n")).verdict
+        is project_bite.Verdict.FALSE_BITE
+    )
+    assert (
+        project_bite.judge(forbid_regex, "", project_bite.Run(1, "L001\n")).verdict
+        is project_bite.Verdict.BITES
+    )
+
+    multi_expect = project_bite.Bite(
+        "lint",
+        "multi",
+        (r"E\d{3}", "src/_bite.txt"),
+        project_bite.Write("src/_bite.txt", "x\n"),
+    )
+    assert (
+        project_bite.judge(multi_expect, "", project_bite.Run(1, "E404 in src/_bite.txt\n")).verdict
+        is project_bite.Verdict.BITES
+    )
+    missing_second = project_bite.judge(multi_expect, "", project_bite.Run(1, "E404 only\n"))
+    assert missing_second.verdict is project_bite.Verdict.OTHER_REASON
+    assert "src/_bite.txt" in missing_second.detail
+
+    bad_regex_expect = project_bite.Bite(
+        "lint", "bad-re", "[unclosed", project_bite.Write("src/a.txt", "x\n")
+    )
+    assert (
+        project_bite.judge(bad_regex_expect, "", project_bite.Run(1, "different\n")).verdict
+        is project_bite.Verdict.OTHER_REASON
+    )
+
+    parsed, problems = project_bite.read_registry(
+        '[[bite]]\ngate = "lint"\nname = "list"\n'
+        'write = { path = "src/a.txt", content = "x" }\n'
+        'expect = ["E\\\\d+", "src/a.txt"]\n'
+        'forbid = ["TimeoutError"]\n'
+        "allow_crash = true\n"
+    )
+    assert problems == []
+    assert parsed.bites[0].expect == (r"E\d+", "src/a.txt")
+    assert parsed.bites[0].forbid == ("TimeoutError",)
+    assert parsed.bites[0].allow_crash is True
+
+    header = '[[bite]]\ngate = "lint"\nname = "x"\nwrite = { path = "src/a.txt", content = "x" }\n'
+    for bad_toml, needle in (
+        (header + "expect = []\n", "'expect' is a non-empty string"),
+        (header + "expect = 123\n", "'expect' is a non-empty string"),
+        (header + 'expect = "L001"\nforbid = "bad"\n', "'forbid' is a list of non-empty strings"),
+        (header + 'expect = "L001"\nallow_crash = "yes"\n', "'allow_crash' is true or false"),
+    ):
+        _, errs = project_bite.read_registry(bad_toml)
+        assert len(errs) == 1
+        assert needle in errs[0]
+
+    legacy_toml = (
+        '[[bite]]\ngate = "lint"\nname = "legacy"\n'
+        'write = { path = "src/_bite.txt", content = "planted\\n" }\n'
+    )
+    root = project(tmp_path / "legacy", {"lint": LINT}, legacy_toml)
+    assert prove(root) == 1
+    assert "has no 'expect' diagnostic pattern" in shown(capsys)
+    owed_text = (
+        '[[owed]]\nrule = "bites"\npath = "quality/bites.toml"\n'
+        "problem = \"bite 'legacy' of gate 'lint' has no 'expect' diagnostic pattern\"\n"
+        'since = "0.28.0"\n'
+    )
+    write(root, "quality/owed.toml", owed_text)
+    commit(root, "chore: record legacy bite missing expect as owed")
+    assert prove(root) == 0
+    assert "bite: lint: legacy: bites" in shown(capsys)

@@ -6186,6 +6186,14 @@ def bite_mutations() -> list[Mutation]:
             reregister('\nproof = "adapter-wired-outside-root"\n', "\n"),
         ),
         ("bite that does not say why the gate is red", reregister('expect = "a fault"\n', "")),
+        (
+            "bite with an empty expect pattern list",
+            reregister('expect = "a fault"\n', "expect = []\n"),
+        ),
+        (
+            "bite with a non-boolean allow_crash flag",
+            reregister('expect = "a fault"\n', 'expect = "a fault"\nallow_crash = "yes"\n'),
+        ),
         ("bite naming a gate the binding lacks", reregister(lint, 'gate = "lnit"\nname = "x"\n')),
         (
             "bite planting two faults",

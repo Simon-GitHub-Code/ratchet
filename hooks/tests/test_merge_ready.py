@@ -2201,8 +2201,15 @@ LESS = "guard: guards/manifest.toml ({group}): the adoption guards less than the
             [LESS.format(group="records")],
         ),
         (
-            TEMPLATE.replace('edit = "append"\n', ""),
+            TEMPLATE.replace('edit = "append"\n', "", 1),
             [LESS.format(group="records")],
+        ),
+        (
+            TEMPLATE.replace(
+                'edit = "append"\npaths = [\n    "tests/contracts/**",',
+                'paths = [\n    "tests/contracts/**",',
+            ),
+            [LESS.format(group="test-contracts")],
         ),
         (
             '[[group]]\nname = "mine"\nreason = "Mine."\nedit = "append"\npaths = ["docs/**"]\n\n'
@@ -2221,6 +2228,7 @@ LESS = "guard: guards/manifest.toml ({group}): the adoption guards less than the
         "a template path dropped",
         "a path added under append",
         "a rule loosened",
+        "test-contracts rule loosened",
         "a group put first",
         "a path added to a group that asks",
         "a group added after",
@@ -3884,3 +3892,68 @@ def test_tier2_red_hold_lifts_only_for_explicit_tier2_fix_with_green_pr_tier2(
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("{bad", encoding="utf-8")
     assert verdict(repo, corrupt, capsys, "--pr-tier2", "green", "--fixes-tier2")[0] == 1
+
+
+def test_test_tamper_routes_modified_or_deleted_preexisting_assertions_to_owner(
+    tmp_path: Path,
+) -> None:
+    binding = BASE[BINDING] + "\n\n## Test paths\n\n- Tests: `tests/**`\n"
+    manifest = (
+        MANIFEST + '\n[[group]]\nname = "test-contracts"\nreason = "Contract tests are additive."\n'
+        'edit = "append"\n'
+        'paths = ["tests/contracts/**", "tests/regressions/**", '
+        '"tests/acceptance/**", "tests/ground-truth/**"]\n'
+    )
+    repo = tmp_path / "tamper"
+    repository(
+        repo,
+        {
+            **BASE,
+            BINDING: binding,
+            "guards/manifest.toml": manifest,
+            "tests/test_unit.txt": "# setup\nval = 1\nassert val == 1\n",
+            "tests/test_old.txt": "assert old == 1\n",
+            "tests/contracts/c1.txt": "assert contract == 1\n",
+            "tests/ground-truth/g1.json": '{"ok": true}\n',
+        },
+    )
+
+    branch(repo, "feat/clean-additions")
+    change(
+        repo,
+        {
+            "tests/test_new.txt": "assert brand_new == 1\n",
+            "tests/test_unit.txt": "# updated comment\nval = 1\nassert val == 1\nassert val != 2\n",
+            "tests/contracts/c1.txt": "assert contract == 1\nassert contract != 0\n",
+            "tests/ground-truth/g2.json": '{"ok": true}\n',
+        },
+    )
+    assert codes(repo) == []
+
+    git(repo, "checkout", "-q", "main")
+    branch(repo, "feat/weaken-unit")
+    change(repo, {"tests/test_unit.txt": "# setup\nval = 1\nassert val == 2\n"})
+    assert codes(repo) == ["test-contract-change"]
+    assert any("tests/test_unit.txt" in line for line in judged(repo))
+
+    git(repo, "checkout", "-q", "main")
+    branch(repo, "feat/delete-unit")
+    change(repo, {"tests/test_old.txt": None})
+    assert codes(repo) == ["test-contract-change"]
+
+    git(repo, "checkout", "-q", "main")
+    branch(repo, "feat/edit-contract-and-truth")
+    change(
+        repo,
+        {
+            "tests/contracts/c1.txt": "assert contract == 2\n",
+            "tests/ground-truth/g1.json": '{"ok": false}\n',
+        },
+    )
+    found = judged(repo)
+    assert any("tests/contracts/c1.txt (test-contracts): not additive:" in line for line in found)
+    assert any(
+        "tests/ground-truth/g1.json (test-contracts): not additive: ground-truth fixtures are"
+        in line
+        for line in found
+    )
