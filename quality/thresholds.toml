@@ -14,3 +14,6 @@ tier1 = 180
 gates = 120
 check = 240
 check-fast = 240
+rust-lint = 60
+rust-test = 120
+rust-cov = 120
