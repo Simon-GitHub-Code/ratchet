@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ratchet-cli"
-version = "0.28.1"
+version = "0.29.0"
 dependencies = [
  "ratchet-core",
  "ratchet-guards",
@@ -12,11 +12,11 @@ dependencies = [
 
 [[package]]
 name = "ratchet-core"
-version = "0.28.1"
+version = "0.29.0"
 
 [[package]]
 name = "ratchet-guards"
-version = "0.28.1"
+version = "0.29.0"
 dependencies = [
  "ratchet-core",
 ]
