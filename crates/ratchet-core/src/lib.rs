@@ -1,7 +1,13 @@
+pub mod config;
 pub mod git;
 pub mod json;
+pub mod migrate;
+pub mod runner;
+pub mod toml;
 
+pub use config::{CONFIG_FILENAME, CURRENT_SCHEMA_VERSION, ConfigError, RatchetConfig};
 pub use json::{JsonError, JsonValue, escape_json_string, parse_json};
+pub use toml::{TomlError, TomlValue, parse_toml};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
