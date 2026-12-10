@@ -1978,3 +1978,183 @@ def test_fast_mode_skips_hook_probe_and_proposals_and_getattr_rejects_unknown(
     assert "pull request" in route.PULL_REQUEST
     with pytest.raises(AttributeError):
         _ = route.nonexistent_attr_for_test
+
+
+def test_route_fleet_and_outside_repo_awareness(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    assert route.discover_fleet_repos(tmp_path / "missing") == []
+    assert route.discover_fleet_repos(workspace) == []
+    assert route.render_fleet_text([]) == "fleet: no git repositories found\n"
+
+    repo_a = repository(
+        workspace / "alpha",
+        {
+            **ADOPTED,
+            "docs/process/binding.md": BINDING.replace(
+                PIN, f"- Ratchet plugin: 0.0.1 at {'0' * 40}\n"
+            ),
+            "docs/disputes/0001-x.md": "# 0001: X\n\n- Status: open\n",
+            "quality/owed.toml": (
+                '[[owed]]\nrule = "other"\npath = "a.md"\nproblem = "p"\nsince = "0.0.1"\n'
+            ),
+        },
+    )
+    repo_b = repository(workspace / "beta", {"README.md": "# B\n"})
+    (workspace / ".hidden").mkdir()
+    assert route.discover_fleet_repos(workspace) == [repo_a, repo_b]
+    assert route.discover_fleet_repos(repo_a) == [repo_a]
+    assert route.discover_fleet_repos(workspace, [str(repo_b)]) == [repo_b.resolve()]
+
+    assert route.main(["route", "--root", str(workspace), "--offline", "--summary"]) == 0
+    ws_out = capsys.readouterr().out
+    assert ws_out.startswith("state: branch=none | pr=local |")
+    assert "option: found 2 git repo(s)" in ws_out
+
+    assert route.main(["route", "--root", str(workspace), "--offline", "--fleet"]) == 0
+    fleet_out = capsys.readouterr().out
+    assert "fleet: 2 repository(ies)" in fleet_out
+    assert "- alpha [method]" in fleet_out
+    assert "- beta [safety]" in fleet_out
+
+    assert (
+        route.main(
+            ["route", "--root", str(workspace), "--offline", "--repo", str(repo_a), "--json"]
+        )
+        == 0
+    )
+    fleet_json = json.loads(capsys.readouterr().out)
+    assert len(fleet_json["fleet"]) == 1
+    assert fleet_json["fleet"][0]["name"] == "alpha"
+
+    monkeypatch.setattr(route.preflight, "run_gh", lambda *_a, **_kw: None)
+    online_fleet = route.fleet_entries([repo_b], offline=False)
+    assert online_fleet[0]["mode"] == "safety"
+
+
+def test_route_summary_header_and_blocked_options(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo_a = repository(
+        tmp_path / "alpha",
+        {
+            **ADOPTED,
+            "docs/process/binding.md": BINDING.replace(
+                PIN, f"- Ratchet plugin: 0.0.1 at {'0' * 40}\n"
+            ),
+            "docs/disputes/0001-x.md": "# 0001: X\n\n- Status: open\n",
+            "quality/owed.toml": (
+                '[[owed]]\nrule = "other"\npath = "a.md"\nproblem = "p"\nsince = "0.0.1"\n'
+            ),
+        },
+    )
+    git(repo_a, "remote", "add", "origin", "https://example.invalid/a.git")
+    open_gh = FakeGh(pr=json.dumps([{"state": "OPEN", "url": "https://x/1"}]))
+    assert route._pr_summary(route.observe(repo_a), open_gh) == "open"  # noqa: SLF001
+    assert route._pr_summary(route.observe(repo_a), FakeGh(pr="[]")) == "none"  # noqa: SLF001
+    assert route._pr_summary(route.observe(repo_a), FakeGh(pr=None)) == "unavailable"  # noqa: SLF001
+    assert route._pr_summary(route.observe(repo_a), None) == "offline"  # noqa: SLF001
+    detached = route.Checkout(repo_a, None, "main", dirty=False, forge=True)
+    assert route._pr_summary(detached, FakeGh(pr="[]")) == "none"  # noqa: SLF001
+
+    write(repo_a, "dirty.txt", "x\n")
+    hdr = route.state_header(repo_a, None)
+    assert hdr.dirty is True
+    assert hdr.disputes == 1
+    assert hdr.owed == 1
+    assert hdr.upgrade_available is True
+    assert "+upgrade" in route.format_state_header(hdr)
+    assert "main*" in route.format_state_header(hdr)
+
+    blocked_step = route.Step("unblock", "blocked", "/ratchet:next", "blocked")
+    opts = route.blocked_options(
+        repo_a,
+        blocked_step,
+        route.StateHeader(
+            "main",
+            dirty=False,
+            pr_ci="local",
+            disputes=1,
+            owed=1,
+            upgrade_available=True,
+            ready=2,
+        ),
+    )
+    assert any("/ratchet:dispute" in item for item in opts)
+    assert any("/ratchet:upgrade" in item for item in opts)
+    assert any("/ratchet:fill" in item for item in opts)
+    assert any("/ratchet:drain" in item for item in opts)
+    assert any("/ratchet:doctor" in item for item in opts)
+
+    adopt_step = route.Step("/ratchet:adopt", "missing", "/ratchet:next", "adopt")
+    adopt_opts = route.blocked_options(
+        repo_a,
+        adopt_step,
+        route.StateHeader(
+            "main",
+            dirty=False,
+            pr_ci="local",
+            disputes=0,
+            owed=0,
+            upgrade_available=False,
+            ready=0,
+        ),
+    )
+    assert any("/ratchet:audit --fast" in item for item in adopt_opts)
+    assert (
+        route.blocked_options(
+            repo_a,
+            route.Step("ok", "ok", "ok", "build"),
+            route.StateHeader(
+                "main",
+                dirty=False,
+                pr_ci="local",
+                disputes=0,
+                owed=0,
+                upgrade_available=False,
+                ready=1,
+            ),
+        )
+        == []
+    )
+
+    assert route.main(["route", "--root", str(repo_a), "--offline", "--summary", "--json"]) == 0
+    summary_json = json.loads(capsys.readouterr().out)
+    assert summary_json["state"]["disputes"] == 1
+    assert "options" in summary_json
+
+    empty_dir = tmp_path / "empty-dir"
+    empty_dir.mkdir()
+    assert (
+        route.blocked_options(
+            empty_dir,
+            route.Step("/ratchet:init", "not git", "setup", "init"),
+            route.StateHeader(
+                "none",
+                dirty=False,
+                pr_ci="local",
+                disputes=0,
+                owed=0,
+                upgrade_available=False,
+                ready=0,
+            ),
+        )
+        == []
+    )
+    single_blocked = route.blocked_options(
+        repo_a,
+        blocked_step,
+        route.StateHeader(
+            "main",
+            dirty=False,
+            pr_ci="local",
+            disputes=0,
+            owed=0,
+            upgrade_available=False,
+            ready=1,
+        ),
+    )
+    assert not any("/ratchet:drain" in item for item in single_blocked)
+    assert any("/ratchet:doctor" in item for item in single_blocked)

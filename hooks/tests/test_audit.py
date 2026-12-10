@@ -277,3 +277,184 @@ def test_audit_and_main_render_text_and_json_with_exit_codes(
     green_payload = json.loads(capsys.readouterr().out)
     assert green_payload["verdict"] == "green"
     assert green_payload["counts"] == {"red": 0, "warn": 1, "green": 1}
+
+
+def test_audit_runtime_health_fast_and_area_modes(tmp_path: Path) -> None:
+    assert audit.runtime_health_section(tmp_path).status == "green"
+    timing = tmp_path / ".ratchet/timing.jsonl"
+    timing.parent.mkdir(parents=True)
+    timing.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {"key": "lint", "seconds": 1.0, "ceiling": 10.0, "exit": 0, "tree": "t1"}
+                ),
+                json.dumps({"key": "", "seconds": 1.0}),
+                json.dumps({"key": "types", "seconds": True, "ceiling": 5.0}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert audit.runtime_health_section(tmp_path).status == "green"
+
+    def timing_row(gate: str, **fields: object) -> str:
+        return json.dumps({"key": gate, **fields})
+
+    timing.write_text(
+        "\n".join(
+            [
+                timing_row("lint", seconds=12.5, ceiling=5.0, exit=0, tree="t1"),
+                timing_row("test", seconds=2.0, exit=0, tree="t2"),
+                timing_row("test", seconds=2.1, exit=1, tree="t2"),
+                timing_row("mutation-shard-1", seconds=10.0, exit=0, tree="t3"),
+                timing_row("mutation-shard-2", seconds=45.0, exit=0, tree="t3"),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rh = audit.runtime_health_section(tmp_path)
+    assert rh.status == "warn"
+    assert any("slow gate `lint`" in item for item in rh.items)
+    assert any("flaky gate `test`" in item for item in rh.items)
+    assert any("mutation shard skew" in item for item in rh.items)
+
+    timing.write_text(
+        "\n".join(
+            [
+                timing_row("mutation-shard-1", seconds=20.0, exit=0),
+                timing_row("mutation-shard-2", seconds=22.0, exit=0),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert audit.runtime_health_section(tmp_path).status == "green"
+
+    assert audit.hook_latency_section(tmp_path, PLUGIN, probe_hooks=False).status == "warn"
+    assert audit.hook_latency_section(tmp_path, PLUGIN, probe_hooks=True).name == "hook-latency"
+    assert audit.pin_cache_section(tmp_path, PLUGIN).name == "pin-cache"
+    assert audit.worktrees_section(tmp_path).name == "worktrees"
+    assert audit.selected_sections(None) is None
+    assert "hook-latency" in (audit.selected_sections(["speed"]) or set())
+
+    fast_sections = audit.audit(
+        tmp_path,
+        PLUGIN,
+        options=audit.AuditOptions(fast=True, areas=("speed",)),
+    )
+    assert {sec.name for sec in fast_sections} == {"budgets", "runtime-health", "hook-latency"}
+    assert any(sec.name == "hook-latency" and sec.status == "warn" for sec in fast_sections)
+
+
+def test_audit_sarif_fix_plan_and_snapshot_diff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sarif_sections = [
+        audit.Section("conformance", "red", "1 failure(s)", ("docs/process/binding.md: bad",)),
+        audit.Section("hooks", "warn", "skipped"),
+        audit.Section("owed", "green", "0 owed"),
+    ]
+    sarif = json.loads(audit.render_sarif(sarif_sections, plugin=PLUGIN))
+    assert sarif["version"] == "2.1.0"
+    assert sarif["$schema"] == audit.SARIF_SCHEMA
+    results = sarif["runs"][0]["results"]
+    assert len(results) == 2
+    assert results[0]["level"] == "error"
+    assert results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == (
+        "docs/process/binding.md"
+    )
+    assert results[1]["level"] == "warning"
+
+    plan = audit.build_fix_plan(sarif_sections)
+    assert plan["branch"] == "chore/ratchet-audit-fixes"
+    assert len(plan["steps"]) == 2
+
+    assert audit.snapshot_keys([]) is None
+    assert audit.snapshot_keys({"sections": "bad"}) is None
+    assert audit.snapshot_keys({"sections": ["bad"]}) is None
+    assert audit.snapshot_keys({"sections": [{"name": 1}]}) is None
+    snap_keys = audit.snapshot_keys(
+        {
+            "sections": [
+                {"name": "a", "status": "green", "summary": "ok", "items": []},
+                {"name": "b", "status": "warn", "summary": "w", "items": []},
+                {"name": "c", "status": "red", "summary": "r", "items": ["x"]},
+            ]
+        }
+    )
+    assert snap_keys == {("b", "warn", "w"), ("c", "red", "x")}
+
+    snap_file = tmp_path / "snaps/base.json"
+    monkeypatch.setattr(audit, "audit", lambda _r, _p, **_kw: sarif_sections)
+    assert (
+        audit.main(
+            [
+                "audit.py",
+                "--root",
+                str(tmp_path),
+                "--fast",
+                "--fix-plan",
+                "--snapshot",
+                str(snap_file),
+            ]
+        )
+        == 1
+    )
+    assert "fix-plan: branch `chore/ratchet-audit-fixes`" in capsys.readouterr().out
+    assert snap_file.is_file()
+
+    newer_sections = [
+        audit.Section("hooks", "warn", "skipped"),
+        audit.Section("worktrees", "warn", "1 temp", ("temp worktree: /tmp/x",)),
+        audit.Section("owed", "green", "0 owed"),
+    ]
+    monkeypatch.setattr(audit, "audit", lambda _r, _p, **_kw: newer_sections)
+    assert (
+        audit.main(
+            [
+                "audit.py",
+                "--root",
+                str(tmp_path),
+                "--fast",
+                "--fix-plan",
+                "--diff",
+                str(snap_file),
+            ]
+        )
+        == 0
+    )
+    assert "snapshot-diff: +1 new, -1 resolved, 1 unchanged" in capsys.readouterr().out
+
+    assert (
+        audit.main(
+            [
+                "audit.py",
+                "--root",
+                str(tmp_path),
+                "--fast",
+                "--format",
+                "json",
+                "--fix-plan",
+                "--diff",
+                str(snap_file),
+            ]
+        )
+        == 0
+    )
+    diff_json = json.loads(capsys.readouterr().out)
+    assert diff_json["diff"]["unchanged"] == 1
+    assert "fix_plan" in diff_json
+
+    assert audit.main(["audit.py", "--root", str(tmp_path), "--fast", "--format", "sarif"]) == 0
+    assert json.loads(capsys.readouterr().out)["version"] == "2.1.0"
+
+    missing_diff = str(tmp_path / "no.json")
+    assert audit.main(["audit.py", "--root", str(tmp_path), "--fast", "--diff", missing_diff]) == 2
+    assert "cannot read snapshot" in capsys.readouterr().err
+
+    bad_snap = tmp_path / "bad.json"
+    bad_snap.write_text('{"sections": "nope"}', encoding="utf-8")
+    assert audit.main(["audit.py", "--root", str(tmp_path), "--fast", "--diff", str(bad_snap)]) == 2
+    assert "invalid snapshot format" in capsys.readouterr().err

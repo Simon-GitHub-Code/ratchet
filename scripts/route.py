@@ -91,6 +91,15 @@ FILL = "/ratchet:fill"
 ARCHITECTURE = "/ratchet:architecture"
 ARCHITECTURE_RULE = "architecture"
 PRUNE = "/ratchet:prune"
+DRAIN = "/ratchet:drain"
+DISPUTE = "/ratchet:dispute"
+UPGRADE = "/ratchet:upgrade"
+STATUS = "/ratchet:status"
+DOCTOR = "/ratchet:doctor"
+AUDIT = "/ratchet:audit"
+BLOCKED_STAGES = frozenset(
+    {"blocked", "blocked-run", "owner-merge", "hooks", "fill", "init", "adopt"}
+)
 EVENTS_LOG = "events.tsv"
 EVENTS_HEADER = "date\tevent\tsign\tstatus"
 RECORDS_PREFIX = "records/"
@@ -1496,6 +1505,173 @@ def _all_proposals(root: Path) -> list[str]:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class StateHeader:
+    branch: str
+    dirty: bool
+    pr_ci: str
+    disputes: int
+    owed: int
+    upgrade_available: bool
+    ready: int
+
+
+def _pr_summary(checkout: Checkout | None, gh: preflight.Runner | None) -> str:
+    if checkout is None or not checkout.forge:
+        return "local"
+    if gh is None:
+        return "offline"
+    if not checkout.branch:
+        return "none"
+    checked, url = _open_pull_request(
+        gh(["pr", "list", "--head", checkout.branch, "--state", "open", "--json", "state,url"])
+    )
+    if url is not None:
+        return "open"
+    return "none" if checked else "unavailable"
+
+
+def state_header(
+    root: Path,
+    gh: preflight.Runner | None,
+    *,
+    plugin: Path = PLUGIN_ROOT,
+) -> StateHeader:
+    import dispute  # noqa: PLC0415 # -- lazy import for fast startup
+    import owed  # noqa: PLC0415 # -- lazy import for fast startup
+
+    checkout = observe(root)
+    if checkout is None:
+        branch = "none"
+        dirty = False
+    else:
+        branch = checkout.branch or "(detached)"
+        dirty = checkout.dirty
+    open_disputes = len(dispute.list_disputes(root, status="open"))
+    owed_count = len(owed.read(root).entries)
+    upgrade_available = bool(pin_proposals(root, plugin))
+    ready_count = len(agent_ready(root, gh)[0])
+    return StateHeader(
+        branch=branch,
+        dirty=dirty,
+        pr_ci=_pr_summary(checkout, gh),
+        disputes=open_disputes,
+        owed=owed_count,
+        upgrade_available=upgrade_available,
+        ready=ready_count,
+    )
+
+
+def format_state_header(header: StateHeader) -> str:
+    branch_tag = f"{header.branch}*" if header.dirty else header.branch
+    owed_tag = f"{header.owed}+upgrade" if header.upgrade_available else str(header.owed)
+    return (
+        f"state: branch={branch_tag} | pr={header.pr_ci} | disputes={header.disputes}"
+        f" | owed={owed_tag} | ready={header.ready}"
+    )
+
+
+def discover_fleet_repos(root: Path, repos: Sequence[str] = ()) -> list[Path]:
+    if repos:
+        return [Path(item).expanduser().resolve() for item in repos]
+    if not root.is_dir():
+        return []
+    children = [
+        child
+        for child in sorted(root.iterdir())
+        if child.is_dir() and not child.name.startswith(".") and (child / ".git").exists()
+    ]
+    if children:
+        return children
+    return [root] if (root / ".git").exists() else []
+
+
+def blocked_options(root: Path, step: Step, header: StateHeader) -> list[str]:
+    if step.stage not in BLOCKED_STAGES:
+        return []
+    options: list[str] = []
+    if step.stage == "init" and header.branch == "none":
+        repos = discover_fleet_repos(root)
+        if repos:
+            options.append(
+                f"found {len(repos)} git repo(s) under {root}; run `{NEXT} --fleet` to inspect them"
+            )
+    if header.disputes:
+        options.append(f"resolve {header.disputes} open dispute(s) with `{DISPUTE}`")
+    if header.upgrade_available:
+        options.append(f"upgrade the pinned Ratchet plugin with `{UPGRADE}`")
+    if header.owed and step.stage != "fill":
+        options.append(f"settle {header.owed} owed row(s) with `{FILL}`")
+    if step.stage in ("blocked", "blocked-run"):
+        if header.ready > 1:
+            options.append(f"drain independent ready tickets with `{DRAIN}`")
+        options.append(f"check runtime health with `{DOCTOR}` or `{STATUS}`")
+    elif step.stage in ("owner-merge", "hooks", "fill", "adopt"):
+        options.append(f"inspect repo health with `{STATUS}` or `{AUDIT} --fast`")
+    return options
+
+
+def fleet_entries(
+    repos: Sequence[Path],
+    *,
+    offline: bool,
+    plugin: Path = PLUGIN_ROOT,
+) -> list[dict[str, object]]:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
+    entries: list[dict[str, object]] = []
+    for repo in repos:
+        gh: preflight.Runner | None = (
+            None if offline else (lambda args, cwd=repo: preflight.run_gh(args, cwd=cwd))
+        )
+        step = decide(repo, gh)
+        header = state_header(repo, gh, plugin=plugin)
+        mode = "method" if names_method(repo) and (repo / BINDING).is_file() else "safety"
+        entries.append(
+            {
+                "root": str(repo),
+                "name": repo.name,
+                "mode": mode,
+                "state": asdict(header),
+                **asdict(step),
+            }
+        )
+    return entries
+
+
+def render_fleet_text(entries: Sequence[dict[str, object]]) -> str:
+    if not entries:
+        return "fleet: no git repositories found\n"
+    lines = [f"fleet: {len(entries)} repository(ies)"]
+    for entry in entries:
+        state = entry["state"]
+        branch = state["branch"] if isinstance(state, dict) else "none"
+        disputes = state["disputes"] if isinstance(state, dict) else 0
+        owed_count = state["owed"] if isinstance(state, dict) else 0
+        ready = state["ready"] if isinstance(state, dict) else 0
+        lines.append(
+            f"- {entry['name']} [{entry['mode']}] branch={branch}"
+            f" | next: {entry['command']} (disputes={disputes}, owed={owed_count}, ready={ready})"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _run_fleet(
+    root: Path,
+    repo_args: Sequence[str],
+    *,
+    offline: bool,
+    as_json: bool,
+) -> int:
+    repos = discover_fleet_repos(root, repo_args)
+    entries = fleet_entries(repos, offline=offline)
+    if as_json:
+        print(json.dumps({"fleet": entries}, indent=2))
+    else:
+        print(render_fleet_text(entries), end="")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     import argparse  # noqa: PLC0415 # -- lazy import for fast startup
 
@@ -1505,10 +1681,15 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--fast", action="store_true", help="skip hook probes and proposals")
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--decline", metavar="EVENT", help="the owner said no to this event")
+    parser.add_argument("--summary", action="store_true", help="include compact state header")
+    parser.add_argument("--fleet", action="store_true", help="summarize multiple repositories")
+    parser.add_argument("--repo", action="append", default=[], help="repository path for fleet")
     options = parser.parse_args(argv[1:])
     root = Path(options.root).resolve()
     if options.decline:
         return decline(root, options.decline)
+    if options.fleet or options.repo:
+        return _run_fleet(root, options.repo, offline=options.offline, as_json=options.as_json)
     gh: preflight.Runner | None = None
     if not options.offline:
         import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
@@ -1519,12 +1700,22 @@ def main(argv: list[str]) -> int:
         gh = run_gh
     step = decide(root, gh, fast=options.fast)
     also = [] if options.fast else _all_proposals(root)
+    header = state_header(root, gh) if options.summary else None
+    opts = blocked_options(root, step, header) if header is not None else []
     if options.as_json:
-        print(json.dumps({**asdict(step), "also": also}, indent=2))
+        payload: dict[str, object] = {**asdict(step), "also": also}
+        if header is not None:
+            payload["state"] = asdict(header)
+            payload["options"] = opts
+        print(json.dumps(payload, indent=2))
     else:
+        if header is not None:
+            print(format_state_header(header))
         print(f"next: {step.command}")
         print(f"why: {step.why}")
         print(f"then: {step.then}")
+        for opt in opts:
+            print(f"option: {opt}")
         for line in also:
             print(f"also: {line}")
     return 0
