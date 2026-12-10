@@ -1,0 +1,19 @@
+name: merge
+on:
+  workflow_run:
+    workflows: [ci, deep]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+concurrency:
+  group: merge
+  cancel-in-progress: false
+jobs:
+  merge:
+    uses: Simon-GitHub-Code/ratchet/.github/workflows/reusable-merge.yml@<ratchet-sha>
+    with:
+      ratchet_ref: "<ratchet-sha>"

@@ -241,6 +241,7 @@ def pinned_to(plugin: Path) -> Finding:
 
 def workflow_diffs(sandbox: Path, plugin: Path) -> tuple[tuple[str, str], ...]:
     templates = plugin / "skills/adopt/templates" / conformance.WORKFLOWS
+    reusable = plugin / "skills/adopt/templates/reusable" / conformance.WORKFLOWS
     commit = plugin_pin.commit_of(plugin) or conformance.PLUGIN_CHECKOUT_PLACEHOLDER
     diffs: list[tuple[str, str]] = []
     found = sorted(
@@ -252,10 +253,15 @@ def workflow_diffs(sandbox: Path, plugin: Path) -> tuple[tuple[str, str], ...]:
         if not project.is_file():
             continue
         relative = f"{conformance.WORKFLOWS.as_posix()}/{template.name}"
-        template_text = template.read_text(encoding="utf-8").replace(
+        project_text = project.read_text(encoding="utf-8", errors="replace")
+        chosen = (
+            reusable / template.name
+            if conformance.is_reusable_caller(template.name, project_text)
+            else template
+        )
+        template_text = chosen.read_text(encoding="utf-8").replace(
             conformance.PLUGIN_CHECKOUT_PLACEHOLDER, commit
         )
-        project_text = project.read_text(encoding="utf-8", errors="replace")
         diff = list(
             difflib.unified_diff(
                 template_text.splitlines(),
@@ -346,7 +352,11 @@ def _v017_opt_ins(sandbox: Path, justfile: str) -> list[tuple[str, str]]:
         )
     deep_workflow = sandbox / conformance.WORKFLOWS / "deep.yml"
     deep_text = gatelib.read_text(deep_workflow) or ""
-    if deep_workflow.is_file() and "--previous-deep" not in deep_text:
+    if (
+        deep_workflow.is_file()
+        and "--previous-deep" not in deep_text
+        and not conformance.is_reusable_caller("deep.yml", deep_text)
+    ):
         opt_ins.append(
             (
                 "Docs-only `deep.yml` skip (`--previous-deep`, ADR 0114)",
