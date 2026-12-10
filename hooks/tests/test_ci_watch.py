@@ -66,7 +66,22 @@ def test_detect_trigger_handles_git_push_variants(tmp_path: Path) -> None:
     other = tmp_path / "other"
     other.mkdir()
     assert ci_watch.detect_trigger("git push -u origin feat/a", tmp_path) == Trigger(
-        kind="git_push", target=tmp_path
+        kind="git_push", target=tmp_path, branch="feat/a", source_ref="feat/a"
+    )
+    assert ci_watch.detect_trigger("git push origin HEAD:feat/remote", tmp_path) == Trigger(
+        kind="git_push", target=tmp_path, branch="feat/remote", source_ref="HEAD"
+    )
+    assert ci_watch.detect_trigger(
+        "git push origin +HEAD:refs/heads/feat/forced", tmp_path
+    ) == Trigger(kind="git_push", target=tmp_path, branch="feat/forced", source_ref="HEAD")
+    assert ci_watch.detect_trigger("git push --tags origin feat/a", tmp_path) == Trigger(
+        kind="git_push", target=tmp_path, branch="feat/a", source_ref="feat/a"
+    )
+    assert ci_watch.detect_trigger("git push -o ci.skip origin -- feat/b", tmp_path) == Trigger(
+        kind="git_push", target=tmp_path, branch="feat/b", source_ref="feat/b"
+    )
+    assert ci_watch.detect_trigger("git push origin HEAD", tmp_path) == Trigger(
+        kind="git_push", target=tmp_path, branch="", source_ref="HEAD"
     )
     assert ci_watch.detect_trigger("git -C other -c a=b --no-pager push", tmp_path) == Trigger(
         kind="git_push", target=other.resolve()
@@ -77,11 +92,32 @@ def test_detect_trigger_handles_git_push_variants(tmp_path: Path) -> None:
     assert ci_watch.detect_trigger("git push --delete origin feat/a", tmp_path) is None
     assert ci_watch.detect_trigger("git push --dry-run origin feat/a", tmp_path) is None
     assert ci_watch.detect_trigger("git push --tags", tmp_path) is None
+    assert ci_watch.detect_trigger("git push --tags origin", tmp_path) is None
+    assert ci_watch.detect_trigger("git push origin :feat/a", tmp_path) is None
+    assert ci_watch.detect_trigger("git push origin refs/tags/v1.0", tmp_path) is None
+    assert ci_watch.detect_trigger("git push origin HEAD:refs/tags/v1.0", tmp_path) is None
+    assert ci_watch.detect_trigger("git push origin +", tmp_path) is None
     assert ci_watch.detect_trigger("git status", tmp_path) is None
     assert ci_watch.detect_trigger("git --version", tmp_path) is None
     assert ci_watch.detect_trigger(
         "git push -u origin feat/a && gh pr create --fill", tmp_path
     ) == Trigger(kind="pr_create", target=tmp_path)
+
+
+def test_detect_trigger_handles_gh_pr_ready_variants(tmp_path: Path) -> None:
+    assert ci_watch.detect_trigger("gh pr ready", tmp_path) == Trigger(
+        kind="pr_ready", target=tmp_path
+    )
+    assert ci_watch.detect_trigger("gh pr ready 42 -R org/repo", tmp_path) == Trigger(
+        kind="pr_ready", target=tmp_path, repo="org/repo", pr_ref="42"
+    )
+    assert ci_watch.detect_trigger(
+        "gh pr ready https://github.com/org/repo/pull/9", tmp_path
+    ) == Trigger(kind="pr_ready", target=tmp_path, pr_ref="https://github.com/org/repo/pull/9")
+    assert ci_watch.detect_trigger("gh pr ready feat/ready-branch", tmp_path) == Trigger(
+        kind="pr_ready", target=tmp_path, branch="feat/ready-branch"
+    )
+    assert ci_watch.detect_trigger("gh pr ready --undo 42", tmp_path) is None
 
 
 def test_post_tool_filters_errors_non_shell_and_non_applicable_states(tmp_path: Path) -> None:
@@ -708,3 +744,309 @@ def test_stop_allows_antigravity_turn_yield_while_background_tasks_are_active(
     )
     assert blocked["decision"] == "continue"
     assert "#888" in blocked["reason"]
+
+
+def test_pr_ready_and_push_refspec_resolve_target_branch_and_sha(tmp_path: Path) -> None:
+    root, git_dir = _git_repo(tmp_path, name="refspec", branch="main")
+    state_path = git_dir / ci_watch.STATE_NAME
+    pr_view_reply: list[tuple[int, str]] = [
+        (0, json.dumps({"headRefName": "feat/from-pr", "headRefOid": "5555aaaa"}))
+    ]
+
+    ref_shas = {"feat/other^{commit}": "aaaa2222\n", "HEAD^{commit}": "bbbb3333\n"}
+
+    def runner(argv: Sequence[str], _cwd: Path, _timeout: float) -> tuple[int, str]:
+        if "--git-common-dir" in argv:
+            return 0, f"{git_dir}\n"
+        if argv[:3] == ["gh", "pr", "view"]:
+            return pr_view_reply[0]
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps([{"number": 7, "isDraft": False}])
+        if "--verify" in argv:
+            resolved = ref_shas.get(argv[-1], "")
+            return (0, resolved) if resolved else (1, "")
+        return (0, "feat/current\n") if "--abbrev-ref" in argv else (0, "cccc4444\n")
+
+    env = Env(run=runner, clock=lambda: 1000.0, plugin_root=PLUGIN_ROOT)
+    ci_watch.handle_post_tool(
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": "ready-num",
+            "tool_name": "Bash",
+            "tool_input": {"command": "gh pr ready 42 -R org/repo"},
+        },
+        root,
+        env,
+    )
+    loaded = ci_watch.load_watches(state_path, 1000.0)
+    assert loaded["ready-num"].branch == "feat/from-pr"
+    assert loaded["ready-num"].sha == "5555aaaa"
+    assert loaded["ready-num"].repo == "org/repo"
+
+    for bad_view in [(1, ""), (0, "{bad"), (0, "[]")]:
+        pr_view_reply[0] = bad_view
+        ci_watch.handle_post_tool(
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": "ready-fallback",
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr ready 42"},
+            },
+            root,
+            env,
+        )
+        loaded = ci_watch.load_watches(state_path, 1000.0)
+        assert loaded["ready-fallback"].branch == "feat/current"
+        assert loaded["ready-fallback"].sha == "cccc4444"
+
+    ci_watch.handle_post_tool(
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": "push-branch",
+            "tool_name": "Bash",
+            "tool_input": {"command": "git push origin feat/other"},
+        },
+        root,
+        env,
+    )
+    ci_watch.handle_post_tool(
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": "push-refspec",
+            "tool_name": "Bash",
+            "tool_input": {"command": "git push --tags origin HEAD:feat/remote"},
+        },
+        root,
+        env,
+    )
+    loaded = ci_watch.load_watches(state_path, 1000.0)
+    assert (loaded["push-branch"].branch, loaded["push-branch"].sha) == ("feat/other", "aaaa2222")
+    assert (loaded["push-refspec"].branch, loaded["push-refspec"].sha) == (
+        "feat/remote",
+        "bbbb3333",
+    )
+
+
+def test_antigravity_cwd_multi_repo_workspace_and_watch_command_quoting(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    repo_a, git_a = _git_repo(workspace, name="repo a", branch="feat/a")
+    repo_b, git_b = _git_repo(workspace, name="repo-b", branch="feat/b")
+    worktree_dir = workspace / "wt-c"
+    worktree_dir.mkdir()
+    wt_common = tmp_path / "wt-common.git"
+    wt_common.mkdir()
+    (worktree_dir / ".git").write_text(f"gitdir: {wt_common}\n", encoding="utf-8")
+
+    common_dirs = {repo_a: f"{git_a}\n", repo_b: f"{git_b}\n", worktree_dir: f"{wt_common}\n"}
+
+    def runner(argv: Sequence[str], cwd: Path, _timeout: float) -> tuple[int, str]:
+        if "--git-common-dir" in argv:
+            found = common_dirs.get(Path(argv[2]), "")
+            return (0, found) if found else (1, "")
+        if argv[:3] == ["gh", "run", "list"]:
+            payload = [
+                {
+                    "databaseId": 901,
+                    "workflowName": "ci",
+                    "status": "in_progress",
+                    "conclusion": "",
+                }
+            ]
+            return 0, json.dumps(payload)
+        if "--abbrev-ref" in argv:
+            return 0, "feat/a(1)\n" if cwd == repo_a else "feat/b\n"
+        return 0, "deadbeef1234\n"
+
+    env = Env(run=runner, clock=lambda: 1000.0, plugin_root=PLUGIN_ROOT)
+
+    assert (
+        ci_watch.handle_post_tool(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "c-empty",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": ""}},
+            },
+            workspace,
+            env,
+        )
+        == "{}"
+    )
+
+    ci_watch.handle_post_tool(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c-missing-cwd",
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "gh pr create --title x", "Cwd": "/nonexistent-xyz"},
+            },
+        },
+        repo_b,
+        env,
+    )
+    assert (git_b / ci_watch.STATE_NAME).is_file()
+    assert (git_b / f"{ci_watch.STATE_NAME}.lock").is_file()
+
+    ci_watch.handle_post_tool(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c-multi",
+            "toolCall": {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "gh pr create -R 'org/my repo' --title x",
+                    "Cwd": str(repo_a),
+                },
+            },
+        },
+        workspace,
+        env,
+    )
+    assert (git_a / ci_watch.STATE_NAME).is_file()
+
+    blocked = json.loads(
+        ci_watch.handle_stop(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "c-multi",
+                "terminationReason": "NO_TOOL_CALL",
+            },
+            workspace,
+            env,
+        )
+    )
+    assert blocked["decision"] == "continue"
+    assert f"--cwd '{repo_a}'" in blocked["reason"]
+    assert "--branch 'feat/a(1)'" in blocked["reason"]
+    assert "--repo 'org/my repo'" in blocked["reason"]
+
+    ci_watch.save_watches(
+        wt_common / ci_watch.STATE_NAME,
+        {"c-wt": WatchEntry(branch="feat/wt", sha="12345678", repo="", root="", created_at=1000.0)},
+    )
+    blocked_wt = json.loads(
+        ci_watch.handle_stop(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "c-wt",
+                "terminationReason": "NO_TOOL_CALL",
+                "workspaceRoots": [
+                    str(workspace / "missing"),
+                    str(worktree_dir),
+                    str(worktree_dir),
+                ],
+            },
+            workspace,
+            env,
+        )
+    )
+    assert blocked_wt["decision"] == "continue"
+    assert "--cwd" not in blocked_wt["reason"]
+
+    assert (
+        ci_watch.handle_stop(
+            {"hookEventName": "Stop", "conversationId": "c-none"},
+            workspace / "nonexistent-dir",
+            env,
+        )
+        == "{}"
+    )
+
+
+def test_lock_fail_open_concurrent_stop_guard_and_timeout_budgets(tmp_path: Path) -> None:
+    hooks_cfg = json.loads((PLUGIN_ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))
+    post_timeout = hooks_cfg["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"]
+    stop_timeout = hooks_cfg["hooks"]["Stop"][0]["hooks"][0]["timeout"]
+    assert post_timeout > ci_watch.POST_TOOL_BUDGET_SECONDS
+    assert stop_timeout > ci_watch.STOP_BUDGET_SECONDS
+
+    root, git_dir = _git_repo(tmp_path, name="race")
+    missing_common = tmp_path / "missing-dir"
+
+    def missing_lock_runner(argv: Sequence[str], _cwd: Path, _timeout: float) -> tuple[int, str]:
+        if "--git-common-dir" in argv:
+            return 0, f"{missing_common}\n"
+        return (0, "feat/r\n") if "--abbrev-ref" in argv else (0, "abcd1234\n")
+
+    assert (
+        ci_watch.handle_post_tool(
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": "s-lock-fail",
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr create --title x"},
+            },
+            root,
+            Env(run=missing_lock_runner, clock=lambda: 1000.0, plugin_root=PLUGIN_ROOT),
+        )
+        == ""
+    )
+
+    state_path = git_dir / ci_watch.STATE_NAME
+    ci_watch.save_watches(
+        state_path,
+        {
+            "c-race": WatchEntry(
+                branch="feat/r", sha="oldsha11", repo="", root=str(root), created_at=1000.0
+            )
+        },
+    )
+
+    seen_timeouts: list[float] = []
+    now = [1000.0]
+
+    def racing_runner(argv: Sequence[str], _cwd: Path, timeout: float) -> tuple[int, str]:
+        seen_timeouts.append(timeout)
+        if "--git-common-dir" in argv:
+            return 0, f"{git_dir}\n"
+        if argv[:3] == ["gh", "run", "list"]:
+            ci_watch.save_watches(
+                state_path,
+                {
+                    "c-race": WatchEntry(
+                        branch="feat/r",
+                        sha="newsha22",
+                        repo="",
+                        root=str(root),
+                        created_at=1001.0,
+                    )
+                },
+            )
+            return 0, "[]"
+        return 0, "feat/r\n"
+
+    env = Env(run=racing_runner, clock=lambda: now[0], plugin_root=PLUGIN_ROOT)
+    assert (
+        ci_watch.handle_stop(
+            {"hookEventName": "Stop", "conversationId": "c-race"},
+            root,
+            env,
+        )
+        == "{}"
+    )
+    assert ci_watch.load_watches(state_path, 1001.0)["c-race"].sha == "newsha22"
+    assert all(timeout <= ci_watch.GH_TIMEOUT_SECONDS for timeout in seen_timeouts)
+
+    clamped_timeouts: list[float] = []
+    ticks = iter([1000.0, 1007.5, 1009.0, 1009.0])
+
+    def slow_runner(_argv: Sequence[str], _cwd: Path, timeout: float) -> tuple[int, str]:
+        clamped_timeouts.append(timeout)
+        return 0, "feat/slow\n"
+
+    budget_env = Env(run=slow_runner, clock=lambda: next(ticks, 1009.0), plugin_root=PLUGIN_ROOT)
+    assert (
+        ci_watch.handle_post_tool(
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": "s-slow",
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr create --title slow"},
+            },
+            root,
+            budget_env,
+        )
+        == ""
+    )
+    assert clamped_timeouts == [0.5]

@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 import adapter
+import companions
 import drain
 import feature_preflight
 import merge_ready
@@ -3135,3 +3136,20 @@ def test_program_design_gate_pauses_high_leverage_slices_and_proceeds_when_appro
     )
     assert routine_ok["result"]["verdict"] == "approve"
     assert routine_ok["result"].get("designApprovalRequired") is not True
+
+
+def test_every_preflight_field_accessed_in_pipeline_is_declared_in_preflight_schema() -> None:
+    source = PIPELINE.read_text(encoding="utf-8")
+    accessed = set(re.findall(r"(?<!\.)\bpreflight\.([A-Za-z_][A-Za-z0-9_]*)\b", source))
+    assert "companions" in accessed
+    ran = _run({"ref": "4"}, preflight={**PREFLIGHT, "ok": False, "failures": []})
+    schema = ran["schemas"]["preflight"]
+    declared = set(schema["properties"])
+    missing = accessed - declared
+    assert not missing, f"preflight fields missing from PREFLIGHT_SCHEMA: {sorted(missing)}"
+    assert "companions" in schema["required"]
+    companions_schema = schema["properties"]["companions"]
+    assert companions_schema["type"] == ["object", "null"]
+    assert set(companions_schema["properties"]) == set(companions.PIPELINE_ROLES)
+    assert all(prop == {"type": "string"} for prop in companions_schema["properties"].values())
+    assert '"companions"' in ran["prompts"]["preflight"]

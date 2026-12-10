@@ -996,6 +996,14 @@ const PREFLIGHT_SCHEMA = {
       required: ['form', 'key'],
       additionalProperties: false,
     },
+    companions: {
+      type: ['object', 'null'],
+      description: 'the "companions" field, verbatim: installed companion skill names keyed by pipeline role, or null when absent',
+      properties: Object.fromEntries(
+        Object.keys(DEFAULT_COMPANIONS).map(key => [key, { type: 'string' }])
+      ),
+      additionalProperties: false,
+    },
     failures: {
       type: 'array',
       description: 'the "failures" field, verbatim; when the script could not run, one entry with check "script"',
@@ -1011,7 +1019,7 @@ const PREFLIGHT_SCHEMA = {
     },
     output: { type: 'string', description: 'the script\'s stdout and stderr, verbatim' },
   },
-  required: ['ok', 'number', 'title', 'slug', 'branch', 'label', 'parent', 'deployed', 'flag', 'failures', 'output'],
+  required: ['ok', 'number', 'title', 'slug', 'branch', 'label', 'parent', 'deployed', 'flag', 'companions', 'failures', 'output'],
 }
 
 function codeSpan(value) {
@@ -1176,8 +1184,8 @@ Run, in a single Bash call, ${where}:
 ${enter}    ${PLUGIN_PY} ${script} ${shellWord(REF)} --root .${baseFlag}${branchFlag}
 
 It prints a JSON object on stdout ({ ok, ref, failures: [{ check, detail, produce }], number,
-title, slug, branch, base, label, critic, critic_reason, parent, deployed, flag }) and a verdict line on stderr. Return that JSON's fields in the
-structured result, verbatim, plus the full output. Do not fix, label, edit or commit anything,
+title, slug, branch, base, label, critic, critic_reason, parent, deployed, flag, companions }) and a verdict line on stderr. Return that JSON's fields in the
+structured result, verbatim (including "companions"), plus the full output. Do not fix, label, edit or commit anything,
 and do not re-run with different arguments. If it prints no JSON object, return ok: false with
 one failure { check: "script", detail: <what it printed, verbatim>, produce: <one of these two> }.
 When Python cannot open the script itself, produce is "install the ratchet plugin; the skill
