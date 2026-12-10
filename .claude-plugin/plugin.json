@@ -1,6 +1,6 @@
 {
   "name": "ratchet",
-  "version": "0.28.0",
+  "version": "0.28.1",
   "icon": "./.claude-plugin/icon.png",
   "description": "The Ratchet method: what must be true before a merge. Tiered deterministic gates that only tighten, ceilings that only fall, guarded by the harness, judged by the merge rule of critical rationalism; runs standalone in Claude Code, Grok, Codex, Antigravity, pi and OpenCode, and optionally composes with mattpocock-skills, pstack and impeccable.",
   "author": {
