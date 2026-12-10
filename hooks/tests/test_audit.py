@@ -133,6 +133,72 @@ def test_triggers_and_formal_sections(tmp_path: Path, monkeypatch: pytest.Monkey
     assert audit.formal_section(tmp_path, "", "main").status == "green"
 
 
+def test_formal_section_checks_manifest_cache_and_planted_fault_specs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = formal_model.Formal(("formal/*.tla",), ("src/*.py",), "aaaa111122223333")
+    bad_root = tmp_path / "formal-bad-manifest"
+    (bad_root / "formal").mkdir(parents=True)
+    (bad_root / "formal/manifest.toml").write_text("not = [", encoding="utf-8")
+    monkeypatch.setattr(audit.formal_model, "read", lambda _b: None)
+    bad_sec = audit.formal_section(bad_root, "", "main")
+    assert bad_sec.status == "red"
+    assert "invalid formal/manifest.toml" in bad_sec.items[0]
+
+    miss_root = tmp_path / "formal-missing-spec"
+    (miss_root / "formal").mkdir(parents=True)
+    (miss_root / "formal/manifest.toml").write_text(
+        "version = 1\n"
+        '[[model]]\nname = "a"\nbackend = "state-machine-spec"\nspec = "formal/missing.toml"\n'
+        '[[model]]\nname = "b"\nbackend = "state-machine-spec"\nspec = "formal/b.toml"\n'
+        'planted_fault_spec = "formal/missing_fault.toml"\n',
+        encoding="utf-8",
+    )
+    (miss_root / "formal/b.toml").write_text(
+        '[init]\nx = 0\n[[invariant]]\nname = "i"\nexpr = "x == 0"\n', encoding="utf-8"
+    )
+    miss_sec = audit.formal_section(miss_root, "", "main")
+    assert miss_sec.status == "red"
+    assert len(miss_sec.items) == 2
+
+    ok_root = tmp_path / "formal-ok"
+    audit.formal_engine.init_formal(ok_root, backend="state-machine-spec", name="counter")
+    uncached = audit.formal_section(ok_root, "", "main")
+    assert uncached.status == "warn"
+    assert "no cached run" in uncached.items[0]
+
+    audit.formal_engine.run_check(ok_root)
+    passed_sec = audit.formal_section(ok_root, "", "main")
+    assert passed_sec.status == "green"
+    assert "1/1 model(s) passing" in passed_sec.summary
+
+    monkeypatch.setattr(audit.formal_model, "read", lambda _b: model)
+    monkeypatch.setattr(
+        audit.formal_model,
+        "behind",
+        lambda _r, _b, _f: formal_model.Behind("aaaa111122223333", "bbbb444455556666"),
+    )
+    behind_with_manifest = audit.formal_section(ok_root, "", "main")
+    assert behind_with_manifest.status == "warn"
+    assert "1/1 passing" in behind_with_manifest.summary
+
+    (ok_root / ".ratchet/formal-cache.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": {
+                    "k1": {"name": "counter", "passed": False, "detail": "invariant broken"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(audit.formal_model, "read", lambda _b: None)
+    failed_cache = audit.formal_section(ok_root, "", "main")
+    assert failed_cache.status == "red"
+    assert "invariant broken" in failed_cache.items[0]
+
+
 def test_owed_and_opt_ins_sections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(audit.owed, "read", lambda _r: owed.Ledger((), ("bad toml",)))

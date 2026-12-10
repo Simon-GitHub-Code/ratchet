@@ -194,6 +194,7 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | formal verification of concurrency | | 2 | the project-local verification skill | `just formal` |
 | formal verification of untrusted input | | 2 | the project-local verification skill | `just formal` |
 | formal verification of state | | 2 | the project-local verification skill | `just formal` |
+| deterministic simulation | | 2 | seeded virtual clock and fault schedule (`SEED=` replay; `clock-skew-bug`, `simulated-partition-split`) | `just dst` |
 | every gate bites | `ratchet` plugin `scripts/bite.py` and `scripts/project_bite.py` | 2 | `quality/bites.toml` | `just bite-all` |
 | backup restores | | weekly | | `just restore-drill` |
 | production answers | | weekly | | `just prod-probe` |

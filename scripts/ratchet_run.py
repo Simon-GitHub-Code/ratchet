@@ -93,6 +93,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "documents": ("documents.py", (), "Inspect stale documentation citations and prune passes"),
     "drain": ("drain.py", (), "Drain queued feature worktrees through the merge judge"),
     "drift": ("drift.py", (), "Check repository docs and bindings for drift"),
+    "dst": (
+        "dst.py",
+        (),
+        "Run deterministic simulation tests with virtual clocks and fault schedules",
+    ),
     "feature-preflight": (
         "feature_preflight.py",
         (),
@@ -106,6 +111,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     ),
     "fleet": ("fleet.py", ("fleet",), "Scan local and configured remote Ratchet repositories"),
     "forge-runs": ("forge_runs.py", (), "Inspect CI run status and loop budgets on the forge"),
+    "formal": (
+        "formal.py",
+        (),
+        "Initialize, check, and render traces for executable formal models",
+    ),
     "gate-cache": ("gate_cache.py", (), "Run a local gate with content-addressed caching"),
     "high-assurance": (
         "high_assurance_checks.py",

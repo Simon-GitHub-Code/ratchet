@@ -181,6 +181,8 @@ ssrf-private-ip-allowed = "an outbound request target resolving to a private, lo
 stack-trace-leaked-in-response = "an error response leaks a stack trace, internal file path, secret pattern, or weak cryptographic detail instead of returning a sanitized error envelope"
 bundle-budget-exceeded = "a built client bundle or asset exceeds its declared byte budget"
 console-error-or-focus-trap = "a rendered user-interface surface emits a console, page, hydration, or 4xx/5xx error, traps keyboard-only focus, or fails a Unicode or DST boundary check"
+clock-skew-bug = "a lease, deadline, or scheduled check breaks under a simulated forward or backward virtual-clock jump instead of using monotonic time"
+simulated-partition-split = "a distributed lock or leader protocol permits dual-leader split-brain writes under a simulated network partition"
 
 [[question]]
 name = "lint, near-all rules"
@@ -515,6 +517,12 @@ proofs = ["code-departs-from-model"]
 name = "formal verification of state"
 trigger = "code:state-machine"
 proofs = ["code-departs-from-model"]
+
+[[question]]
+name = "deterministic simulation"
+trigger = "code:scheduled-work or (code:concurrency and code:outbound-call)"
+collection = true
+proofs = ["clock-skew-bug", "simulated-partition-split"]
 
 [[question]]
 name = "reproducible build"

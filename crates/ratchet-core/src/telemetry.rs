@@ -124,6 +124,15 @@ pub enum TelemetryPayload {
         gate: String,
         test_name: String,
     },
+    FormalRun {
+        repo: String,
+        model: String,
+        backend: String,
+        passed: bool,
+        states_explored: u64,
+        cached: bool,
+        duration_s: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,7 +150,8 @@ impl TelemetryEvent {
             | TelemetryPayload::BiteRun { repo, .. }
             | TelemetryPayload::GuardDecision { repo, .. }
             | TelemetryPayload::MergeVerdict { repo, .. }
-            | TelemetryPayload::FlakeEvent { repo, .. } => repo.as_str(),
+            | TelemetryPayload::FlakeEvent { repo, .. }
+            | TelemetryPayload::FormalRun { repo, .. } => repo.as_str(),
         }
     }
 
@@ -153,10 +163,12 @@ impl TelemetryEvent {
             TelemetryPayload::GuardDecision { .. } => "guard_decision",
             TelemetryPayload::MergeVerdict { .. } => "merge_verdict",
             TelemetryPayload::FlakeEvent { .. } => "flake_event",
+            TelemetryPayload::FormalRun { .. } => "formal_run",
         }
     }
 
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn to_json(&self) -> String {
         let mut fields = vec![
             (
@@ -245,6 +257,26 @@ impl TelemetryEvent {
                 fields.push((String::from("gate"), JsonValue::Str(gate.clone())));
                 fields.push((String::from("test_name"), JsonValue::Str(test_name.clone())));
             }
+            TelemetryPayload::FormalRun {
+                repo,
+                model,
+                backend,
+                passed,
+                states_explored,
+                cached,
+                duration_s,
+            } => {
+                fields.push((String::from("repo"), JsonValue::Str(repo.clone())));
+                fields.push((String::from("model"), JsonValue::Str(model.clone())));
+                fields.push((String::from("backend"), JsonValue::Str(backend.clone())));
+                fields.push((String::from("passed"), JsonValue::Bool(*passed)));
+                fields.push((
+                    String::from("states_explored"),
+                    JsonValue::U64(*states_explored),
+                ));
+                fields.push((String::from("cached"), JsonValue::Bool(*cached)));
+                fields.push((String::from("duration_s"), float_json(*duration_s)));
+            }
         }
         JsonValue::Object(fields).to_json()
     }
@@ -290,6 +322,10 @@ pub struct StatsSummary {
     pub cache_hit_ratio: Option<f64>,
     pub flake_rate: Option<f64>,
     pub per_gate_efficiency: Vec<GateEfficiency>,
+    pub formal_models_total: u64,
+    pub formal_models_passing: u64,
+    pub formal_states_explored: u64,
+    pub formal_cached_runs: u64,
 }
 
 fn gate_efficiency_to_json(g: &GateEfficiency) -> JsonValue {
@@ -328,6 +364,7 @@ fn gate_efficiency_to_json(g: &GateEfficiency) -> JsonValue {
 
 impl StatsSummary {
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn to_json(&self) -> String {
         let friction = self
             .top_guard_friction
@@ -407,6 +444,22 @@ impl StatsSummary {
             ),
             (String::from("flake_rate"), opt_float_json(self.flake_rate)),
             (String::from("per_gate_efficiency"), JsonValue::Array(gates)),
+            (
+                String::from("formal_models_total"),
+                JsonValue::U64(self.formal_models_total),
+            ),
+            (
+                String::from("formal_models_passing"),
+                JsonValue::U64(self.formal_models_passing),
+            ),
+            (
+                String::from("formal_states_explored"),
+                JsonValue::U64(self.formal_states_explored),
+            ),
+            (
+                String::from("formal_cached_runs"),
+                JsonValue::U64(self.formal_cached_runs),
+            ),
         ])
         .to_json()
     }
@@ -443,6 +496,14 @@ impl StatsSummary {
             out,
             "  flake_rate:                {flake} (flakes={}, runs={})",
             self.flake_events, self.gate_runs_total
+        );
+        let _ = writeln!(
+            out,
+            "  formal_coverage:           {}/{} models passing (states={}, cached={})",
+            self.formal_models_passing,
+            self.formal_models_total,
+            self.formal_states_explored,
+            self.formal_cached_runs
         );
         if self.top_guard_friction.is_empty() {
             let _ = writeln!(out, "  top_guard_friction:        none");
@@ -653,6 +714,39 @@ fn parse_gate_run_payload(
     })
 }
 
+fn parse_formal_run_payload(
+    val: &JsonValue,
+    repo: String,
+) -> Result<TelemetryPayload, TelemetryError> {
+    let model = req_str(val, "model")?;
+    let backend = opt_str(val, "backend");
+    let passed = val
+        .get("passed")
+        .and_then(JsonValue::as_bool)
+        .ok_or_else(|| TelemetryError::InvalidSchema(String::from("'passed' must be boolean")))?;
+    let states_explored = match val.get("states_explored") {
+        None | Some(JsonValue::Null) => 0,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            TelemetryError::InvalidSchema(String::from("'states_explored' must be u64"))
+        })?,
+    };
+    let cached = match val.get("cached") {
+        None | Some(JsonValue::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            TelemetryError::InvalidSchema(String::from("'cached' must be boolean"))
+        })?,
+    };
+    Ok(TelemetryPayload::FormalRun {
+        repo,
+        model,
+        backend,
+        passed,
+        states_explored,
+        cached,
+        duration_s: non_neg_f64(val, "duration_s", Some(0.0))?,
+    })
+}
+
 #[allow(clippy::missing_errors_doc)]
 pub fn parse_event_json(raw: &str, default_ts: u64) -> Result<TelemetryEvent, TelemetryError> {
     let val = parse_json(raw).map_err(|e| TelemetryError::InvalidJson(e.to_string()))?;
@@ -727,6 +821,7 @@ pub fn parse_event_json(raw: &str, default_ts: u64) -> Result<TelemetryEvent, Te
             gate: req_str(&val, "gate")?,
             test_name: req_str(&val, "test_name")?,
         },
+        "formal_run" => parse_formal_run_payload(&val, repo)?,
         other => {
             return Err(TelemetryError::InvalidSchema(format!(
                 "unknown event kind '{other}'"
@@ -927,10 +1022,60 @@ pub fn infer_repo_name(repo_root: &Path) -> String {
 }
 
 #[must_use]
+pub fn ingest_formal_cache(path: &Path, repo_name: &str) -> Vec<TelemetryEvent> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = parse_json(&text) else {
+        return Vec::new();
+    };
+    let Some(entries) = val.get("entries").and_then(JsonValue::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_key, rec) in entries {
+        let Some(model) = rec
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let passed = rec
+            .get("passed")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let states_explored = rec
+            .get("states_explored")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let backend = opt_str(rec, "backend");
+        out.push(TelemetryEvent {
+            version: TELEMETRY_SCHEMA_VERSION,
+            ts: 0,
+            payload: TelemetryPayload::FormalRun {
+                repo: repo_name.to_owned(),
+                model: model.to_owned(),
+                backend,
+                passed,
+                states_explored,
+                cached: true,
+                duration_s: 0.0,
+            },
+        });
+    }
+    out
+}
+
+#[must_use]
 pub fn ingest_repo_local(repo_root: &Path, repo_name: &str) -> Vec<TelemetryEvent> {
     let mut out = ingest_timing_jsonl(&repo_root.join(".ratchet/timing.jsonl"), repo_name);
     out.extend(ingest_events_tsv(
         &repo_root.join(".ratchet/events.tsv"),
+        repo_name,
+    ));
+    out.extend(ingest_formal_cache(
+        &repo_root.join(".ratchet/formal-cache.json"),
         repo_name,
     ));
     out
@@ -965,6 +1110,9 @@ struct StatsAccumulator {
     max_ts: Option<u64>,
     friction_counts: BTreeMap<String, u64>,
     gate_agg: BTreeMap<String, GateBucket>,
+    formal_models: BTreeMap<String, bool>,
+    formal_states_explored: u64,
+    formal_cached_runs: u64,
 }
 
 impl StatsAccumulator {
@@ -1027,6 +1175,20 @@ impl StatsAccumulator {
                 }
             }
             TelemetryPayload::FlakeEvent { .. } => self.flake_events += 1,
+            TelemetryPayload::FormalRun {
+                model,
+                passed,
+                states_explored,
+                cached,
+                ..
+            } => {
+                self.formal_models.insert(model.clone(), *passed);
+                self.formal_states_explored =
+                    self.formal_states_explored.saturating_add(*states_explored);
+                if *cached {
+                    self.formal_cached_runs += 1;
+                }
+            }
         }
     }
 }
@@ -1156,6 +1318,10 @@ pub fn compute_stats(
         flake_rate: (acc.gate_runs_total > 0)
             .then(|| (acc.flake_events as f64) / (acc.gate_runs_total as f64)),
         per_gate_efficiency: build_gate_efficiency(acc.gate_agg),
+        formal_models_total: acc.formal_models.len() as u64,
+        formal_models_passing: acc.formal_models.values().filter(|&&p| p).count() as u64,
+        formal_states_explored: acc.formal_states_explored,
+        formal_cached_runs: acc.formal_cached_runs,
     }
 }
 
@@ -1168,8 +1334,8 @@ mod tests {
     use super::{
         GuardAction, MergeMode, TelemetryError, TelemetryEvent, TelemetryPayload, append_event,
         compute_stats, default_telemetry_dir, float_json, infer_repo_name, ingest_events_tsv,
-        ingest_repo_local, ingest_timing_jsonl, now_epoch_secs, parse_event_json,
-        parse_timestamp_str, read_events, resolve_telemetry_dir,
+        ingest_formal_cache, ingest_repo_local, ingest_timing_jsonl, now_epoch_secs,
+        parse_event_json, parse_timestamp_str, read_events, resolve_telemetry_dir,
     };
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1235,6 +1401,8 @@ mod tests {
             r#"{"kind":"merge_verdict","repo":"alpha","pr":"43","merge_mode":"owner","cycle_time_s":300}"#,
             r#"{"kind":"merge_verdict","repo":"alpha","pr":"44","merge_mode":"wait"}"#,
             r#"{"kind":"flake_event","repo":"alpha","gate":"test","test_name":"test_race"}"#,
+            r#"{"kind":"formal_run","repo":"alpha","model":"mutex","backend":"tla","passed":true,"states_explored":12,"cached":true,"duration_s":0.2}"#,
+            r#"{"kind":"formal_run","repo":"alpha","model":"lock","passed":false}"#,
         ];
 
         let dir = temp_dir("roundtrip");
@@ -1253,6 +1421,8 @@ mod tests {
         assert_eq!(loaded[3].kind(), "guard_decision");
         assert_eq!(loaded[6].kind(), "merge_verdict");
         assert_eq!(loaded[9].kind(), "flake_event");
+        assert_eq!(loaded[10].kind(), "formal_run");
+        assert_eq!(loaded[10].repo(), "alpha");
         assert_eq!(GuardAction::Allow.as_str(), "allow");
         assert_eq!(GuardAction::Ask.as_str(), "ask");
         assert_eq!(GuardAction::Deny.as_str(), "deny");
@@ -1304,6 +1474,9 @@ mod tests {
             r#"{"kind":"guard_decision","repo":"r","rule":"x","action":"deny","latency_ms":"fast"}"#,
             r#"{"kind":"merge_verdict","repo":"r","pr":"1","merge_mode":"bogus"}"#,
             r#"{"kind":"merge_verdict","repo":"r","merge_mode":"agent"}"#,
+            r#"{"kind":"formal_run","repo":"r","model":"m","passed":"yes"}"#,
+            r#"{"kind":"formal_run","repo":"r","model":"m","passed":true,"states_explored":"x"}"#,
+            r#"{"kind":"formal_run","repo":"r","model":"m","passed":true,"cached":"yes"}"#,
         ];
         for raw in bad_cases {
             assert!(
@@ -1344,11 +1517,46 @@ mod tests {
             2026-03-01\tmerge\t99\tagent\n\
             2026-03-01\tdrift\thotspot:a.py\tdeclined\n";
         let _ = fs::write(state.join("events.tsv"), tsv);
+        let _ = fs::write(
+            state.join("formal-cache.json"),
+            r#"{"version":1,"entries":{"k1":{"name":"mutex","backend":"tla","passed":true,"states_explored":10},"k2":{"name":"","passed":false}}}"#,
+        );
 
-        let local = ingest_repo_local(&dir, "demo");
-        assert_eq!(local.len(), 8);
+        let mut local = ingest_repo_local(&dir, "demo");
+        assert_eq!(local.len(), 9);
+        local.push(TelemetryEvent {
+            version: 1,
+            ts: 0,
+            payload: TelemetryPayload::FormalRun {
+                repo: String::from("demo"),
+                model: String::from("uncached_model"),
+                backend: String::from("tla"),
+                passed: false,
+                states_explored: 5,
+                cached: false,
+                duration_s: 0.1,
+            },
+        });
+        let formal_stats = compute_stats(&local, Some("demo"), None, 1_800_000_000);
+        assert_eq!(formal_stats.formal_models_total, 2);
+        assert_eq!(formal_stats.formal_models_passing, 1);
+        assert_eq!(formal_stats.formal_states_explored, 15);
+        assert_eq!(formal_stats.formal_cached_runs, 1);
+        assert!(formal_stats.format_text().contains("formal_coverage:"));
+        assert!(formal_stats.to_json().contains("\"formal_models_total\":2"));
         assert_eq!(ingest_timing_jsonl(&dir.join("missing"), "demo").len(), 0);
         assert_eq!(ingest_events_tsv(&dir.join("missing"), "demo").len(), 0);
+        assert_eq!(ingest_formal_cache(&dir.join("missing"), "demo").len(), 0);
+        let _ = fs::write(state.join("formal-cache.json"), "{bad");
+        assert_eq!(
+            ingest_formal_cache(&state.join("formal-cache.json"), "demo").len(),
+            0
+        );
+        let _ = fs::write(state.join("formal-cache.json"), "{}");
+        assert_eq!(
+            ingest_formal_cache(&state.join("formal-cache.json"), "demo").len(),
+            0
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

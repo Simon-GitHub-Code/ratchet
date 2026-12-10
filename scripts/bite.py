@@ -27,8 +27,10 @@ import commits
 import conformance
 import coverage_groups
 import drain
+import dst
 import feature_preflight
 import flags
+import formal as formal_gate_mod
 import gatelib
 import high_assurance_checks
 import hooks_installed
@@ -1014,6 +1016,94 @@ def tampered_holdout_digest(root: Path) -> None:
     write(root, ".ratchet/holdout/spec.lock.json", '{"spec":"tampered"}\n')
 
 
+def formal_bite_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    manifest = root / "formal/manifest.toml"
+    if not manifest.is_file():
+        formal_gate_mod.init_formal(root, backend="state-machine-spec", name="counter")
+    trace_file = root / ".ratchet/formal-bite-trace.json"
+    code = formal_gate_mod.main(
+        [
+            "formal.py",
+            "check",
+            "--offline",
+            "--no-cache",
+            "--root",
+            str(root),
+            "--trace-out",
+            str(trace_file),
+        ]
+    )
+    if code != 0 and trace_file.is_file():
+        stub_file = root / ".ratchet/formal-bite-stub.py"
+        formal_gate_mod.main(
+            [
+                "formal.py",
+                "trace",
+                "--offline",
+                "--input",
+                str(trace_file),
+                "--out-test",
+                str(stub_file),
+            ]
+        )
+    return code
+
+
+def plant_formal_invariant_violation(root: Path) -> None:
+    write(
+        root,
+        "formal/counter.toml",
+        (
+            "max_states = 500\n\n"
+            "[init]\n"
+            "locked = false\n"
+            "count = 0\n\n"
+            "[[action]]\n"
+            'name = "acquire"\n'
+            'guard = "locked == false && count < 4"\n'
+            'updates = ["locked = true", "count = count + 1"]\n\n'
+            "[[action]]\n"
+            'name = "release"\n'
+            'guard = "locked == true"\n'
+            'updates = ["locked = false"]\n\n'
+            "[[invariant]]\n"
+            'name = "bounded_count"\n'
+            'expr = "count <= 2"\n'
+        ),
+    )
+
+
+def dst_clock_skew_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    cfg = root / "dst-clock.json"
+    if not cfg.is_file():
+        write(root, "dst-clock.json", '{"inject_bug": false}\n')
+    inject = bool(json.loads(cfg.read_text(encoding="utf-8")).get("inject_bug", False))
+    extra = ["--inject-bug"] if inject else []
+    return dst.main(["dst.py", "--offline", "--scenario", "clock-skew-bug", "--seeds", "8", *extra])
+
+
+def plant_clock_skew_bug(root: Path) -> None:
+    write(root, "dst-clock.json", '{"inject_bug": true}\n')
+
+
+def dst_partition_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    cfg = root / "dst-partition.json"
+    if not cfg.is_file():
+        write(root, "dst-partition.json", '{"inject_bug": false}\n')
+    inject = bool(json.loads(cfg.read_text(encoding="utf-8")).get("inject_bug", False))
+    extra = ["--inject-bug"] if inject else []
+    return dst.main(
+        ["dst.py", "--offline", "--scenario", "simulated-partition-split", "--seeds", "8", *extra]
+    )
+
+
+def plant_partition_split_bug(root: Path) -> None:
+    write(root, "dst-partition.json", '{"inject_bug": true}\n')
+
+
 TOOL = "any-tool"
 ANY_TOOL = ["--tool", TOOL, "--mutants", "mutants.jsonl"]
 TICKET_REF = [TICKET_PATH]
@@ -1205,6 +1295,14 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
         [],
     ),
     ("universe: an unaccounted product source file", universe.main, unaccounted_product_file, []),
+    (
+        "formal: a planted invariant violation in a state-machine model",
+        formal_bite_gate,
+        plant_formal_invariant_violation,
+        [],
+    ),
+    ("dst: clock-skew-bug", dst_clock_skew_gate, plant_clock_skew_bug, []),
+    ("dst: simulated-partition-split", dst_partition_gate, plant_partition_split_bug, []),
 ]
 
 

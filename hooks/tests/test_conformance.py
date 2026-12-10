@@ -2993,6 +2993,8 @@ def test_high_assurance_proofs_and_upgrade_owed_transition(tmp_path: Path, repo:
         "stack-trace-leaked-in-response",
         "bundle-budget-exceeded",
         "console-error-or-focus-trap",
+        "clock-skew-bug",
+        "simulated-partition-split",
     ):
         registry_path.write_text(
             original.replace(f'proof = "{proof}"\n', ""),
@@ -3016,6 +3018,7 @@ def test_high_assurance_proofs_and_upgrade_owed_transition(tmp_path: Path, repo:
         "error envelopes hide internals",
         "client bundle within budget",
         "zero console, hydration, and keyboard-trap faults",
+        "deterministic simulation",
     ):
         assert any(question in problem for problem in owed_problems), (question, owed_problems)
     assert still_red(old_repo) == ([], [])

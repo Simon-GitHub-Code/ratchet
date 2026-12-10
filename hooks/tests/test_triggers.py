@@ -489,3 +489,38 @@ def test_judge_scans_only_changed_paths_and_batches_git_reads(
     assert "while the base already held 1" in capsys.readouterr().out
     assert "src/a.py" in read_paths
     assert set(show_calls) == {"docs/process/binding.md"}
+
+
+def test_disjunctive_trigger_fires_on_scheduled_work_or_concurrency_with_outbound_call(
+    tmp_path: Path,
+) -> None:
+    dst_row = (
+        "| deterministic simulation | later: code:scheduled-work or"
+        " (code:concurrency and code:outbound-call) | 2 | | `just dst` |"
+    )
+    dst_table = """
+## Triggers
+
+| Kind | Paths | Pattern |
+| --- | --- | --- |
+| scheduled-work | `src/cron.py` | |
+| concurrency | `src/pool.py` | |
+| outbound-call | `src/http.py` | |
+"""
+    only_conc = project(
+        tmp_path / "only-conc", {"src/pool.py": "x = 1\n"}, dst_row, table=dst_table
+    )
+    assert triggers.owed(only_conc) == []
+
+    sched = project(tmp_path / "sched", {"src/cron.py": "x = 1\n"}, dst_row, table=dst_table)
+    assert [row.question for row in triggers.owed(sched)] == ["deterministic simulation"]
+    assert triggers.owed(sched)[0].name == "scheduled-work"
+
+    both = project(
+        tmp_path / "both",
+        {"src/pool.py": "x = 1\n", "src/http.py": "y = 1\n"},
+        dst_row,
+        table=dst_table,
+    )
+    assert [row.question for row in triggers.owed(both)] == ["deterministic simulation"]
+    assert triggers.owed(both)[0].name == "concurrency"

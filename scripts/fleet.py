@@ -222,12 +222,41 @@ def _parse_flake_event(data: Mapping[str, object], repo: str) -> dict[str, objec
     }
 
 
+def _parse_formal_run(data: Mapping[str, object], repo: str) -> dict[str, object]:
+    passed = data.get("passed")
+    if not isinstance(passed, bool):
+        msg = "'passed' must be boolean"
+        raise TelemetryFleetError(msg)
+    raw_states = data.get("states_explored", 0)
+    if raw_states is None:
+        raw_states = 0
+    if isinstance(raw_states, bool) or not isinstance(raw_states, int) or raw_states < 0:
+        msg = "'states_explored' must be a non-negative integer"
+        raise TelemetryFleetError(msg)
+    raw_cached = data.get("cached", False)
+    if raw_cached is None:
+        raw_cached = False
+    if not isinstance(raw_cached, bool):
+        msg = "'cached' must be boolean"
+        raise TelemetryFleetError(msg)
+    return {
+        "repo": repo,
+        "model": _req_str(data, "model"),
+        "backend": _opt_str(data, "backend"),
+        "passed": passed,
+        "states_explored": raw_states,
+        "cached": raw_cached,
+        "duration_s": _non_neg_float(data, "duration_s", default=0.0),
+    }
+
+
 EVENT_PARSERS: dict[str, Callable[[Mapping[str, object], str], dict[str, object]]] = {
     "gate_run": _parse_gate_run,
     "bite_run": _parse_bite_run,
     "guard_decision": _parse_guard_decision,
     "merge_verdict": _parse_merge_verdict,
     "flake_event": _parse_flake_event,
+    "formal_run": _parse_formal_run,
 }
 
 
@@ -417,10 +446,47 @@ def _ingest_events_tsv(path: Path, repo_name: str) -> list[dict[str, object]]:
     return out
 
 
+def _ingest_formal_cache(path: Path, repo_name: str) -> list[dict[str, object]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = raw.get("entries") if isinstance(raw, dict) else None
+    if not isinstance(entries, dict):
+        return []
+    out: list[dict[str, object]] = []
+    for rec in entries.values():
+        if not isinstance(rec, dict):
+            continue
+        model = rec.get("name")
+        if not isinstance(model, str) or not model.strip():
+            continue
+        raw_states = rec.get("states_explored", 0)
+        states = (
+            raw_states if isinstance(raw_states, int) and not isinstance(raw_states, bool) else 0
+        )
+        out.append(
+            {
+                "version": TELEMETRY_SCHEMA_VERSION,
+                "ts": 0,
+                "kind": "formal_run",
+                "repo": repo_name,
+                "model": model.strip(),
+                "backend": _opt_str(rec, "backend"),
+                "passed": bool(rec.get("passed", False)),
+                "states_explored": max(states, 0),
+                "cached": True,
+                "duration_s": 0.0,
+            }
+        )
+    return out
+
+
 def ingest_repo_local(repo_root: Path, repo_name: str) -> list[dict[str, object]]:
     return [
         *_ingest_timing_jsonl(repo_root / ".ratchet" / "timing.jsonl", repo_name),
         *_ingest_events_tsv(repo_root / ".ratchet" / "events.tsv", repo_name),
+        *_ingest_formal_cache(repo_root / ".ratchet" / "formal-cache.json", repo_name),
     ]
 
 
@@ -462,6 +528,7 @@ def _observe_event(
     counts: dict[str, int],
     friction: Counter[str],
     gate_agg: dict[str, dict[str, object]],
+    formal_models: dict[str, bool],
 ) -> float:
     kind = ev.get("kind")
     if kind == "gate_run":
@@ -480,7 +547,21 @@ def _observe_event(
         return _observe_merge(ev, counts)
     elif kind == "flake_event":
         counts["flakes"] += 1
+    elif kind == "formal_run":
+        _observe_formal(ev, counts, formal_models)
     return 0.0
+
+
+def _observe_formal(
+    ev: Mapping[str, object], counts: dict[str, int], formal_models: dict[str, bool]
+) -> None:
+    model = str(ev.get("model", ""))
+    formal_models[model] = bool(ev.get("passed", False))
+    states = ev.get("states_explored", 0)
+    if isinstance(states, int) and not isinstance(states, bool):
+        counts["formal_states"] += max(states, 0)
+    if ev.get("cached") is True:
+        counts["formal_cached"] += 1
 
 
 def _observe_merge(ev: Mapping[str, object], counts: dict[str, int]) -> float:
@@ -583,6 +664,8 @@ def compute_stats(
             "cache_hits",
             "cache_measured",
             "green_cycles",
+            "formal_states",
+            "formal_cached",
         ),
         0,
     )
@@ -590,6 +673,7 @@ def compute_stats(
     timestamps: list[int] = []
     friction: Counter[str] = Counter()
     gate_agg: dict[str, dict[str, object]] = {}
+    formal_models: dict[str, bool] = {}
 
     for ev in events:
         if repo is not None and ev.get("repo") != repo:
@@ -601,7 +685,13 @@ def compute_stats(
         counts["total"] += 1
         if ts > 0:
             timestamps.append(ts)
-        green_cycle_sum += _observe_event(ev, counts=counts, friction=friction, gate_agg=gate_agg)
+        green_cycle_sum += _observe_event(
+            ev,
+            counts=counts,
+            friction=friction,
+            gate_agg=gate_agg,
+            formal_models=formal_models,
+        )
 
     owner_interrupts_total = counts["owner_merges"] + counts["denied_guards"]
     weeks = _compute_weeks(since_days, timestamps)
@@ -643,6 +733,10 @@ def compute_stats(
             else None
         ),
         "per_gate_efficiency": _build_efficiency_rows(gate_agg),
+        "formal_models_total": len(formal_models),
+        "formal_models_passing": sum(1 for ok in formal_models.values() if ok),
+        "formal_states_explored": counts["formal_states"],
+        "formal_cached_runs": counts["formal_cached"],
     }
 
 
@@ -664,6 +758,12 @@ def format_stats_text(summary: Mapping[str, object]) -> str:
         (
             f"  flake_rate:                {_pct(summary['flake_rate'])} "
             f"(flakes={summary['flake_events']}, runs={summary['gate_runs_total']})"
+        ),
+        (
+            f"  formal_coverage:           {summary['formal_models_passing']}/"
+            f"{summary['formal_models_total']} models passing "
+            f"(states={summary['formal_states_explored']}, "
+            f"cached={summary['formal_cached_runs']})"
         ),
     ]
     friction = summary["top_guard_friction"]
