@@ -70,6 +70,13 @@ class Rule:
 
 
 RULES: dict[str, Rule] = {
+    "holdout-lock": Rule(
+        Decision.DENY,
+        "modifies or deletes an active blind holdout test or its lockfile",
+        "Do not edit or weaken locked holdout tests or remove .ratchet/holdout-lock.json. "
+        "Fix the implementation so the holdout tests pass, or if the spec itself is wrong, "
+        "stop and file a dispute via `/ratchet:dispute` (docs/disputes/NNNN-<slug>.md).",
+    ),
     "guard-path-default": Rule(
         Decision.DENY,
         "changes a guard path where the commit lands on the default branch, which no merge judge "

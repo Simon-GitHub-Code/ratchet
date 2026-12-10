@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ratchet_guards.environment import TRACKED
-from ratchet_guards.manifest import Manifest
+from ratchet_guards.manifest import HOLDOUT_LOCK_GROUP, Manifest
 from ratchet_guards.paths import Hit, Locator
 from ratchet_guards.refs import MAIN_BRANCHES
 from ratchet_guards.verdict import ACTING_RULES, MERGE_JOB, NO_MERGE_JOB, UNADOPTED, Verdict
@@ -134,7 +134,9 @@ class Guard:
         seen = replace(context, hidden_switch=False)
         verdicts: list[Verdict] = []
         for hit in hits:
-            if hit.group.locked or hit.group.additive_locked:
+            if hit.group.name == HOLDOUT_LOCK_GROUP:
+                rule = "holdout-lock"
+            elif hit.group.locked or hit.group.additive_locked:
                 rule = "guard-path-write"
             elif self.lands_now(seen, hit.at):
                 rule = "guard-path-default"

@@ -125,6 +125,64 @@ def resolve_preflight_script(workflow_args: object, js_path: Path) -> Path:
     return js_path.resolve().parents[1] / "scripts/feature_preflight.py"
 
 
+def resolve_holdout_script(workflow_args: object, js_path: Path) -> Path:
+    if isinstance(workflow_args, dict):
+        given = workflow_args.get("holdoutScript")
+        if isinstance(given, str) and given.strip():
+            return Path(given)
+    return js_path.resolve().parents[1] / "scripts/holdout.py"
+
+
+async def run_holdout_verify_direct(
+    workflow_args: dict[str, Any],
+    *,
+    js_path: Path,
+) -> dict[str, Any]:
+    script = resolve_holdout_script(workflow_args, js_path)
+    if not script.is_file():
+        return {
+            "ok": False,
+            "slug": "",
+            "verified": [],
+            "mismatches": [],
+            "output": f"holdout script not found: {script}",
+        }
+    root = str(workflow_args.get("root") or ".").strip() or "."
+    argv = [sys.executable, "-E", "-s", "-B", str(script), "verify", "--root", root, "--json"]
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_bytes, stderr_bytes = await proc.communicate()
+    except BaseException:
+        await _terminate_proc(proc, force=True)
+        raise
+    stdout_text = stdout_bytes.decode("utf-8", "replace")
+    stderr_text = stderr_bytes.decode("utf-8", "replace")
+    combined = (stdout_text + ("\n" if stdout_text and stderr_text else "") + stderr_text).strip()
+    try:
+        parsed: object = json.loads(stdout_text)
+    except ValueError:
+        return {
+            "ok": False,
+            "slug": "",
+            "verified": [],
+            "mismatches": [],
+            "output": combined or f"holdout verify exited {proc.returncode} without JSON output",
+        }
+    if not isinstance(parsed, dict):
+        return {"ok": False, "slug": "", "verified": [], "mismatches": [], "output": combined}
+    return {
+        "ok": parsed.get("ok") is True,
+        "slug": str(parsed.get("slug") or ""),
+        "verified": parsed.get("verified") if isinstance(parsed.get("verified"), list) else [],
+        "mismatches": parsed.get("mismatches") if isinstance(parsed.get("mismatches"), list) else [],
+        "output": combined,
+    }
+
+
 def _load_script_module(js_path: Path, filename: str, module_name: str) -> Any:
     scripts_dir = js_path.resolve().parents[1] / "scripts"
     module_path = scripts_dir / filename
@@ -363,6 +421,8 @@ async def run_pipeline(
     inject_stance: bool = True,
     direct_preflight: bool = True,
     preflight_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    direct_holdout_verify: bool = True,
+    holdout_verify_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
     resume: bool = False,
 ) -> Any:
     js_path = (
@@ -455,6 +515,11 @@ async def run_pipeline(
                     pf_preamble = answer.get("worker_preamble")
                     if isinstance(pf_preamble, str) and pf_preamble.strip():
                         preamble_text = pf_preamble.strip()
+                await send({"op": "reply", "id": req_id, "ok": True, "result": answer})
+                return
+            if direct_holdout_verify and label == "holdout-verify" and isinstance(args_dict, dict):
+                v_runner = holdout_verify_runner or run_holdout_verify_direct
+                answer = await v_runner(args_dict, js_path=js_path)
                 await send({"op": "reply", "id": req_id, "ok": True, "result": answer})
                 return
             prompt = _compose_prompt(

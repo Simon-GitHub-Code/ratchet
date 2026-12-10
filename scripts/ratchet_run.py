@@ -31,6 +31,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
         "Evaluate executable ADR tripwires and the two-fail loop-breaker",
     ),
     "already-proven": ("already_proven.py", (), "Check whether a commit is already proven in CI"),
+    "anti-tautology": (
+        "anti_tautology.py",
+        (),
+        "Detect tautological tests, duplicate oracles, and broken verifiers",
+    ),
     "application-types": (
         "application_types.py",
         (),
@@ -90,6 +95,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
         "high_assurance_checks.py",
         (),
         "Run built-in error-envelope, wire-compat, SSRF, and bundle-budget checks",
+    ),
+    "holdout": (
+        "holdout.py",
+        (),
+        "Manage blind spec-first holdout test locks and context",
     ),
     "hooks-install": ("hooks_install.py", (), "Install commit hooks for the repository"),
     "hooks-installed": ("hooks_installed.py", (), "Verify commit hooks are installed and answer"),
@@ -155,6 +165,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "tier2-projection": ("tier2_projection.py", (), "Project tier 2 suite runtime"),
     "timed": ("timed.py", (), "Run a command in its own process group under a timeout"),
     "triggers": ("triggers.py", (), "Check code triggers for owed safeguards and reviews"),
+    "universe": (
+        "universe.py",
+        (),
+        "Verify every tracked product source file belongs to a declared group or exclusion",
+    ),
     "upgrade": ("upgrade.py", (), "Plan or apply Ratchet plugin upgrades"),
     "watch-ci": ("watch_ci.py", (), "Watch forge CI runs for the active branch"),
     "with-pgroup": ("with_pgroup.py", (), "Run a command in a dedicated process group"),
@@ -194,6 +209,7 @@ SIMPLIFY_ALLOW = frozenset(
         "prose",
         "change-size",
         "bite-one",
+        "universe",
     }
 )
 

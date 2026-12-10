@@ -37,6 +37,11 @@ one object per mutant the run made. ``NAME`` is the register's ``tool`` key and 
   with positive total time, the gate prints a slowest-10% and top-files profile line.
 - ``tests_completed``: optional finite non-negative count of tests completed before deciding
   the mutant; when present, the gate prints the mean tests per mutant.
+- ``killed_by``: optional test path string or list of test paths that killed the mutant; when
+  present (or when ``--min-black-box-kill-rate`` is set), the gate classifies kills into
+  black-box/holdout (matching ``--black-box-prefix``, defaulting to ``tests/acceptance/``,
+  ``tests/contracts/``, ``tests/spec/``, ``tests/ground-truth/``) vs white-box-only and reports
+  both overall and black-box kill rates.
 
 A tool's own report becomes these lines in a gate tool of a few lines, which the repository's
 agent writes for the tool it chose, guards and bites like any other: the plugin reads no tool's
@@ -107,6 +112,12 @@ REPLACEMENT_WIDTH = 60
 SLOWEST_SHARE = 0.1
 SLOWEST_FILES = 3
 TEXTS = ("file", "mutator", "replacement", "status")
+DEFAULT_BLACK_BOX_PREFIXES = (
+    "tests/acceptance/",
+    "tests/contracts/",
+    "tests/spec/",
+    "tests/ground-truth/",
+)
 Range = tuple[int, int]
 ScopeMap = dict[str, list[Range] | None]
 
@@ -119,6 +130,7 @@ class Mutant:
     state: str
     duration: float | None = None
     tests_completed: float | None = None
+    killed_by: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -133,6 +145,27 @@ class Record:
     unit: tuple[int, int] | None = None
     duration: float | None = None
     tests_completed: float | None = None
+    killed_by: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class KillSplit:
+    tested: int
+    overall_killed: int
+    black_box_killed: int
+    white_box_only_killed: int
+
+    @property
+    def overall_rate(self) -> float:
+        return self.overall_killed / self.tested if self.tested else 0.0
+
+    @property
+    def black_box_rate(self) -> float:
+        return self.black_box_killed / self.tested if self.tested else 0.0
+
+    @property
+    def white_box_only_rate(self) -> float:
+        return self.white_box_only_killed / self.tested if self.tested else 0.0
 
 
 @dataclass(frozen=True)
@@ -278,6 +311,7 @@ def placed(record: Record, source: list[str]) -> Mutant:
         record.state,
         duration=record.duration,
         tests_completed=record.tests_completed,
+        killed_by=record.killed_by,
     )
 
 
@@ -331,7 +365,27 @@ def record_of(raw: object) -> Record | str:
         unit=unit,
         duration=_non_negative_number(raw.get("duration")),
         tests_completed=_non_negative_number(raw.get("tests_completed")),
+        killed_by=_killed_by(raw.get("killed_by")),
     )
+
+
+def _normalize_test_path(raw: str) -> str:
+    return raw.strip().replace("\\", "/").removeprefix("./").split("::", 1)[0]
+
+
+def _normalize_prefix(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/").removeprefix("./").rstrip("/")
+    return f"{cleaned}/" if cleaned else ""
+
+
+def _killed_by(value: object) -> tuple[str, ...]:
+    if isinstance(value, str) and value.strip():
+        return (_normalize_test_path(value),)
+    if isinstance(value, list):
+        return tuple(
+            _normalize_test_path(item) for item in value if isinstance(item, str) and item.strip()
+        )
+    return ()
 
 
 def _non_negative_number(value: object) -> float | None:
@@ -438,16 +492,76 @@ def changed_ranges(root: Path, base: str | None) -> list[str]:
     ]
 
 
-def judge(
+def classify_kills(
+    mutants: Sequence[Mutant],
+    black_box_prefixes: Sequence[str] = DEFAULT_BLACK_BOX_PREFIXES,
+) -> KillSplit:
+    prefixes = tuple(norm for raw in black_box_prefixes if (norm := _normalize_prefix(raw)))
+    tested = sum(m.state in TESTED for m in mutants)
+    overall = 0
+    black_box = 0
+    white_box_only = 0
+    for mutant in mutants:
+        if mutant.state not in {KILLED, TIMEOUT}:
+            continue
+        overall += 1
+        if prefixes and any(path.startswith(prefixes) for path in mutant.killed_by):
+            black_box += 1
+        elif mutant.killed_by:
+            white_box_only += 1
+    return KillSplit(
+        tested=tested,
+        overall_killed=overall,
+        black_box_killed=black_box,
+        white_box_only_killed=white_box_only,
+    )
+
+
+def kill_split_line(split: KillSplit) -> str:
+    return (
+        f"mutation: kill-rate: overall {split.overall_rate:.1%}"
+        f" ({split.overall_killed}/{split.tested}),"
+        f" black-box {split.black_box_rate:.1%}"
+        f" ({split.black_box_killed}/{split.tested}),"
+        f" white-box-only {split.white_box_only_rate:.1%}"
+        f" ({split.white_box_only_killed}/{split.tested})"
+    )
+
+
+def judge_kill_split(
+    tool: str,
+    mutants: Sequence[Mutant],
+    *,
+    black_box_prefixes: Sequence[str] = DEFAULT_BLACK_BOX_PREFIXES,
+    min_black_box_kill_rate: float | None = None,
+) -> tuple[KillSplit, list[str]]:
+    split = classify_kills(mutants, black_box_prefixes)
+    problems: list[str] = []
+    if min_black_box_kill_rate is not None and split.black_box_rate < min_black_box_kill_rate:
+        problems.append(
+            f"{tool}: black-box kill rate {split.black_box_rate:.1%}"
+            f" ({split.black_box_killed}/{split.tested}) is below minimum"
+            f" {min_black_box_kill_rate:.1%}"
+        )
+    return split, problems
+
+
+def _judge_mutants(
     tool: str,
     mutants: list[Mutant],
     found: list[Entry],
     *,
     scopes: ScopeMap | None = None,
     root: Path = Path(),
-) -> list[str]:
+) -> tuple[list[str], int, int, int, int]:
     if not mutants:
-        return [f"{tool}: no mutant reported; the run did not happen or its results were not read"]
+        return (
+            [f"{tool}: no mutant reported; the run did not happen or its results were not read"],
+            0,
+            0,
+            0,
+            0,
+        )
     problems = []
     live = [m for m in mutants if m.state in LIVE]
     mine = _in_scope_entries(tool, mutants, found, scopes=scopes, root=root)
@@ -476,9 +590,25 @@ def judge(
             f"{tool}: all {unviable} mutants the run built were unviable, so no test met one; a"
             " warning the mutation build treats as an error is the usual cause"
         )
+    return problems, killed, len(live), len(mine), unviable
+
+
+def judge(
+    tool: str,
+    mutants: list[Mutant],
+    found: list[Entry],
+    *,
+    scopes: ScopeMap | None = None,
+    root: Path = Path(),
+) -> list[str]:
+    problems, killed, live_count, mine_count, unviable = _judge_mutants(
+        tool, mutants, found, scopes=scopes, root=root
+    )
+    if not mutants:
+        return problems
     apart = f"; {unviable} unviable, which no test met" if unviable else ""
     print(
-        f"{tool}: {killed}/{len(mutants)} killed, {len(live)} live, {len(mine)} registered in"
+        f"{tool}: {killed}/{len(mutants)} killed, {live_count} live, {mine_count} registered in"
         f" scope{apart}"
     )
     if profile := _profile_line(mutants):
@@ -662,20 +792,47 @@ def parse_scopes(targets: list[str]) -> tuple[ScopeMap, list[str]]:
 Run = tuple[list[Mutant] | None, list[str]]
 
 
-def check(options: argparse.Namespace, root: Path) -> list[str]:
+def _black_box_prefixes(options: argparse.Namespace) -> tuple[str, ...]:
+    raw = getattr(options, "black_box_prefix", None)
+    if not raw:
+        return DEFAULT_BLACK_BOX_PREFIXES
+    return tuple(item for entry in raw for item in entry.split(",") if item.strip())
+
+
+def _evaluate(
+    options: argparse.Namespace, root: Path, *, emit: bool
+) -> tuple[list[str], list[Mutant] | None, KillSplit | None]:
     found, problems = entries(root)
     scopes, scope_problems = parse_scopes(given_files(options))
     problems += scope_problems
     if options.mutants is None:
         needed = f"--mutants is required for {options.tool}: JSON lines, one object per mutant"
-        return [*problems, needed]
+        return [*problems, needed], None, None
     if scope_problems:
-        return problems
-    mutants, unread = records_run(options, root, scopes=scopes, registered=found)
+        return problems, None, None
+    mutants, unread = records_run(options, root, scopes=scopes, registered=found, emit=emit)
     problems += unread
     if mutants is None:
-        return problems
-    return problems + judge(options.tool, mutants, found, scopes=scopes, root=root)
+        return problems, None, None
+    if emit:
+        judged = judge(options.tool, mutants, found, scopes=scopes, root=root)
+    else:
+        judged = _judge_mutants(options.tool, mutants, found, scopes=scopes, root=root)[0]
+    prefixes = _black_box_prefixes(options)
+    min_bb = getattr(options, "min_black_box_kill_rate", None)
+    split, split_problems = judge_kill_split(
+        options.tool,
+        mutants,
+        black_box_prefixes=prefixes,
+        min_black_box_kill_rate=min_bb,
+    )
+    if emit and mutants and (any(m.killed_by for m in mutants) or min_bb is not None):
+        print(kill_split_line(split))
+    return problems + judged + split_problems, mutants, split
+
+
+def check(options: argparse.Namespace, root: Path) -> list[str]:
+    return _evaluate(options, root, emit=True)[0]
 
 
 def given_files(options: argparse.Namespace) -> list[str]:
@@ -688,6 +845,7 @@ def records_run(
     *,
     scopes: ScopeMap | None = None,
     registered: Sequence[Entry] = (),
+    emit: bool = True,
 ) -> Run:
     text = sys.stdin.read() if options.mutants == "-" else _read(root, options.mutants)
     if text is None:
@@ -700,7 +858,8 @@ def records_run(
         ]
         if stale:
             return None, stale
-        print(f"{options.tool}: no mutant in the files it was given; nothing to mutate yet")
+        if emit:
+            print(f"{options.tool}: no mutant in the files it was given; nothing to mutate yet")
         return None, []
     return mutants, unread
 
@@ -712,6 +871,35 @@ def _resolve(root: Path, given: str) -> Path:
 
 def _read(root: Path, given: str) -> str | None:
     return gatelib.read_text(_resolve(root, given))
+
+
+def _json_report(
+    options: argparse.Namespace,
+    problems: list[str],
+    *,
+    mutants: list[Mutant] | None,
+    split: KillSplit | None,
+) -> int:
+    prefixes = list(_black_box_prefixes(options))
+    payload = {
+        "tool": options.tool,
+        "green": not problems,
+        "mutants": len(mutants) if mutants is not None else 0,
+        "tested": split.tested if split is not None else 0,
+        "overall_killed": split.overall_killed if split is not None else 0,
+        "overall_kill_rate": round(split.overall_rate, 4) if split is not None else 0.0,
+        "black_box_killed": split.black_box_killed if split is not None else 0,
+        "black_box_kill_rate": round(split.black_box_rate, 4) if split is not None else 0.0,
+        "white_box_only_killed": split.white_box_only_killed if split is not None else 0,
+        "white_box_only_kill_rate": (
+            round(split.white_box_only_rate, 4) if split is not None else 0.0
+        ),
+        "min_black_box_kill_rate": options.min_black_box_kill_rate,
+        "black_box_prefixes": prefixes,
+        "problems": problems,
+    }
+    print(json.dumps(payload))
+    return 1 if problems else 0
 
 
 def main(argv: list[str]) -> int:
@@ -733,9 +921,23 @@ def main(argv: list[str]) -> int:
         help="with --changed, print 1-based inclusive PATH:START-END line ranges",
     )
     parser.add_argument("--base", help="the merge base to compare with")
+    parser.add_argument(
+        "--black-box-prefix",
+        action="append",
+        help="test path prefix counted as black-box/holdout (repeatable)",
+    )
+    parser.add_argument(
+        "--min-black-box-kill-rate",
+        type=float,
+        help="minimum required black-box/holdout kill rate in [0.0, 1.0]",
+    )
+    parser.add_argument("--json", action="store_true", help="emit structured JSON output")
     options = parser.parse_args(argv[1:])
     if options.ranges and not options.changed:
         parser.error("--ranges requires --changed")
+    min_bb = options.min_black_box_kill_rate
+    if min_bb is not None and (not math.isfinite(min_bb) or not 0.0 <= min_bb <= 1.0):
+        parser.error("--min-black-box-kill-rate must be between 0.0 and 1.0")
     root = Path(options.root).resolve()
     if options.changed:
         items = (
@@ -747,6 +949,9 @@ def main(argv: list[str]) -> int:
         if scope:
             print(scope)
         return 0
+    if options.json:
+        problems, mutants, split = _evaluate(options, root, emit=False)
+        return _json_report(options, problems, mutants=mutants, split=split)
     return gatelib.report("mutation", check(options, root))
 
 

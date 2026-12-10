@@ -1,11 +1,17 @@
 use std::path::Path;
 
 use ratchet_core::git::{MANIFEST_CACHE, MANIFEST_PATH};
+use ratchet_core::{JsonValue, parse_json};
 
 use crate::glob::{glob_match, normalize_posix};
 
 pub const TEST_CONTRACTS_GROUP: &str = "test-contracts";
+pub const GROUND_TRUTH_GROUP: &str = "ground-truth";
 pub const MANIFEST_GROUP: &str = "manifest-file";
+pub const HOLDOUT_LOCK_PATH: &str = ".ratchet/holdout-lock.json";
+pub const HOLDOUT_LOCK_GROUP: &str = "holdout-lock";
+pub const HOLDOUT_LOCK_REASON: &str = "Active blind spec-first holdout tests and their lockfile are write-locked while implementing; if the spec itself is wrong, stop and file a dispute via /ratchet:dispute.";
+pub const HOLDOUT_LOCK_SOURCE: &str = "Locked by .ratchet/holdout-lock.json.";
 pub const COMMITTED_SOURCE: &str =
     "Guard paths come from guards/manifest.toml as committed on the default branch.";
 pub const GONE_SOURCE: &str = "guards/manifest.toml is gone from the default branch, which held it, so every guard path it named is locked until the owner puts it back.";
@@ -102,7 +108,11 @@ impl Group {
 
     #[must_use]
     pub fn is_additive_locked(&self) -> bool {
-        self.is_additive() && self.name == TEST_CONTRACTS_GROUP
+        self.is_additive()
+            && matches!(
+                self.name.as_str(),
+                TEST_CONTRACTS_GROUP | GROUND_TRUTH_GROUP
+            )
     }
 
     #[must_use]
@@ -354,6 +364,22 @@ impl<'a> TomlScanner<'a> {
         }
     }
 
+    fn skip_line(&mut self) {
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            if b == b'\n' {
+                break;
+            }
+        }
+    }
+
+    fn is_universe_header(&self) -> bool {
+        let rest = &self.src[self.pos..];
+        rest.starts_with("[universe]")
+            || rest.starts_with("[universe.")
+            || rest.starts_with("[[universe.")
+    }
+
     fn skip_inline_ws(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t')) {
             self.pos += 1;
@@ -529,6 +555,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut scanner = TomlScanner::new(text);
     let mut manifest = Manifest::default();
     let mut current: Option<RawSection> = None;
+    let mut in_universe = false;
     loop {
         scanner.skip_ws_and_comments();
         let Some(byte) = scanner.peek() else {
@@ -538,6 +565,12 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
             if let Some(section) = current.take() {
                 finalize_section(section, &mut manifest)?;
             }
+            if scanner.is_universe_header() {
+                in_universe = true;
+                scanner.skip_line();
+                continue;
+            }
+            in_universe = false;
             if !scanner.src[scanner.pos..].starts_with("[[") {
                 return Err(String::from("expected '[[group]]' or '[[door]]'"));
             }
@@ -560,6 +593,10 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 is_door,
                 ..RawSection::default()
             });
+            continue;
+        }
+        if in_universe {
+            scanner.skip_line();
             continue;
         }
         let section = current
@@ -654,6 +691,48 @@ pub fn manifest_grown(before: &Manifest, after_text: &str) -> Option<String> {
     None
 }
 
+fn normalize_holdout_pattern(raw: &str) -> Option<String> {
+    let mut cleaned = raw.trim().replace('\\', "/");
+    while let Some(rest) = cleaned.strip_prefix("./") {
+        cleaned = String::from(rest);
+    }
+    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.split('/').any(|part| part == "..")
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+#[must_use]
+pub fn parse_holdout_lock(text: &str) -> Option<Manifest> {
+    let parsed = parse_json(text).ok()?;
+    if parsed.get("active").and_then(JsonValue::as_bool) != Some(true) {
+        return None;
+    }
+    let mut patterns = vec![String::from(HOLDOUT_LOCK_PATH)];
+    if let Some(items) = parsed.get("paths").and_then(JsonValue::as_array) {
+        for item in items {
+            if let Some(raw) = item.as_str()
+                && let Some(pattern) = normalize_holdout_pattern(raw)
+                && !patterns.contains(&pattern)
+            {
+                patterns.push(pattern);
+            }
+        }
+    }
+    Some(Manifest {
+        groups: vec![Group {
+            name: String::from(HOLDOUT_LOCK_GROUP),
+            reason: String::from(HOLDOUT_LOCK_REASON),
+            patterns,
+            edit: EditRule::Deny,
+            excluded: Vec::new(),
+            source: String::from(HOLDOUT_LOCK_SOURCE),
+        }],
+        doors: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -722,6 +801,10 @@ on = "removal"
             Some("test-contracts")
         );
         assert!(manifest.groups[2].is_additive_locked());
+        let gt_manifest = parse_manifest(
+            "[[group]]\nname = \"ground-truth\"\nreason = \"Immutable.\"\nedit = \"append\"\npaths = [\"tests/ground-truth/**\"]\n",
+        )?;
+        assert!(gt_manifest.groups[0].is_additive_locked());
         assert_eq!(scope_of("/abs/path"), Scope::Absolute);
         let locked = manifest.with_manifest_lock();
         assert_eq!(locked.groups[0].name, "manifest-file");
@@ -806,5 +889,39 @@ on = "removal"
         for bad in bad_cases {
             assert!(parse_manifest(bad).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_manifest_skips_universe_sections_and_parses_holdout_lock() -> Result<(), String> {
+        let with_universe = format!(
+            "{SAMPLE}\n[universe]\npaths = [\"src/**\"]\n\n[[universe.excluded]]\npath = \"gen/**\"\nreason = \"generated\"\n\n[[group]]\nname = \"after\"\nreason = \"After universe\"\npaths = [\"after/**\"]\n"
+        );
+        let parsed = parse_manifest(&with_universe)?;
+        assert!(parsed.group_of("after/a.py", Scope::Repository).is_some());
+        let trailing_universe = format!("{SAMPLE}\n[universe.extra]\npaths = [\"x/**\"]");
+        assert!(parse_manifest(&trailing_universe).is_ok());
+
+        assert!(super::parse_holdout_lock("not-json").is_none());
+        assert!(super::parse_holdout_lock("{\"active\": false}").is_none());
+        assert!(
+            super::parse_holdout_lock("{\"active\": true}").is_some_and(|m| {
+                m.group_of(".ratchet/holdout-lock.json", Scope::Repository)
+                    .map(|g| g.name.as_str())
+                    == Some("holdout-lock")
+            })
+        );
+        assert!(super::parse_holdout_lock(
+            r#"{"version":1,"slug":"demo","active":true,"paths":["./tests/acceptance/test_a.py","tests/acceptance/test_a.py","","/abs","../escape",123]}"#,
+        )
+        .is_some_and(|m| {
+            m.group_of(".ratchet/holdout-lock.json", Scope::Repository)
+                .map(|g| g.name.as_str())
+                == Some("holdout-lock")
+                && m.group_of("tests/acceptance/test_a.py", Scope::Repository)
+                    .map(|g| g.name.as_str())
+                    == Some("holdout-lock")
+                && m.group_of("src/app.py", Scope::Repository).is_none()
+        }));
+        Ok(())
     }
 }
