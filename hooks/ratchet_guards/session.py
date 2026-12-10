@@ -1,24 +1,29 @@
+from __future__ import annotations
+
+import contextlib
+import contextvars
 import json
 import os
 import re
-import secrets
-import shutil
 import stat
-import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from ratchet_guards import events
-from ratchet_guards.hook import PLUGIN_ROOT, common_directory, repository_root
+from ratchet_guards.early import PLUGIN_RECORD, git_common_dir
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import change_size
-import companions
-import justfile_text
-import plugin_pin
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from types import ModuleType
+
+    import plugin_pin
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = str(PLUGIN_ROOT / "scripts")
 
 BINDING = Path("docs/process/binding.md")
+THRESHOLDS_FILE = Path("quality/thresholds.toml")
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 STANZA = "ratchet:method"
 METHOD_SKILL = Path("skills/method/SKILL.md")
@@ -27,18 +32,18 @@ SUBAGENT_EVENT = "SubagentStart"
 
 IGNORE_FILE = Path(".ratchet-ignore")
 
-NO_STANZA = (
-    "Ratchet: {root} names no method. No Ratchet gates run here — explore or prototype freely, "
-    "or add `.ratchet-ignore` to quiet this note; when ready to put this repository on the "
-    "method, the owner can run /ratchet:init and /ratchet:adopt."
+SAFETY_MODE = (
+    "Ratchet Safety: active for {root} (protecting git history, default branch, and harness "
+    "files; add `.ratchet-ignore` to silence, or run `/ratchet:init` to adopt Ratchet Method)."
 )
 NO_BINDING = (
-    "Ratchet: {root} names the method in AGENTS.md but has no docs/process/binding.md, so no gate "
-    "is bound yet. Load ratchet:method and ask the owner to run /ratchet:adopt before building; "
-    "until then, say in your first reply that nothing checks the code."
+    "Ratchet Method (unbound; Ratchet Safety active): {root} names the method in AGENTS.md "
+    "but has no docs/process/binding.md, so no gate is bound yet. Load ratchet:method and ask "
+    "the owner to run /ratchet:adopt before building; until then, say in your first reply that "
+    "nothing checks the code."
 )
 ADOPTED = (
-    "Ratchet: {root} is on the method. Load the ratchet:method skill before any work; the "
+    "Ratchet Method: {root} is on the method. Load the ratchet:method skill before any work; the "
     "binding's `check` entry point is the gate, and a denied edit is a dispute, not a puzzle."
 )
 NOT_PINNED = (
@@ -53,8 +58,56 @@ VERSIONS_DIR = Path(".ratchet/versions")
 SAFE_VERSION = re.compile(r"^[0-9A-Za-z._-]+$")
 Runner = Callable[[list[str]], str | None]
 
+_tree_cache: contextvars.ContextVar[dict[Path, str | None] | None] = contextvars.ContextVar(
+    "session_tree_cache", default=None
+)
+
+
+def _scripts_module(name: str) -> ModuleType:
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
+    import importlib  # noqa: PLC0415 # -- lazy script module import
+
+    return importlib.import_module(name)
+
+
+def _plugin_pin() -> ModuleType:
+    return _scripts_module("plugin_pin")
+
+
+@contextlib.contextmanager
+def cached_trees() -> Generator[None, None, None]:
+    if _tree_cache.get() is not None:
+        yield
+        return
+    token = _tree_cache.set({})
+    try:
+        yield
+    finally:
+        _tree_cache.reset(token)
+
+
+def _copy_tree_id(path: Path) -> str | None:
+    cache = _tree_cache.get()
+    if cache is not None and path in cache:
+        return cache[path]
+    tree = _plugin_pin().copy_tree_id(path)
+    if cache is not None:
+        cache[path] = tree
+    return tree
+
+
+def repository_root(path: Path) -> Path:
+    return next((c for c in (path, *path.parents) if (c / ".git").exists()), path)
+
+
+def common_directory(root: Path) -> Path | None:
+    return git_common_dir(repository_root(root))
+
 
 def run_route(argv: list[str]) -> str | None:
+    import subprocess  # noqa: PLC0415 # -- only needed when invoking route.py
+
     try:
         completed = subprocess.run(  # noqa: S603 # -- the plugin's own script, a fixed argv
             argv, capture_output=True, text=True, check=False, timeout=ROUTE_TIMEOUT
@@ -77,18 +130,23 @@ def next_step(root: Path, plugin_root: Path = PLUGIN_ROOT, run: Runner = run_rou
     script = plugin_root / ROUTE_SCRIPT
     if not script.is_file():
         return ""
-    output = run([*child_interpreter(), str(script), "--root", str(root), "--offline", "--json"])
+    if run is run_route and plugin_root == PLUGIN_ROOT:
+        step = _scripts_module("route").decide(root, None, fast=True)
+        return NEXT.format(command=step.command, why=step.why, then=step.then)
+    output = run(
+        [*child_interpreter(), str(script), "--root", str(root), "--offline", "--json", "--fast"]
+    )
     if output is None:
         return ""
     try:
-        step = json.loads(output)
+        parsed = json.loads(output)
     except ValueError:
         return ""
-    if not isinstance(step, dict) or not all(
-        isinstance(step.get(k), str) for k in ("command", "why", "then")
+    if not isinstance(parsed, dict) or not all(
+        isinstance(parsed.get(k), str) for k in ("command", "why", "then")
     ):
         return ""
-    return NEXT.format(command=step["command"], why=step["why"], then=step["then"])
+    return NEXT.format(command=parsed["command"], why=parsed["why"], then=parsed["then"])
 
 
 def names_method(root: Path) -> bool:
@@ -113,22 +171,51 @@ def stance(plugin_root: Path = PLUGIN_ROOT) -> str:
 
 
 def unpinned(root: Path, plugin_root: Path) -> str:
-    pin = plugin_pin.pinned((root / BINDING).read_text(encoding="utf-8", errors="replace"))
+    binding = root / BINDING
+    pin = _plugin_pin().pinned(binding.read_text(encoding="utf-8", errors="replace"))
+    if pin is None or pin.tree is None or _copy_tree_id(plugin_root) == pin.tree:
+        return ""
+    common = common_directory(root)
     if (
-        pin is None
-        or pin.tree is None
-        or plugin_pin.copy_tree_id(plugin_root) == pin.tree
-        or find_cached_pin(pin) is not None
-    ):
+        common is not None and _kept_pinned(common / PLUGIN_RECORD, binding, plugin_root)
+    ) or find_cached_pin(pin) is not None:
         return ""
     return NOT_PINNED.format(plugin=plugin_root)
 
 
+def _int_ceiling(table: dict[str, object], key: str, legacy: str = "") -> int | None:
+    raw = table[key] if key in table else table.get(legacy)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+
+
 def change_size_note(root: Path) -> str:
-    limits = change_size.ceilings(root)
+    thresholds = root / THRESHOLDS_FILE
+    if not thresholds.is_file():
+        return ""
+    raw = thresholds.read_text(encoding="utf-8", errors="replace")
+    if "_hard" not in raw:
+        return ""
+    import tomllib  # noqa: PLC0415 # -- only needed when hard ceilings are configured
+
+    try:
+        data = tomllib.loads(raw)
+    except ValueError:
+        return ""
+    ceilings = data.get("ceilings")
+    table = ceilings.get("change") if isinstance(ceilings, dict) else None
+    if not isinstance(table, dict):
+        return ""
     pairs = (
-        (limits.product_lines, limits.product_lines_hard, "added hand-written product lines"),
-        (limits.product_files, limits.product_files_hard, "product files"),
+        (
+            _int_ceiling(table, "product_lines", "lines"),
+            _int_ceiling(table, "product_lines_hard"),
+            "added hand-written product lines",
+        ),
+        (
+            _int_ceiling(table, "product_files", "files"),
+            _int_ceiling(table, "product_files_hard"),
+            "product files",
+        ),
     )
     parts = [
         f"{soft} autonomous / {hard} hard {label}"
@@ -150,7 +237,7 @@ def check_push_note(root: Path) -> str:
     if not justfile.is_file() or not (root / ".github/workflows/ci.yml").is_file():
         return ""
     text = justfile.read_text(encoding="utf-8", errors="replace")
-    if not justfile_text.defines_recipe(text, "check-push"):
+    if not _scripts_module("justfile_text").defines_recipe(text, "check-push"):
         return ""
     return (
         "Fast local loop (ADR 0113): this forge-backed repository defines `just check-push`. "
@@ -160,30 +247,36 @@ def check_push_note(root: Path) -> str:
     )
 
 
+def _antigravity_note() -> str:
+    return str(_scripts_module("companions").antigravity_slug_note())
+
+
 def message(
     cwd: Path,
     plugin_root: Path = PLUGIN_ROOT,
     run: Runner = run_route,
     *,
     antigravity: bool = False,
+    subagent: bool = False,
 ) -> str | None:
     root = repository_root(cwd)
     if not (root / ".git").exists() or (root / IGNORE_FILE).is_file():
         return None
     if not names_method(root):
-        parts = [NO_STANZA.format(root=root)]
-    elif not (root / BINDING).is_file():
+        return SAFETY_MODE.format(root=root)
+    if not (root / BINDING).is_file():
         parts = [NO_BINDING.format(root=root)]
     else:
         parts = [
             ADOPTED.format(root=root),
-            unpinned(root, plugin_root),
+            "" if subagent else unpinned(root, plugin_root),
             change_size_note(root),
             check_push_note(root),
-            companions.antigravity_slug_note() if antigravity else "",
+            _antigravity_note() if antigravity else "",
             stance(plugin_root),
         ]
-    parts.append(next_step(root, plugin_root, run))
+    if not subagent:
+        parts.append(next_step(root, plugin_root, run))
     return "\n\n".join(part for part in parts if part)
 
 
@@ -197,8 +290,8 @@ def render(event: str, text: str, *, antigravity: bool = False) -> str:
 
 
 def _kept_pinned(record: Path, binding: Path, plugin_root: Path) -> bool:
-    pin = plugin_pin.pinned(binding.read_text(encoding="utf-8", errors="replace"))
-    if pin is None or pin.tree is None or plugin_pin.copy_tree_id(plugin_root) == pin.tree:
+    pin = _plugin_pin().pinned(binding.read_text(encoding="utf-8", errors="replace"))
+    if pin is None or pin.tree is None or _copy_tree_id(plugin_root) == pin.tree:
         return False
     try:
         if not stat.S_ISREG(record.lstat().st_mode):
@@ -206,7 +299,7 @@ def _kept_pinned(record: Path, binding: Path, plugin_root: Path) -> bool:
         existing = Path(record.read_text(encoding="utf-8", errors="replace").strip())
     except OSError:
         return False
-    return existing.is_dir() and plugin_pin.copy_tree_id(existing) == pin.tree
+    return existing.is_dir() and _copy_tree_id(existing) == pin.tree
 
 
 def versions_directory() -> Path:
@@ -224,6 +317,8 @@ CACHE_SKIP = frozenset({".git", "__pycache__", ".in_use", ".orphaned_at"})
 
 
 def _copy_release_tree(source: Path, destination: Path) -> None:
+    import shutil  # noqa: PLC0415 # -- only needed when staging a release copy
+
     def ignore(_directory: str, names: list[str]) -> set[str]:
         return {name for name in names if name in CACHE_SKIP}
 
@@ -235,6 +330,9 @@ def _is_cached_dir(path: Path) -> bool:
 
 
 def _stage_release(plugin_root: Path, base: Path, target: Path) -> Path | None:
+    import secrets  # noqa: PLC0415 # -- only needed when staging a release copy
+    import shutil  # noqa: PLC0415 # -- only needed when staging a release copy
+
     if base.is_symlink():
         return None
     base.mkdir(parents=True, exist_ok=True)
@@ -253,7 +351,7 @@ def _stage_release(plugin_root: Path, base: Path, target: Path) -> Path | None:
 def cache_release(plugin_root: Path, versions_dir: Path | None = None) -> Path | None:
     if (plugin_root / ".git").exists():
         return None
-    version = _safe_version(plugin_pin.version_of(plugin_root))
+    version = _safe_version(_plugin_pin().version_of(plugin_root))
     if version is None:
         return None
     base = versions_dir if versions_dir is not None else versions_directory()
@@ -276,35 +374,38 @@ def find_cached_pin(pin: plugin_pin.Pin | None, versions_dir: Path | None = None
     candidate = base / version
     if not _is_cached_dir(candidate):
         return None
-    return candidate if plugin_pin.copy_tree_id(candidate) == pin.tree else None
+    return candidate if _copy_tree_id(candidate) == pin.tree else None
 
 
 def record_plugin(cwd: Path, plugin_root: Path) -> None:
-    cache_release(plugin_root)
-    common = common_directory(cwd)
-    binding = repository_root(cwd) / BINDING
-    if common is None or not binding.is_file():
-        return
-    record = common / events.PLUGIN_RECORD
-    if _kept_pinned(record, binding, plugin_root):
-        return
-    target = plugin_root
-    pin = plugin_pin.pinned(binding.read_text(encoding="utf-8", errors="replace"))
-    if (
-        pin is not None
-        and pin.tree is not None
-        and plugin_pin.copy_tree_id(plugin_root) != pin.tree
-        and (cached := find_cached_pin(pin)) is not None
-    ):
-        target = cached
-    try:
-        events.replace(record, f"{target}\n")
-    except OSError:
-        return
+    with cached_trees():
+        cache_release(plugin_root)
+        common = common_directory(cwd)
+        binding = repository_root(cwd) / BINDING
+        if common is None or not binding.is_file():
+            return
+        record = common / PLUGIN_RECORD
+        if _kept_pinned(record, binding, plugin_root):
+            return
+        target = plugin_root
+        pin = _plugin_pin().pinned(binding.read_text(encoding="utf-8", errors="replace"))
+        if (
+            pin is not None
+            and pin.tree is not None
+            and _copy_tree_id(plugin_root) != pin.tree
+            and (cached := find_cached_pin(pin)) is not None
+        ):
+            target = cached
+        from ratchet_guards import events  # noqa: PLC0415 # -- only needed when writing record
+
+        try:
+            events.replace(record, f"{target}\n")
+        except OSError:
+            return
 
 
 def main(root: Path, event: str, *, antigravity: bool = False) -> int:
-    text = message(root, antigravity=antigravity)
+    text = message(root, antigravity=antigravity, subagent=event == SUBAGENT_EVENT)
     if text:
         print(render(event, text, antigravity=antigravity))
     return 0

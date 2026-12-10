@@ -77,7 +77,7 @@ def test_the_rule_catalogue_is_pinned() -> None:
         ),
         "guard-path-locked": (
             "DENY",
-            "edits a guard path that only the owner changes, by hand, outside Claude Code",
+            "edits a guard path that only the owner changes, by hand, outside an agent session",
         ),
         "guard-path-write": (
             "DENY",
@@ -176,7 +176,7 @@ def test_the_rule_catalogue_is_pinned() -> None:
         "workflow-runs": ("DENY", "deletes or cancels workflow runs"),
         "nested-settings": (
             "DENY",
-            "starts Claude Code with other settings sources or with hooks or plugins off",
+            "starts a coding harness with alternate settings sources or with hooks or plugins off",
         ),
         "plugin-removal": (
             "DENY",
@@ -194,36 +194,20 @@ def test_the_rule_catalogue_is_pinned() -> None:
     }
 
 
-def test_only_a_rule_with_a_way_out_of_its_own_points_somewhere_other_than_a_dispute() -> None:
+def test_only_disputable_guard_path_rules_point_to_a_dispute() -> None:
+    disputable = {rule for rule, spec in RULES.items() if spec.way_out == DISPUTE}
+    assert disputable == {"guard-path-locked", "guard-path-write"}
     elsewhere = {rule for rule, spec in RULES.items() if spec.way_out != DISPUTE}
     allow = {"workflow-write", "instructions-write", "agent-ready-label"}
-    rewriting = {"force-push", "amend-pushed"}
-    assert elsewhere == {
-        "guard-path-default",
-        "guard-path-unseen-switch",
-        "unresolved-directory",
-        "push-main",
-        "default-ref",
-        "pr-title",
-        "queue-final-check",
-        "merge-pr",
-        "merge-pr-unadopted",
-        "merge-default",
-        "merge-default-unadopted",
-        "merge-pr-no-job",
-        "merge-default-no-job",
-        "sync-default",
-        "sync-default-unadopted",
-        "unread-query",
-        "unreadable",
-        *allow,
-        *rewriting,
-    }
+    rewriting = {"force-push", "amend-pushed", "rewrite-history"}
     own = elsewhere - allow - rewriting
     assert len({RULES[rule].way_out for rule in own}) == len(own)
     assert {RULES[rule].way_out for rule in allow} == {"Allow it?"}
     assert {RULES[rule].way_out for rule in rewriting} == {WITHOUT_REWRITING}
     assert "git switch -c" in RULES["guard-path-default"].way_out
+    for rule, spec in RULES.items():
+        assert "Claude Code" not in spec.because, rule
+        assert "Claude Code" not in spec.way_out, rule
 
 
 def test_a_merge_deny_names_what_merges_by_itself_and_what_prints_why_it_waits() -> None:

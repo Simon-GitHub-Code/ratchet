@@ -162,23 +162,22 @@ def test_reasons_and_output_shape() -> None:
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": (
-                "Ratchet guard denied this tool call; no part of it ran. It manages labels: "
-                "gh label create x. Do not work around it. If you believe the gate is wrong, "
-                "stop, write a gate dispute (docs/disputes/NNNN-<slug>.md) and report it to "
-                "whoever started you. If the call also did unrelated work, redo that in a tool "
-                "call of its own."
+                "[ratchet:labels] Ratchet guard denied this tool call; no part of it ran. It "
+                "manages labels: gh label create x. Next: Ask the owner to create, edit, or "
+                "delete repository labels directly. If the call also did unrelated work, redo "
+                "that in a tool call of its own."
             ),
         }
     }
     unreadable = hook.reason(Verdict("unreadable", "the hook input is not a JSON object"))
     assert unreadable == (
-        "Ratchet: The guard could not check this tool call (the hook input is not a JSON "
-        "object). Allow it only if you know what it does."
+        "[ratchet:unreadable] The guard could not check this tool call (the hook input is not a "
+        "JSON object). Next: Allow it only if you know what it does."
     )
     label = hook.reason(Verdict("agent-ready-label", "0001-x.md gets the status `agent:ready`"))
     assert label == (
-        "Ratchet: This marks a ticket ready for agents to build without you, which is yours to "
-        "decide (0001-x.md gets the status `agent:ready`). Allow it?"
+        "[ratchet:agent-ready-label] This marks a ticket ready for agents to build without you, "
+        "which is yours to decide (0001-x.md gets the status `agent:ready`). Next: Allow it?"
     )
     assert hook.respond(None) == ""
 
@@ -198,22 +197,23 @@ def test_a_merge_where_nothing_is_adopted_asks_the_owner_in_the_words_it_always_
         "hookEventName": "PreToolUse",
         "permissionDecision": "ask",
         "permissionDecisionReason": (
-            "Ratchet: an agent asks to run a tool call that merges a pull request: gh pr merge. "
-            "The merge job merges a pull request by itself once its checks pass and nothing in "
-            "it needs you. Once they pass, it comments on the pull request with each reason it "
-            "waits for you, one a line, and `just merge-ready --head <branch>` prints the same "
-            "reasons here. Approve only if you have read them and want this change in now."
+            "[ratchet:merge-pr-unadopted] An agent asks to run a tool call that merges a pull "
+            "request: gh pr merge. Next: The merge job merges a pull request by itself once its "
+            "checks pass and nothing in it needs you. Once they pass, it comments on the pull "
+            "request with each reason it waits for you, one a line, and `just merge-ready --head "
+            "<branch>` prints the same reasons here. Approve only if you have read them and want "
+            "this change in now."
         ),
     }
     assert answered("git merge --no-ff feat/x", unadopted("main")) == {
         "hookEventName": "PreToolUse",
         "permissionDecision": "ask",
         "permissionDecisionReason": (
-            "Ratchet: an agent asks to run a tool call that merges another branch into the "
-            "default branch: git merge --no-ff feat/x. The `merge` command merges a branch by "
-            "itself when the checks pass and nothing in it needs you; `just merge-ready --head "
-            "<branch>` prints each reason this one would wait for you, one a line. Approve only "
-            "if you have read them and want this change in now."
+            "[ratchet:merge-default-unadopted] An agent asks to run a tool call that merges "
+            "another branch into the default branch: git merge --no-ff feat/x. Next: The `merge` "
+            "command merges a branch by itself when the checks pass and nothing in it needs you; "
+            "`just merge-ready --head <branch>` prints each reason this one would wait for you, "
+            "one a line. Approve only if you have read them and want this change in now."
         ),
     }
 
@@ -224,18 +224,18 @@ def test_a_merge_an_agent_types_where_the_method_is_adopted_is_refused_with_the_
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
         "permissionDecisionReason": (
-            "Ratchet guard denied this tool call; no part of it ran. It merges a pull request, "
-            "which in a project on the method only the merge job or the owner does: gh pr merge. "
-            f"{RULES['merge-pr'].way_out} If the call also did unrelated work, redo that in a "
-            "tool call of its own."
+            "[ratchet:merge-pr] Ratchet guard denied this tool call; no part of it ran. It "
+            "merges a pull request, which in a project on the method only the merge job or the "
+            f"owner does: gh pr merge. Next: {RULES['merge-pr'].way_out} If the call also did "
+            "unrelated work, redo that in a tool call of its own."
         ),
     }
     default = answered("git merge --no-ff feat/x", make_guard(FakeRepo(branch="main")))
     assert default["permissionDecision"] == "deny"
     assert default["permissionDecisionReason"].startswith(
-        "Ratchet guard denied this tool call; no part of it ran. It merges another branch into "
-        "the default branch, which in a project on the method only the merge entry point, the "
-        "merge job or the owner does: git merge --no-ff feat/x. "
+        "[ratchet:merge-default] Ratchet guard denied this tool call; no part of it ran. It "
+        "merges another branch into the default branch, which in a project on the method only "
+        "the merge entry point, the merge job or the owner does: git merge --no-ff feat/x. "
     )
     assert "`just merge-ready --head <branch>`" in default["permissionDecisionReason"]
 
@@ -247,14 +247,15 @@ def test_a_merge_refused_where_no_merge_job_is_committed_names_the_judge_and_the
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
         "permissionDecisionReason": (
-            "Ratchet guard denied this tool call; no part of it ran. It merges a pull request, "
-            "which in a project on the method only a merge job or the owner does: gh pr merge. "
-            "The guard found no `.github/workflows/merge.yml` on the default branch, so it names "
-            "no merge job: where the project has none, the owner merges a pull request, in the "
-            "forge's interface or their own terminal. With no forge, `just merge <branch>` merges "
-            "a branch when the merge judge and `check` pass it. `just merge-ready --head "
-            "<branch>` prints each reason the merge judge gives, one a line: report them to the "
-            "owner. If the call also did unrelated work, redo that in a tool call of its own."
+            "[ratchet:merge-pr-no-job] Ratchet guard denied this tool call; no part of it ran. "
+            "It merges a pull request, which in a project on the method only a merge job or the "
+            "owner does: gh pr merge. Next: The guard found no `.github/workflows/merge.yml` on "
+            "the default branch, so it names no merge job: where the project has none, the owner "
+            "merges a pull request, in the forge's interface or their own terminal. With no "
+            "forge, `just merge <branch>` merges a branch when the merge judge and `check` pass "
+            "it. `just merge-ready --head <branch>` prints each reason the merge judge gives, one "
+            "a line: report them to the owner. If the call also did unrelated work, redo that in "
+            "a tool call of its own."
         ),
     }
     on_main = make_guard(FakeRepo(branch="main", default_files=jobless))
@@ -268,16 +269,17 @@ def test_a_deny_ends_with_the_way_out_of_its_rule() -> None:
     detail = "CLAUDE.md is in guard group 'g'. Because."
     edit = hook.reason(Verdict("guard-path-default", detail, COMMITTED))
     assert edit == (
-        "Ratchet guard denied this tool call; no part of it ran. It changes a guard path where "
-        "the commit lands on the default branch, which no merge judge reads: CLAUDE.md is in "
-        "guard group 'g'. Because. Guard paths come from guards/manifest.toml as committed on "
-        f"the default branch. {RULES['guard-path-default'].way_out} If the call also did "
-        "unrelated work, redo that in a tool call of its own."
+        "[ratchet:guard-path-default] Ratchet guard denied this tool call; no part of it ran. "
+        "It changes a guard path where the commit lands on the default branch, which no merge "
+        "judge reads: CLAUDE.md is in guard group 'g'. Because. Guard paths come from "
+        f"guards/manifest.toml as committed on the default branch. Next: "
+        f"{RULES['guard-path-default'].way_out} If the call also did unrelated work, redo that "
+        "in a tool call of its own."
     )
     assert "gate dispute" not in edit
     lost = hook.reason(Verdict("unresolved-directory", "writes notes.md"))
     assert lost.endswith(
-        f"{RULES['unresolved-directory'].way_out} If the call also did unrelated work, redo "
+        f"Next: {RULES['unresolved-directory'].way_out} If the call also did unrelated work, redo "
         "that in a tool call of its own."
     )
     assert "gate dispute" not in lost
@@ -299,7 +301,7 @@ def test_a_deny_for_rewriting_history_names_ratchets_step_not_a_dispute() -> Non
         assert RULES[rule].decision is Decision.DENY
         assert RULES[rule].way_out == way_out
         text = hook.reason(Verdict(rule, "git push -f"))
-        assert f"It {because}: git push -f. {way_out} If the call" in text
+        assert f"It {because}: git push -f. Next: {way_out} If the call" in text
         assert "gate dispute" not in text
 
 
@@ -308,12 +310,12 @@ def test_a_deny_about_a_folder_the_guard_cannot_work_out_says_how_to_write_it_ou
     verdict = hook.decide(payload("Bash", command=command), make_guard(manifest=EMPTY))
     assert verdict is not None
     assert hook.reason(verdict) == (
-        "Ratchet guard denied this tool call; no part of it ran. It writes a relative path after "
-        "a cd the guard cannot follow; it may be a guard path that only the owner changes, or one "
-        "on the default branch: .github/workflows/ci.yml, changed by sed. Give the file a path "
-        "the guard can follow, an absolute one or one after a `cd` to a literal directory, and it "
-        "is judged where it lands. If the call also did unrelated work, redo that in a tool call "
-        "of its own."
+        "[ratchet:unresolved-directory] Ratchet guard denied this tool call; no part of it ran. "
+        "It writes a relative path after a cd the guard cannot follow; it may be a guard path "
+        "that only the owner changes, or one on the default branch: .github/workflows/ci.yml, "
+        "changed by sed. Next: Give the file a path the guard can follow, an absolute one or one "
+        "after a `cd` to a literal directory, and it is judged where it lands. If the call also "
+        "did unrelated work, redo that in a tool call of its own."
     )
 
 
@@ -810,13 +812,15 @@ def test_the_adoption_writes_its_workflows_and_instructions_without_a_prompt(
 def test_the_shim_asks_the_owner_in_one_plain_sentence(tmp_path: Path) -> None:
     root = checkout(tmp_path)
     switch_to_a_branch(root)
-    for name, sentence in [
+    for name, rule, sentence in [
         (
             ".github/workflows/ci.yml",
+            "workflow-write",
             "This changes what GitHub runs with this repository's secrets, before any merge",
         ),
         (
             ".scratch/feature/CLAUDE.md",
+            "instructions-write",
             "This changes the instructions agents follow in this project, starting now",
         ),
     ]:
@@ -824,7 +828,7 @@ def test_the_shim_asks_the_owner_in_one_plain_sentence(tmp_path: Path) -> None:
         done = run_shim(SHIM, write)
         assert decision(done) == "ask"
         reason = json.loads(done.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
-        assert reason == f"Ratchet: {sentence} ({name}). Allow it?"
+        assert reason == f"[ratchet:{rule}] {sentence} ({name}). Next: Allow it?"
 
 
 def test_the_shim_falls_back_to_the_project_directory_then_asks(tmp_path: Path) -> None:
@@ -1070,7 +1074,9 @@ def test_the_manifest_of_a_checkout_is_read_from_git_once(
 
     monkeypatch.setattr(hook, "committed_manifest", counting)
     guard = hook.local_guard(session)
-    assert reads == [session]
+    assert reads == []
+    assert hook.decide(bash_from(session, "echo hi"), guard) is None
+    assert reads == []
     for name in ("justfile", "CLAUDE.md", "quality/a.toml", "app/core/money.py"):
         guard.locator.classify(adopted / name, destructive=False)
         guard.locator.classify(session / name, destructive=True)

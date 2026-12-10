@@ -78,7 +78,7 @@ RULES: dict[str, Rule] = {
     ),
     "guard-path-locked": Rule(
         Decision.DENY,
-        "edits a guard path that only the owner changes, by hand, outside Claude Code",
+        "edits a guard path that only the owner changes, by hand, outside an agent session",
     ),
     "guard-path-write": Rule(
         Decision.DENY,
@@ -90,7 +90,11 @@ RULES: dict[str, Rule] = {
         "read, so the change may land on the default branch",
         SWITCH_ALONE,
     ),
-    "no-verify": Rule(Decision.DENY, "skips the git hooks"),
+    "no-verify": Rule(
+        Decision.DENY,
+        "skips the git hooks",
+        "Rerun the git command without `--no-verify` or `-n`, and fix what the hook reports.",
+    ),
     "queue-final-check": Rule(
         Decision.DENY,
         "a commit in a queue work tree before `drain.py check <ticket> --final` has passed, or on "
@@ -99,8 +103,17 @@ RULES: dict[str, Rule] = {
         "First run `drain.py check <ticket> --final` in a drain, or `publish_check.py` in a "
         "one-ticket run, and commit when it is green.",
     ),
-    "skip-hooks": Rule(Decision.DENY, "skips or uninstalls the pre-commit hooks"),
-    "hooks-path": Rule(Decision.DENY, "redirects git hooks or overrides git config"),
+    "skip-hooks": Rule(
+        Decision.DENY,
+        "skips or uninstalls the pre-commit hooks",
+        "Rerun without skipping or uninstalling pre-commit hooks (unset `SKIP`, keep hooks "
+        "installed), and fix what the hook reports.",
+    ),
+    "hooks-path": Rule(
+        Decision.DENY,
+        "redirects git hooks or overrides git config",
+        "Rerun the git command without overriding `core.hooksPath` or hook config.",
+    ),
     "force-push": Rule(
         Decision.DENY, "force-pushes, which rewrites published history", WITHOUT_REWRITING
     ),
@@ -110,7 +123,12 @@ RULES: dict[str, Rule] = {
         "merged pull request",
         "Push a branch and open a pull request instead.",
     ),
-    "reset-main": Rule(Decision.DENY, "moves main back or sideways with a reset"),
+    "reset-main": Rule(
+        Decision.DENY,
+        "moves main back or sideways with a reset",
+        "Work on a branch (`git switch -c <name>`) or update the default branch with "
+        "`git pull --ff-only` instead of resetting it.",
+    ),
     "default-ref": Rule(
         Decision.DENY,
         "moves, deletes or re-points the default branch, or a ref or setting it is read through",
@@ -127,7 +145,7 @@ RULES: dict[str, Rule] = {
     "amend-pushed": Rule(
         Decision.DENY, "amends a commit that is already pushed", WITHOUT_REWRITING
     ),
-    "rewrite-history": Rule(Decision.DENY, "rewrites history"),
+    "rewrite-history": Rule(Decision.DENY, "rewrites history", WITHOUT_REWRITING),
     "merge-pr": Rule(
         Decision.DENY,
         "merges a pull request, which in a project on the method only the merge job or the owner "
@@ -192,23 +210,41 @@ RULES: dict[str, Rule] = {
         "needs you; `just merge-ready --head <branch>` prints each reason this one would wait "
         "for you, one a line.",
     ),
-    "branch-protection": Rule(Decision.DENY, "reads or changes branch protection or rulesets"),
-    "repo-settings": Rule(
-        Decision.DENY, "changes repository, secret, variable or workflow settings"
+    "branch-protection": Rule(
+        Decision.DENY,
+        "reads or changes branch protection or rulesets",
+        "Ask the owner to inspect or change branch protection and rulesets directly.",
     ),
-    "labels": Rule(Decision.DENY, "manages labels"),
+    "repo-settings": Rule(
+        Decision.DENY,
+        "changes repository, secret, variable or workflow settings",
+        "Ask the owner to change repository, secret, variable, or workflow settings directly.",
+    ),
+    "labels": Rule(
+        Decision.DENY,
+        "manages labels",
+        "Ask the owner to create, edit, or delete repository labels directly.",
+    ),
     "agent-ready-label": Rule(
         Decision.ASK,
         "This marks a ticket ready for agents to build without you, which is yours to decide",
         ALLOW,
     ),
-    "workflow-runs": Rule(Decision.DENY, "deletes or cancels workflow runs"),
+    "workflow-runs": Rule(
+        Decision.DENY,
+        "deletes or cancels workflow runs",
+        "Let CI runs finish, or ask the owner to cancel or delete workflow runs directly.",
+    ),
     "nested-settings": Rule(
         Decision.DENY,
-        "starts Claude Code with other settings sources or with hooks or plugins off",
+        "starts a coding harness with alternate settings sources or with hooks or plugins off",
+        "Run the harness with its normal settings, hooks, and plugins enabled.",
     ),
     "plugin-removal": Rule(
-        Decision.DENY, "disables or removes a harness plugin, package or marketplace"
+        Decision.DENY,
+        "disables or removes a harness plugin, package or marketplace",
+        "Leave harness plugins, packages, and marketplaces intact; only the owner disables or "
+        "removes them.",
     ),
     "workflow-write": Rule(Decision.ASK, Kind.WORKFLOW.value, ALLOW),
     "instructions-write": Rule(Decision.ASK, Kind.INSTRUCTIONS.value, ALLOW),

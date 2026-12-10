@@ -614,6 +614,38 @@ def test_main_dispatch_and_shim_entrypoint(
     )
     assert completed.stdout.strip() == "{}"
 
+    monkeypatch.setitem(sys.modules, "ratchet_guards.ci_watch", None)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "echo hi"},
+                }
+            )
+        ),
+    )
+    assert ci_watch_shim.main() == 0
+    assert capsys.readouterr().out == ""
+
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "hookEventName": "PostToolUse",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
+                }
+            )
+        ),
+    )
+    assert ci_watch_shim.main() == 0
+    assert capsys.readouterr().out == "{}\n"
+
 
 def test_post_tool_resolves_sha_from_explicit_head_branch_over_checked_out_head(
     tmp_path: Path,

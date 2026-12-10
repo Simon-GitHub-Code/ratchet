@@ -87,3 +87,68 @@ def test_the_fallback_answers_antigravity_in_its_form() -> None:
         "decision": "force_ask",
         "reason": "Ratchet guard could not run: no manifest.",
     }
+
+
+def test_the_guard_fast_paths_trivial_noops_without_importing_hook(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delitem(sys.modules, "ratchet_guards.hook", raising=False)
+    stdin(
+        monkeypatch,
+        json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo hi"}, "cwd": "/work"}),
+    )
+    assert guard.main() == 0
+    assert capsys.readouterr().out == ""
+    assert "ratchet_guards.hook" not in sys.modules
+
+
+def test_the_guard_fast_paths_antigravity_trivial_noops(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delitem(sys.modules, "ratchet_guards.hook", raising=False)
+    payload = {
+        "cwd": "/work",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "true"}},
+    }
+    stdin(monkeypatch, json.dumps(payload))
+    assert guard.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"decision": "ask"}
+    assert "ratchet_guards.hook" not in sys.modules
+
+
+def test_the_guard_does_not_fast_path_when_hook_is_blocked_or_command_has_meta(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(sys.modules, "ratchet_guards.hook", None)
+    stdin(
+        monkeypatch,
+        json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo hi"}, "cwd": "/work"}),
+    )
+    assert guard.main() == 0
+    decision, why = reason(capsys.readouterr().out)
+    assert decision == "ask"
+    assert why.startswith("Ratchet guard could not run: ModuleNotFoundError: ")
+
+
+def test_trivial_noop_call_rejects_malformed_or_non_noop_payloads() -> None:
+    assert guard.trivial_noop_call(
+        {"tool_name": "Bash", "tool_input": {"command": "echo hi"}, "cwd": "/work"}
+    )
+    assert not guard.trivial_noop_call({"tool_name": "Bash", "tool_input": "x", "cwd": "/work"})
+    assert not guard.trivial_noop_call(
+        {"tool_name": "Bash", "tool_input": {"command": "echo hi > a"}, "cwd": "/work"}
+    )
+    assert not guard.trivial_noop_call(
+        {"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": "/work"}
+    )
+    assert not guard.trivial_noop_call(
+        {"tool_name": "Bash", "tool_input": {"command": "   "}, "cwd": "/work"}
+    )
+    assert not guard.trivial_noop_call({"toolCall": "bad", "cwd": "/work"})
+    assert not guard.trivial_noop_call({"toolCall": {"name": "run_command", "args": "bad"}})
+    assert guard.trivial_noop_call(
+        {"toolCall": {"name": "run_command", "args": {"Cwd": "/work", "command": "false"}}}
+    )
+    assert not guard.trivial_noop_call(
+        {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}}}
+    )

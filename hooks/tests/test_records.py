@@ -1419,10 +1419,11 @@ def test_the_shim_passes_an_addition_and_refuses_a_change_on_main(adopted: Path)
     refused = json.loads(shim(GLOSSARY.replace("slug, token", "slug")))["hookSpecificOutput"]
     assert refused["permissionDecision"] == "deny"
     assert refused["permissionDecisionReason"].startswith(
-        "Ratchet guard denied this tool call; no part of it ran. It changes a guard path where "
-        "the commit lands on the default branch, which no merge judge reads: GLOSSARY.md is in "
-        "guard group 'records'. An agent adds, the owner changes. This edit is not an addition: "
-        "it drops token from the _Avoid_ list of Short code. Guard paths come "
+        "[ratchet:guard-path-default] Ratchet guard denied this tool call; no part of it ran. "
+        "It changes a guard path where the commit lands on the default branch, which no merge "
+        "judge reads: GLOSSARY.md is in guard group 'records'. An agent adds, the owner changes. "
+        "This edit is not an addition: it drops token from the _Avoid_ list of Short code. Guard "
+        "paths come "
     )
     repos.git(adopted, "checkout", "-q", "change")
     assert shim(GLOSSARY.replace("slug, token", "slug")) == ""

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import io
 import json
 import os
 import sys
@@ -9,6 +8,46 @@ from pathlib import Path
 HOOKS = Path(__file__).resolve().parent
 MINIMUM_PYTHON = (3, 11)
 ANTIGRAVITY_CALL = "toolCall"
+ANTIGRAVITY_NO_RULE = '{"decision": "ask"}\n'
+_BASH_TOOLS = frozenset({"Bash", "run_terminal_command", "Shell", "run_command"})
+_TRIVIAL_NOOPS = frozenset({"echo", "true", "false", ":"})
+_SHELL_META = frozenset("|&;<>()$`'\"\\{}\n\r#*?[~=")
+
+
+def _command_fields(payload: dict[str, object]) -> tuple[object, object, object]:
+    if ANTIGRAVITY_CALL not in payload:
+        tool_input = payload.get("tool_input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        return payload.get("tool_name"), payload.get("cwd"), command
+    call = payload.get(ANTIGRAVITY_CALL)
+    if not isinstance(call, dict):
+        return None, None, None
+    args = call.get("args")
+    if not isinstance(args, dict):
+        return None, None, None
+    own = args.get("Cwd")
+    cwd = own if isinstance(own, str) and own else payload.get("cwd")
+    command = args.get("CommandLine") if "CommandLine" in args else args.get("command")
+    return call.get("name"), cwd, command
+
+
+def trivial_noop_call(payload: dict[str, object]) -> bool:
+    tool, cwd, command = _command_fields(payload)
+    if (
+        tool not in _BASH_TOOLS
+        or not isinstance(cwd, str)
+        or not isinstance(command, str)
+        or _SHELL_META.intersection(command)
+    ):
+        return False
+    words = command.split()
+    return bool(words) and words[0] in _TRIVIAL_NOOPS
+
+
+def _hook_available() -> bool:
+    if "ratchet_guards.hook" in sys.modules:
+        return sys.modules["ratchet_guards.hook"] is not None
+    return (HOOKS / "ratchet_guards" / "hook.py").is_file()
 
 
 def payload_of(text: str) -> dict[str, object]:
@@ -51,6 +90,12 @@ def main() -> int:
         problem = f"python3 is {sys.version.split()[0]}, 3.11+ needed"
         sys.stdout.write(fallback(problem, antigravity=antigravity) + "\n")
         return 0
+    if trivial_noop_call(payload) and _hook_available():
+        if antigravity:
+            sys.stdout.write(ANTIGRAVITY_NO_RULE)
+        return 0
+    import io  # noqa: PLC0415 # -- only needed when delegating to the full guard
+
     root = _root_from(payload, os.environ, Path.cwd())
     sys.path.insert(0, str(HOOKS))
     try:

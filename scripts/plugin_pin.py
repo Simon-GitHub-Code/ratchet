@@ -49,6 +49,7 @@ EXCLUDED_PATHS = frozenset(
         "skills/init/templates/CLAUDE.md",
     }
 )
+IGNORED_DIRS = frozenset({"__pycache__", ".venv"})
 DOTTED = re.compile(r"\d+(?:\.\d+)*")
 NONE_RECORDED = (
     "plugin-pin: no plugin recorded for this repository: start an agent session here once, or set"
@@ -166,7 +167,7 @@ def excluded(path: str) -> bool:
     prefix = ""
     for part in path.split("/"):
         prefix = f"{prefix}/{part}" if prefix else part
-        if part == "__pycache__" or prefix in EXCLUDED_PATHS:
+        if part in IGNORED_DIRS or prefix in EXCLUDED_PATHS:
             return True
     return False
 
@@ -179,25 +180,31 @@ def tree_digest(entries: list[tuple[bytes, bytes, bytes]]) -> bytes:
     return object_id(b"tree", body)
 
 
-def tree_of(folder: Path, relative: str) -> bytes | None:
+def tree_of(folder: Path | str, relative: str) -> bytes | None:
     entries = []
-    for entry in folder.iterdir():
-        name = entry.name
-        path = f"{relative}{name}"
-        if path in EXCLUDED_PATHS or name == "__pycache__":
-            continue
-        full = entry
-        mode = full.lstat().st_mode
-        if stat.S_ISLNK(mode):
-            entries.append(
-                (os.fsencode(name), b"120000", object_id(b"blob", os.fsencode(full.readlink())))
-            )
-        elif stat.S_ISDIR(mode):
-            if (sub := tree_of(full, f"{path}/")) is not None:
-                entries.append((os.fsencode(name) + b"/", b"40000", sub))
-        elif stat.S_ISREG(mode):
-            kind = b"100755" if mode & stat.S_IXUSR else b"100644"
-            entries.append((os.fsencode(name), kind, object_id(b"blob", full.read_bytes())))
+    with os.scandir(folder) as scan:
+        for entry in scan:
+            name = entry.name
+            path = f"{relative}{name}"
+            if path in EXCLUDED_PATHS or name in IGNORED_DIRS:
+                continue
+            mode = entry.stat(follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                entries.append(
+                    (
+                        os.fsencode(name),
+                        b"120000",
+                        object_id(b"blob", os.fsencode(Path(entry.path).readlink())),
+                    )
+                )
+            elif stat.S_ISDIR(mode):
+                if (sub := tree_of(entry.path, f"{path}/")) is not None:
+                    entries.append((os.fsencode(name) + b"/", b"40000", sub))
+            elif stat.S_ISREG(mode):
+                kind = b"100755" if mode & stat.S_IXUSR else b"100644"
+                with open(entry.path, "rb") as handle:  # noqa: PTH123 # -- hot loop over scandir str paths
+                    data = handle.read()
+                entries.append((os.fsencode(name), kind, object_id(b"blob", data)))
     return tree_digest(entries) if entries else None
 
 
