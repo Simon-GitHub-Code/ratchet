@@ -733,6 +733,7 @@ on = "removal"
         assert_eq!(gone.groups[0].edit, EditRule::Deny);
         let with_plugin = manifest.with_plugin_group(Some(Path::new("/opt/ratchet")));
         assert_eq!(with_plugin.groups[0].name, "plugin");
+        assert_eq!(plugin_group(Some(Path::new("relative"))).name, "plugin");
         assert_eq!(plugin_group(None).name, "plugin");
         assert!(
             git_state_manifest()
@@ -789,6 +790,14 @@ on = "removal"
             "[[group]]\nname = \"a\"\nreason = \"b\"\npaths = []\nedit = \"bad\"",
             "[[door]]\nname = \"a\"\nreason = \"b\"",
             "[[door]]\nname = \"a\"\nreason = \"b\"\npaths = [\"x\"]\non = \"bad\"",
+            "[[group]]\npaths = [123]",
+            "[[group]]\nreason = 123",
+            "[[group]]\nedit = 123",
+            "[[group]]\non = 123",
+            "[[group]]\nnone = 123",
+            "[[group]]\nexclude = 123",
+            "[[door]]\nname = \"a\"\nreason = \"b\"\npaths = [\"../x\"]",
+            "[[group]]\nname = \"\"\n[[group]]\nname = \"b\"\nreason = \"r\"\npaths = []",
             "[[group]]\nname = \"a\"\nreason = \"b\"\npaths = []\nexclude = [\"../x\"]",
             "[[group]]\nname = ",
             "[[group]]\n= \"a\"",

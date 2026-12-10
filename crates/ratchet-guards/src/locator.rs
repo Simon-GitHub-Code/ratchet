@@ -448,6 +448,22 @@ mod tests {
         run_git(&repo, &["rm", "-q", "guards/manifest.toml"]);
         run_git(&repo, &["commit", "-q", "-m", "drop manifest"]);
         assert!(ctx.checkout_manifest(&repo).is_some());
+
+        let invalid_repo = base.join("invalid-manifest");
+        let _ = fs::create_dir_all(invalid_repo.join("guards"));
+        run_git(&invalid_repo, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(invalid_repo.join("guards/manifest.toml"), "not valid toml");
+        run_git(&invalid_repo, &["add", "."]);
+        run_git(&invalid_repo, &["commit", "-q", "-m", "bad"]);
+        assert!(ctx.checkout_manifest(&invalid_repo).is_none());
+
+        let plain_repo = base.join("plain-repo");
+        let _ = fs::create_dir_all(&plain_repo);
+        run_git(&plain_repo, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(plain_repo.join("README.md"), "hi\n");
+        run_git(&plain_repo, &["add", "."]);
+        run_git(&plain_repo, &["commit", "-q", "-m", "init"]);
+        assert!(ctx.checkout_manifest(&plain_repo).is_none());
         assert_eq!(
             ctx.is_acting_file(&repo.join(".github/workflows/ci.yml"))
                 .map(|(r, _)| r),

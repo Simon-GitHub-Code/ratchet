@@ -1115,7 +1115,7 @@ mod tests {
         let _ = fs::create_dir_all(repo.join("docs/agents"));
         let _ = fs::write(
             repo.join("docs/agents/triage-labels.md"),
-            "| Label in mattpocock/skills | Label in our tracker |\n| --- | --- |\n| `ready-for-agent` | `agent-ready` |\n",
+            "| Label in mattpocock/skills | Label in our tracker | Meaning |\n| --- | --- | --- |\n| `ready-for-agent` | `agent-ready` | Ready |\n",
         );
         run_git(&repo, &["add", "."]);
         run_git(&repo, &["commit", "-q", "-m", "init"]);
@@ -1304,20 +1304,34 @@ mod tests {
             "dd if=/dev/zero",
             "curl https://example.com",
             "awk '{print}' file.txt",
+            "awk -i inplace '{print}'",
             "tar -cf out.tar a",
             "unzip -l a.zip",
+            "unzip -Z a.zip",
+            "unzip -t a.zip",
+            "unzip -p a.zip",
+            "unzip -c a.zip",
+            "unzip -v a.zip",
             "git --git-dir .git -p status",
+            "git -C",
+            "git -c",
             "git",
             "git checkout feat/x",
             "git branch -D feat/other",
             "gh -R o/r pr view 1",
-            "gh issue edit 1 -l other",
+            "gh api repos/o/r",
+            "gh issue edit 1 -l \"a,,b\"",
+            "gh issue edit 1 --add-label=\"a,,b\"",
             "gh issue edit 1 -l",
             "codex -c model=o3",
             "codex --version",
             "python3 -u -c 'open(\"/tmp/a\\\\b\", \"w\")'",
             "python3 -c 'open(\"a.txt\", \"r\")'",
+            "python3 -c 'open(\"\", \"w\")'",
+            "python3 -c",
+            "node -e 'writeFileSync(\"unterminated'",
             "FOO=1",
+            "cd",
             "bash -e -c 'echo hi'",
             "echo $(echo $(echo $(echo $(echo $(echo $(echo hi))))))",
         ];
@@ -1328,13 +1342,31 @@ mod tests {
             check_bash("echo x > quality/thresholds.toml", &wt, &ctx).len(),
             0
         );
+        assert_eq!(check_bash("git reset HEAD", &wt, &ctx).len(), 0);
+        assert_eq!(
+            check_bash("git push --force-with-lease origin feat/wt", &wt, &ctx).len(),
+            0
+        );
         assert_eq!(check_bash("git status", Path::new("/"), &ctx).len(), 0);
 
         let extra_denied = [
             ("echo x > AGENTS.md", "instructions-write"),
             ("cp -- a quality/thresholds.toml", "guard-path-default"),
+            ("cp --target-directory quality a", "guard-path-default"),
             ("cp quality/thresholds.toml", "guard-path-default"),
             ("mv quality/thresholds.toml", "guard-path-default"),
+            (
+                "sed --in-place 's/a/b/' quality/thresholds.toml",
+                "guard-path-default",
+            ),
+            (
+                "sed -ibak 's/a/b/' quality/thresholds.toml",
+                "guard-path-default",
+            ),
+            (
+                "awk --include inplace -f prog.awk -v x=1 -F , quality/thresholds.toml",
+                "guard-path-default",
+            ),
             (
                 "curl --output=quality/thresholds.toml https://e.com",
                 "guard-path-default",
@@ -1346,7 +1378,31 @@ mod tests {
             ("tar -C quality -xf archive.tar", "guard-path-default"),
             ("tar xf archive.tar", "guard-path-write"),
             ("patch -d quality thresholds.toml", "guard-path-default"),
+            ("git commit --no-veri -m x", "no-verify"),
             ("git push", "push-main"),
+            ("git push origin +HEAD:feat/x", "force-push"),
+            ("git push --force-with-lease origin feat/x", "force-push"),
+            ("git branch -d main", "default-ref"),
+            ("git branch --delete main", "default-ref"),
+            ("git branch -f main", "default-ref"),
+            ("git branch --force main", "default-ref"),
+            ("git branch -m main", "default-ref"),
+            ("git branch -M main", "default-ref"),
+            ("git reset HEAD", "reset-main"),
+            ("gh repo delete o/r", "repo-settings"),
+            ("gh repo rename new", "repo-settings"),
+            ("gh repo archive o/r", "repo-settings"),
+            ("gh repo unarchive o/r", "repo-settings"),
+            ("gh secret set K", "repo-settings"),
+            ("gh secret delete K", "repo-settings"),
+            ("gh secret remove K", "repo-settings"),
+            ("gh variable set V", "repo-settings"),
+            ("gh variable delete V", "repo-settings"),
+            ("gh workflow disable ci", "repo-settings"),
+            ("gh label clone o/r", "labels"),
+            ("claude plugins uninstall ratchet", "plugin-removal"),
+            ("claude plugin remove ratchet", "plugin-removal"),
+            ("claude plugin rm ratchet", "plugin-removal"),
             ("codex --config=features.hooks=false", "nested-settings"),
             ("env -i SKIP=x git commit -m a", "skip-hooks"),
             (

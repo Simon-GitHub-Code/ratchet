@@ -1233,6 +1233,46 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
             ),
             "{\"decision\":\"ask\"}"
         );
+        let agy_write_append = format!(
+            "{{\"toolCall\":{{\"name\":\"write_file\",\"args\":{{\"Path\":\"src/app.py\",\"Content\":\"x\",\"Append\":true}}}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &agy_write_append,
+                RuntimeFormat::Auto,
+                &repo
+            ),
+            "{\"decision\":\"ask\"}"
+        );
+        let agy_multi = format!(
+            "{{\"toolCall\":{{\"name\":\"multi_replace_file_content\",\"args\":{{\"TargetFile\":\"src/app.py\",\"CodeContent\":\"x\",\"ReplacementChunks\":[]}}}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &agy_multi,
+                RuntimeFormat::Auto,
+                &repo
+            ),
+            "{\"decision\":\"ask\"}"
+        );
+        let patch_glossary_ok = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"patch\":\"*** Begin Patch\\n*** Update File: GLOSSARY.md\\n@@\\n A buyer.\\n+\\n+**Order**:\\n+A purchase.\\n*** End Patch\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &patch_glossary_ok,
+                RuntimeFormat::Codex,
+                &repo
+            ),
+            ""
+        );
+        assert_eq!(
+            run_hook(HookEvent::PostToolUse, "{bad", RuntimeFormat::Claude, &repo),
+            ""
+        );
 
         let edit_agents = format!(
             "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"AGENTS.md\",\"old_string\":\"x\",\"new_string\":\"y\"}},\"cwd\":\"{cwd_str}\"}}"

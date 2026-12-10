@@ -228,7 +228,7 @@ fn parse_term_line(line: &str) -> Option<String> {
 
 fn heading_level(line: &str) -> Option<usize> {
     let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    let rest = line.get(hashes..)?;
+    let rest = &line[hashes..];
     ((1..=6).contains(&hashes) && rest.starts_with([' ', '\t']) && !rest.trim().is_empty())
         .then_some(hashes)
 }
@@ -655,6 +655,32 @@ mod tests {
             None
         );
         assert_eq!(written_from_tool("Other", &empty_multi, Some("a")), None);
+        let empty_obj = JsonValue::Object(vec![]);
+        assert_eq!(written_from_tool("Write", &empty_obj, Some("a")), None);
+        assert_eq!(written_from_tool("Edit", &empty_obj, Some("a")), None);
+        let only_old = JsonValue::Object(vec![(
+            String::from("old_string"),
+            JsonValue::Str(String::from("a")),
+        )]);
+        assert_eq!(written_from_tool("Edit", &only_old, Some("a")), None);
+        let bad_flag = JsonValue::Object(vec![
+            (
+                String::from("old_string"),
+                JsonValue::Str(String::from("a")),
+            ),
+            (
+                String::from("new_string"),
+                JsonValue::Str(String::from("b")),
+            ),
+            (String::from("replace_all"), JsonValue::U64(1)),
+        ]);
+        assert_eq!(written_from_tool("Edit", &bad_flag, Some("a")), None);
+        assert_eq!(written_from_tool("MultiEdit", &empty_obj, Some("a")), None);
+        let bad_multi = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(vec![bad_flag]),
+        )]);
+        assert_eq!(written_from_tool("MultiEdit", &bad_multi, Some("a")), None);
     }
 
     #[test]
@@ -668,8 +694,14 @@ mod tests {
         let good_g = format!("{base_glossary}\n### Extra\n\n**Order:**\nA purchase.\n");
         assert!(check_additions("GLOSSARY.md", &before_g, Some(&good_g)).is_ok());
 
-        let good_avoid = base_glossary.replace("_Avoid_: customer", "_Avoid_: customer, user");
+        let good_avoid = base_glossary.replace("_Avoid_: customer", "_Avoid_: customer, , user");
         assert!(check_additions("GLOSSARY.md", &before_g, Some(&good_avoid)).is_ok());
+
+        let good_bold_line = format!("{base_glossary}\n**Order**:\n**not-a-term\n");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&good_bold_line)).is_ok());
+
+        let bad_indent_avoid = format!("{base_glossary}\n  _Avoid_: x\n");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_indent_avoid)).is_err());
 
         let bad_def = base_glossary.replace("A buyer.", "A shopper.");
         assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_def)).is_err());

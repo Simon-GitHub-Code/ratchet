@@ -108,7 +108,7 @@ rust-test:
     cargo test --workspace
 
 rust-cov:
-    cargo llvm-cov --workspace --fail-under-lines 100
+    cargo llvm-cov --workspace --fail-under-lines 100 --show-missing-lines
 
 rust-build:
     cargo build --release --locked --bin ratchet

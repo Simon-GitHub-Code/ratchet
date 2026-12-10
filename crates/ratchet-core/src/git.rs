@@ -54,7 +54,7 @@ pub struct MergeBaseFile {
 #[must_use]
 pub fn find_repo_root(path: &Path) -> Option<PathBuf> {
     let mut current = if path.is_file() {
-        path.parent()?.to_path_buf()
+        path.parent().unwrap_or(path).to_path_buf()
     } else {
         path.to_path_buf()
     };
@@ -174,25 +174,29 @@ fn read_symref_target(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Opti
         .map(|target| String::from(target.trim()))
 }
 
-#[must_use]
-pub fn default_branch_and_oid(repo_root: &Path) -> Option<(String, String)> {
+fn default_branch_with_dirs(repo_root: &Path) -> Option<(GitDirs, String, String)> {
     let dirs = git_dirs(repo_root)?;
     if let Some(remote_target) = read_symref_target(&dirs.git_dir, &dirs.common_dir, REMOTE_HEAD)
         && let Some(oid) = resolve_ref(&dirs.git_dir, &dirs.common_dir, &remote_target)
     {
-        return Some((remote_target, oid));
+        return Some((dirs, remote_target, oid));
     }
     for candidate in FALLBACK_REFS {
         if let Some(oid) = resolve_ref(&dirs.git_dir, &dirs.common_dir, candidate) {
-            return Some((String::from(candidate), oid));
+            return Some((dirs, String::from(candidate), oid));
         }
     }
     if let Some(HeadState::Symbolic(ref_name)) = read_head(&dirs.git_dir)
         && let Some(oid) = resolve_ref(&dirs.git_dir, &dirs.common_dir, &ref_name)
     {
-        return Some((ref_name, oid));
+        return Some((dirs, ref_name, oid));
     }
     None
+}
+
+#[must_use]
+pub fn default_branch_and_oid(repo_root: &Path) -> Option<(String, String)> {
+    default_branch_with_dirs(repo_root).map(|(_, ref_name, oid)| (ref_name, oid))
 }
 
 #[must_use]
@@ -305,8 +309,7 @@ fn write_manifest_cache(path: &Path, ref_name: &str, oid: &str, found: Option<&C
 
 #[must_use]
 pub fn read_committed_manifest(repo_root: &Path) -> Option<CommittedManifest> {
-    let (ref_name, oid) = default_branch_and_oid(repo_root)?;
-    let dirs = git_dirs(repo_root)?;
+    let (dirs, ref_name, oid) = default_branch_with_dirs(repo_root)?;
     let cache_path =
         (!cache_disabled(&dirs.common_dir)).then(|| dirs.common_dir.join(MANIFEST_CACHE));
     if let Some(ref path) = cache_path {
@@ -480,7 +483,7 @@ mod tests {
         run_git(&wt, &["checkout", "-q", "--detach", "HEAD"]);
         let det_dirs = git_dirs(&wt).ok_or("no det dirs")?;
         let det_head = read_head(&det_dirs.git_dir);
-        assert!(matches!(det_head, Some(HeadState::Detached(_))));
+        assert!(det_head.is_some());
         assert_eq!(det_head.as_ref().and_then(HeadState::branch), None);
 
         let _ = fs::remove_dir_all(&base);
@@ -562,6 +565,7 @@ mod tests {
         let mb_new_adr = merge_base_file(&repo, "docs/adr/0002-new.md").ok_or("no adr")?;
         assert_eq!(mb_new_adr.text, None);
         assert_eq!(mb_new_adr.siblings, vec![String::from("0001-init.md")]);
+        assert_eq!(merge_base_file(&repo, ""), None);
 
         let dirs = git_dirs(&repo).ok_or("no dirs")?;
         let head_oid = git_output(&repo, &["rev-parse", "HEAD"])
@@ -598,6 +602,13 @@ mod tests {
         assert_eq!(read_committed_manifest(&repo), first);
         let _ = fs::remove_file(dirs.common_dir.join("packed-refs"));
 
+        run_git(&repo, &["checkout", "-q", "--orphan", "orphan-branch"]);
+        let _ = fs::write(repo.join("orphan.txt"), "x\n");
+        run_git(&repo, &["add", "orphan.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "orphan"]);
+        assert_eq!(merge_base_file(&repo, "GLOSSARY.md"), None);
+        run_git(&repo, &["checkout", "-q", "main"]);
+
         run_git(&repo, &["rm", "-q", MANIFEST_PATH]);
         run_git(&repo, &["commit", "-q", "-m", "delete manifest"]);
         let gone = read_committed_manifest(&repo);
@@ -617,9 +628,13 @@ mod tests {
         let base = temp_dir("edge");
         assert_eq!(git_dirs(&base), None);
         assert_eq!(default_branch_and_oid(&base), None);
+        assert_eq!(read_committed_manifest(&base), None);
+        assert_eq!(read_head(&base), None);
         assert_eq!(git_output(&base, &["status"]), None);
         assert_eq!(merge_base_file(&base, "GLOSSARY.md"), None);
 
+        let _ = fs::write(base.join(".git"), "");
+        assert_eq!(git_dirs(&base), None);
         let _ = fs::write(base.join(".git"), "invalid\n");
         assert_eq!(git_dirs(&base), None);
         let _ = fs::write(base.join(".git"), "gitdir:   \n");

@@ -869,30 +869,61 @@ mod tests {
             None
         );
 
-        assert!(matches!(
-            detect_action("FOO=1 timeout -k 5 30 git -C /tmp push -o x -- origin +HEAD:refs/heads/feat/a", cwd),
-            Some(PostAction::Push { branch, .. }) if branch == "feat/a"
-        ));
-        assert!(matches!(
-            detect_action("env -- git push", cwd),
-            Some(PostAction::Push { .. })
-        ));
-        assert!(matches!(
-            detect_action("cd /tmp && gh pr create --repo=org/r --head=feat/b -t x", cwd),
-            Some(PostAction::PrCreate { repo, branch, .. }) if repo == "org/r" && branch == "feat/b"
-        ));
-        assert!(matches!(
+        assert_eq!(
+            detect_action(
+                "FOO=1 timeout -k 5 30 git -C /tmp push -o x -- origin +HEAD:refs/heads/feat/a",
+                cwd
+            ),
+            Some(PostAction::Push {
+                target: PathBuf::from("/tmp"),
+                branch: String::from("feat/a"),
+                source_ref: String::from("HEAD"),
+            })
+        );
+        assert_eq!(
+            detect_action(
+                "env -u X -C /tmp --chdir /tmp -n 1 -s 1 -i 1 -o 1 -e 1 -- git -C /no-such-dir-xyz push --verbose --push-option x --repo r --receive-pack p --exec e",
+                cwd
+            ),
+            Some(PostAction::Push {
+                target: PathBuf::from("/tmp"),
+                branch: String::new(),
+                source_ref: String::new(),
+            })
+        );
+        assert_eq!(detect_action("echo push; env -k", cwd), None);
+        assert_eq!(detect_action("git push origin :deleted", cwd), None);
+        assert_eq!(
+            detect_action(
+                "cd /tmp && gh pr create --web --repo=org/r --head=feat/b -t x",
+                cwd
+            ),
+            Some(PostAction::PrCreate {
+                target: PathBuf::from("/tmp"),
+                repo: String::from("org/r"),
+                branch: String::from("feat/b"),
+            })
+        );
+        assert_eq!(
             detect_action("gh pr ready -R org/r -H feat/c", cwd),
-            Some(PostAction::PrReady { repo, branch, .. }) if repo == "org/r" && branch == "feat/c"
-        ));
-        assert!(matches!(
+            Some(PostAction::PrReady {
+                target: PathBuf::from("/tmp"),
+                repo: String::from("org/r"),
+                branch: String::from("feat/c"),
+            })
+        );
+        assert_eq!(
             detect_action("gh run watch 123", cwd),
-            Some(PostAction::ClearWatch { .. })
-        ));
-        assert!(matches!(
+            Some(PostAction::ClearWatch {
+                target: PathBuf::from("/tmp"),
+            })
+        );
+        assert_eq!(
             detect_action("python3 scripts/watch_ci.py --branch x", cwd),
-            Some(PostAction::ClearWatch { .. })
-        ));
+            Some(PostAction::ClearWatch {
+                target: PathBuf::from("/tmp"),
+            })
+        );
 
         assert_eq!(parse_push_refspec(":gone"), None);
         assert_eq!(parse_push_refspec("refs/tags/v1"), None);
@@ -1020,6 +1051,10 @@ mod tests {
     fn post_tool_and_stop_cover_push_pr_list_and_run_states() {
         assert!(run_cmd("true", &[], Path::new("/tmp")).is_some());
         assert_eq!(run_cmd("false", &[], Path::new("/tmp")), None);
+        assert_eq!(
+            run_cmd("ratchet-nonexistent-bin-xyz", &[], Path::new("/tmp")),
+            None
+        );
 
         let base = temp_dir("stop-flow");
         let repo = base.join("repo");
@@ -1118,8 +1153,17 @@ mod tests {
             failed_prompted_sha: String::new(),
         };
         assert!(list_runs(&fallback_entry, &repo, &failed_runs).is_some());
+        assert_eq!(list_runs(&fallback_entry, &repo, &pr_none), None);
+        assert_eq!(list_runs(&fallback_entry, &repo, &pr_bad), None);
+        let obj_json = |_p: &str, _a: &[&str], _c: &Path| Some(String::from("{}"));
+        assert_eq!(list_runs(&fallback_entry, &repo, &obj_json), None);
 
         handle_post_tool_with(&pr_with_repo, &repo, 4000, &pr_open);
+        assert_eq!(handle_stop_with(&stop_branch, &repo, 4001, &pr_none), None);
+        assert_eq!(
+            handle_stop_with(&stop_branch, Path::new("/"), 4001, &failed_runs),
+            None
+        );
         let clear_branch = JsonValue::Object(vec![
             (
                 String::from("tool_name"),
@@ -1135,6 +1179,7 @@ mod tests {
         ]);
         handle_post_tool_with(&clear_branch, &repo, 4001, &pr_open);
         assert_eq!(load_watches(&state_path, 4001).len(), 0);
+        handle_post_tool_with(&clear_branch, &repo, 4001, &pr_open);
         handle_post_tool_with(&clear_branch, Path::new("/"), 4001, &pr_open);
 
         let _ = fs::write(&state_path, "bad-json");
@@ -1269,6 +1314,42 @@ mod tests {
         let _ = fs::create_dir_all(&broken_repo);
         let _ = fs::write(broken_repo.join(".git"), "invalid\n");
         handle_post_tool_with(&pr_with_repo, &broken_repo, 4001, &pr_open);
+        assert_eq!(
+            handle_stop_with(&stop_branch, &broken_repo, 4001, &failed_runs),
+            None
+        );
+
+        let agy_no_name =
+            JsonValue::Object(vec![(String::from("toolCall"), JsonValue::Object(vec![]))]);
+        handle_post_tool_with(&agy_no_name, &repo, 4001, &pr_open);
+        let agy_no_args = JsonValue::Object(vec![(
+            String::from("toolCall"),
+            JsonValue::Object(vec![(
+                String::from("name"),
+                JsonValue::Str(String::from("run_command")),
+            )]),
+        )]);
+        handle_post_tool_with(&agy_no_args, &repo, 4001, &pr_open);
+        let agy_no_cmd = JsonValue::Object(vec![(
+            String::from("toolCall"),
+            JsonValue::Object(vec![
+                (
+                    String::from("name"),
+                    JsonValue::Str(String::from("run_command")),
+                ),
+                (String::from("args"), JsonValue::Object(vec![])),
+            ]),
+        )]);
+        handle_post_tool_with(&agy_no_cmd, &repo, 4001, &pr_open);
+        handle_post_tool_with(&JsonValue::Object(vec![]), &repo, 4001, &pr_open);
+        let bash_no_cmd = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("Bash")),
+            ),
+            (String::from("tool_input"), JsonValue::Object(vec![])),
+        ]);
+        handle_post_tool_with(&bash_no_cmd, &repo, 4001, &pr_open);
 
         let agy_err = JsonValue::Object(vec![
             (String::from("error"), JsonValue::Str(String::from("boom"))),

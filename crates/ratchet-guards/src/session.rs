@@ -104,6 +104,16 @@ mod tests {
         let _ = fs::create_dir_all(base.join("skills/method"));
         let _ = fs::write(
             base.join("skills/method/SKILL.md"),
+            "# Method\n\nNo stance.\n",
+        );
+        let no_stance = session_message(&base, None);
+        assert!(
+            no_stance
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Ratchet Method:"))
+        );
+        let _ = fs::write(
+            base.join("skills/method/SKILL.md"),
             "# Method\n\n## The stance\n\nWork carefully.\n\n## Next\nOther.\n",
         );
         let adopted = session_message(&base, None);
