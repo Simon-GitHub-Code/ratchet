@@ -14,6 +14,10 @@ The owner is asked nothing. A tool the architecture record names was their choic
 
 - **Assume** `safeguard.tools`: the tool step 2 chooses for each row, with the one you passed over. Step 6 lists it.
 
+## Progressive materialization for `ratchet.toml`
+
+Repositories adopted with the 5-minute Instant Floor (`ratchet.toml`) materialize safeguards incrementally instead of keeping `later:` stub rows. Run `ratchet safeguard --apply` (or `ratchet_run.py safeguard-materialize --apply`, optionally with `--trigger <app-type>`) to scan the tree for newly arrived triggers (`code:entry-point`, `code:stored-format`, `code:outbound-call`, `code:user-interface`, or verified pack triggers) and merge only the newly owed application types, gates, and bite templates into `ratchet.toml` and `quality/bites.toml`, leaving existing gates and ceilings untouched. Without `--apply`, it prints the incremental delta as a dry run. Repositories using `docs/process/binding.md` follow the steps below unchanged.
+
 ## Steps
 
 1. **Find what is owed.**

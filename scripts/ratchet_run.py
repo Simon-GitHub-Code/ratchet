@@ -25,6 +25,11 @@ SELF_TIMED_COMMANDS = frozenset({"parallel", "budget", "ci-jobs"})
 
 REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "acceptance": ("acceptance.py", (), "Run acceptance checks against the served deliverable"),
+    "adopt-floor": (
+        "instant_floor.py",
+        ("adopt",),
+        "Adopt the 5-minute Instant Floor (Tier 0 and Day-1 unit tests)",
+    ),
     "adr-tripwires": (
         "adr_tripwires.py",
         (),
@@ -133,6 +138,11 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "report": ("report.py", (), "Produce and share a single-run report across reader gates"),
     "route": ("route.py", (), "Compute the next recommended action for this repository"),
     "run-time": ("run_time.py", (), "Inspect recorded run durations from timing records"),
+    "safeguard-materialize": (
+        "instant_floor.py",
+        ("safeguard",),
+        "Materialize newly triggered safeguards incrementally into ratchet.toml",
+    ),
     "settings": ("settings_rules.py", ("--write",), "Write harness permission rules from manifest"),
     "settings-check": (
         "settings_rules.py",

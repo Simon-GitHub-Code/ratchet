@@ -14,6 +14,10 @@ The method ships the questions, its own gates and three gates for any service, a
 
 No skeleton is built: on an empty repository the next thing written is the owner's idea. What that idea will need is ready, though: the test runner, every config the stack rules promise, how the product starts, and the change-size ceiling, so the first feature, built unattended, changes no guard path but the dependencies it adds. Step 12 rehearses the first slice to show it. [tiers.md](../method/tiers.md) holds the questions, the types, the triggers, what a recipe must get right, and speed.
 
+## 5-minute Instant Floor (default fast path)
+
+For fast day-one adoption with declarative `ratchet.toml` (under 100 lines, active-only gates, zero `later:` stub rows), run `ratchet adopt --apply` (or `ratchet_run.py adopt-floor --apply`). It auto-detects the stack from the verified signed stack packs registry (or accepts `--pack <id>`, or falls back to a stack-neutral skeleton when unlisted), writes an active-only `ratchet.toml` containing Tier 0 checks (`format`, `lint`, `types`, `secrets`), the Day-1 `unit` test gate, ceilings, and core `[[guard]]` entries, and scaffolds `guards/manifest.toml` and `quality/bites.toml` for only those active gates. Without `--apply`, it prints a dry-run plan without touching the tree; it refuses to overwrite an existing `ratchet.toml` unless `--force` is passed. Existing repositories using the template-and-binding flow below remain fully supported without change.
+
 ## What the owner is asked
 
 The owner is asked product questions, as the method's rule on asking defines them, and the architecture with its tools. They are asked only at step 3, so that every question comes in the first minutes and the rest of adoption runs while they are away. Put them all in one round — using the harness's structured multiple-choice picker where available (with any longer system trade-offs printed above it so the picker does not hide them), or in one message otherwise — each in the words written here, with your reading of the records as the recommended option, so the owner can accept them all at once.
