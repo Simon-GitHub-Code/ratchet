@@ -33,6 +33,8 @@ class Filesystem(Protocol):
 
     def checkout(self, path: Path) -> Path | None: ...
 
+    def disposable_checkout(self, root: Path, cwd: Path) -> bool: ...
+
     def read_text(self, path: Path) -> str | None: ...
 
     def merge_base(self, checkout: Path, relative: str) -> Before | None: ...
@@ -70,22 +72,32 @@ class Locator:
     def _standard_manifest(self) -> Manifest:
         return self.standard if isinstance(self.standard, Manifest) else self.standard()
 
-    def _views(self, canonical: Path) -> Iterator[tuple[str, Scope, Manifest]]:
+    def _views(
+        self, canonical: Path, *, removing_from: Path | None = None
+    ) -> Iterator[tuple[str, Scope, Manifest]]:
         yield canonical.as_posix(), Scope.ABSOLUTE, self.manifest
         home = self.filesystem.home
         if canonical.is_relative_to(home):
             yield canonical.relative_to(home).as_posix(), Scope.HOME, self.manifest
         checkout = self.filesystem.guarded_checkout(canonical)
         if checkout is not None:
-            relative = canonical.relative_to(checkout.root).as_posix()
-            yield relative, Scope.REPOSITORY, with_manifest_lock(checkout.manifest)
+            disposable = (
+                removing_from is not None
+                and canonical == checkout.root
+                and self.filesystem.disposable_checkout(checkout.root, removing_from)
+            )
+            if not disposable:
+                relative = canonical.relative_to(checkout.root).as_posix()
+                yield relative, Scope.REPOSITORY, with_manifest_lock(checkout.manifest)
         root = self.filesystem.checkout(canonical)
         if root is not None and canonical != root:
             yield canonical.relative_to(root).as_posix(), Scope.REPOSITORY, GIT_STATE
 
-    def classify(self, path: Path, *, destructive: bool) -> Hit | None:
+    def classify(
+        self, path: Path, *, destructive: bool, removing_from: Path | None = None
+    ) -> Hit | None:
         canonical = self.filesystem.canonical(path)
-        for relative, scope, manifest in self._views(canonical):
+        for relative, scope, manifest in self._views(canonical, removing_from=removing_from):
             group = self._match(manifest, relative, destructive=destructive, scope=scope)
             if group is not None:
                 shown = f"~/{relative}" if scope is Scope.HOME else relative
@@ -138,12 +150,26 @@ class Locator:
     def named(self, names: Iterable[str], cwd: Path) -> list[Path]:
         return [cwd / self.filesystem.expand(name) for name in self.literal(names)]
 
-    def hits(self, paths: Iterable[Path], *, destructive: bool) -> list[Hit]:
-        found = (self.classify(path, destructive=destructive) for path in paths)
+    def hits(
+        self, paths: Iterable[Path], *, destructive: bool, removing_from: Path | None = None
+    ) -> list[Hit]:
+        found = (
+            self.classify(path, destructive=destructive, removing_from=removing_from)
+            for path in paths
+        )
         return [hit for hit in found if hit is not None]
 
-    def words(self, words: Iterable[str], cwd: Path, *, destructive: bool) -> list[Hit]:
-        return self.hits(self.paths(words, cwd), destructive=destructive)
+    def words(
+        self,
+        words: Iterable[str],
+        cwd: Path,
+        *,
+        destructive: bool,
+        removing_from: Path | None = None,
+    ) -> list[Hit]:
+        return self.hits(
+            self.paths(words, cwd), destructive=destructive, removing_from=removing_from
+        )
 
     def acting(self, path: Path) -> Acting | None:
         canonical = self.filesystem.canonical(path)

@@ -1015,6 +1015,21 @@ def test_home_patterns_match_only_home_paths() -> None:
     assert locator.classify(HOME / ".config", destructive=False) is None
 
 
+def test_locator_allows_removing_a_disposable_temp_checkout_only_at_its_root() -> None:
+    temp_wt = Path("/tmp/engram-wt")  # noqa: S108 # -- fake disposable worktree under /tmp
+    filesystem = FakeFilesystem(guarded=(ROOT, temp_wt))
+    guard = make_guard(filesystem=filesystem)
+    assert rules(f"rm -rf {temp_wt}", guard) == []
+    assert rules(f"rmdir {temp_wt}", guard) == []
+    assert rules(f"python3 -c \"import shutil; shutil.rmtree('{temp_wt}')\"", guard) == []
+    assert rules(f"rm -rf {temp_wt}/guards/manifest.toml", guard) == ["guard-path-write"]
+    assert rules("rm -rf .", guard, cwd=temp_wt) == ["guard-path-write"]
+    assert rules(f"tar -xf x.tar -C {temp_wt}", guard) == ["guard-path-write"]
+    assert rules(f"rm -rf {ROOT}", guard) == ["guard-path-write"]
+    assert not filesystem.disposable_checkout(temp_wt.parent, ROOT)
+    assert FakeFilesystem(guarded=(temp_wt,), project=None).disposable_checkout(temp_wt, ROOT)
+
+
 def test_writers() -> None:
     assert touched("cp", ["only"]) == Touched(written=("only",))
     assert touched("mv", ["a/", "b"]) == Touched(written=("b", "b/a"), removed=("a/",))
