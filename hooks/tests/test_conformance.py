@@ -666,7 +666,15 @@ def test_each_upgrade_item_is_one_red_line(repo: Path, mutate: Mutate, failure: 
 
 
 def test_a_runner_item_is_asked_only_where_its_gates_are_bound(repo: Path) -> None:
-    for gate in ("perf", "load", "load-smoke", "diff-coverage", "test-counts", "mutation-changed"):
+    for gate in (
+        "perf",
+        "load",
+        "load-smoke",
+        "diff-coverage",
+        "test-counts",
+        "mutation-changed",
+        "hotspot-complexity",
+    ):
         text = (repo / BINDING).read_text(encoding="utf-8")
         row = next(line for line in text.splitlines() if line.endswith(f"`just {gate}` |"))
         cells = row.split("|")
@@ -2568,11 +2576,11 @@ def test_stakes_profile_is_validated_and_promotes_triggers_in_conformance(repo: 
 
     replace(BINDING, "- Stakes: critical", "- Stakes: high-consequence")(repo)
     bound_row = (
-        "| changed-code mutation | the mutation tool, judged by `ratchet` plugin"
+        "| full mutation | the mutation tool, judged by `ratchet` plugin"
         " `scripts/mutation_survivors.py` |"
     )
-    old_later = "| changed-code mutation | later: life:depended-on |"
-    promoted_later = "| changed-code mutation | later: code:source |"
+    old_later = "| full mutation | later: life:depended-on |"
+    promoted_later = "| full mutation | later: code:source |"
     replace(BINDING, bound_row, old_later)(repo)
     found = red(repo)
     assert any("write `later: code:source`" in line for line in found), found
@@ -2592,7 +2600,7 @@ def test_stakes_profile_is_validated_and_promotes_triggers_in_conformance(repo: 
     registry_path = str(project_bite.REGISTRY)
     (repo / registry_path).write_text(
         re.sub(
-            r'\[\[bite\]\]\ngate = "(?:mutation-changed|log-redaction)"\n(?:(?!\[\[bite\]\]).*\n)*',
+            r'\[\[bite\]\]\ngate = "(?:mutation|log-redaction)"\n(?:(?!\[\[bite\]\]).*\n)*',
             "",
             (repo / registry_path).read_text(encoding="utf-8"),
         ),
@@ -2894,3 +2902,43 @@ def test_self_test_supports_jobs_and_pattern_filtering(
     label, bites = conformance.self_test_worker((str(pristine_dir), str(worker_scratch), 0))
     assert label == conformance.mutations()[0][0]
     assert bites is True
+
+
+def test_anti_bloat_proofs_and_upgrade_owed_transition(tmp_path: Path, repo: Path) -> None:
+    assert red(repo) == []
+    registry_path = repo / project_bite.REGISTRY
+    original = registry_path.read_text(encoding="utf-8")
+    for proof in (
+        "new-clone-introduced",
+        "split-responsibility-module",
+        "pass-through-wrapper",
+        "hotspot-complexity-rose",
+    ):
+        registry_path.write_text(
+            original.replace(f'proof = "{proof}"\n', ""),
+            encoding="utf-8",
+        )
+        found = red(repo)
+        assert any(proof in line for line in found), (proof, found)
+    registry_path.write_text(original, encoding="utf-8")
+
+    old_repo = adopted.copy(adopted.adopted("0.9.2"), tmp_path / "old-repo")
+    replace(
+        BINDING,
+        "| changed-code mutation | the mutation tool, judged by `ratchet` plugin"
+        " `scripts/mutation_survivors.py` |",
+        "| changed-code mutation | later: life:depended-on |",
+    )(old_repo)
+    write(str(project_bite.REGISTRY), OWN_BITES)(old_repo)
+    repos.commit(old_repo, "feat(core): older adopted repo before anti-bloat gates")
+    repos.branch(old_repo, "upgrade")
+    assert upgrade.main(["upgrade.py", "--root", str(old_repo), "--apply"]) == 0
+    upgraded_binding = (old_repo / BINDING).read_text(encoding="utf-8")
+    assert "| changed-code mutation | later: code:source |" in upgraded_binding
+    owed_problems = [entry.problem for entry in owed.read(old_repo).entries]
+    assert any("hotspot complexity did not rise" in problem for problem in owed_problems), (
+        owed_problems
+    )
+    assert any("split-responsibility-module" in problem for problem in owed_problems), owed_problems
+    assert any("pass-through-wrapper" in problem for problem in owed_problems), owed_problems
+    assert still_red(old_repo) == ([], [])

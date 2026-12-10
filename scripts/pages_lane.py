@@ -40,6 +40,7 @@ CODE_RUNTIME_TIER1_GATES: frozenset[str] = frozenset(
         "contracts-check",
         "audit",
         "duplication",
+        "hotspot-complexity",
         "build",
         "smoke",
         "telemetry",
