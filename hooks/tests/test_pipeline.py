@@ -264,6 +264,7 @@ PREFLIGHT = {
     "parent": None,
     "deployed": True,
     "flag": {"form": "unasked", "key": None},
+    "companions": None,
     "failures": [],
     "output": "preflight: green",
 }
