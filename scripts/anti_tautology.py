@@ -1078,8 +1078,9 @@ def verify_oracle(
             )
             for arg in cmd
         ]
+        clean_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         clean_run = subprocess.run(
-            rewritten, cwd=temp_root, capture_output=True, text=True, check=False
+            rewritten, cwd=temp_root, env=clean_env, capture_output=True, text=True, check=False
         )
         if clean_run.returncode != 0:
             return VerifyOracleResult(
@@ -1092,7 +1093,7 @@ def verify_oracle(
         mutated_run = subprocess.run(
             rewritten,
             cwd=temp_root,
-            env={**os.environ, "RATCHET_ORACLE_MUTATED": "1"},
+            env={**clean_env, "RATCHET_ORACLE_MUTATED": "1"},
             capture_output=True,
             text=True,
             check=False,
