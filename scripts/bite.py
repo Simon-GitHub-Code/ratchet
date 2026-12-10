@@ -17,6 +17,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import adr_tripwires
 import budget
 import change_size
 import comments
@@ -77,8 +78,8 @@ THRESHOLDS = (
 TICKET_PATH = ".scratch/thing/issues/01-add-the-thing.md"
 TICKET = (
     "# 01: Add the thing\n\n**Status:** `ready-for-agent`\n\n## What to build\n\nThe thing.\n\n"
-    "## Conjecture\n\nOne function in src/a.py; the refuter is a failing call with two operands."
-    " Alternatives: a class (killed: nothing holds state).\n"
+    "## Intent & Invariants\n\nOne function in src/a.py; falsification check is a failing call"
+    " with two operands. Rejected alternatives: a class (nothing holds state).\n"
 )
 FLAG = (
     '[[flag]]\nkey = "new-sum"\nowner = "core"\ndefault = {default}\n'
@@ -269,8 +270,8 @@ def timed_out_entry(root: Path) -> None:
 
 
 def no_conjecture(root: Path) -> None:
-    write(root, TICKET_PATH, TICKET.replace("## Conjecture", "## Notes"))
-    commit(root, "docs(tickets): drop the conjecture")
+    write(root, TICKET_PATH, TICKET.replace("## Intent & Invariants", "## Notes"))
+    commit(root, "docs(tickets): drop the intent section")
 
 
 def not_agent_ready(root: Path) -> None:
@@ -640,6 +641,43 @@ def skipped_testcase(root: Path) -> None:
     write(root, "junit.xml", JUNIT_SKIPPED)
 
 
+ADR_TRIPWIRE_DOC = (
+    "---\n"
+    "status: accepted\n"
+    "tripwire:\n"
+    "  kind: telemetry\n"
+    "  metric: gate_p95_seconds\n"
+    "  gate: test\n"
+    '  op: ">"\n'
+    "  threshold: 5.0\n"
+    "  message: test p95 exceeded budget\n"
+    "---\n"
+    "# Fast test loop\n\n"
+    "## Refutation criterion\n\n"
+    "Wrong if test p95 exceeds 5s.\n"
+)
+
+
+def adr_tripwires_gate(argv: list[str]) -> int:
+    root = Path(argv[2])
+    if not (root / ".ratchet/timing.jsonl").is_file():
+        write(root, "docs/adr/0002-fast-test.md", ADR_TRIPWIRE_DOC)
+        write(
+            root,
+            ".ratchet/timing.jsonl",
+            json.dumps({"key": "test", "seconds": 1.2, "status": "green", "exit": 0}) + "\n",
+        )
+    return adr_tripwires.main(argv)
+
+
+def tripped_adr_telemetry(root: Path) -> None:
+    write(
+        root,
+        ".ratchet/timing.jsonl",
+        json.dumps({"key": "test", "seconds": 12.5, "status": "green", "exit": 0}) + "\n",
+    )
+
+
 TOOL = "any-tool"
 ANY_TOOL = ["--tool", TOOL, "--mutants", "mutants.jsonl"]
 TICKET_REF = [TICKET_PATH]
@@ -738,6 +776,12 @@ SCENARIOS: list[tuple[str, Gate, Violation, list[str]]] = [
         "junit-slice: a skipped testcase in the report",
         junit_skipped_gate,
         skipped_testcase,
+        [],
+    ),
+    (
+        "adr-tripwires: a telemetry tripwire crosses its threshold",
+        adr_tripwires_gate,
+        tripped_adr_telemetry,
         [],
     ),
 ]

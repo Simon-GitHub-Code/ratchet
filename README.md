@@ -35,7 +35,7 @@ Agents write code faster than a person can review it. That leaves two bad option
 
 Ratchet takes a third. Each thing you would look for in a review becomes a check a machine runs: a script that passes or fails the same way every time. The checks decide, and you are kept for the decisions a machine cannot make. Four ideas hold it together.
 
-1. **A change merges when no criticism of it is open.** Every change is a guess that could be wrong. A failing check is a criticism of it. So is a review finding, and so is a question nobody has answered. A change merges once each one has been answered, by fixing the work or by a written reason why the criticism misses. A green run means the change has not been shown wrong yet, never that it was proved right, and the agents are told to report it that way. The rule comes from critical rationalism, the philosophy of Karl Popper and David Deutsch.
+1. **A change merges when no failing check or open finding remains.** Every change is an engineering hypothesis that could be wrong. A failing check, a review blocker, or an unanswered product question keeps it from merging until it is fixed or formally disputed in writing. A green run means the change survived every check run so far, never that it is bug-free, and agents report what ran and what did not.
 2. **Checks only tighten.** A recorded threshold only rises. A time limit only falls. The files that define a check are protected, so an agent cannot loosen the thing that judges it. That is the ratchet.
 3. **A safeguard arrives with the first thing it guards.** The first commit runs only the checks that cost seconds. A smoke test arrives with your first route, a timeout with your first outbound call, a restore drill once you hold data you could not recreate. The change that brings the first of anything is never blocked for it. Ratchet must not stop you in the middle of an idea.
 4. **You are asked what only you can decide.** What the product should do and what happens to your users' things are yours. So is how it is built, because the foundations are the hardest choice to take back: the agent proposes two or three whole designs, with what each would cost to change later, and you pick one. Everything a later change can undo is decided for you and listed under **Assumed**, with what changing it would cost. You change any line by saying so.
@@ -120,7 +120,7 @@ When `mattpocock-skills` is installed, `then:` names `/mattpocock-skills:setup-m
 A feature goes from an idea to a merge in five steps. You type the first four, and each one is short.
 
 1. **Describe it.** Write a spec (a tracker issue or `.scratch/<feature>/spec.md`), or use `/mattpocock-skills:to-spec` when `mattpocock-skills` is installed.
-2. **State the bet.** `/ratchet:conjecture <spec>` writes down how it will be built, what would show that approach wrong, and what each thing you said became. It asks you, in one message, every product choice your words did not settle.
+2. **Write the spec.** `/ratchet:spec <spec>` writes down `## Intent & Invariants` (how it will be built, the invariants that must hold, and the falsification checks or holdouts that would catch a failure) and what each thing you said became. It asks you, in one message, every product choice your words did not settle.
 3. **Split it.** Split the spec into tickets and apply the agent-ready label (directly in your tracker, or via `/mattpocock-skills:to-tickets` when `mattpocock-skills` is installed). The label is your agreement that a ticket may be built, so applying it asks you once.
 4. **Build it.** `/ratchet:feature` builds every agent-ready ticket while you are away, each in its own work tree, and merges them one at a time. `/ratchet:feature <ticket>` builds one. If you would sooner stay at the keyboard, ask this session to build the ticket with you here instead.
 5. **Read the report.** It says what merged, and what waits for you and why. Each change lists what was assumed on your behalf.
@@ -237,7 +237,7 @@ Each command is yours to type. Claude Code refuses them to an agent, so the orde
 | `/ratchet:init` | Lays down the bare bones of a repository: `AGENTS.md`, standalone tracker config or setup for installed optional companions, the first commit, and the remote. |
 | `/ratchet:adopt` | Brings a repository onto the method: the binding, the floor, the guards, CI and the records. |
 | `/ratchet:next` | Prints the command to type next, why, and the step after it. |
-| `/ratchet:conjecture <ticket or spec>` | Writes the approach, what would refute it, the alternatives it killed, and what each thing you said became. |
+| `/ratchet:spec <ticket or spec>` | Writes `## Intent & Invariants` (approach, invariants, falsification checks, rejected alternatives, and traceability to what you asked for), `## Operability`, and `## Size`. |
 | `/ratchet:feature [ticket]` | Builds one agent-ready ticket, or every one when no ticket is given. |
 | `/ratchet:safeguard [event]` | Sets up the safeguards the project now owes. With `deployed`, `irreplaceable-data` or `depended-on`, declares that event first. |
 | `/ratchet:architecture` | Reviews how the project is built when its shape changes, or lets you revisit the choice. |
@@ -310,7 +310,7 @@ Ratchet asks agents to say where their work is weakest. The same applies here.
 | [`docs/model/`](docs/model/README.md) | The plugin's state machines as explicit models, each with a page and tests that hold the code to it. |
 | [`docs/harness/`](docs/harness/) | Install commands and guard wiring for each harness. |
 | [`docs/adr/`](docs/adr/) | The plugin's own decisions, each with the observation that would show it wrong. |
-| [`docs/research/critical-rationalism.md`](docs/research/critical-rationalism.md) | The sources behind the stance. |
+| [`docs/research/critical-rationalism.md`](docs/research/critical-rationalism.md) | Intellectual origin and historical background behind the verification rules. |
 | [`evals/`](evals/) | The measurements: the stance, and the first hour of a solo builder. |
 | [`CHANGELOG.md`](CHANGELOG.md) | What each version changed, and how to upgrade from the one before. |
 
@@ -342,7 +342,7 @@ Ratchet is not accepting contributions yet. It is pre-1.0 and its commitments st
 
 Ratchet runs standalone and optionally composes with three companion plugins, drawing on their authors' work: [mattpocock-skills](https://github.com/mattpocock/skills), [pstack](https://github.com/michael-denyer/pstack-claude) in its port for Claude Code of the Cursor original, and [impeccable](https://github.com/pbakaus/impeccable).
 
-The merge rule follows Karl Popper and David Deutsch, and its statement as a rule over open criticisms follows Dennis Hackethal's Veritula. The reading of tests as refutation follows Dave Farley. [The research notes](docs/research/critical-rationalism.md) cite each source.
+For the historical background and engineering literature behind Ratchet's falsification-driven merge rules, see [the research notes](docs/research/critical-rationalism.md).
 
 ## License
 

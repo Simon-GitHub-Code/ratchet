@@ -12,7 +12,8 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 
 The owner types `/ratchet:drain` once and steps away, so nothing asks the owner anything until the report is printed.
 
-- **The input.** Agent-ready tickets carrying the method's `## Conjecture` and `## Operability` sections and the owner's agent-ready label (`ready-for-agent`, mapped in `docs/agents/triage-labels.md`).
+- **The input.** Agent-ready tickets carrying the method's `## Intent & Invariants` (or legacy `## Conjecture`) and `## Operability` sections and the owner's agent-ready label (`ready-for-agent`, mapped in `docs/agents/triage-labels.md`).
+- **Competing-hypotheses loop-breaker.** When the same gate fails twice on a ticket's branch (check with `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/adr_tripwires.py" --check-loop-breaker --root <worktree>`), require at least two explicit competing hypotheses and one discriminating check before attempting a third patch.
 - **The Workflow call.** Call the Workflow tool by the workflow's name, `ratchet:pipeline`, in every Workflow call on this page. A harness that lists no plugin workflow by name takes `scriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.js"` instead (or `ScriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.py"` with `Args` on a harness whose workflow tool runs workflow scripts, which delegates to the same `workflows/pipeline.js` definition), once you have read that file.
 - **The turn.** Stay in the turn until every workflow you start has returned.
 - `scripts/drain.py` decides the order, the cap, each ticket's state, quarantine isolation, and the report.

@@ -13,7 +13,8 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 
 ## Shared rules
 
-- **The input.** A ticket the owner's `/mattpocock-skills:to-spec`, `to-tickets` or `triage` wrote, with the method's `## Conjecture` and `## Operability` sections. It carries the agent-ready label the owner applies (`ready-for-agent` in mattpocock-skills, spelled as `docs/agents/triage-labels.md` maps it). The label is the owner's agreement: nothing here infers it or applies it.
+- **The input.** A ticket the owner's `/mattpocock-skills:to-spec`, `to-tickets` or `triage` wrote, with the method's `## Intent & Invariants` (or legacy `## Conjecture`) and `## Operability` sections. It carries the agent-ready label the owner applies (`ready-for-agent` in mattpocock-skills, spelled as `docs/agents/triage-labels.md` maps it). The label is the owner's agreement: nothing here infers it or applies it.
+- **Competing-hypotheses loop-breaker.** When the same gate fails twice on a branch (check with `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/adr_tripwires.py" --check-loop-breaker --root .`), stop patching and write at least two explicit competing hypotheses plus one discriminating check that separates them before attempting a third patch.
 - **The Workflow call.** Call the Workflow tool by the workflow's name, `ratchet:pipeline`, in every Workflow call on this page. A harness that lists no plugin workflow by name takes `scriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.js"` instead (or `ScriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.py"` with `Args` on a harness whose workflow tool runs Python scripts, which delegates to the same `workflows/pipeline.js` definition), once you have read that file: a fresh install refuses a script path the session has not read.
 - **The turn.** Stay in the turn until every workflow you start has returned. In a headless session (`claude -p`) the session ends with your turn and takes a running workflow with it.
 
@@ -113,7 +114,7 @@ Both modes make these commits in this order ([pipeline.md](../method/pipeline.md
 
 With a forge, open the pull request with every section of the template filled (follow `mattpocock-skills:pr` for the description shape: summary, motivation, verification, and risks).
 
-- **Conjecture:** each of the result's `assumptions` with its refuter.
+- **Intent & Invariants:** each of the result's `assumptions` with its falsification check.
 - **Guard paths:** each of its `dependencies` with its reason, beside the versions in `dependencyNotes`.
 - **Decisions:** every addition in `recordNotes`. Name a new term by its name only: a glossary's _Avoid_ words quoted there fail the prose gate.
 - **Evidence (UI changes):** when `touchesUI` is true, include the visually inspected surfaces, defects fixed, and any preview reference from `visualVerification` (plus run the binding's optional `ui-preview` convenience when configured; ADR 0105, ADR 0109).

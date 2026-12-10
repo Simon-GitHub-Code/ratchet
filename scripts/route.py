@@ -66,7 +66,7 @@ CHECK_FALLBACK = "the binding's `check` entry point"
 
 INIT = "/ratchet:init"
 ADOPT = "/ratchet:adopt"
-CONJECTURE = "/ratchet:conjecture"
+CONJECTURE = "/ratchet:spec"
 FEATURE = "/ratchet:feature"
 
 
