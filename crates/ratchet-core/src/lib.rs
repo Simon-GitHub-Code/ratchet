@@ -1,6 +1,7 @@
 pub mod adopt;
 pub mod config;
 pub mod crypto;
+pub mod daemon;
 pub mod fleet;
 pub mod git;
 pub mod json;
@@ -10,6 +11,8 @@ pub mod runner;
 pub mod shadow;
 pub mod telemetry;
 pub mod toml;
+pub mod tui;
+pub mod workspace;
 
 pub use config::{CONFIG_FILENAME, CURRENT_SCHEMA_VERSION, ConfigError, RatchetConfig};
 pub use json::{JsonError, JsonValue, escape_json_string, parse_json};

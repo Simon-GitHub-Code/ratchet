@@ -1,0 +1,767 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use ratchet_core::daemon::{
+    DAEMON_AUTO_ENV, DEFAULT_POLL_MS, DaemonCheckRequest, DaemonConfig, DaemonError,
+    check_via_daemon, default_socket_path, ping, query_status, query_workspace,
+    run_daemon_foreground, send_invalidate, send_shutdown,
+};
+use ratchet_core::tui::{TuiOptions, run_tui_loop};
+use ratchet_core::workspace::{WorkspaceGraph, list_workspace_files};
+use ratchet_core::{CONFIG_FILENAME, ExitCode, JsonValue, RatchetConfig, TARGET, VERSION};
+
+const DAEMON_HELP: &str = "\
+Usage: ratchetd [options]
+
+Options:
+  --repo <dir>       Repository root directory (default: current directory)
+  --socket <path>    Unix domain socket path (default: <repo>/.ratchet/ratchetd.sock)
+  --poll-ms <ms>     Background watcher poll interval in milliseconds (default: 500)
+  --no-watch         Disable background file watcher
+  -V, --version      Print ratchetd version and target
+  -h, --help         Show this help message";
+
+fn write_line(writer: &mut dyn Write, text: &str) -> ExitCode {
+    if writeln!(writer, "{text}").is_ok() {
+        ExitCode::Ok
+    } else {
+        ExitCode::Error
+    }
+}
+
+fn write_text(writer: &mut dyn Write, text: &str) -> ExitCode {
+    if write!(writer, "{text}").is_ok() {
+        ExitCode::Ok
+    } else {
+        ExitCode::Error
+    }
+}
+
+#[must_use]
+pub fn parse_bool_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+#[must_use]
+pub fn daemon_auto_enabled() -> bool {
+    parse_bool_flag(std::env::var(DAEMON_AUTO_ENV).ok().as_deref())
+}
+
+fn resolve_ratchetd_near(exe: &Path) -> Option<PathBuf> {
+    exe.parent()
+        .map(|dir| dir.join("ratchetd"))
+        .filter(|path| path.is_file())
+}
+
+#[must_use]
+pub fn build_spawn_command(
+    exe: &Path,
+    repo: &Path,
+    socket: &Path,
+    poll_ms: u64,
+    watch: bool,
+) -> Command {
+    let mut cmd = if let Some(bin) = resolve_ratchetd_near(exe) {
+        Command::new(bin)
+    } else {
+        let mut c = Command::new(exe);
+        c.args(["daemon", "start", "--foreground"]);
+        c
+    };
+    cmd.arg("--repo")
+        .arg(repo)
+        .arg("--socket")
+        .arg(socket)
+        .arg("--poll-ms")
+        .arg(poll_ms.to_string());
+    if !watch {
+        cmd.arg("--no-watch");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn wait_for_daemon_ready(
+    socket: &Path,
+    child: &mut std::process::Child,
+) -> Result<(), DaemonError> {
+    for _ in 0..80 {
+        if ping(socket).is_ok() {
+            return Ok(());
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(DaemonError::Io(format!(
+        "ratchetd failed to bind socket at {}",
+        socket.display()
+    )))
+}
+
+fn spawn_detached_daemon(
+    repo: &Path,
+    socket: &Path,
+    poll_ms: u64,
+    watch: bool,
+) -> Result<(), DaemonError> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = build_spawn_command(&exe, repo, socket, poll_ms, watch);
+    let mut child = cmd.spawn()?;
+    wait_for_daemon_ready(socket, &mut child)
+}
+
+#[must_use]
+pub fn try_check_via_daemon(
+    cwd: &Path,
+    tiers: &[String],
+    gate: Option<&str>,
+    json_mode: bool,
+    socket_override: Option<&Path>,
+    auto_start: bool,
+    stdout: &mut dyn Write,
+) -> Option<ExitCode> {
+    try_check_via_daemon_with(
+        cwd,
+        tiers,
+        gate,
+        json_mode,
+        socket_override,
+        auto_start,
+        stdout,
+        &spawn_detached_daemon,
+    )
+}
+
+type DaemonSpawner<'a> = &'a dyn Fn(&Path, &Path, u64, bool) -> Result<(), DaemonError>;
+
+#[allow(clippy::too_many_arguments)]
+fn try_check_via_daemon_with(
+    cwd: &Path,
+    tiers: &[String],
+    gate: Option<&str>,
+    json_mode: bool,
+    socket_override: Option<&Path>,
+    auto_start: bool,
+    stdout: &mut dyn Write,
+    spawner: DaemonSpawner<'_>,
+) -> Option<ExitCode> {
+    let sock = socket_override.map_or_else(|| default_socket_path(cwd), Path::to_path_buf);
+    if !sock.exists() {
+        if !auto_start {
+            return None;
+        }
+        if spawner(cwd, &sock, DEFAULT_POLL_MS, true).is_err() {
+            return None;
+        }
+    }
+    let req = DaemonCheckRequest {
+        tiers: tiers.to_vec(),
+        gate: gate.map(str::to_owned),
+        changed: Vec::new(),
+        stream: !json_mode,
+    };
+    let Ok(report) = check_via_daemon(&sock, &req, &mut |gate_name, kind, line| {
+        let _ = writeln!(stdout, "[{gate_name}:{kind}] {line}");
+        let _ = stdout.flush();
+    }) else {
+        return None;
+    };
+    let out_status = if json_mode {
+        write_line(stdout, &report.to_json())
+    } else {
+        write_text(stdout, &report.format_text())
+    };
+    if out_status != ExitCode::Ok || !report.passed {
+        Some(ExitCode::Error)
+    } else {
+        Some(ExitCode::Ok)
+    }
+}
+
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn run_daemon_start(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    run_daemon_start_with(args, cwd, stdout, stderr, &spawn_detached_daemon)
+}
+
+fn run_daemon_start_with(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    spawner: DaemonSpawner<'_>,
+) -> ExitCode {
+    let mut repo = cwd.to_path_buf();
+    let mut socket: Option<PathBuf> = None;
+    let mut poll_ms = DEFAULT_POLL_MS;
+    let mut foreground = false;
+    let mut watch = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet daemon start: --repo requires a directory");
+                    return ExitCode::Usage;
+                };
+                repo = PathBuf::from(val);
+                i += 2;
+            }
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet daemon start: --socket requires a path");
+                    return ExitCode::Usage;
+                };
+                socket = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--poll-ms" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet daemon start: --poll-ms requires a number");
+                    return ExitCode::Usage;
+                };
+                let Ok(parsed) = val.parse::<u64>() else {
+                    let _ = writeln!(stderr, "ratchet daemon start: invalid --poll-ms '{val}'");
+                    return ExitCode::Usage;
+                };
+                poll_ms = parsed;
+                i += 2;
+            }
+            "--foreground" => {
+                foreground = true;
+                i += 1;
+            }
+            "--no-watch" => {
+                watch = false;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet daemon start: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let socket_path = socket.unwrap_or_else(|| default_socket_path(&repo));
+    if foreground {
+        let cfg = DaemonConfig {
+            repo_root: repo,
+            socket_path,
+            poll_ms,
+            watch,
+        };
+        match run_daemon_foreground(&cfg) {
+            Ok(()) => ExitCode::Ok,
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet daemon start: {err}");
+                ExitCode::Error
+            }
+        }
+    } else {
+        if ping(&socket_path).is_ok() {
+            return write_line(
+                stdout,
+                &format!("ratchetd: already running at {}", socket_path.display()),
+            );
+        }
+        match spawner(&repo, &socket_path, poll_ms, watch) {
+            Ok(()) => write_line(
+                stdout,
+                &format!("ratchetd: started at {}", socket_path.display()),
+            ),
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet daemon start: {err}");
+                ExitCode::Error
+            }
+        }
+    }
+}
+
+fn run_daemon_stop(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut socket: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet daemon stop: --socket requires a path");
+                    return ExitCode::Usage;
+                };
+                socket = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet daemon stop: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let sock = socket.unwrap_or_else(|| default_socket_path(cwd));
+    if send_shutdown(&sock).is_ok() {
+        let _ = (0..40).find(|_| {
+            thread::sleep(Duration::from_millis(5));
+            !sock.exists()
+        });
+        write_line(stdout, &format!("ratchetd: stopped ({})", sock.display()))
+    } else {
+        if sock.exists() {
+            let _ = fs::remove_file(&sock);
+        }
+        write_line(stdout, "ratchetd: not running")
+    }
+}
+
+fn run_daemon_status(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut socket: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet daemon status: --socket requires a path");
+                    return ExitCode::Usage;
+                };
+                socket = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet daemon status: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let sock = socket.unwrap_or_else(|| default_socket_path(cwd));
+    if let Ok(st) = query_status(&sock) {
+        if json_mode {
+            write_line(stdout, &st.to_json())
+        } else {
+            write_text(stdout, &st.format_text())
+        }
+    } else if json_mode {
+        let stopped = JsonValue::Object(vec![
+            (String::from("running"), JsonValue::Bool(false)),
+            (
+                String::from("socket"),
+                JsonValue::Str(sock.display().to_string()),
+            ),
+        ])
+        .to_json();
+        write_line(stdout, &stopped)
+    } else {
+        write_line(stdout, "ratchetd: stopped")
+    }
+}
+
+fn run_daemon_workspace(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut repo = cwd.to_path_buf();
+    let mut socket: Option<PathBuf> = None;
+    let mut changed: Vec<String> = Vec::new();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet daemon workspace: --repo requires a directory"
+                    );
+                    return ExitCode::Usage;
+                };
+                repo = PathBuf::from(val);
+                i += 2;
+            }
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet daemon workspace: --socket requires a path");
+                    return ExitCode::Usage;
+                };
+                socket = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--changed" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet daemon workspace: --changed requires paths");
+                    return ExitCode::Usage;
+                };
+                changed = parse_csv_list(val);
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet daemon workspace: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let sock = socket.unwrap_or_else(|| default_socket_path(&repo));
+    if json_mode && let Ok(resp) = query_workspace(&sock, &changed) {
+        return write_line(stdout, &resp.to_json());
+    }
+    let files = list_workspace_files(&repo);
+    let graph = WorkspaceGraph::discover_from_files(&repo, &files);
+    let affected_pkgs = graph.affected_packages(&changed);
+    let affected_gates = RatchetConfig::load(&repo.join(CONFIG_FILENAME))
+        .map(|cfg| graph.affected_gates(&cfg, &changed))
+        .unwrap_or_default();
+    if json_mode {
+        let payload = JsonValue::Object(vec![
+            (String::from("graph"), graph.to_json_value()),
+            (
+                String::from("affected_packages"),
+                JsonValue::Array(affected_pkgs.into_iter().map(JsonValue::Str).collect()),
+            ),
+            (
+                String::from("affected_gates"),
+                JsonValue::Array(affected_gates.into_iter().map(JsonValue::Str).collect()),
+            ),
+        ])
+        .to_json();
+        return write_line(stdout, &payload);
+    }
+    if graph.packages.is_empty() {
+        return write_line(stdout, "workspace: no packages discovered");
+    }
+    for pkg in &graph.packages {
+        let deps = if pkg.dependencies.is_empty() {
+            String::from("-")
+        } else {
+            pkg.dependencies.join(",")
+        };
+        let _ = writeln!(
+            stdout,
+            "[{}] {} ({}) deps={deps}",
+            pkg.ecosystem.as_str(),
+            pkg.name,
+            pkg.root
+        );
+    }
+    if !changed.is_empty() {
+        let _ = writeln!(stdout, "affected_packages: {}", affected_pkgs.join(","));
+        let _ = writeln!(stdout, "affected_gates: {}", affected_gates.join(","));
+    }
+    ExitCode::Ok
+}
+
+fn run_daemon_invalidate(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut socket: Option<PathBuf> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut all = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet daemon invalidate: --socket requires a path"
+                    );
+                    return ExitCode::Usage;
+                };
+                socket = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--paths" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet daemon invalidate: --paths requires values");
+                    return ExitCode::Usage;
+                };
+                paths = parse_csv_list(val);
+                i += 2;
+            }
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet daemon invalidate: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let sock = socket.unwrap_or_else(|| default_socket_path(cwd));
+    match send_invalidate(&sock, &paths, all) {
+        Ok(gates) => write_line(stdout, &format!("invalidated: {}", gates.join(","))),
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet daemon invalidate: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
+#[must_use]
+pub fn run_daemon_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    match args {
+        ["start", rest @ ..] => run_daemon_start(rest, cwd, stdout, stderr),
+        ["stop", rest @ ..] => run_daemon_stop(rest, cwd, stdout, stderr),
+        ["status", rest @ ..] => run_daemon_status(rest, cwd, stdout, stderr),
+        ["workspace", rest @ ..] => run_daemon_workspace(rest, cwd, stdout, stderr),
+        ["invalidate", rest @ ..] => run_daemon_invalidate(rest, cwd, stdout, stderr),
+        [] => {
+            let _ = writeln!(
+                stderr,
+                "ratchet daemon: missing subcommand (start|stop|status|workspace|invalidate)"
+            );
+            ExitCode::Usage
+        }
+        [other, ..] => {
+            let _ = writeln!(stderr, "ratchet daemon: unknown subcommand '{other}'");
+            ExitCode::Usage
+        }
+    }
+}
+
+#[must_use]
+pub fn run_tui_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut repo = cwd.to_path_buf();
+    let mut socket: Option<PathBuf> = None;
+    let mut opts = TuiOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--once" => {
+                opts.once = true;
+                i += 1;
+            }
+            "--json" => {
+                opts.json = true;
+                i += 1;
+            }
+            "--no-ansi" => {
+                opts.ansi = false;
+                i += 1;
+            }
+            "--interval-ms" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet tui: --interval-ms requires a number");
+                    return ExitCode::Usage;
+                };
+                let Ok(parsed) = val.parse::<u64>() else {
+                    let _ = writeln!(stderr, "ratchet tui: invalid --interval-ms '{val}'");
+                    return ExitCode::Usage;
+                };
+                opts.interval_ms = parsed;
+                i += 2;
+            }
+            "--max-frames" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet tui: --max-frames requires a number");
+                    return ExitCode::Usage;
+                };
+                let Ok(parsed) = val.parse::<usize>() else {
+                    let _ = writeln!(stderr, "ratchet tui: invalid --max-frames '{val}'");
+                    return ExitCode::Usage;
+                };
+                opts.max_frames = parsed;
+                i += 2;
+            }
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet tui: --socket requires a path");
+                    return ExitCode::Usage;
+                };
+                socket = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet tui: --repo requires a directory");
+                    return ExitCode::Usage;
+                };
+                repo = PathBuf::from(val);
+                i += 2;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet tui: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    if run_tui_loop(&repo, socket.as_deref(), &opts, stdout) {
+        ExitCode::Ok
+    } else {
+        ExitCode::Error
+    }
+}
+
+#[must_use]
+pub fn run_daemon_main(
+    args: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["-h" | "--help" | "help"] => write_line(stdout, DAEMON_HELP),
+        ["-V" | "--version" | "version"] => {
+            write_line(stdout, &format!("ratchetd {VERSION} ({TARGET})"))
+        }
+        other => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let mut forwarded = Vec::with_capacity(other.len() + 1);
+            forwarded.push("--foreground");
+            forwarded.extend_from_slice(other);
+            run_daemon_start(&forwarded, &cwd, stdout, stderr)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use ratchet_core::ExitCode;
+    use ratchet_core::daemon::{DaemonConfig, DaemonError, start_daemon_background};
+
+    use super::{run_daemon_start_with, try_check_via_daemon_with, wait_for_daemon_ready};
+
+    #[test]
+    fn daemon_spawner_and_wait_helpers_cover_success_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("ratchet-dcli-unit-{}-{nanos}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            "[project]\nname = \"u\"\nschema_version = 1\n[[gate]]\nname = \"g\"\ntier = \"0\"\ncommand = \"echo ok\"\n",
+        );
+
+        let sock = dir.join(".ratchet/ratchetd.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        let mut sleeper = Command::new("sleep")
+            .arg("1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        assert!(wait_for_daemon_ready(&sock, &mut sleeper).is_ok());
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        handle.stop();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let handles = std::cell::RefCell::new(Vec::new());
+        let ok_spawner =
+            |repo: &Path, sock_p: &Path, _poll: u64, _watch: bool| -> Result<(), DaemonError> {
+                let h = start_daemon_background(DaemonConfig {
+                    repo_root: repo.to_path_buf(),
+                    socket_path: sock_p.to_path_buf(),
+                    poll_ms: 0,
+                    watch: false,
+                })?;
+                handles.borrow_mut().push(h);
+                Ok(())
+            };
+        assert_eq!(
+            run_daemon_start_with(&[], &dir, &mut out, &mut err, &ok_spawner),
+            ExitCode::Ok
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap_or_default()
+                .contains("started at")
+        );
+        for h in handles.borrow_mut().drain(..) {
+            h.stop();
+        }
+
+        let mut chk_out = Vec::new();
+        let auto_code = try_check_via_daemon_with(
+            &dir,
+            &[String::from("0")],
+            None,
+            true,
+            Some(&sock),
+            true,
+            &mut chk_out,
+            &ok_spawner,
+        );
+        assert_eq!(auto_code, Some(ExitCode::Ok));
+        for h in handles.borrow_mut().drain(..) {
+            h.stop();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

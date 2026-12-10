@@ -1,6 +1,10 @@
+mod daemon_cli;
+
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+pub use daemon_cli::run_daemon_main;
 
 use ratchet_core::adopt::{
     AdoptOptions, SafeguardOptions, adopt_instant_floor, materialize_safeguards,
@@ -36,9 +40,11 @@ Usage: ratchet <command>
 
 Commands:
   hook <event> [--format <fmt>]            Run guard hook reading JSON from stdin
-  check [--tier <0|1|2>] [--gate <n>] [--json]  Run gates from ratchet.toml
+  check [--tier <0|1|2>] [--gate <n>] [--daemon|--no-daemon] [--socket <p>] [--json]  Run gates
   check-push [--json]                      Run Tier 0 and Tier 1 pre-push gates
   check-deep [--json]                      Run Tier 2 deep gates
+  daemon <start|stop|status|workspace|invalidate>  Manage local ratchetd gate daemon
+  tui [--once] [--json] [--no-ansi]        Render live gate, ceiling, cache, owed, guard TUI
   bite [--gate <name>] [--list]            Run or list quality/bites.toml proofs
   merge-ready [--base <r>] [--head <r>] [--json]  Check merge policy and guard paths
   watch-ci [--branch <b>] [--repo <r>]     Inspect or watch CI runs via gh
@@ -194,6 +200,9 @@ fn run_check_command(
     let mut tier_override: Option<String> = None;
     let mut gate: Option<String> = None;
     let mut json_mode = false;
+    let mut use_daemon = true;
+    let mut auto_start = daemon_cli::daemon_auto_enabled();
+    let mut socket_override: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -217,6 +226,24 @@ fn run_check_command(
                 gate = Some((*val).to_owned());
                 i += 2;
             }
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --socket requires a path");
+                    return ExitCode::Usage;
+                };
+                socket_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--daemon" => {
+                use_daemon = true;
+                auto_start = true;
+                i += 1;
+            }
+            "--no-daemon" => {
+                use_daemon = false;
+                auto_start = false;
+                i += 1;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -227,13 +254,26 @@ fn run_check_command(
             }
         }
     }
-    let Some(cfg) = load_config_or_err(cwd, stderr) else {
-        return ExitCode::Error;
-    };
-    let tiers = tier_override.map_or_else(
+    let tiers: Vec<String> = tier_override.map_or_else(
         || default_tiers.iter().map(|s| (*s).to_owned()).collect(),
         |t| vec![t],
     );
+    if use_daemon
+        && let Some(code) = daemon_cli::try_check_via_daemon(
+            cwd,
+            &tiers,
+            gate.as_deref(),
+            json_mode,
+            socket_override.as_deref(),
+            auto_start,
+            stdout,
+        )
+    {
+        return code;
+    }
+    let Some(cfg) = load_config_or_err(cwd, stderr) else {
+        return ExitCode::Error;
+    };
     let report = run_gates(&cfg, cwd, &CheckFilter { tiers, gate }, executor);
     let out_status = if json_mode {
         write_line(stdout, &report.to_json())
@@ -1606,6 +1646,8 @@ pub fn run_in_dir(
         ["pack", rest @ ..] => run_pack_command(rest, cwd, stdout, stderr),
         ["stats", rest @ ..] => run_stats_command(rest, cwd, stdout, stderr),
         ["fleet", rest @ ..] => run_fleet_command(rest, cwd, executor, stdout, stderr),
+        ["daemon", rest @ ..] => daemon_cli::run_daemon_command(rest, cwd, stdout, stderr),
+        ["tui", rest @ ..] => daemon_cli::run_tui_command(rest, cwd, stdout, stderr),
         other => {
             let joined = other.join(" ");
             let _ = writeln!(stderr, "ratchet: unknown command '{joined}' (try --help)");
@@ -2817,5 +2859,437 @@ tool = "demo"
             &mut stderr2,
         );
         assert_eq!(code2, ExitCode::Error);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn daemon_tui_and_check_daemon_integration_paths() -> Result<(), Box<dyn std::error::Error>> {
+        use ratchet_core::daemon::{DaemonConfig, ping, send_shutdown, start_daemon_background};
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = temp_workspace("daemon-tui-cli");
+        let _ = fs::create_dir_all(dir.join("crates/a/src"));
+        let _ = fs::create_dir_all(dir.join("crates/b/src"));
+        let _ = fs::write(
+            dir.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"cli-a\"\nversion = \"0.1.0\"\n",
+        );
+        let _ = fs::write(dir.join("crates/a/src/lib.rs"), "pub fn a() {}\n");
+        let _ = fs::write(
+            dir.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"cli-b\"\nversion = \"0.1.0\"\n[dependencies]\ncli-a = { path = \"../a\" }\n",
+        );
+        let _ = fs::write(dir.join("crates/b/src/lib.rs"), "pub fn b() {}\n");
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            r#"
+[project]
+name = "cli-daemon"
+schema_version = 1
+
+[[gate]]
+name = "g-a"
+tier = "0"
+command = "echo alpha"
+paths = ["crates/a/**"]
+
+[[gate]]
+name = "g-b"
+tier = "0"
+command = "echo beta"
+paths = ["crates/b/**"]
+"#,
+        );
+        let sys = SystemExecutor;
+        let sock = dir.join(".ratchet/cli.sock");
+        let sock_s = sock.to_string_lossy().into_owned();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        assert!(super::daemon_cli::parse_bool_flag(Some("1")));
+        assert!(super::daemon_cli::parse_bool_flag(Some("true")));
+        assert!(!super::daemon_cli::parse_bool_flag(None));
+        let (c, out, _) = invoke_dir(&["daemon", "status"], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("stopped"));
+        let (c, _, _) = invoke_dir(&["daemon", "invalidate"], &dir, &sys);
+        assert_eq!(c, ExitCode::Error);
+        let (c, out, _) = invoke_dir(&["daemon", "status", "--socket", &sock_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("stopped"));
+
+        let (c, out, _) = invoke_dir(
+            &["daemon", "status", "--socket", &sock_s, "--json"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"running\":false"));
+
+        let (c, out, _) = invoke_dir(&["daemon", "stop", "--socket", &sock_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("not running"));
+
+        let _ = fs::create_dir_all(dir.join(".ratchet"));
+        let _ = fs::write(&sock, "stale");
+        let (c, out, _) = invoke_dir(&["daemon", "stop", "--socket", &sock_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("not running"));
+        assert!(!sock.exists());
+
+        let (c, _, _) = invoke_dir(&["daemon", "invalidate", "--socket", &sock_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Error);
+
+        let (c, out, _) = invoke_dir(&["daemon", "workspace", "--repo", &dir_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("cli-a"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "daemon",
+                "workspace",
+                "--repo",
+                &dir_s,
+                "--socket",
+                &sock_s,
+                "--changed",
+                "crates/a/src/lib.rs",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("cli-a"));
+        assert!(out.contains("affected_packages: cli-a,cli-b"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "daemon",
+                "workspace",
+                "--repo",
+                &dir_s,
+                "--socket",
+                &sock_s,
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"cli-b\""));
+
+        let blank_dir = dir.join("empty-ws");
+        let _ = fs::create_dir_all(&blank_dir);
+        let blank_path = blank_dir.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(&["daemon", "workspace", "--repo", &blank_path], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("no packages discovered"));
+
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+
+        let (c, out, _) = invoke_dir(&["daemon", "start", "--socket", &sock_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("already running"));
+
+        let (c, _, _) = invoke_dir(
+            &[
+                "daemon",
+                "start",
+                "--foreground",
+                "--repo",
+                &dir_s,
+                "--socket",
+                &sock_s,
+                "--poll-ms",
+                "0",
+                "--no-watch",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+
+        let (c, out, _) = invoke_dir(&["check", "--socket", &sock_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("[g-a:stdout] alpha"));
+        assert!(out.contains("ratchet check: ok"));
+
+        let (c, out, _) = invoke_dir(&["check", "--socket", &sock_s, "--json"], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"cache_hits\":2"));
+
+        let (c, out, _) = invoke_dir(&["check", "--no-daemon"], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("ratchet check: ok"));
+
+        let (c, out, _) = invoke_dir(&["daemon", "status", "--socket", &sock_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("running"));
+
+        let (c, out, _) = invoke_dir(
+            &["daemon", "status", "--socket", &sock_s, "--json"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"running\":true"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "daemon",
+                "workspace",
+                "--repo",
+                &dir_s,
+                "--socket",
+                &sock_s,
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"repo_fingerprint\""));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "daemon",
+                "invalidate",
+                "--socket",
+                &sock_s,
+                "--paths",
+                "crates/a/src/lib.rs",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("invalidated:"));
+
+        let (c, out, _) = invoke_dir(
+            &["daemon", "invalidate", "--socket", &sock_s, "--all"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("invalidated:"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "tui",
+                "--once",
+                "--no-ansi",
+                "--repo",
+                &dir_s,
+                "--socket",
+                &sock_s,
+                "--interval-ms",
+                "5",
+                "--max-frames",
+                "1",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("1. Live Gate Gantt / Timings"));
+        assert!(out.contains("5. Live Guard Decisions"));
+
+        let (c, out, _) = invoke_dir(
+            &[
+                "tui", "--once", "--json", "--repo", &dir_s, "--socket", &sock_s,
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"guard_decisions\""));
+
+        let mut fail_out = FailingWriter;
+        let mut fail_err = Vec::new();
+        let mut empty_in = io::empty();
+        let fail_tui = run_in_dir(
+            &[String::from("tui"), String::from("--once")],
+            &dir,
+            &sys,
+            &mut empty_in,
+            &mut fail_out,
+            &mut fail_err,
+        );
+        assert_eq!(fail_tui, ExitCode::Error);
+
+        let mut fail_out2 = FailingWriter;
+        let mut fail_err2 = Vec::new();
+        let fail_chk = run_in_dir(
+            &[
+                String::from("check"),
+                String::from("--socket"),
+                sock_s.clone(),
+            ],
+            &dir,
+            &sys,
+            &mut empty_in,
+            &mut fail_out2,
+            &mut fail_err2,
+        );
+        assert_eq!(fail_chk, ExitCode::Error);
+
+        let (c, out, _) = invoke_dir(&["daemon", "stop", "--socket", &sock_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("stopped"));
+        handle.stop();
+
+        let fg_sock = dir.join(".ratchet/fg-main.sock");
+        let fg_sock_s = fg_sock.to_string_lossy().into_owned();
+        let fg_sock_client = fg_sock.clone();
+        let dir_fg = dir_s.clone();
+        let t = thread::spawn(move || {
+            let mut out_buf = Vec::new();
+            let mut err_buf = Vec::new();
+            let args = vec![
+                String::from("--repo"),
+                dir_fg,
+                String::from("--socket"),
+                fg_sock_s,
+                String::from("--no-watch"),
+            ];
+            super::run_daemon_main(&args, &mut out_buf, &mut err_buf)
+        });
+        for _ in 0..50 {
+            if ping(&fg_sock_client).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(send_shutdown(&fg_sock).is_ok());
+        assert_eq!(t.join().ok(), Some(ExitCode::Ok));
+
+        let mut out_h = Vec::new();
+        let mut err_h = Vec::new();
+        assert_eq!(
+            super::run_daemon_main(&[String::from("--help")], &mut out_h, &mut err_h),
+            ExitCode::Ok
+        );
+        assert!(
+            String::from_utf8(out_h)
+                .unwrap_or_default()
+                .contains("Usage: ratchetd")
+        );
+        let mut out_v = Vec::new();
+        let mut err_v = Vec::new();
+        for flag in ["-V", "--version", "version"] {
+            out_v.clear();
+            assert_eq!(
+                super::run_daemon_main(&[String::from(flag)], &mut out_v, &mut err_v),
+                ExitCode::Ok
+            );
+            assert!(
+                String::from_utf8(out_v.clone())
+                    .unwrap_or_default()
+                    .contains("ratchetd ")
+            );
+        }
+
+        let mut fail_w = FailingWriter;
+        let mut fail_e = Vec::new();
+        assert_eq!(
+            super::run_daemon_main(&[String::from("--help")], &mut fail_w, &mut fail_e),
+            ExitCode::Error
+        );
+
+        for bad in [
+            &["check", "--socket"][..],
+            &["daemon"][..],
+            &["daemon", "bogus"][..],
+            &["daemon", "start", "--repo"][..],
+            &["daemon", "start", "--socket"][..],
+            &["daemon", "start", "--poll-ms"][..],
+            &["daemon", "start", "--poll-ms", "abc"][..],
+            &["daemon", "start", "--bad"][..],
+            &["daemon", "stop", "--socket"][..],
+            &["daemon", "stop", "--bad"][..],
+            &["daemon", "status", "--socket"][..],
+            &["daemon", "status", "--bad"][..],
+            &["daemon", "workspace", "--repo"][..],
+            &["daemon", "workspace", "--socket"][..],
+            &["daemon", "workspace", "--changed"][..],
+            &["daemon", "workspace", "--bad"][..],
+            &["daemon", "invalidate", "--socket"][..],
+            &["daemon", "invalidate", "--paths"][..],
+            &["daemon", "invalidate", "--bad"][..],
+            &["tui", "--interval-ms"][..],
+            &["tui", "--interval-ms", "x"][..],
+            &["tui", "--max-frames"][..],
+            &["tui", "--max-frames", "x"][..],
+            &["tui", "--socket"][..],
+            &["tui", "--repo"][..],
+            &["tui", "--bad"][..],
+        ] {
+            let (code, _, err) = invoke_dir(bad, &dir, &sys);
+            assert_eq!(code, ExitCode::Usage, "expected Usage for {bad:?}");
+            assert_ne!(err, "");
+        }
+
+        let blocker = dir.join("not-a-dir");
+        let _ = fs::write(&blocker, "x");
+        let impossible_sock = blocker.join("x.sock");
+        let impossible_s = impossible_sock.to_string_lossy().into_owned();
+        let fallback_cmd =
+            super::daemon_cli::build_spawn_command(&blocker, &dir, &impossible_sock, 100, false);
+        assert_eq!(fallback_cmd.get_program(), blocker.as_os_str());
+        let fake_bin_dir = dir.join("fake-bin");
+        let _ = fs::create_dir_all(&fake_bin_dir);
+        let fake_ratchet = fake_bin_dir.join("ratchet");
+        let fake_ratchetd = fake_bin_dir.join("ratchetd");
+        let _ = fs::write(&fake_ratchetd, "");
+        let sibling_cmd = super::daemon_cli::build_spawn_command(
+            &fake_ratchet,
+            &dir,
+            &impossible_sock,
+            100,
+            true,
+        );
+        assert_eq!(sibling_cmd.get_program(), fake_ratchetd.as_os_str());
+
+        let stale_sock = dir.join(".ratchet/stale-check.sock");
+        let _ = fs::write(&stale_sock, "stale");
+        let stale_s = stale_sock.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(&["check", "--socket", &stale_s], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("ratchet check: ok"));
+
+        let (c, out, _) = invoke_dir(&["daemon", "stop"], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("not running"));
+
+        let (c, _, err) = invoke_dir(
+            &[
+                "daemon",
+                "start",
+                "--repo",
+                &dir_s,
+                "--socket",
+                &impossible_s,
+                "--no-watch",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Error);
+        assert!(err.contains("failed to bind"));
+        let (c, out, _) = invoke_dir(
+            &["check", "--daemon", "--socket", &impossible_s],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("ratchet check: ok"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
