@@ -34,7 +34,7 @@ What it leaves out is listed [at the end](#left-out).
 | A role published | yes once any agent committed, pushed or opened a pull request |
 | How it ended | still running; approved; changes requested, with what forced it; stopped (blocked) with the reason, and for too large the ceiling, where it was measured, whether parts are proposed and whether the orchestrator splits it unasked; or the script's error, naming the agent and whether to resume. A stop after a role that builds or judges names that role and says the open questions hold the case. A verdict also carries the fix rounds, an unresolved finding, the lost promises for the next run, the kept promise in the assumptions, the verdict record, and whether the branch was judged again. A stop for too large says that too |
 
-A builder is the agent that changes code: the build, a fix round or the reconcile. From the start the model reaches 6,080 states and 19,046 steps. 5,156 of the states are a run that has ended. Every state after the first answer is there twice, once with a role that published and once without.
+A builder is the agent that changes code: the build, a fix round or the reconcile. From the start the model reaches 8,626 states and 27,782 steps. Every state after the first answer is there twice, once with a role that published and once without.
 
 ## Steps
 
@@ -87,6 +87,7 @@ The method's promises are twenty-five rules, each about a step. The model number
 | 22 | `Unreviewed` | No review starts after a finding is parked as still owed. | holds |
 | 23 | `Counted` | A moved critic finding that no role classified and a review's own unquotable issue are counted apart in the result, and nothing else is. | holds |
 | 24 | `RoundsKept` | The result lists the blocking issues of every review that sent a fix pass. | holds |
+| 25 | `GuardRoutesOwner` | A run whose spec declared guard edits routes every approval to owner merge and never to agent merge. | holds |
 
 `Bounded` and `Unpublished` cover the script's own `agent()` calls and the text of its prompts, and no more. Neither covers what a role does: an agent a role spawns, or a commit, push or pull request a role makes. Only the prompt tells a role not to.
 
@@ -130,9 +131,9 @@ All of them run on `workflows/pipeline.js` itself in one node process, in a cont
 
 ## Charts
 
-The rules were checked in Python on `Pipeline.tla`, SHA-256 `d58e1de03e413a8fa700ca5558c5eda639fa06d32d805a54e9979308d519981e`: 6,080 states and 19,046 steps, twenty-five rules hold and three break, each by the run above. TLC, run on the same module, reached the same 6,080 states and counts 19,047 states generated: the start and 19,046 steps. With the twenty-five rules that hold it finds no error, and each of the three that break it breaks by the same run as Python. A run that has ended has no step out, so the module tells TLC that this is no deadlock.
+The rules were checked in Python on `Pipeline.tla`, SHA-256 `0aaf106c8ead829cb0fd1285bd4eb6fb3a2a0c982c61b3e754c4a29f90a2dc3c`: 8,626 states and 27,782 steps, twenty-six rules hold and three break, each by the run above. A run that has ended has no step out, so the module tells TLC that this is no deadlock.
 
-That module is too large for the statechart tool to draw whole. The tool draws only the shortest run to each rule that breaks, which is the last chart. The others are drawn from `PipelineStage.tla`, SHA-256 `aeb59f31711bde4bd31345c69438adbd32143728af5f6213c882f114b37600a6`: the same graph seen through the stage a run is at, and each step through the answer the script reads, so whether a role published does not show there. The stage is the agent the run waits on, or how it ended and after which stage, with whether it is a rejudge, whether the critic runs, and the fix rounds. Each of those reports says that TLC reached 96 states and 247 steps. A box groups states, and an arrow from a box leaves every state in it.
+That module is too large for the statechart tool to draw whole. The tool draws only the shortest run to each rule that breaks, which is the last chart. The others are drawn from `PipelineStage.tla`, SHA-256 `03dd9226818f823bcf40d472285e4df96ab77e40aced54425df70e3f843a0cbd`: the same graph seen through the stage a run is at, and each step through the answer the script reads, so whether a role published does not show there. The stage is the agent the run waits on, or how it ended and after which stage, with whether it is a rejudge, whether the critic runs, and the fix rounds. A box groups states, and an arrow from a box leaves every state in it.
 
 ### A first build
 

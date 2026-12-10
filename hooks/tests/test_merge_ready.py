@@ -3670,3 +3670,114 @@ def test_autonomous_change_size_ceiling_routes_to_owner_while_excluding_generate
     write(repo, "src/big.py", "".join(f"s{n} = {n}\n" for n in range(8)))
     commit(repo, "chore(method): safeguard entry-point")
     assert "size" not in codes(repo), "verified safeguard binding is exempt from size escalation"
+
+
+def test_verdict_record_routed_to_owner_for_guard_edits_never_auto_merges(root: Path) -> None:
+    change(root, {"src/a.py": "x = 2\n"}, record=False)
+    owner_record = {
+        "slug": "thing",
+        "ticket": "4",
+        "verdict": "approve",
+        "unresolved": [],
+        "openQuestions": [],
+        "mergeRoute": "owner",
+        "guardEdits": ["lint.toml"],
+    }
+    assert merge_ready.write_record(root, json.dumps(owner_record)) == 0
+    commit(root, "docs(thing): owner-routed verdict record")
+    reasons = merge_ready.judge(root, "main", "HEAD")
+    assert merge_ready.verdict(reasons) == merge_ready.OWNER
+    assert any(
+        "routed to merge: owner for planned guard edits (lint.toml)" in r.text for r in reasons
+    )
+
+    git(root, "reset", "--hard", "HEAD~1")
+    no_paths_record = {
+        "slug": "thing",
+        "ticket": "4",
+        "verdict": "approve",
+        "unresolved": [],
+        "openQuestions": [],
+        "mergeRoute": "owner",
+    }
+    assert merge_ready.write_record(root, json.dumps(no_paths_record)) == 0
+    commit(root, "docs(thing): owner-routed verdict record without guard list")
+    reasons2 = merge_ready.judge(root, "main", "HEAD")
+    assert merge_ready.verdict(reasons2) == merge_ready.OWNER
+    assert any(r.text.endswith("routed to merge: owner for planned guard edits") for r in reasons2)
+
+
+def test_tier2_red_hold_lifts_only_for_explicit_tier2_fix_with_green_pr_tier2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    tip, _, green, _ = landed(repo, gates="")
+    deep = answer(tmp_path, run(tip, "red", 9), run(green, "green", 8))
+
+    assert verdict(repo, deep, capsys, "--pr-tier2", "green")[0] == 1
+    assert verdict(repo, deep, capsys, "--fixes-tier2")[0] == 1
+
+    notes: list[str] = []
+    asked_unrelated = merge_ready.Asked(tier2="red", pr_tier2="green")
+    assert [
+        r.code for r in merge_ready.judge(repo, "main", "HEAD", asked=asked_unrelated, notes=notes)
+    ] == ["tier2"]
+    assert notes == []
+
+    code, out = verdict(repo, deep, capsys, "--pr-tier2", "green", "--fixes-tier2")
+    assert code == 0
+    assert out[0] == "merge: agent"
+    assert any("tier2-red hold lifted" in line for line in out[1:])
+
+    git(repo, "reset", "--hard", "HEAD~2")
+    write(repo, "src/a.py", "x = 99\n")
+    commit(repo, "fix(tier2): stabilize flaky mutation check")
+    record = {
+        "slug": "thing",
+        "ticket": "4",
+        "verdict": "approve",
+        "unresolved": [],
+        "openQuestions": [],
+    }
+    assert merge_ready.write_record(repo, json.dumps(record)) == 0
+    commit(repo, "docs(thing): verdict record")
+
+    assert verdict(repo, deep, capsys)[0] == 1
+    assert verdict(repo, deep, capsys, "--pr-tier2", "red")[0] == 1
+    code2, out2 = verdict(repo, deep, capsys, "--pr-tier2", "green")
+    assert code2 == 0
+    assert out2[0] == "merge: agent"
+
+    capsys.readouterr()
+    rc = merge_ready.main(
+        ["merge_ready", "--root", str(repo), "--tier2", "red", "--pr-tier2", "green"]
+    )
+    assert rc == 0
+    tier2_out = capsys.readouterr().out.splitlines()
+    assert tier2_out[0] == "merge: agent"
+    assert any("tier2-red hold lifted" in line for line in tier2_out[1:])
+
+    assert (
+        merge_ready.judge(
+            repo,
+            "main",
+            "HEAD",
+            asked=merge_ready.Asked(tier2="red", pr_tier2="green"),
+            notes=None,
+        )
+        == []
+    )
+    assert (
+        merge_ready.judge(
+            repo,
+            "main",
+            "HEAD",
+            asked=merge_ready.Asked(deep=unproven.read(deep), pr_tier2="green"),
+            notes=None,
+        )
+        == []
+    )
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{bad", encoding="utf-8")
+    assert verdict(repo, corrupt, capsys, "--pr-tier2", "green", "--fixes-tier2")[0] == 1

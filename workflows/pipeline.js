@@ -1,15 +1,16 @@
 export const meta = {
   name: 'pipeline',
   description: 'Build one feature from an agent-ready ticket with the Ratchet method: preflight -> spec -> ticket check (one amend of the spec when it finds a gap) -> implement -> adversarial critique -> fix loop (up to two rounds when the project is depended-on or high-consequence, one pass on a review blocker before that) -> independent review',
-  whenToUse: 'Run by the /ratchet:feature skill with args { ref, branch, base?, root?, preflight?, namedGates?, ticketFindings?, designApproved? } after its own preflight is green; not by hand. ticketFindings are the last run\'s, when its review found the build lost a promise of the ticket. designApproved is true once the owner has approved a high-leverage ticket\'s Program Design card (ADR 0109). With args.rejudge = { slug, specPath, conflicts?, checkRed?, dependencies?, namedGates?, assumptions?, settled?, parent?, deployed?, flag? } it judges again a branch that was brought up to date behind another merge: Reconcile when the rebase conflicted or check went red, then Review. Never commits, pushes or opens a PR; the orchestrator does that after reading the result.',
+  whenToUse: 'Run by the /ratchet:feature skill with args { ref, branch, base?, root?, preflight?, namedGates?, ticketFindings?, designApproved?, resume?, checkpoint?, ciFix? } after its own preflight is green; not by hand. ticketFindings are the last run\'s, when its review found the build lost a promise of the ticket. designApproved is true once the owner has approved a high-leverage ticket\'s Program Design card (ADR 0109). resume is true to continue from the last completed stage checkpoint in .ratchet/runs/<ticket>.json. With args.rejudge = { slug, specPath, conflicts?, checkRed?, dependencies?, namedGates?, assumptions?, settled?, parent?, deployed?, flag? } it judges again a branch that was brought up to date behind another merge: Reconcile when the rebase conflicted or check went red, then Review. With args.ciFix = { slug, specPath, failureCard, maxAttempts?, transient?, guardEdits? } it runs a bounded CI-fix loop consuming watch_ci.py per-job failure cards plus at most 1 automatic retry on transient failures. Never commits, pushes or opens a PR; the orchestrator does that after reading the result.',
   phases: [
     { title: 'Preflight', detail: 'scripts/feature_preflight.py on the ticket: open, `## Conjecture` stated, agent-ready label, clean tree; stops with verdict "blocked" naming what produces each missing piece' },
-    { title: 'Spec', detail: 'ticket -> docs/features/<slug>/spec.md + failing tests; stops with verdict "blocked" if the ticket leaves open questions' },
+    { title: 'Spec', detail: 'ticket -> docs/features/<slug>/spec.md + failing tests; stops with verdict "blocked" if the ticket leaves open questions; records planned guardEdits to route the finished PR to merge: owner' },
     { title: 'Ticket check', detail: 'one agent reads only the ticket and spec.md: each promise covered, dropped, bent or assumed, each input case decided or not; a gap goes back to the spec role once; a promise the amend still leaves out is built as the ticket says it, and an input case still undecided with the safe answer, each listed with what the run decided; no question to the owner comes from the check' },
     { title: 'Implement', detail: 'make the new tests pass test-first with tdd; check green' },
     { title: 'Critique', detail: 'only when the preflight says critic: true (the binding declares depended-on or Stakes: high-consequence): one adversary with the rule of evidence: properties, edge cases, mutation, fuzz, fitness sabotage, and the 5-class Cross-Boundary Interaction Rubric as binding.md and pipeline.md name them' },
     { title: 'Fix', detail: 'only with the Critique: fresh implementer per blocker/major round (max 2), re-critique after each' },
     { title: 'Reconcile', detail: 'rejudge only: the rebase onto the moved default branch finished and check green again' },
+    { title: 'CI fix', detail: 'ciFix only: bounded CI-fix loop consuming watch_ci.py per-job failure cards with at most 1 automatic retry on transient CI, flake, or rebase failures' },
     { title: 'Review', detail: 'independent code-review of the diff on the spec, standards, guard, ticket and input axes; the script forces the verdict from the evidence' },
   ],
 }
@@ -33,11 +34,18 @@ let BASE = typeof ARGS.base === 'string' && ARGS.base ? ARGS.base : ''
 const ROOT = typeof ARGS.root === 'string' && ARGS.root ? ARGS.root : ''
 const PREFLIGHT_SCRIPT = typeof ARGS.preflight === 'string' && ARGS.preflight ? ARGS.preflight : ''
 const MAX_FIX_ITERATIONS = 2
+const MAX_CI_FIX_ATTEMPTS = 2
 const YOUNG_FIX_ROUNDS = 1
 const REJUDGE = ARGS.rejudge && typeof ARGS.rejudge === 'object' ? ARGS.rejudge : null
+const CI_FIX = ARGS.ciFix && typeof ARGS.ciFix === 'object' ? ARGS.ciFix : null
 const SETTLED = REJUDGE && REJUDGE.settled && typeof REJUDGE.settled === 'object' ? REJUDGE.settled : null
 const TICKET_FINDINGS = Array.isArray(ARGS.ticketFindings) ? ARGS.ticketFindings.filter(Boolean) : []
 const DESIGN_APPROVED = ARGS.designApproved === true
+const RESUME = ARGS.resume === true
+const CHECKPOINT_SCHEMA = 1
+const CHECKPOINT_HOOK = typeof checkpoint === 'function' ? checkpoint : null
+const TRANSIENT_PATTERN = /\b(?:etimedout|econnreset|econnrefused|eai_again|epipe|502|503|504|rate[\s-]?limit|timed?\s*out|flak(?:y|e)|transient|connection\s+reset|runner\s+lost\s+communication|operation\s+was\s+canceled|could\s+not\s+resolve\s+host|no\s+workflow\s+runs\s+registered|index\.lock|cannot\s+lock\s+ref|non-fast-forward|failed\s+to\s+push\s+some\s+refs)\b/i
+const TRANSIENT_STATE = { retries: 0 }
 let BRANCH = typeof ARGS.branch === 'string' && ARGS.branch ? ARGS.branch : ''
 let SLUG = ''
 let CRITIC = true
@@ -557,11 +565,11 @@ const SPEC_SCHEMA = {
         type: 'object',
         properties: {
           path: { type: 'string', description: 'Repo-relative guard path, matching a pattern in guards/manifest.toml' },
-          edit: { type: 'string', description: 'The change the criteria need there, concrete enough for the owner to make it' },
+          edit: { type: 'string', description: 'The change the criteria need there, concrete enough for the owner to review' },
         },
         required: ['path', 'edit'],
       },
-      description: 'Guard paths the criteria cannot be met without changing (an import contract, a test fixture, a Layers row, the definition of a term the glossary already has); this run cannot edit them. A term or an ADR you add where the manifest marks the record `edit = "append"` is not one. Any entry stops the pipeline before Implement.',
+      description: 'Guard paths the criteria cannot be met without changing (an import contract, a test fixture, a Layers row, the definition of a term the glossary already has). A term or an ADR you add where the manifest marks the record `edit = "append"` is not one. Declaring guardEdits does NOT abort the run before Implement: the pipeline builds the branch, runs verification and independent review, and routes the green PR to `merge: owner` (zero-touch `merge: agent` is forbidden whenever guardEdits is non-empty).',
     },
     failingForRightReason: {
       type: 'boolean',
@@ -1338,13 +1346,13 @@ anyway with nothing against it is an assumption. A point the ticket, its \`## An
 section, its comments, the design brief, PRODUCT.md, GLOSSARY.md or an ADR already decides is
 neither a question nor an assumption: build what it says.
 
-Guard edits stop it too. This run has no owner at the keyboard, so no agent in it can change a
-guard path. Check each criterion against \`guards/manifest.toml\` FIRST — before drafting
-\`spec.md\`, writing tests, or running gates: when any criterion cannot be met without changing a
-guard path (a new import contract, a tool config, an instruction file, a shared test fixture,
-a Layers row, the definition of a term the glossary already has), stop immediately and return
-\`guardEdits\` with the concrete edit (leaving \`testFiles\` empty and skipping gate runs) rather
-than drafting a full spec first. A word the glossary lacks is not one where the manifest marks the
+Guard edits do NOT abort the pipeline before Implement. Instead, check each criterion against
+\`guards/manifest.toml\` and list every guard path the criteria require changing (a new import
+contract, a tool config, an instruction file, a shared test fixture, a Layers row, the definition
+of a term the glossary already has) in \`guardEdits\`, then still write the full \`spec.md\` and
+failing tests normally. The pipeline will build the branch, run verification and independent
+review, and route the finished green PR to \`merge: owner\` (zero-touch \`merge: agent\` is
+strictly forbidden for any guard-path PR). A word the glossary lacks is not one where the manifest marks the
 glossary \`edit = "append"\`: add the entry to GLOSSARY.md yourself before a test uses the
 word, in the format of the entries there (the bold term, one to three sentences, its
 \`_Avoid_\` list), and name it in spec.md. The hook lets the addition through; if it asks,
@@ -1353,9 +1361,7 @@ DESIGN.md is not one: ${companionStep(
   COMPANIONS.ui_design,
   skill => `the surface is built against PRODUCT.md with \`${skill}\` (\`shape\`), and an agent updates DESIGN.md after the merge.`,
   'the surface is built against PRODUCT.md and DESIGN.md is recorded after the merge.'
-)} The owner lands the
-guard edits first and re-runs; it costs one agent instead of a whole run that ends in
-disputes. A dependency the feature needs is not a guard edit: name it, with its reason, in the
+)} A dependency the feature needs is not a guard edit: name it, with its reason, in the
 spec's placement section and in \`dependencies\`, and add it with the stack's package manager
 (its own command to add a dependency) followed by \`snapshots\`. \`guard-diff\` still lists
 the manifest, the lockfile and their snapshots, with a note of what changed; the script accepts
@@ -1404,6 +1410,15 @@ an assumption. Return the whole result for the spec as it now stands.
 `
 }
 
+function guardEditsNote(spec) {
+  const edits = Array.isArray(spec && spec.guardEdits) ? spec.guardEdits.filter(e => e && e.path) : []
+  if (!edits.length) return ''
+  return `
+Planned guard-path edits declared by the spec (this change will route to \`merge: owner\`, never zero-touch \`merge: agent\`):
+${JSON.stringify(edits, null, 2)}
+`
+}
+
 function implementPrompt(spec, kept, assumed) {
   const promises = kept.length
     ? `
@@ -1431,7 +1446,7 @@ Inputs you may read:
 - Layers the spec expects you to touch: ${JSON.stringify(spec.layersTouched)}
 - AGENTS.md, GLOSSARY.md, docs/process/binding.md, docs/adr/, and the existing code those
   tests exercise
-${promises}${cases}You are deliberately given neither the ticket nor the spec author's reasoning. If
+${promises}${cases}${guardEditsNote(spec)}You are deliberately given neither the ticket nor the spec author's reasoning. If
 spec.md is ambiguous, pick the reading that is most consistent with the glossary and the ADRs.
 ${FORK_TEST}
 ${UNSTATED_RULE}
@@ -1604,7 +1619,7 @@ Inputs you may read:
 - AGENTS.md, GLOSSARY.md, docs/process/binding.md, docs/adr/, and the fitness tests, mutation
   config and fuzz harness binding.md names
 The implementer's notes and the ticket are outside your inputs.
-${previous}${roleAssumptionsNote()}
+${previous}${roleAssumptionsNote()}${guardEditsNote(spec)}
 Do all of the following and report evidence for each:
 1. Property tests: with the property-testing library binding.md names, add a property for
    every invariant the spec states or implies (round-trips, monotonicity, conservation,
@@ -1757,7 +1772,7 @@ ${parentInput()}- The spec: \`${spec.specPath}\`
 ${outsideInputs(CRITIC)} are outside your inputs:
 judge the spec against the ticket, and the code against the spec and the standards.
 
-${deployedNote()}${roleAssumptionsNote()}${movedNote()}
+${deployedNote()}${roleAssumptionsNote()}${movedNote()}${guardEditsNote(spec)}
 ${companionStep(
   COMPANIONS.code_review,
   skill => `Load the \`${skill}\` skill and apply its two axes in-process, as both of\nits sub-agents (the pipeline fixes the agent count): the spec source is spec.md; the standards\nsources are AGENTS.md, the glossary, docs/adr/ and the binding, plus the skill's smell\nbaseline as judgement calls.`,
@@ -1858,7 +1873,7 @@ exits 0; otherwise \`request_changes\`. The script re-derives the verdict from y
 async function fixRound(findings, testsAdded, round, rounds) {
   log(`Fix ${round}/${rounds}: ${owed(findings).length} finding(s) owed a fix`)
   const fix = must(
-    await agent(fixPrompt(spec, findings, testsAdded, round, rounds), {
+    await callAgent(fixPrompt(spec, findings, testsAdded, round, rounds), {
       label: `fix-${round}`, phase: 'Fix', schema: IMPLEMENT_SCHEMA,
     }),
     `fix-${round}`,
@@ -2058,8 +2073,8 @@ function specStop(spec) {
   const size = noRoom('the spec', spec.changeSize, CRITIC) || cannotFit(spec.changeSize, spec.changeEstimate, CRITIC)
   if (size) return tooLarge(size, spec, { checkOutput: spec.checkOutput })
   const guardEdits = spec.guardEdits ?? []
-  if (spec.openQuestions.length === 0 && guardEdits.length === 0) return null
-  log(`Blocked before Implement: ${spec.openQuestions.length} open question(s), ${guardEdits.length} guard edit(s)`)
+  if (spec.openQuestions.length === 0) return null
+  log(`Blocked before Implement: ${spec.openQuestions.length} open question(s)`)
   return {
     slug: SLUG,
     ref: REF,
@@ -2073,8 +2088,7 @@ function specStop(spec) {
     checkOutput: spec.checkOutput,
     requiredByOrchestrator: [
       'Put every open question to the owner in one message, each with your recommended answer first and why, so the owner can accept them all at once: through the question tool, all in one call where it takes them; each answer goes on the ticket under `## Answers`, where the next spec agent reads it',
-      'Give the owner each guard edit to land on the default branch (by hand, or with an agent at the keyboard where the guard can ask); an owner-away run cannot',
-      'When the owner has answered every open question and there is no guard edit, build the ticket again from the preflight in the same turn; with guard edits, the route names the rerun once they land. Do not open a PR from a blocked run',
+      'When the owner has answered every open question, build the ticket again from the preflight (or with `--resume`) in the same turn. Do not open a PR from a blocked run',
     ],
   }
 }
@@ -2295,10 +2309,11 @@ function additiveRecords(recordNotes) {
   return new Set((recordNotes || []).filter(n => n && n.path && Array.isArray(n.additions)).map(n => n.path))
 }
 
-function verdictRecord({ slug, ticket, verdict, forcedBy, findings, openQuestions, assumptions }) {
+function verdictRecord({ slug, ticket, verdict, forcedBy, findings, openQuestions, assumptions, guardEdits }) {
   const titles = (findings || [])
     .filter(f => f && (f.severity === 'blocker' || f.severity === 'major'))
     .map(f => String(f.title || '').trim() || 'a finding with no title')
+  const planned = (guardEdits || []).filter(e => e && e.path).map(e => String(e.path))
   return {
     slug,
     ticket: String(ticket),
@@ -2307,6 +2322,7 @@ function verdictRecord({ slug, ticket, verdict, forcedBy, findings, openQuestion
     unresolved: titles,
     openQuestions: (openQuestions || []).map(questionText),
     assumptions: assumptions || [],
+    ...(planned.length ? { mergeRoute: 'owner', guardEdits: planned } : {}),
   }
 }
 
@@ -2417,9 +2433,325 @@ function must(result, label) {
   return result
 }
 
+function builtinModule(name) {
+  try {
+    if (typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function') {
+      return process.getBuiltinModule(name)
+    }
+    if (typeof require === 'function') return require(name)
+  } catch (_error) {
+    return null
+  }
+  return null
+}
+
+function isTransientText(text) {
+  return TRANSIENT_PATTERN.test(String(text || ''))
+}
+
+async function callAgent(prompt, options) {
+  try {
+    return await agent(prompt, options)
+  } catch (error) {
+    const message = error && error.message ? error.message : String(error)
+    if (ARGS.retryTransient !== false && TRANSIENT_STATE.retries < 1 && isTransientText(message)) {
+      TRANSIENT_STATE.retries += 1
+      log(`Transient error on ${options && options.label ? options.label : 'agent'} (${message}); automatic retry 1/1`)
+      return await agent(prompt, options)
+    }
+    throw error
+  }
+}
+
+function checkpointKey(ref) {
+  let cleaned = String(ref || '').trim().replace(/^#+/, '')
+  if (cleaned.endsWith('.md')) cleaned = cleaned.slice(0, -3)
+  const key = cleaned.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[.-]+|[.-]+$/g, '')
+  return key || 'ticket'
+}
+
+function checkpointFile() {
+  if (!ROOT || !REF) return ''
+  const pathMod = builtinModule('node:path')
+  if (!pathMod) return ''
+  return pathMod.join(ROOT, '.ratchet', 'runs', `${checkpointKey(REF)}.json`)
+}
+
+function loadCheckpoint() {
+  if (!RESUME) return null
+  if (ARGS.checkpoint && typeof ARGS.checkpoint === 'object' && ARGS.checkpoint.schema === CHECKPOINT_SCHEMA) {
+    return ARGS.checkpoint
+  }
+  const file = checkpointFile()
+  if (!file) return null
+  const fsMod = builtinModule('node:fs')
+  if (!fsMod) return null
+  try {
+    const parsed = JSON.parse(fsMod.readFileSync(file, 'utf8'))
+    return parsed && typeof parsed === 'object' && parsed.schema === CHECKPOINT_SCHEMA ? parsed : null
+  } catch (_error) {
+    return null
+  }
+}
+
+function saveCheckpoint(stage, stages, state) {
+  const payload = {
+    schema: CHECKPOINT_SCHEMA,
+    ref: REF,
+    slug: SLUG,
+    branch: BRANCH,
+    base: BASE,
+    stage,
+    stages,
+    state,
+    updatedAt: new Date().toISOString(),
+  }
+  if (CHECKPOINT_HOOK) {
+    CHECKPOINT_HOOK(payload)
+    return
+  }
+  const file = checkpointFile()
+  if (!file) return
+  const fsMod = builtinModule('node:fs')
+  const pathMod = builtinModule('node:path')
+  if (!fsMod || !pathMod) return
+  if (!fsMod.existsSync(ROOT)) return
+  const stateDir = pathMod.join(ROOT, '.ratchet')
+  const runsDir = pathMod.join(stateDir, 'runs')
+  let tmp = ''
+  try {
+    fsMod.mkdirSync(runsDir, { recursive: true })
+    const ignore = pathMod.join(stateDir, '.gitignore')
+    if (!fsMod.existsSync(ignore)) fsMod.writeFileSync(ignore, '*\n', 'utf8')
+    tmp = pathMod.join(runsDir, `.${pathMod.basename(file)}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`)
+    fsMod.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+    fsMod.renameSync(tmp, file)
+  } catch (_error) {
+    if (tmp) {
+      try { fsMod.unlinkSync(tmp) } catch (_ignored) {}
+    }
+  }
+}
+
+const CI_FIX_SCHEMA = {
+  type: 'object',
+  properties: {
+    fixed: { type: 'boolean', description: 'true when the CI failure is fixed or cleared on retry and check is green' },
+    transientRetryUsed: { type: 'boolean', description: 'true when this attempt resolved a transient CI, flake, or rebase failure via retry without code changes' },
+    filesChanged: { type: 'array', items: { type: 'string' } },
+    checkPasses: { type: 'boolean' },
+    checkOutput: { type: 'string' },
+    remainingFailureCard: { type: 'string', description: 'Remaining failure card output if still failing; empty string when green' },
+    ...DISPUTES_FIELD,
+    notes: { type: 'string' },
+  },
+  required: ['fixed', 'transientRetryUsed', 'filesChanged', 'checkPasses', 'checkOutput', 'remainingFailureCard', 'disputes', 'notes'],
+}
+
+function parseFailureCards(raw) {
+  const text = String(raw || '').trim()
+  if (!text) return []
+  const cards = []
+  let current = null
+  for (const line of text.split('\n')) {
+    if (line.startsWith('Job: ')) {
+      if (current) cards.push(current)
+      current = { job: line.slice(5).trim(), step: 'unknown', excerpt: [] }
+    } else if (current && line.startsWith('Step: ')) {
+      current.step = line.slice(6).trim()
+    } else if (current && !line.startsWith('--- failed ')) {
+      current.excerpt.push(line)
+    }
+  }
+  if (current) cards.push(current)
+  if (!cards.length) return [{ job: 'ci', step: 'unknown', excerpt: text }]
+  return cards.map(c => ({ job: c.job, step: c.step, excerpt: c.excerpt.join('\n').trim() }))
+}
+
+function ciFixPrompt(spec, cards, rawCard, attempt, maxAttempts, allowTransientRetry) {
+  const retryGuidance = allowTransientRetry
+    ? 'The failure card indicates a transient CI, flake, or rebase failure. You have 1 automatic transient retry available: verify whether a clean rerun passes before changing code, and set `transientRetryUsed: true` if resolved without code edits.'
+    : 'No automatic transient retry remains: diagnose and fix the underlying defect in code or tests, then run `check`.'
+  return `${PREAMBLE}
+You are the CI FIX agent (attempt ${attempt} of ${maxAttempts}) for feature \`${spec.slug}\` of this repository.
+${commonRules('fix')}
+${retryGuidance}
+
+Per-job failure cards from \`scripts/watch_ci.py\`:
+${JSON.stringify(cards, null, 2)}
+
+Raw failure output:
+${rawCard}
+
+Inputs you may read:
+- The spec: \`${spec.specPath}\`
+- AGENTS.md, GLOSSARY.md, docs/process/binding.md, docs/adr/, and the failing files named in the cards
+${guardEditsNote(spec)}
+Finish when \`check\` exits 0 and return \`fixed: true, checkPasses: true\`. If still failing, return \`fixed: false, checkPasses: false\` with \`remainingFailureCard\` and explain in \`notes\`.`
+}
+
+if (CI_FIX) {
+  SLUG = String(CI_FIX.slug || '')
+  const plannedGuardEdits = Array.isArray(CI_FIX.guardEdits) ? CI_FIX.guardEdits.filter(e => e && e.path) : []
+  const spec = { slug: SLUG, specPath: String(CI_FIX.specPath || ''), guardEdits: plannedGuardEdits }
+  if (!SLUG || !spec.specPath || !BRANCH) {
+    throw new Error('ciFix needs args.branch and args.ciFix = { slug, specPath, failureCard }')
+  }
+  const maxAttempts = Math.min(MAX_CI_FIX_ATTEMPTS, Math.max(1, Number(CI_FIX.maxAttempts) || MAX_CI_FIX_ATTEMPTS))
+  let currentCard = String(CI_FIX.failureCard || '')
+  let transientRetries = 0
+  let attempts = 0
+  let filesChanged = []
+  const disputes = []
+  let fixed = false
+  let lastCheckOutput = ''
+  let lastCheckPasses = false
+  const ciStages = {}
+  const resumedCi = loadCheckpoint()
+  if (resumedCi && resumedCi.stages && resumedCi.stages.ciFix) {
+    const saved = resumedCi.stages.ciFix
+    attempts = Number(saved.attempts || 0)
+    transientRetries = Number(saved.transientRetries || 0)
+    currentCard = String(saved.currentCard || currentCard)
+    filesChanged = union(saved.filesChanged || [])
+    disputes.push(...(saved.disputes || []))
+    fixed = saved.fixed === true
+    lastCheckOutput = String(saved.lastCheckOutput || '')
+    lastCheckPasses = saved.lastCheckPasses === true
+    log(`Resuming CI fix from checkpoint after attempt ${attempts}`)
+  }
+  const initialCards = parseFailureCards(currentCard)
+  phase('CI fix')
+  while (!fixed && attempts < maxAttempts) {
+    attempts += 1
+    const cards = parseFailureCards(currentCard)
+    const transient = CI_FIX.transient === true || isTransientText(currentCard)
+    const allowTransientRetry = transient && transientRetries < 1
+    log(`CI fix ${attempts}/${maxAttempts}: ${cards.length} failure card(s), transient=${transient}`)
+    const out = must(
+      await callAgent(ciFixPrompt(spec, cards, currentCard, attempts, maxAttempts, allowTransientRetry), {
+        label: `ci-fix-${attempts}`,
+        phase: 'CI fix',
+        schema: CI_FIX_SCHEMA,
+      }),
+      `ci-fix-${attempts}`,
+    )
+    if (out.transientRetryUsed === true) transientRetries += 1
+    filesChanged = union(filesChanged, out.filesChanged)
+    disputes.push(...(out.disputes || []))
+    lastCheckOutput = out.checkOutput
+    lastCheckPasses = out.checkPasses === true
+    fixed = out.fixed === true && lastCheckPasses
+    if (!fixed && out.remainingFailureCard) currentCard = String(out.remainingFailureCard)
+    ciStages.ciFix = { attempts, transientRetries, currentCard, filesChanged, disputes, fixed, lastCheckOutput, lastCheckPasses }
+    saveCheckpoint(`ci-fix-${attempts}`, ciStages, { filesChanged, disputes })
+    if (!fixed && out.transientRetryUsed === true && attempts === maxAttempts && transientRetries <= 1 && attempts < MAX_CI_FIX_ATTEMPTS + 1) {
+      log('Transient retry did not clear CI failure; allowing 1 code-fix pass')
+      const extra = must(
+        await callAgent(ciFixPrompt(spec, parseFailureCards(currentCard), currentCard, attempts + 1, maxAttempts + 1, false), {
+          label: `ci-fix-${attempts + 1}`,
+          phase: 'CI fix',
+          schema: CI_FIX_SCHEMA,
+        }),
+        `ci-fix-${attempts + 1}`,
+      )
+      attempts += 1
+      filesChanged = union(filesChanged, extra.filesChanged)
+      disputes.push(...(extra.disputes || []))
+      lastCheckOutput = extra.checkOutput
+      lastCheckPasses = extra.checkPasses === true
+      fixed = extra.fixed === true && lastCheckPasses
+      if (!fixed && extra.remainingFailureCard) currentCard = String(extra.remainingFailureCard)
+      ciStages.ciFix = { attempts, transientRetries, currentCard, filesChanged, disputes, fixed, lastCheckOutput, lastCheckPasses }
+      saveCheckpoint(`ci-fix-${attempts}`, ciStages, { filesChanged, disputes })
+    }
+  }
+  const mergeRoute = (plannedGuardEdits.length > 0 || disputes.length > 0) ? 'owner' : 'agent'
+  if (!fixed) {
+    const forced = [`CI fix loop exhausted after ${attempts} attempt(s) (${transientRetries} transient retry)`]
+    return {
+      slug: SLUG,
+      ref: REF,
+      verdict: 'request_changes',
+      verdictForcedBy: forced,
+      ...FINDINGS_SO_FAR,
+      ciFix: { attempts, transientRetries, fixed: false, cards: initialCards, remainingFailureCard: currentCard },
+      filesChanged,
+      disputes,
+      guardEdits: plannedGuardEdits,
+      mergeRoute,
+      checkPasses: false,
+      checkOutput: lastCheckOutput,
+      branch: BRANCH,
+      verdictRecord: verdictRecord({ slug: SLUG, ticket: REF, verdict: 'request_changes', forcedBy: forced, findings: [], openQuestions: [], assumptions: [], guardEdits: plannedGuardEdits }),
+      requiredByOrchestrator: ['CI fix loop exhausted; quarantine or escalate to the owner with remainingFailureCard'],
+    }
+  }
+  if (filesChanged.length > 0) {
+    phase('Review')
+    const review = readReview(must(
+      await callAgent(reviewPrompt(spec, true, CI_FIX.settled || null, []), { label: 'review-ci', phase: 'Review', schema: REVIEW_SCHEMA }),
+      'review-ci',
+    ))
+    const covered = coveredGuardPaths(disputes, review.disputeCoverage)
+    for (const e of plannedGuardEdits) covered.add(e.path)
+    for (const p of specDecidedDependencies(CI_FIX.dependencies, review.dependencyNotes)) covered.add(p)
+    for (const p of additiveRecords(review.recordNotes)) covered.add(p)
+    const undisputed = (review.guardChanges || []).filter(p => p && !covered.has(p))
+    const issues = blocking(reviewIssues(review))
+    const forced = []
+    if (undisputed.length) forced.push(`guard paths changed without a dispute record, a spec-named dependency or an additions note covering them: ${undisputed.join(', ')}`)
+    if (issues.length) forced.push(`${issues.length} blocker/major review issue(s)`)
+    if (review.checkPasses !== true) forced.push('the review reported checkPasses: false')
+    const verdict = forced.length ? 'request_changes' : review.verdict
+    saveCheckpoint('done', { ...ciStages, review }, { verdict, filesChanged, disputes })
+    return {
+      slug: SLUG,
+      ref: REF,
+      verdict,
+      verdictForcedBy: forced,
+      ...FINDINGS_SO_FAR,
+      ciFix: { attempts, transientRetries, fixed: true, cards: initialCards, remainingFailureCard: '' },
+      filesChanged,
+      disputes,
+      guardEdits: plannedGuardEdits,
+      mergeRoute,
+      reviewIssues: reviewIssues(review),
+      guardChanges: review.guardChanges,
+      undisputedGuardChanges: undisputed,
+      checkPasses: review.checkPasses === true,
+      checkOutput: review.checkOutput,
+      branch: BRANCH,
+      verdictRecord: verdictRecord({ slug: SLUG, ticket: REF, verdict, forcedBy: forced, findings: issues, openQuestions: [], assumptions: [], guardEdits: plannedGuardEdits }),
+      requiredByOrchestrator: [
+        'verdict is "approve"; commit filesChanged and write verdictRecord before pushing',
+        ...(mergeRoute === 'owner' ? ['mergeRoute is "owner" because guardEdits/disputes are present; zero-touch merge: agent is forbidden'] : []),
+      ],
+    }
+  }
+  saveCheckpoint('done', ciStages, { verdict: 'approve', filesChanged: [], disputes })
+  return {
+    slug: SLUG,
+    ref: REF,
+    verdict: 'approve',
+    verdictForcedBy: [],
+    ...FINDINGS_SO_FAR,
+    ciFix: { attempts, transientRetries, fixed: true, cards: initialCards, remainingFailureCard: '' },
+    filesChanged: [],
+    disputes,
+    guardEdits: plannedGuardEdits,
+    mergeRoute,
+    checkPasses: true,
+    checkOutput: lastCheckOutput,
+    branch: BRANCH,
+    verdictRecord: verdictRecord({ slug: SLUG, ticket: REF, verdict: 'approve', forcedBy: [], findings: [], openQuestions: [], assumptions: [], guardEdits: plannedGuardEdits }),
+    requiredByOrchestrator: ['Transient CI failure cleared on automatic retry with no code changes'],
+  }
+}
+
 if (REJUDGE) {
   SLUG = String(REJUDGE.slug || '')
-  const spec = { slug: SLUG, specPath: String(REJUDGE.specPath || '') }
+  const spec = { slug: SLUG, specPath: String(REJUDGE.specPath || ''), guardEdits: Array.isArray(REJUDGE.guardEdits) ? REJUDGE.guardEdits : [] }
   if (!SLUG || !spec.specPath || !BRANCH) {
     throw new Error('rejudge needs args.branch and args.rejudge = { slug, specPath }: pass what the first run returned')
   }
@@ -2427,9 +2759,17 @@ if (REJUDGE) {
   if (CONFLICTS.length > 0 || REJUDGE.checkRed === true) {
     phase('Reconcile')
     reconcile = must(
-      await agent(reconcilePrompt(spec, CONFLICTS), { label: 'reconcile', phase: 'Reconcile', schema: IMPLEMENT_SCHEMA }),
+      await callAgent(reconcilePrompt(spec, CONFLICTS), { label: 'reconcile', phase: 'Reconcile', schema: IMPLEMENT_SCHEMA }),
       'reconcile',
     )
+    if (reconcile.checkPasses !== true && TRANSIENT_STATE.retries < 1 && isTransientText(`${reconcile.checkOutput || ''}\n${reconcile.notes || ''}`)) {
+      TRANSIENT_STATE.retries += 1
+      log('Reconcile hit a transient rebase/check failure; automatic retry 1/1')
+      reconcile = must(
+        await callAgent(reconcilePrompt(spec, CONFLICTS), { label: 'reconcile-retry', phase: 'Reconcile', schema: IMPLEMENT_SCHEMA }),
+        'reconcile-retry',
+      )
+    }
     log(`Reconcile: ${CONFLICTS.length} conflicted path(s), check=${reconcile.checkPasses}`)
     const reconcileStop = noRoom('the reconcile', reconcile.changeSize, false)
     if (reconcileStop) return tooLarge(reconcileStop, spec, { rejudged: true, filesChanged: reconcile.filesChanged, disputes: reconcile.disputes || [], checkOutput: reconcile.checkOutput })
@@ -2438,7 +2778,7 @@ if (REJUDGE) {
   const reconcileHalt = reconcile ? settleCases('reconcile', reconcile.unstated || [], reconcile.departures || [], rejudgeContext) : null
   if (reconcileHalt) return reconcileHalt
   phase('Review')
-  const review = readReview(must(await agent(reviewPrompt(spec, true, SETTLED, Array.isArray(REJUDGE.recordedOutputs) ? REJUDGE.recordedOutputs : []), { label: 'review-again', phase: 'Review', schema: REVIEW_SCHEMA }), 'review'))
+  const review = readReview(must(await callAgent(reviewPrompt(spec, true, SETTLED, Array.isArray(REJUDGE.recordedOutputs) ? REJUDGE.recordedOutputs : []), { label: 'review-again', phase: 'Review', schema: REVIEW_SCHEMA }), 'review'))
   const reviewHalt = settleCases('review-again', reviewEntries(review), [], { ...rejudgeContext, extra: { ...rejudgeContext.extra, reviewIssues: reviewIssues(review), checkOutput: review.checkOutput } })
   if (reviewHalt) return reviewHalt
   const judged = rejudged({ review, reconcile, dependencies: REJUDGE.dependencies })
@@ -2480,6 +2820,7 @@ if (REJUDGE) {
       findings: judged.issues,
       openQuestions: [],
       assumptions,
+      guardEdits: spec.guardEdits,
     }),
     requiredByOrchestrator: [
       'verdict is "approve": anything else leaves the branch to the owner, with verdictForcedBy as the reasons',
@@ -2490,8 +2831,28 @@ if (REJUDGE) {
   }
 }
 
+const RESUMED = loadCheckpoint()
+const STAGES = RESUMED && RESUMED.stages && typeof RESUMED.stages === 'object' ? { ...RESUMED.stages } : {}
+
+function checkpointState(extra = {}) {
+  return {
+    roleAssumptions: ROLE_ASSUMPTIONS,
+    pendingMoved: PENDING_MOVED,
+    allUnstated: ALL_UNSTATED,
+    allDepartures: ALL_DEPARTURES,
+    namedGates: NAMED_GATES,
+    ...extra,
+  }
+}
+
 phase('Preflight')
-const preflight = must(await agent(preflightPrompt(), { label: 'preflight', phase: 'Preflight', effort: 'low', schema: PREFLIGHT_SCHEMA }), 'preflight')
+let pf = STAGES.preflight && STAGES.preflight.ok === true ? STAGES.preflight : null
+if (pf) {
+  log('Resuming from checkpoint: skipping Preflight')
+} else {
+  pf = must(await callAgent(preflightPrompt(), { label: 'preflight', phase: 'Preflight', effort: 'low', schema: PREFLIGHT_SCHEMA }), 'preflight')
+}
+const preflight = pf
 if (!preflight.ok) {
   const failures = preflight.failures || []
   log(`Blocked by the preflight: ${failures.map(f => f.check).join(', ') || 'no reason given'}`)
@@ -2520,48 +2881,83 @@ CRITIC = preflight.critic !== false
 CRITIC_REASON = String(preflight.critic_reason || '')
 if (!SLUG || !BRANCH) throw new Error(`preflight returned ok without a slug and branch: ${JSON.stringify(preflight)}`)
 log(`Preflight green: ticket ${preflight.number || REF} "${preflight.title}" on branch ${BRANCH}`)
+STAGES.preflight = preflight
+saveCheckpoint('preflight', STAGES, checkpointState())
 
 phase('Spec')
-log(`Spec: ${REF} on branch ${BRANCH}`)
-const written = must(await agent(specPrompt(), { label: 'spec', phase: 'Spec', schema: SPEC_SCHEMA }), 'spec')
-log(`Spec ${written.slug}: ${written.testFiles.length} test file(s), layers ${written.layersTouched.join(', ')}` +
-  (written.failingForRightReason ? '' : ' -- WARNING: tests not failing for the right reason') +
-  (written.openQuestions.length ? `, ${written.openQuestions.length} open question(s)` : ''))
+let written = STAGES.spec && typeof STAGES.spec === 'object' ? STAGES.spec : null
+if (written) {
+  log(`Resuming from checkpoint: skipping Spec (${written.slug})`)
+} else {
+  log(`Spec: ${REF} on branch ${BRANCH}`)
+  written = must(await callAgent(specPrompt(), { label: 'spec', phase: 'Spec', schema: SPEC_SCHEMA }), 'spec')
+  log(`Spec ${written.slug}: ${written.testFiles.length} test file(s), layers ${written.layersTouched.join(', ')}` +
+    (written.failingForRightReason ? '' : ' -- WARNING: tests not failing for the right reason') +
+    (written.openQuestions.length ? `, ${written.openQuestions.length} open question(s)` : ''))
+}
 const writtenStop = specStop(written)
-if (writtenStop) return writtenStop
+if (writtenStop) {
+  saveCheckpoint('blocked-spec', STAGES, checkpointState())
+  return writtenStop
+}
+STAGES.spec = written
+saveCheckpoint('spec', STAGES, checkpointState())
 
 phase('Ticket check')
-const firstCheck = must(
-  await agent(ticketCheckPrompt(written), { label: 'ticket-check', phase: 'Ticket check', schema: TICKET_CHECK_SCHEMA }),
-  'ticket check',
-)
-const found = gaps(firstCheck)
-if (found.length) log(`Ticket check: ${found.length} gap(s); the spec role amends spec.md once`)
-const spec = found.length
-  ? must(await agent(specPrompt(found), { label: 'spec-amend', phase: 'Ticket check', schema: SPEC_SCHEMA }), 'spec amend')
-  : written
-const amendStop = found.length ? specStop(spec) : null
-if (amendStop) return amendStop
-NAMED_GATES = namedGatesOf([...NAMED_GATES, ...(Array.isArray(spec.namedGates) ? spec.namedGates : [])])
-const check = found.length
-  ? must(
-    await agent(ticketCheckPrompt(spec), { label: 'ticket-recheck', phase: 'Ticket check', schema: TICKET_CHECK_SCHEMA }),
-    'ticket recheck',
+let spec = STAGES.settledSpec && typeof STAGES.settledSpec === 'object' ? STAGES.settledSpec : null
+let check = STAGES.ticketCheck && typeof STAGES.ticketCheck === 'object' ? STAGES.ticketCheck : null
+if (spec && check) {
+  log('Resuming from checkpoint: skipping Ticket check')
+  NAMED_GATES = namedGatesOf([...NAMED_GATES, ...(Array.isArray(spec.namedGates) ? spec.namedGates : [])])
+} else {
+  const firstCheck = must(
+    await callAgent(ticketCheckPrompt(written), { label: 'ticket-check', phase: 'Ticket check', schema: TICKET_CHECK_SCHEMA }),
+    'ticket check',
   )
-  : firstCheck
+  const found = gaps(firstCheck)
+  if (found.length) log(`Ticket check: ${found.length} gap(s); the spec role amends spec.md once`)
+  spec = found.length
+    ? must(await callAgent(specPrompt(found), { label: 'spec-amend', phase: 'Ticket check', schema: SPEC_SCHEMA }), 'spec amend')
+    : written
+  const amendStop = found.length ? specStop(spec) : null
+  if (amendStop) {
+    saveCheckpoint('blocked-amend', STAGES, checkpointState())
+    return amendStop
+  }
+  NAMED_GATES = namedGatesOf([...NAMED_GATES, ...(Array.isArray(spec.namedGates) ? spec.namedGates : [])])
+  check = found.length
+    ? must(
+      await callAgent(ticketCheckPrompt(spec), { label: 'ticket-recheck', phase: 'Ticket check', schema: TICKET_CHECK_SCHEMA }),
+      'ticket recheck',
+    )
+    : firstCheck
+  STAGES.settledSpec = spec
+  STAGES.ticketCheck = check
+  saveCheckpoint('ticket-check', STAGES, checkpointState())
+}
+const plannedGuardEdits = (spec.guardEdits || []).filter(e => e && e.path)
+if (plannedGuardEdits.length) log(`Spec declared ${plannedGuardEdits.length} guard edit(s); PR will route to merge: owner`)
 const settled = settle(check)
 const kept = keptFromTicket(check)
 const assumedByRun = assumedCases(check)
 if (kept.length) log(`Ticket check: ${kept.length} promise(s) still left out of the plan, built as the ticket says`)
 if (assumedByRun.length) log(`Ticket check: ${assumedByRun.length} input case(s) still undecided, built with the safe answer`)
 const designGate = designStop(spec)
-if (designGate) return designGate
+if (designGate) {
+  saveCheckpoint('blocked-design', STAGES, checkpointState())
+  return designGate
+}
 
 phase('Implement')
-const impl = must(
-  await agent(implementPrompt(spec, kept.map(k => k.question), assumedByRun), { label: 'implement', phase: 'Implement', schema: BUILD_SCHEMA }),
-  'implement',
-)
+let impl = STAGES.implement && typeof STAGES.implement === 'object' ? STAGES.implement : null
+if (impl) {
+  log('Resuming from checkpoint: skipping Implement')
+} else {
+  impl = must(
+    await callAgent(implementPrompt(spec, kept.map(k => k.question), assumedByRun), { label: 'implement', phase: 'Implement', schema: BUILD_SCHEMA }),
+    'implement',
+  )
+}
 let filesChanged = union(spec.testFiles, impl.filesChanged)
 let recordedOutputs = union(impl.recordedOutputs)
 let lastVisualVerification = impl.visualVerification || null
@@ -2570,7 +2966,9 @@ const implStop = noRoom('the implementation', impl.changeSize, CRITIC)
 if (implStop) return tooLarge(implStop, spec, { filesChanged, disputes, checkOutput: impl.checkOutput })
 let lastCheckOutput = impl.checkOutput
 let lastCheckPasses = impl.checkPasses === true
-log(`Implement: ${impl.filesChanged.length} file(s), tests pass=${impl.allNewTestsPass}, check=${impl.checkPasses}`)
+if (!STAGES.implement) {
+  log(`Implement: ${impl.filesChanged.length} file(s), tests pass=${impl.allNewTestsPass}, check=${impl.checkPasses}`)
+}
 
 let critique = {
   findings: [], testsAdded: [], attempted: [], guardFilesChanged: [],
@@ -2579,20 +2977,46 @@ let critique = {
 const allCriticFindings = []
 let iterations = 0
 let carriedStillOwed = []
-const implementHalt = haltAfter('implement', impl)
-if (implementHalt) return implementHalt
+if (!STAGES.implement) {
+  const implementHalt = haltAfter('implement', impl)
+  if (implementHalt) return implementHalt
+  STAGES.implement = impl
+  saveCheckpoint('implement', STAGES, checkpointState({ filesChanged, recordedOutputs, lastVisualVerification, disputes, lastCheckOutput, lastCheckPasses }))
+} else if (RESUMED && RESUMED.state) {
+  const saved = RESUMED.state
+  if (Array.isArray(saved.roleAssumptions)) ROLE_ASSUMPTIONS = [...saved.roleAssumptions]
+  if (Array.isArray(saved.pendingMoved)) PENDING_MOVED = [...saved.pendingMoved]
+  if (Array.isArray(saved.allUnstated)) { ALL_UNSTATED.length = 0; ALL_UNSTATED.push(...saved.allUnstated) }
+  if (Array.isArray(saved.allDepartures)) { ALL_DEPARTURES.length = 0; ALL_DEPARTURES.push(...saved.allDepartures) }
+  if (Array.isArray(saved.filesChanged)) filesChanged = union(filesChanged, saved.filesChanged)
+  if (Array.isArray(saved.recordedOutputs)) recordedOutputs = union(recordedOutputs, saved.recordedOutputs)
+  if (saved.lastVisualVerification !== undefined) lastVisualVerification = saved.lastVisualVerification
+  if (Array.isArray(saved.disputes)) { disputes.length = 0; disputes.push(...saved.disputes) }
+  if (saved.lastCheckOutput !== undefined) lastCheckOutput = saved.lastCheckOutput
+  if (saved.lastCheckPasses !== undefined) lastCheckPasses = saved.lastCheckPasses === true
+}
 if (CRITIC) {
   phase('Critique')
-  critique = readCritique(must(
-    await agent(critiquePrompt(spec, filesChanged, null), { label: 'critique', phase: 'Critique', schema: CRITIQUE_SCHEMA }),
-    'critique',
-  ), 0)
-  filesChanged = union(filesChanged, critique.testsAdded)
-  allCriticFindings.push({ round: 0, findings: critique.findings })
-  log(`Critique: ${critique.findings.length} finding(s), ${owed(critique.findings).length} owed a fix; ` +
-    `fitness sabotage confirmed=${critique.fitnessSabotageConfirmed}`)
-  const critiqueHalt = haltAfter('critique', critique)
-  if (critiqueHalt) return critiqueHalt
+  if (STAGES.critique && typeof STAGES.critique === 'object') {
+    critique = STAGES.critique.latest
+    allCriticFindings.push(...(STAGES.critique.rounds || []))
+    iterations = Number(STAGES.critique.iterations || 0)
+    carriedStillOwed = Array.isArray(STAGES.critique.carriedStillOwed) ? [...STAGES.critique.carriedStillOwed] : []
+    log(`Resuming from checkpoint: skipping Critique (round ${iterations})`)
+  } else {
+    critique = readCritique(must(
+      await callAgent(critiquePrompt(spec, filesChanged, null), { label: 'critique', phase: 'Critique', schema: CRITIQUE_SCHEMA }),
+      'critique',
+    ), 0)
+    filesChanged = union(filesChanged, critique.testsAdded)
+    allCriticFindings.push({ round: 0, findings: critique.findings })
+    log(`Critique: ${critique.findings.length} finding(s), ${owed(critique.findings).length} owed a fix; ` +
+      `fitness sabotage confirmed=${critique.fitnessSabotageConfirmed}`)
+    const critiqueHalt = haltAfter('critique', critique)
+    if (critiqueHalt) return critiqueHalt
+    STAGES.critique = { latest: critique, rounds: [...allCriticFindings], iterations, carriedStillOwed }
+    saveCheckpoint('critique', STAGES, checkpointState({ filesChanged, recordedOutputs, lastVisualVerification, disputes, lastCheckOutput, lastCheckPasses }))
+  }
 
   phase('Fix')
   while (owed(critique.findings).length > 0 && iterations < MAX_FIX_ITERATIONS && carriedStillOwed.length === 0) {
@@ -2601,7 +3025,7 @@ if (CRITIC) {
     const stop = await fixRound(critique.findings, critique.testsAdded, iterations, MAX_FIX_ITERATIONS)
     if (stop) return stop
     critique = readCritique(must(
-      await agent(critiquePrompt(spec, filesChanged, critique), {
+      await callAgent(critiquePrompt(spec, filesChanged, critique), {
         label: `critique-${iterations}`, phase: 'Fix', schema: CRITIQUE_SCHEMA,
       }),
       `critique-${iterations}`,
@@ -2613,6 +3037,8 @@ if (CRITIC) {
     if (reCritiqueHalt) return reCritiqueHalt
     carriedStillOwed = owed(critique.findings).filter(f => wasOwed.some(earlier => carries(f, earlier))).map(f => f.id)
     if (carriedStillOwed.length) log(`Fix loop stops: ${carriedStillOwed.join(', ')} carried through the round it was owed and is still owed`)
+    STAGES.critique = { latest: critique, rounds: [...allCriticFindings], iterations, carriedStillOwed }
+    saveCheckpoint(`fix-${iterations}`, STAGES, checkpointState({ filesChanged, recordedOutputs, lastVisualVerification, disputes, lastCheckOutput, lastCheckPasses }))
   }
 } else {
   log(`Critique and Fix skipped: ${CRITIC_REASON || 'the preflight says the critic does not run'}`)
@@ -2628,6 +3054,7 @@ function parkCarried() {
   const stillOwed = owed(critique.findings)
   const guardChanges = union(critique.guardFilesChanged)
   const covered = coveredGuardPaths(disputes, [])
+  for (const e of plannedGuardEdits) covered.add(e.path)
   const undisputedGuardChanges = guardChanges.filter(path => !covered.has(path))
   const forced = [`${stillOwed.length} unresolved blocker/major critic finding(s)`]
   if (undisputedGuardChanges.length) forced.push(`guard paths changed without a dispute record, a spec-named dependency or an additions note covering them: ${undisputedGuardChanges.join(', ')}`)
@@ -2635,6 +3062,7 @@ function parkCarried() {
   if (!spec.failingForRightReason) forced.push('the spec reported failingForRightReason: false')
   const questions = left.map(questionOf)
   const assumptions = withSurfaced([...(spec.assumptions || []), ...kept, ...assumedByRun, ...ROLE_ASSUMPTIONS], check)
+  const mergeRoute = (plannedGuardEdits.length > 0 || disputes.length > 0) ? 'owner' : 'agent'
   log(`Parked after critique-${iterations}: ${carriedStillOwed.join(', ')} carried through the round it was owed and is still owed; the review does not run`)
   return {
     slug: SLUG,
@@ -2661,6 +3089,8 @@ function parkCarried() {
     assumptions,
     settled,
     disputes,
+    guardEdits: plannedGuardEdits,
+    mergeRoute,
     guardChanges,
     undisputedGuardChanges,
     specPath: spec.specPath,
@@ -2670,7 +3100,7 @@ function parkCarried() {
     checkOutput: lastCheckOutput,
     namedGates: NAMED_GATES,
     branch: BRANCH,
-    verdictRecord: verdictRecord({ slug: SLUG, ticket: REF, verdict: 'request_changes', forcedBy: forced, findings: stillOwed, openQuestions: questions, assumptions }),
+    verdictRecord: verdictRecord({ slug: SLUG, ticket: REF, verdict: 'request_changes', forcedBy: forced, findings: stillOwed, openQuestions: questions, assumptions, guardEdits: plannedGuardEdits }),
     requiredByOrchestrator: [
       'verdict is "request_changes" and no review ran: a critic finding was still owed after the fix round it was given',
       'Commit nothing and open no PR. Park the ticket with each entry of `unresolvedBlockingFindings`, its `breaks` quote with it, as a refused review\'s issues are parked; `openQuestions` holds the critic findings no role classified, for the owner',
@@ -2681,7 +3111,7 @@ function parkCarried() {
 if (carriedStillOwed.length) return parkCarried()
 
 phase('Review')
-let review = readReview(must(await agent(reviewPrompt(spec, false, settled, recordedOutputs, lastVisualVerification), { label: 'review', phase: 'Review', schema: REVIEW_SCHEMA }), 'review'))
+let review = readReview(must(await callAgent(reviewPrompt(spec, false, settled, recordedOutputs, lastVisualVerification), { label: 'review', phase: 'Review', schema: REVIEW_SCHEMA }), 'review'))
 const reviewHalt = reviewStop('review', review)
 if (reviewHalt) return reviewHalt
 function reviewStop(after, result) {
@@ -2695,7 +3125,7 @@ if (!CRITIC && fixableByReview(review)) {
   const stop = await fixRound(review.issues, [], iterations, YOUNG_FIX_ROUNDS)
   if (stop) return stop
   phase('Review')
-  review = readReview(must(await agent(reviewPrompt(spec, false, settled, recordedOutputs, lastVisualVerification), { label: `review-${iterations}`, phase: 'Review', schema: REVIEW_SCHEMA }), `review-${iterations}`))
+  review = readReview(must(await callAgent(reviewPrompt(spec, false, settled, recordedOutputs, lastVisualVerification), { label: `review-${iterations}`, phase: 'Review', schema: REVIEW_SCHEMA }), `review-${iterations}`))
   const reReviewHalt = reviewStop(`review-${iterations}`, review)
   if (reReviewHalt) return reReviewHalt
   log(`Re-review after the one fix pass: ${review.verdict}`)
@@ -2708,6 +3138,7 @@ log(`Review: ${review.verdict}, ${issues.length} issue(s)` + (review.adrSuggeste
 
 const guardChanges = union(review.guardChanges, critique.guardFilesChanged)
 const covered = coveredGuardPaths(disputes, review.disputeCoverage)
+for (const e of plannedGuardEdits) covered.add(e.path)
 const decidedDependencies = specDecidedDependencies(spec.dependencies, review.dependencyNotes)
 for (const p of decidedDependencies) covered.add(p)
 const addedRecords = additiveRecords(review.recordNotes)
@@ -2715,6 +3146,7 @@ for (const p of addedRecords) covered.add(p)
 const undisputedGuardChanges = guardChanges.filter(p => !covered.has(p))
 const blockingReviewIssues = blocking(issues)
 const assumptions = withSurfaced(withSurfaced([...(spec.assumptions || []), ...kept, ...assumedByRun, ...ROLE_ASSUMPTIONS], check), review)
+const mergeRoute = (plannedGuardEdits.length > 0 || disputes.length > 0) ? 'owner' : 'agent'
 
 const forcedReasons = []
 if (undisputedGuardChanges.length) forcedReasons.push(`guard paths changed without a dispute record, a spec-named dependency or an additions note covering them: ${undisputedGuardChanges.join(', ')}`)
@@ -2731,6 +3163,7 @@ if (visualGap) forcedReasons.push(visualGap)
 const verdict = forcedReasons.length ? 'request_changes' : review.verdict
 if (verdict !== review.verdict) log(`Verdict forced to request_changes: ${forcedReasons.join('; ')}`)
 else if (forcedReasons.length) log(`Reviewer and script agree on request_changes: ${forcedReasons.join('; ')}`)
+saveCheckpoint('done', { ...STAGES, review }, checkpointState({ verdict, filesChanged, disputes, mergeRoute }))
 
 return {
   slug: SLUG,
@@ -2761,6 +3194,8 @@ return {
   acceptedInputs: review.acceptedInputs,
   adrSuggested: review.adrSuggested,
   disputes,
+  guardEdits: plannedGuardEdits,
+  mergeRoute,
   guardChanges,
   disputeCoverage: review.disputeCoverage,
   dependencies: spec.dependencies ?? [],
@@ -2793,6 +3228,7 @@ return {
     findings: [...unresolved, ...blockingReviewIssues],
     openQuestions: spec.openQuestions,
     assumptions,
+    guardEdits: plannedGuardEdits,
   }),
   requiredByOrchestrator: [
     'verdict is "approve" (the script forces request_changes when its evidence says otherwise)',
@@ -2800,6 +3236,9 @@ return {
     'when critic.ran is false, the pull request says the critic was not run and gives critic.reason: no adversary attacked this change, and the review is the only independent look',
     'checkOutput tail shows check green and checkPasses is true',
     'undisputedGuardChanges is empty; every entry in disputes has been relayed to the owner, who decides',
+    ...(mergeRoute === 'owner'
+      ? ['mergeRoute is "owner" because guardEdits or disputes are present: clearly route the PR to `merge: owner`; zero-touch `merge: agent` is strictly forbidden']
+      : []),
     'adrSuggested, if set, is written in docs/adr/ in the same PR, under the next free number; the guard lets a new ADR through and asks the owner for one that supersedes another or carries a Relaxes: line',
     'every addition in recordNotes (each new term, Avoid item and ADR) is listed in the pull request under Decisions',
     'every entry in assumptions is listed in the pull request under Conjecture, with its refuter, for the owner to counter',

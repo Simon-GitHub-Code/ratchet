@@ -54,6 +54,7 @@ PAGE = PLUGIN_ROOT / "docs/model/pipeline.md"
     UNREVIEWED,
     COUNTED,
     ROUNDS_KEPT,
+    GUARD_ROUTES_OWNER,
 ) = model.RULES
 
 DIES_FIRST = ["the orchestrator starts a build", "preflight dies"]
@@ -99,6 +100,7 @@ COUNTEREXAMPLES: dict[str, list[str] | None] = {
     UNREVIEWED: None,
     COUNTED: None,
     ROUNDS_KEPT: None,
+    GUARD_ROUTES_OWNER: None,
 }
 FIXED_OVER = [
     "the orchestrator starts a build",
@@ -129,6 +131,14 @@ YOUNG_APPROVED_ISSUE = [
     "review approves with a blocker of its own open",
     "fix-1 is green",
     "review-1 approves",
+]
+GUARD_EDIT_APPROVED = [
+    "the orchestrator starts a build",
+    "preflight is green for a project nobody depends on",
+    "spec needs a guard path changed",
+    "ticket-check finds no gap",
+    "implement is green",
+    "review approves a guard path change nothing covers",
 ]
 
 
@@ -452,6 +462,7 @@ def replays() -> dict[str, world.Played]:
         "measured over": MEASURED_OVER,
         "published approved": PUBLISHED_APPROVED,
         "approved": [model.read(name) for name in PUBLISHED_APPROVED],
+        "guard edit approved": GUARD_EDIT_APPROVED,
     }
     batch = world.play([walked(names) for names in named.values()])
     return dict(zip(named, batch.played, strict=True))
@@ -515,6 +526,22 @@ def test_a_run_in_which_a_role_published_ends_approved_on_the_real_workflow() ->
     assert real.calls == (("review-again", "Review"),)
     assert real.raw["result"]["verdict"] == "approve"
     assert real == replays()["approved"], "the script is handed nothing that says a role published"
+
+
+def test_a_guard_edit_spec_completes_to_an_owner_merge_approval() -> None:
+    real = replays()["guard edit approved"]
+    assert real.calls == (
+        ("preflight", "Preflight"),
+        ("spec", "Spec"),
+        ("ticket-check", "Ticket check"),
+        ("implement", "Implement"),
+        ("review", "Review"),
+    )
+    result = real.raw["result"]
+    assert result["verdict"] == "approve"
+    assert result["mergeRoute"] == "owner"
+    assert result["guardEdits"] == 1
+    assert real.ending.owner_merge is True
 
 
 def globals_read(code: CodeType) -> set[str]:

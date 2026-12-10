@@ -180,7 +180,6 @@ class Stop(Enum):
     NO_TICKET = "no ticket was passed"
     PREFLIGHT = "the preflight is red"
     QUESTION = "a question for the owner"
-    GUARD_EDIT = "a guard path the owner must change"
     TOO_LARGE = "too large"
     DEPARTURE = "a departure from the spec the owner decides"
     QUESTION_AFTER_BUILD = "a question for the owner after a role that builds or judges"
@@ -272,6 +271,7 @@ class Ending:
     unclassified: bool = False
     unquoted_review: bool = False
     review_rounds: bool = False
+    owner_merge: bool = False
 
 
 @dataclass(frozen=True)
@@ -347,7 +347,7 @@ STARTS: dict[Start, State] = {
         started=True, rejudge=True, ending=Ending(Outcome.ERROR, error=REFUSED)
     ),
 }
-SPEC_STOPS = {Spec.ASKS: Stop.QUESTION, Spec.GUARD_EDIT: Stop.GUARD_EDIT}
+SPEC_STOPS = {Spec.ASKS: Stop.QUESTION}
 OVER: dict[Said, Ceiling] = {
     Spec.PRODUCT_OVER: Ceiling.PRODUCT,
     Spec.TESTS_OVER: Ceiling.TESTS,
@@ -499,6 +499,7 @@ def _parked(state: State) -> State:
         unstated=state.moved,
         assumes_role=state.assumed,
         unclassified=state.moved,
+        owner_merge=state.spec is Spec.GUARD_EDIT,
     )
     return _ended(state, ending)
 
@@ -538,7 +539,12 @@ def _review(state: State, action: Action) -> State:
     )
     if action.answer in FIXABLE and state.critic is False and state.rounds < fix_rounds(state):
         return replace(state, awaiting=Role.FIX, reviewed_fix=True)
-    objections = standing(state) | REVIEW_OBJECTIONS[action.answer]
+    review_objections = (
+        frozenset()
+        if state.spec is Spec.GUARD_EDIT and action.answer is Review.APPROVES_GUARD
+        else REVIEW_OBJECTIONS[action.answer]
+    )
+    objections = standing(state) | review_objections
     approved = action.answer not in REFUSALS and not objections
     outcome = Outcome.APPROVE if approved else Outcome.REQUEST_CHANGES
     ending = Ending(
@@ -553,6 +559,7 @@ def _review(state: State, action: Action) -> State:
         carried=state.carried,
         unstated=state.moved,
         assumes_role=state.assumed,
+        owner_merge=state.spec is Spec.GUARD_EDIT,
     )
     return _ended(state, ending)
 
@@ -668,7 +675,10 @@ def evidenced(before: State, name: str, after: State) -> bool:
         return after.awaiting is Role.FIX
     if after.ending is None or after.ending.outcome is not Outcome.APPROVE:
         return True
-    return action.role in REVIEWS and action.answer in APPROVING and before.green is not False
+    clean = action.answer in APPROVING or (
+        before.spec is Spec.GUARD_EDIT and action.answer is Review.APPROVES_GUARD
+    )
+    return action.role in REVIEWS and clean and before.green is not False
 
 
 def bounded(_: State, __: str, after: State) -> bool:
@@ -952,6 +962,14 @@ def rounds_kept(_: State, __: str, after: State) -> bool:
     return ending.review_rounds == after.reviewed_fix
 
 
+def guard_routes_owner(_: State, __: str, after: State) -> bool:
+    """A run whose spec declared guard edits routes every approval to owner merge and never to agent merge."""  # noqa: E501
+    ending = after.ending
+    if after.spec is not Spec.GUARD_EDIT or ending is None or ending.outcome is not Outcome.APPROVE:
+        return True
+    return ending.owner_merge
+
+
 def second_round_kept(before: State, name: str, after: State) -> bool:
     """A new blocker or major after a fix round, which carries no earlier finding, still gets the next round while one is left."""  # noqa: E501
     action = named(name)
@@ -991,6 +1009,7 @@ RULES: dict[str, Callable[[State, str, State], bool]] = {
     "22. no review starts after a finding is parked as still owed": unreviewed,
     "23. a moved finding no role classified is counted in the result": counted,
     "24. the result lists the issues of every review that sent a fix pass": rounds_kept,
+    "25. a spec with guard edits never routes an approved run to agent merge": guard_routes_owner,
 }
 
 
@@ -1030,6 +1049,7 @@ ENDED_AS: dict[str, Callable[[Ending], object]] = {
     "unclassified": lambda ending: ending.unclassified,
     "unquotedReview": lambda ending: ending.unquoted_review,
     "reviewRounds": lambda ending: ending.review_rounds,
+    "ownerMerge": lambda ending: ending.owner_merge,
 }
 NOT_ENDED = Ending(Outcome.ERROR)
 

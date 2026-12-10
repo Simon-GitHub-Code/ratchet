@@ -3154,3 +3154,182 @@ def test_every_preflight_field_accessed_in_pipeline_is_declared_in_preflight_sch
     assert set(companions_schema["properties"]) == set(companions.PIPELINE_ROLES)
     assert all(prop == {"type": "string"} for prop in companions_schema["properties"].values())
     assert '"companions"' in ran["prompts"]["preflight"]
+
+
+def test_guard_edits_ticket_completes_to_green_owner_merge_and_never_agent_merge(
+    tmp_path: Path,
+) -> None:
+    guard_spec = {
+        **SPECIFIED,
+        "guardEdits": [{"path": "lint.toml", "edit": "enable stricter rule"}],
+    }
+    guard_review = {**REVIEW, "guardChanges": ["lint.toml"]}
+    answers = {"implement": IMPLEMENTED, "critique": CRITIQUED, "review": guard_review}
+    ran = _run({"ref": "4"}, preflight=PREFLIGHT, spec=guard_spec, **answers)
+    assert ran["labels"] == ["preflight", "spec", "ticket-check", "implement", "critique", "review"]
+    result = ran["result"]
+    assert result["verdict"] == "approve"
+    assert result["mergeRoute"] == "owner"
+    assert result["guardEdits"] == guard_spec["guardEdits"]
+    assert result["verdictRecord"]["mergeRoute"] == "owner"
+    assert result["verdictRecord"]["guardEdits"] == ["lint.toml"]
+    assert any("merge: owner" in line for line in result["requiredByOrchestrator"])
+    assert "Planned guard-path edits" in ran["prompts"]["implement"]
+    assert "Planned guard-path edits" in ran["prompts"]["review"]
+
+    root = repository(tmp_path, {"guards/manifest.toml": MANIFEST_TOML, "src/a.py": "x = 1\n"})
+    branch(root, "feature/4-expiry")
+    write(root, "src/a.py", "x = 2\n")
+    commit(root, "feat(expiry): planned guard change")
+    assert merge_ready.write_record(root, json.dumps(result["verdictRecord"])) == 0
+    commit(root, "docs(expiry): verdict record")
+    reasons = merge_ready.judge(root, "main", "HEAD")
+    assert merge_ready.verdict(reasons) == merge_ready.OWNER
+    assert any("merge: owner" in r.text for r in reasons)
+
+    sneaky_review = {**REVIEW, "guardChanges": ["lint.toml", "guards/manifest.toml"]}
+    sneaky = _run(
+        {"ref": "4"},
+        preflight=PREFLIGHT,
+        spec=guard_spec,
+        implement=IMPLEMENTED,
+        critique=CRITIQUED,
+        review=sneaky_review,
+    )
+    assert sneaky["result"]["verdict"] == "request_changes"
+    assert sneaky["result"]["undisputedGuardChanges"] == ["guards/manifest.toml"]
+
+
+def test_checkpoints_persist_and_resume_skips_completed_stages(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    answers = {"implement": IMPLEMENTED, "critique": CRITIQUED, "review": REVIEW}
+    crashed = _run(
+        {"ref": "#593", "root": str(root)},
+        preflight=PREFLIGHT,
+        spec=SPECIFIED,
+        implement=IMPLEMENTED,
+        critique=None,
+    )
+    assert "error" in crashed
+    assert crashed["labels"] == ["preflight", "spec", "ticket-check", "implement", "critique"]
+    cp_path = root / ".ratchet" / "runs" / "593.json"
+    assert cp_path.is_file()
+    saved = json.loads(cp_path.read_text(encoding="utf-8"))
+    assert saved["stage"] == "implement"
+
+    resumed = _run(
+        {"ref": "#593", "root": str(root), "resume": True},
+        critique=CRITIQUED,
+        review=REVIEW,
+    )
+    assert resumed["labels"] == ["critique", "review"]
+    assert resumed["result"]["verdict"] == "approve"
+    assert json.loads(cp_path.read_text(encoding="utf-8"))["stage"] == "done"
+
+    high_leverage = {
+        **SPECIFIED,
+        "programDesign": {**SPECIFIED["programDesign"], "addsNewSeam": True},
+    }
+    paused_root = tmp_path / "paused"
+    paused_root.mkdir()
+    paused = _run(
+        {"ref": "88", "root": str(paused_root)},
+        preflight=YOUNG,
+        spec=high_leverage,
+    )
+    assert paused["result"]["designApprovalRequired"] is True
+    assert paused["labels"] == ["preflight", "spec", "ticket-check"]
+    continued = _run(
+        {"ref": "88", "root": str(paused_root), "resume": True, "designApproved": True},
+        **answers,
+    )
+    assert continued["labels"] == ["implement", "review"]
+    assert continued["result"]["verdict"] == "approve"
+
+
+def test_ci_fix_loop_consumes_watch_ci_cards_and_bounds_retries(tmp_path: Path) -> None:
+    transient_card = (
+        "--- failed jobs for #77 (ci) ---\n"
+        "Job: test-shard-1\n"
+        "Step: Run tests\n"
+        "runner lost communication with the server\n"
+    )
+    ci_args = {
+        "ref": "4",
+        "branch": "feature/4-expiry",
+        "root": str(tmp_path),
+        "ciFix": {
+            "slug": "expiry",
+            "specPath": "docs/features/expiry/spec.md",
+            "failureCard": transient_card,
+        },
+    }
+    transient_cleared = {
+        "fixed": True,
+        "transientRetryUsed": True,
+        "filesChanged": [],
+        "checkPasses": True,
+        "checkOutput": "check: green",
+        "remainingFailureCard": "",
+        "disputes": [],
+        "notes": "rerun passed",
+    }
+    ran = _run(ci_args, **{"ci-fix-1": transient_cleared})
+    assert ran["labels"] == ["ci-fix-1"]
+    assert ran["result"]["verdict"] == "approve"
+    assert ran["result"]["ciFix"]["transientRetries"] == 1
+    assert "test-shard-1" in ran["prompts"]["ci-fix-1"]
+    assert "1 automatic transient retry" in ran["prompts"]["ci-fix-1"]
+
+    code_card = "--- failed jobs for #78 (ci) ---\nJob: lint\nStep: Check\nE501 line too long\n"
+    still_red = {
+        "fixed": False,
+        "transientRetryUsed": False,
+        "filesChanged": ["src/a.py"],
+        "checkPasses": False,
+        "checkOutput": "lint failed",
+        "remainingFailureCard": code_card,
+        "disputes": [],
+        "notes": "one more error",
+    }
+    fixed_code = {
+        "fixed": True,
+        "transientRetryUsed": False,
+        "filesChanged": ["src/a.py"],
+        "checkPasses": True,
+        "checkOutput": "check: green",
+        "remainingFailureCard": "",
+        "disputes": [],
+        "notes": "fixed",
+    }
+    repaired = _run(
+        {**ci_args, "ciFix": {**ci_args["ciFix"], "failureCard": code_card}},
+        **{"ci-fix-1": still_red, "ci-fix-2": fixed_code, "review-ci": REVIEW},
+    )
+    assert repaired["labels"] == ["ci-fix-1", "ci-fix-2", "review-ci"]
+    assert repaired["result"]["verdict"] == "approve"
+
+    exhausted = _run(
+        {**ci_args, "ciFix": {**ci_args["ciFix"], "failureCard": code_card}},
+        **{"ci-fix-1": still_red, "ci-fix-2": still_red},
+    )
+    assert exhausted["labels"] == ["ci-fix-1", "ci-fix-2"]
+    assert exhausted["result"]["verdict"] == "request_changes"
+    assert "exhausted" in exhausted["result"]["verdictForcedBy"][0]
+
+
+def test_rejudge_retries_once_on_transient_rebase_failure() -> None:
+    transient_fail = {
+        **IMPLEMENTED,
+        "checkPasses": False,
+        "checkOutput": "fatal: Unable to create .git/index.lock",
+        "notes": "transient lock",
+    }
+    ran = _again(
+        {"conflicts": ["flags.toml"]},
+        reconcile=transient_fail,
+        **{"reconcile-retry": IMPLEMENTED, "review-again": REVIEW},
+    )
+    assert ran["labels"] == ["reconcile", "reconcile-retry", "review-again"]
+    assert ran["result"]["verdict"] == "approve"

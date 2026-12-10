@@ -19,12 +19,15 @@ if TYPE_CHECKING:
     import feature_preflight as preflight
 
 QUEUE = "queue"
+QUARANTINE = "quarantine.json"
 SIZE, QUESTIONS, GUARD, DESIGN = "size", "questions", "guard", "design"
 SPLIT = "split"
 ERRORED = "errored"
 REASON_ROW = re.compile(r"\s*(?:[-*]\s+)?`?([a-z][a-z-]*)`?\s*:")
 MECHANICAL = frozenset({"behind", "moved", "conflict", "gates", "refs", "unproven", ERRORED})
+TRANSIENT = frozenset({"transient", "flake", "ci-flake", "rebase"})
 RETRIES = 3
+TRANSIENT_RETRIES = 2
 
 
 def code_of(line: str) -> str:
@@ -34,6 +37,10 @@ def code_of(line: str) -> str:
 
 def mechanical(reasons: list[str]) -> bool:
     return bool(reasons) and all(code_of(reason) in MECHANICAL for reason in reasons)
+
+
+def transient(reasons: list[str]) -> bool:
+    return bool(reasons) and all(code_of(reason) in TRANSIENT for reason in reasons)
 
 
 def digest(ticket: preflight.Ticket) -> str:
@@ -79,6 +86,42 @@ def tables(value: object) -> list[dict[str, object]]:
 
 def note_path(root: Path, branch: str) -> Path:
     return gatelib.state_dir(root) / QUEUE / "tickets" / f"{branch.replace('/', '-')}.json"
+
+
+def quarantine_path(root: Path) -> Path:
+    return gatelib.state_dir(root) / QUEUE / QUARANTINE
+
+
+def read_quarantine(root: Path) -> dict[str, dict[str, object]]:
+    raw = loaded(gatelib.read_text(quarantine_path(root)))
+    return {k: v for k, v in raw.items() if isinstance(v, dict)}
+
+
+def record_quarantine(root: Path, branch: str, entry: dict[str, object]) -> None:
+    current = read_quarantine(root)
+    current[branch] = entry
+    gatelib.atomic_write(
+        quarantine_path(root),
+        json.dumps(current, indent=2, sort_keys=True) + "\n",
+    )
+
+
+def clear_quarantine(root: Path, branch: str) -> None:
+    path = quarantine_path(root)
+    if not path.is_file():
+        return
+    current = read_quarantine(root)
+    if branch not in current:
+        return
+    del current[branch]
+    gatelib.atomic_write(path, json.dumps(current, indent=2, sort_keys=True) + "\n")
+
+
+def quarantined_hold(root: Path, branch: str, ticket: preflight.Ticket) -> Hold | None:
+    entry = read_quarantine(root).get(branch)
+    if entry is None or edited(entry, ticket):
+        return None
+    return Hold(texts(entry.get("reasons")), [], [])
 
 
 def feature_start_name(branch: str) -> str:
@@ -181,7 +224,7 @@ def met(root: Path, note: dict[str, object], ticket: preflight.Ticket, *, kind: 
 def held(root: Path, branch: str, ticket: preflight.Ticket) -> Hold | None:
     note = read_note(root, branch)
     if note.get("hold") is not True:
-        return None
+        return quarantined_hold(root, branch, ticket)
     kinds = texts(note.get("holds"))
     owes, reviews = texts(note.get("owes")), texts(note.get("reviews"))
     unmet = [kind for kind in kinds if not met(root, note, ticket, kind=kind)]

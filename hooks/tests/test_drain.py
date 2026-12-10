@@ -26,6 +26,7 @@ import merge_ready
 import owed
 import queue_notes
 import triggers
+import unproven
 from tests import servers
 from tests.repos import commit, git, hook_script, repository, share_objects, write
 from tests.test_merge_ready import FUZZ, GATES, GLOSSARY, MANIFEST
@@ -3098,3 +3099,111 @@ def test_open_exposes_shared_build_env_when_binding_declares_shared_reuse(
     expected = str((root / ".shared-cache").resolve())
     assert opened["build_env"] == {"BUILD_CACHE": expected}
     assert Path(expected).is_dir()
+
+
+def test_quarantine_isolates_blocked_ticket_while_sibling_completes(
+    tmp_path: Path, capsys: Out
+) -> None:
+    root = project(tmp_path)
+    assert run(root, "open", ALPHA) == 0
+    assert run(root, "open", GAMMA) == 0
+    capsys.readouterr()
+
+    assert run(root, "quarantine", ALPHA, "--reason", "ci: unfixable test failure") == 0
+    out = capsys.readouterr().out
+    assert "quarantined: " in out
+    assert "ci: unfixable test failure" in out
+
+    q = queue_notes.read_quarantine(root)
+    assert BRANCH_A in q
+    assert q[BRANCH_A]["reasons"] == ["ci: unfixable test failure"]
+
+    drafted = drain.plan(offline(root))
+    by_ref = {entry.ref: entry for entry in drafted.tickets}
+    assert by_ref[ALPHA].state == drain.HELD
+    assert ALPHA not in drafted.start
+    assert by_ref[GAMMA].state == drain.BUILDING
+
+    assert run(root, "check", GAMMA, "--final") == 0
+    build(
+        root,
+        BRANCH_C,
+        {"src/c.py": "C = 1\n", GAMMA: ticket(3, "Gamma", status="resolved")},
+        record=approval("gamma"),
+    )
+    assert run(root, "land", GAMMA) == 0
+    assert BRANCH_C not in queue_notes.read_quarantine(root)
+
+    write(root, ALPHA, ticket(1, "Alpha", "") + "\nupdated\n")
+    commit(root, "docs(tickets): update alpha")
+    assert run(root, "open", ALPHA) == 0
+    assert BRANCH_A not in queue_notes.read_quarantine(root)
+
+    assert run(root, "quarantine", ALPHA) == 0
+    assert queue_notes.read_quarantine(root)[BRANCH_A]["reasons"] == [
+        "quarantined: blocked or failed during drain"
+    ]
+
+
+def test_transient_failure_gets_one_automatic_retry_then_quarantines(
+    tmp_path: Path, capsys: Out
+) -> None:
+    root = project(tmp_path)
+    assert run(root, "open", ALPHA) == 0
+    alpha = drain.preflight.fetch(ALPHA, root, offline(root).tracker)
+    assert alpha is not None
+    reason = "ci-flake: runner lost communication"
+    drain.close(root, alpha, outcome=drain.WAITS, reasons=[reason])
+    assert note(root, BRANCH_A)["attempts"] == 1
+    assert note(root, BRANCH_A)["hold"] is False
+    assert states(root)[BRANCH_A] == drain.BUILDABLE
+
+    drain.close(root, alpha, outcome=drain.WAITS, reasons=[reason])
+    assert note(root, BRANCH_A)["attempts"] == 2
+    assert note(root, BRANCH_A)["hold"] is True
+    entry = next(e for e in drain.plan(offline(root)).tickets if e.branch == BRANCH_A)
+    assert entry.state == drain.HELD
+    assert "1 automatic retry" in entry.why[0]
+    assert BRANCH_A in queue_notes.read_quarantine(root)
+    capsys.readouterr()
+
+
+def test_plan_prioritizes_tier2_fix_ticket_when_tier2_is_red_on_base(
+    tmp_path: Path,
+) -> None:
+    fix_ref = ".scratch/f/issues/04-fix-tier2.md"
+    label_ref = ".scratch/f/issues/05-labeled.md"
+    root = project(
+        tmp_path,
+        **{
+            fix_ref: ticket(4, "Fix red tier 2 mutation check", ""),
+            label_ref: ticket(5, "Other fix", "").replace(
+                "Status: ready-for-agent", "Status: ready-for-agent\n"
+            ),
+        },
+    )
+    tip = git(root, "rev-parse", "main")
+    proof = unproven.Proof(
+        commit=tip,
+        tree=git(root, "rev-parse", "main^{tree}"),
+        status="red",
+        exit=1,
+        seconds=1.0,
+        at=datetime.now(UTC),
+        entry="just check-deep",
+        speaks_for=(tip,),
+        why="exit 1",
+    )
+    drain.merge.record_path(root).write_text(unproven.proof_line(proof), encoding="utf-8")
+
+    drafted = drain.plan(offline(root, concurrency=1))
+    assert drafted.start == (fix_ref,)
+    labeled = drain.preflight.Ticket(
+        ref=label_ref,
+        number=5,
+        title="Other",
+        body="body",
+        labels=("ready-for-agent", "fixes-tier2"),
+        is_open=True,
+    )
+    assert drain.fixes_tier2(labeled) is True
