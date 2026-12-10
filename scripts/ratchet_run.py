@@ -150,6 +150,21 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
         ("--check",),
         "Check harness permission rules match guards/manifest.toml",
     ),
+    "shadow-adopt": (
+        "shadow_mode.py",
+        ("adopt-shadow",),
+        "Baseline a brownfield repository into local-only Ratchet shadow mode",
+    ),
+    "shadow-enforce": (
+        "shadow_mode.py",
+        ("enforce",),
+        "Flip a shadow-mode repository to enforced Ratchet from its recorded baseline",
+    ),
+    "shadow-report": (
+        "shadow_mode.py",
+        ("shadow-report",),
+        "Evaluate and summarize local-only brownfield shadow-mode findings",
+    ),
     "snapshots": ("snapshots.py", ("--write",), "Write effective tool config snapshots"),
     "snapshots-check": (
         "snapshots.py",

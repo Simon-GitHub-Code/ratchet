@@ -20,6 +20,10 @@ use ratchet_core::runner::{
     list_disputes, recommend_next, run_audit, run_bites, run_doctor, run_gates, run_status,
     run_watch_ci,
 };
+use ratchet_core::shadow::{
+    EnforceOptions, ShadowAdoptOptions, ShadowReportOptions, adopt_shadow, enforce_shadow,
+    shadow_report,
+};
 use ratchet_core::telemetry::{
     append_event, compute_stats, default_telemetry_dir, infer_repo_name, ingest_repo_local,
     now_epoch_secs, parse_event_json, read_events,
@@ -44,7 +48,9 @@ Commands:
   status [--json]                          Show concise repository ratchet status
   dispute [--list | --new <s> --reason <t>]  List or create dispute records
   docs [--write]                           Render read-only binding.md from ratchet.toml
-  adopt [--repo <d>] [--pack <id>] [--apply] [--force] [--json]  Adopt 5-minute Instant Floor
+  adopt [--repo <d>] [--pack <id>] [--shadow] [--apply] [--force] [--json]  Adopt Instant Floor or Shadow Mode
+  shadow-report [--repo <d>] [--since-commits <n>] [--eval] [--json]        Aggregate local shadow-mode report
+  enforce [--repo <d>] [--branch <b>] [--apply] [--dry-run] [--json]        Flip shadow mode to enforced Ratchet
   safeguard [--repo <d>] [--trigger <t>] [--apply] [--json]      Materialize owed safeguards
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
@@ -568,51 +574,232 @@ fn run_docs_command(
     }
 }
 
-fn run_adopt_command(
+#[derive(PartialEq, Eq)]
+enum AdoptMode {
+    Floor,
+    Shadow,
+}
+
+struct AdoptCliArgs {
+    repo: PathBuf,
+    registry: PathBuf,
+    pack_id: Option<String>,
+    mode: AdoptMode,
+    coverage: Option<f64>,
+    max_cyclomatic: Option<u64>,
+    test_count: Option<u64>,
+    apply: bool,
+    force: bool,
+    json_mode: bool,
+}
+
+fn parse_adopt_numeric<T: std::str::FromStr>(
     args: &[&str],
-    cwd: &Path,
-    stdout: &mut dyn Write,
+    index: usize,
+    flag: &str,
+    expected: &str,
     stderr: &mut dyn Write,
-) -> ExitCode {
-    let mut repo = cwd.to_path_buf();
-    let mut registry = cwd.join("packs");
-    let mut pack_id: Option<String> = None;
-    let mut apply = false;
-    let mut force = false;
-    let mut json_mode = false;
+) -> Option<T> {
+    let Some(val) = args.get(index + 1) else {
+        let _ = writeln!(stderr, "ratchet adopt: {flag} requires {expected}");
+        return None;
+    };
+    let Ok(parsed) = val.parse::<T>() else {
+        let _ = writeln!(stderr, "ratchet adopt: invalid {flag} '{val}'");
+        return None;
+    };
+    Some(parsed)
+}
+
+fn parse_adopt_args(args: &[&str], cwd: &Path, stderr: &mut dyn Write) -> Option<AdoptCliArgs> {
+    let mut parsed = AdoptCliArgs {
+        repo: cwd.to_path_buf(),
+        registry: cwd.join("packs"),
+        pack_id: None,
+        mode: AdoptMode::Floor,
+        coverage: None,
+        max_cyclomatic: None,
+        test_count: None,
+        apply: false,
+        force: false,
+        json_mode: false,
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i] {
             "--repo" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet adopt: --repo requires a directory");
-                    return ExitCode::Usage;
+                    return None;
                 };
-                repo = PathBuf::from(val);
+                parsed.repo = PathBuf::from(val);
                 i += 2;
             }
             "--registry" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet adopt: --registry requires a directory");
-                    return ExitCode::Usage;
+                    return None;
                 };
-                registry = PathBuf::from(val);
+                parsed.registry = PathBuf::from(val);
                 i += 2;
             }
             "--pack" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet adopt: --pack requires a pack id");
-                    return ExitCode::Usage;
+                    return None;
                 };
-                pack_id = Some((*val).to_owned());
+                parsed.pack_id = Some((*val).to_owned());
+                i += 2;
+            }
+            "--shadow" => {
+                parsed.mode = AdoptMode::Shadow;
+                i += 1;
+            }
+            "--coverage" => {
+                parsed.coverage = Some(parse_adopt_numeric(
+                    args,
+                    i,
+                    "--coverage",
+                    "a percentage",
+                    stderr,
+                )?);
+                i += 2;
+            }
+            "--max-cyclomatic" => {
+                parsed.max_cyclomatic = Some(parse_adopt_numeric(
+                    args,
+                    i,
+                    "--max-cyclomatic",
+                    "an integer",
+                    stderr,
+                )?);
+                i += 2;
+            }
+            "--test-count" => {
+                parsed.test_count = Some(parse_adopt_numeric(
+                    args,
+                    i,
+                    "--test-count",
+                    "an integer",
+                    stderr,
+                )?);
                 i += 2;
             }
             "--apply" => {
-                apply = true;
+                parsed.apply = true;
                 i += 1;
             }
             "--force" => {
-                force = true;
+                parsed.force = true;
+                i += 1;
+            }
+            "--json" => {
+                parsed.json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet adopt: unexpected argument '{other}'");
+                return None;
+            }
+        }
+    }
+    Some(parsed)
+}
+
+fn run_adopt_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let Some(cli) = parse_adopt_args(args, cwd, stderr) else {
+        return ExitCode::Usage;
+    };
+    if cli.mode == AdoptMode::Shadow {
+        let opts = ShadowAdoptOptions {
+            pack_id: cli.pack_id,
+            apply: cli.apply,
+            force: cli.force,
+            coverage: cli.coverage,
+            max_cyclomatic: cli.max_cyclomatic,
+            test_count: cli.test_count,
+        };
+        return match adopt_shadow(&cli.repo, &cli.registry, &opts) {
+            Ok(report) => {
+                if cli.json_mode {
+                    write_line(stdout, &report.to_json())
+                } else {
+                    write_text(stdout, &report.format_text())
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet adopt: {err}");
+                ExitCode::Error
+            }
+        };
+    }
+    let opts = AdoptOptions {
+        pack_id: cli.pack_id,
+        apply: cli.apply,
+        force: cli.force,
+    };
+    match adopt_instant_floor(&cli.repo, &cli.registry, &opts) {
+        Ok(report) => {
+            if cli.json_mode {
+                write_line(stdout, &report.to_json())
+            } else {
+                write_text(stdout, &report.format_text())
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet adopt: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
+fn run_shadow_report_command(
+    args: &[&str],
+    cwd: &Path,
+    executor: &dyn CommandExecutor,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut repo = cwd.to_path_buf();
+    let mut since_commits: usize = 0;
+    let mut eval = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet shadow-report: --repo requires a directory");
+                    return ExitCode::Usage;
+                };
+                repo = PathBuf::from(val);
+                i += 2;
+            }
+            "--since-commits" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet shadow-report: --since-commits requires an integer"
+                    );
+                    return ExitCode::Usage;
+                };
+                let Ok(parsed) = val.parse::<usize>() else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet shadow-report: invalid --since-commits '{val}'"
+                    );
+                    return ExitCode::Usage;
+                };
+                since_commits = parsed;
+                i += 2;
+            }
+            "--eval" => {
+                eval = true;
                 i += 1;
             }
             "--json" => {
@@ -620,17 +807,19 @@ fn run_adopt_command(
                 i += 1;
             }
             other => {
-                let _ = writeln!(stderr, "ratchet adopt: unexpected argument '{other}'");
+                let _ = writeln!(
+                    stderr,
+                    "ratchet shadow-report: unexpected argument '{other}'"
+                );
                 return ExitCode::Usage;
             }
         }
     }
-    let opts = AdoptOptions {
-        pack_id,
-        apply,
-        force,
+    let opts = ShadowReportOptions {
+        since_commits,
+        eval,
     };
-    match adopt_instant_floor(&repo, &registry, &opts) {
+    match shadow_report(&repo, &opts, executor) {
         Ok(report) => {
             if json_mode {
                 write_line(stdout, &report.to_json())
@@ -639,7 +828,82 @@ fn run_adopt_command(
             }
         }
         Err(err) => {
-            let _ = writeln!(stderr, "ratchet adopt: {err}");
+            let _ = writeln!(stderr, "ratchet shadow-report: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
+fn run_enforce_command(
+    args: &[&str],
+    cwd: &Path,
+    executor: &dyn CommandExecutor,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut repo = cwd.to_path_buf();
+    let mut branch: Option<String> = None;
+    let mut apply = false;
+    let mut dry_run = false;
+    let mut open_pr = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet enforce: --repo requires a directory");
+                    return ExitCode::Usage;
+                };
+                repo = PathBuf::from(val);
+                i += 2;
+            }
+            "--branch" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet enforce: --branch requires a branch name");
+                    return ExitCode::Usage;
+                };
+                branch = Some((*val).to_owned());
+                i += 2;
+            }
+            "--apply" => {
+                apply = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--open-pr" => {
+                open_pr = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet enforce: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let opts = EnforceOptions {
+        branch,
+        apply,
+        dry_run,
+        open_pr,
+    };
+    match enforce_shadow(&repo, &opts, executor) {
+        Ok(report) => {
+            if json_mode {
+                write_line(stdout, &report.to_json())
+            } else {
+                write_text(stdout, &report.format_text())
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet enforce: {err}");
             ExitCode::Error
         }
     }
@@ -1333,6 +1597,10 @@ pub fn run_in_dir(
         ["dispute", rest @ ..] => run_dispute_command(rest, cwd, stdout, stderr),
         ["docs", rest @ ..] => run_docs_command(rest, cwd, stdout, stderr),
         ["adopt", rest @ ..] => run_adopt_command(rest, cwd, stdout, stderr),
+        ["shadow-report", rest @ ..] => {
+            run_shadow_report_command(rest, cwd, executor, stdout, stderr)
+        }
+        ["enforce", rest @ ..] => run_enforce_command(rest, cwd, executor, stdout, stderr),
         ["safeguard", rest @ ..] => run_safeguard_command(rest, cwd, stdout, stderr),
         ["migrate", rest @ ..] => run_migrate_command(rest, cwd, stdout, stderr),
         ["pack", rest @ ..] => run_pack_command(rest, cwd, stdout, stderr),
@@ -2358,6 +2626,166 @@ tool = "demo"
         );
         assert_eq!(c, ExitCode::Ok);
         assert!(out.contains("repo=app"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_cli_usage_errors() {
+        let dir = temp_workspace("shadow-usage");
+        let sys = SystemExecutor;
+        for bad in [
+            &["adopt", "--shadow", "--coverage"][..],
+            &["adopt", "--shadow", "--coverage", "nope"][..],
+            &["adopt", "--shadow", "--max-cyclomatic"][..],
+            &["adopt", "--shadow", "--max-cyclomatic", "nope"][..],
+            &["adopt", "--shadow", "--test-count"][..],
+            &["adopt", "--shadow", "--test-count", "nope"][..],
+            &["shadow-report", "--repo"][..],
+            &["shadow-report", "--since-commits"][..],
+            &["shadow-report", "--since-commits", "nope"][..],
+            &["shadow-report", "--bogus"][..],
+            &["enforce", "--repo"][..],
+            &["enforce", "--branch"][..],
+            &["enforce", "--bogus"][..],
+        ] {
+            let (code, _, err) = invoke_dir(bad, &dir, &sys);
+            assert_eq!(code, ExitCode::Usage, "expected Usage for {bad:?}");
+            assert_ne!(err, "");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shadow_adopt_report_and_enforce_commands_end_to_end() {
+        let dir = temp_workspace("shadow-cli");
+        let repo = dir.join("brownfield");
+        let _ = fs::create_dir_all(repo.join("src"));
+        let _ = fs::write(repo.join("src/app.py"), "# legacy\ndef f(x):\n  return x\n");
+        let _ = fs::write(
+            repo.join("coverage.xml"),
+            "<coverage line-rate=\"0.62\"/>\n",
+        );
+        let registry = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("packs");
+        let repo_s = repo.to_string_lossy().into_owned();
+        let reg_s = registry.to_string_lossy().into_owned();
+        let sys = SystemExecutor;
+
+        let (bad_cov, _, bad_cov_err) = invoke_dir(
+            &[
+                "adopt",
+                "--repo",
+                &repo_s,
+                "--registry",
+                &reg_s,
+                "--shadow",
+                "--coverage",
+                "150",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(bad_cov, ExitCode::Error);
+        assert!(bad_cov_err.contains("coverage"));
+
+        let (c0, out0, _) = invoke_dir(
+            &[
+                "adopt",
+                "--repo",
+                &repo_s,
+                "--registry",
+                &reg_s,
+                "--shadow",
+                "--coverage",
+                "62",
+                "--max-cyclomatic",
+                "12",
+                "--test-count",
+                "3",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c0, ExitCode::Ok);
+        assert!(out0.contains("\"mode\":\"shadow\""));
+
+        let (c1, out1, _) = invoke_dir(
+            &[
+                "adopt",
+                "--repo",
+                &repo_s,
+                "--registry",
+                &reg_s,
+                "--shadow",
+                "--apply",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c1, ExitCode::Ok);
+        assert!(out1.contains("adopted shadow mode"));
+
+        let (r0, rout0, _) = invoke_dir(
+            &[
+                "shadow-report",
+                "--repo",
+                &repo_s,
+                "--since-commits",
+                "0",
+                "--eval",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(r0, ExitCode::Ok);
+        assert!(rout0.contains("\"would_auto_merge\""));
+
+        let (r1, rout1, _) = invoke_dir(&["shadow-report", "--repo", &repo_s], &dir, &sys);
+        assert_eq!(r1, ExitCode::Ok);
+        assert!(rout1.contains("ratchet shadow-report"));
+
+        let missing_s = dir.join("missing").to_string_lossy().into_owned();
+        let (rmiss, _, rmiss_err) =
+            invoke_dir(&["shadow-report", "--repo", &missing_s], &dir, &sys);
+        assert_eq!(rmiss, ExitCode::Error);
+        assert!(rmiss_err.contains("ratchet shadow-report:"));
+
+        let (e0, eout0, _) = invoke_dir(
+            &[
+                "enforce",
+                "--repo",
+                &repo_s,
+                "--branch",
+                "ratchet/enforce",
+                "--dry-run",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(e0, ExitCode::Ok);
+        assert!(eout0.contains("\"applied\":false"));
+
+        let ok_stub = StubExec {
+            code: 0,
+            out: String::from("ok\n"),
+        };
+        let (e1, eout1, _) = invoke_dir(
+            &["enforce", "--repo", &repo_s, "--apply", "--open-pr"],
+            &dir,
+            &ok_stub,
+        );
+        assert_eq!(e1, ExitCode::Ok);
+        assert!(eout1.contains("ratchet enforce: enforced"));
+
+        let (e2, _, e2_err) = invoke_dir(&["enforce", "--repo", &repo_s], &dir, &sys);
+        assert_eq!(e2, ExitCode::Error);
+        assert!(e2_err.contains("not currently in shadow mode"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
