@@ -14,6 +14,8 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.name }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { fetch-depth: 0 }
@@ -51,3 +53,93 @@ jobs:
             exit 0
           fi
           gh release create "$tag" --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+  build-binaries:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset_target: linux-x86_64
+            rust_target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            smoke: true
+          - asset_target: linux-aarch64
+            rust_target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            smoke: true
+          - asset_target: macos-aarch64
+            rust_target: aarch64-apple-darwin
+            os: macos-15
+            smoke: true
+          - asset_target: macos-x86_64
+            rust_target: x86_64-apple-darwin
+            os: macos-15
+            smoke: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 2026-11-15
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.asset_target }}
+      - env:
+          TAG: ${{ needs.release.outputs.tag }}
+          ASSET_TARGET: ${{ matrix.asset_target }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          SMOKE: ${{ matrix.smoke }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          cargo build --release --locked --target "$RUST_TARGET" --bin ratchet
+          bin_path="target/${RUST_TARGET}/release/ratchet"
+          if [ "$SMOKE" = "true" ]; then
+            "$bin_path" --version
+            "$bin_path" self-check
+          fi
+          mkdir -p dist
+          asset="ratchet-${ver}-${ASSET_TARGET}.tar.gz"
+          tar -C "target/${RUST_TARGET}/release" -czf "dist/${asset}" ratchet
+          python3 - "$asset" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          asset = sys.argv[1]
+          digest = hashlib.sha256((Path("dist") / asset).read_bytes()).hexdigest()
+          (Path("dist") / f"{asset}.sha256").write_text(f"{digest}  {asset}\n", encoding="utf-8")
+          PY
+          python3 scripts/ratchet_bin.py verify "dist/${asset}" "dist/${asset}.sha256" "$asset"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: binary-${{ matrix.asset_target }}
+          path: dist/*
+  publish-binaries:
+    needs: [release, build-binaries]
+    if: needs.release.outputs.tag != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          LC_ALL=C cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber

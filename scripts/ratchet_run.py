@@ -101,6 +101,7 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
         (),
         "Judge mutation outcomes against the survivor register",
     ),
+    "native-bin": ("ratchet_bin.py", (), "Resolve or verify the compiled Ratchet CLI binary"),
     "owed": ("owed.py", (), "Inspect and manage the upgrade owed ledger"),
     "parallel": ("parallel.py", (), "Run tier gates in parallel with timing and summaries"),
     "parser-fuzz": ("parser_fuzz.py", (), "Run adversarial parser fuzzing inputs"),

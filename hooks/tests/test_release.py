@@ -419,3 +419,11 @@ def test_pyproject_version_matches_plugin_manifest() -> None:
         "version"
     ]
     assert pyproject_ver == manifest_ver
+
+
+def test_cargo_workspace_version_matches_plugin_manifest() -> None:
+    manifest_ver = json.loads((PLUGIN_ROOT / MANIFEST).read_text("utf-8"))["version"]
+    cargo_ver = tomllib.loads((PLUGIN_ROOT / "Cargo.toml").read_text("utf-8"))["workspace"][
+        "package"
+    ]["version"]
+    assert cargo_ver == manifest_ver

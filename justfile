@@ -100,6 +100,19 @@ bite:
 lowered-smoke:
     python3 scripts/lowered.py
 
+rust-lint:
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets -- -D warnings
+
+rust-test:
+    cargo test --workspace
+
+rust-cov:
+    cargo llvm-cov --workspace --fail-under-lines 100
+
+rust-build:
+    cargo build --release --locked --bin ratchet
+
 first-hour plugin dir *flags:
     uv run evals/first-hour/run.py run --plugin {{plugin}} --dir {{dir}} {{flags}}
 

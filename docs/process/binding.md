@@ -19,6 +19,9 @@ This repository holds the Ratchet plugin itself and dogfoods the method's tiered
 | template conformance self-test | conformance | 1 | `scripts/conformance.py` | `just conformance-self-test` |
 | threshold lowering check | lowered | 1 | `quality/thresholds.toml` | `just lowered-smoke` |
 | shipped gate bite proof | bite | 1 | `scripts/bite.py` | `just bite` |
+| Rust lint and formatting | cargo fmt and clippy | 0 | `Cargo.toml` | `just rust-lint` |
+| Rust unit and CLI tests | cargo test | 1 | `Cargo.toml` | `just rust-test` |
+| Rust line coverage | cargo llvm-cov | 1 | 100% lines | `just rust-cov` |
 
 ## Speed
 
