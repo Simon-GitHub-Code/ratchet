@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import gatelib
+import runrecord
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -14,45 +19,161 @@ if TYPE_CHECKING:
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = PLUGIN_ROOT / "scripts"
 HOOKS_DIR = PLUGIN_ROOT / "hooks"
+TIMED_BY_RUNNER_ENV = "RATCHET_TIMED_BY_RUNNER"
+BUDGET_GROUP_ENV = "RATCHET_BUDGET_GROUP"
+SELF_TIMED_COMMANDS = frozenset({"parallel", "budget", "ci-jobs"})
+
+REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
+    "acceptance": ("acceptance.py", (), "Run acceptance checks against the served deliverable"),
+    "already-proven": ("already_proven.py", (), "Check whether a commit is already proven in CI"),
+    "audit": ("audit.py", (), "Run a read-only compliance scorecard across the repository"),
+    "bite": ("bite.py", (), "Verify built-in plugin gates bite on planted faults"),
+    "bite-all": ("project_bite.py", (), "Run every bound gate bite proof"),
+    "bite-changed": ("project_bite.py", ("--changed",), "Run bite proofs for changed gates"),
+    "bite-one": ("project_bite.py", ("--gate",), "Run bite proofs for named gates"),
+    "bite-plantable": (
+        "project_bite.py",
+        ("--check-plantable",),
+        "Verify every registered bite fault is statically plantable",
+    ),
+    "budget": ("budget.py", (), "Time a gate and judge it against quality/thresholds.toml"),
+    "build-cache": ("build_cache.py", (), "Seed, inherit, or probe warm build caches"),
+    "changed": ("changed.py", (), "Run a command with the merge base substituted for {base}"),
+    "changed-tests": ("changed_tests.py", (), "Run tests impacted by changes since the merge base"),
+    "change-size": ("change_size.py", (), "Check diff file and line counts against size ceilings"),
+    "ci-jobs": ("ci_jobs.py", (), "Compute and run CI tier job groups"),
+    "comments": ("comments.py", (), "Check changed files for prose comments"),
+    "commits": ("commits.py", (), "Check commit subjects against the repository convention"),
+    "conformance": ("conformance.py", (".",), "Check repository conformance to the Ratchet method"),
+    "coverage-groups": (
+        "coverage_groups.py",
+        (),
+        "Check or ratchet coverage groups against a coverage report",
+    ),
+    "drain": ("drain.py", (), "Drain queued feature worktrees through the merge judge"),
+    "drift": ("drift.py", (), "Check repository docs and bindings for drift"),
+    "feature-preflight": (
+        "feature_preflight.py",
+        (),
+        "Verify repository readiness before starting a feature",
+    ),
+    "flags": ("flags.py", (), "Validate declared feature flags in flags.toml"),
+    "flags-expired": (
+        "flags.py",
+        ("--expired",),
+        "Check for feature flags past their removal date",
+    ),
+    "forge-runs": ("forge_runs.py", (), "Inspect CI run status and loop budgets on the forge"),
+    "gate-cache": ("gate_cache.py", (), "Run a local gate with content-addressed caching"),
+    "hooks-install": ("hooks_install.py", (), "Install commit hooks for the repository"),
+    "hooks-installed": ("hooks_installed.py", (), "Verify commit hooks are installed and answer"),
+    "incidents": ("conformance.py", ("--incidents", "."), "Check incident records against bites"),
+    "junit-slice": ("junit_slice.py", (), "Verify safeguard test subsets from a JUnit XML report"),
+    "lane": ("lane.py", (), "Manage worktree execution lanes"),
+    "load-smoke": ("load_smoke.py", (), "Run concurrent HTTP smoke requests against a service"),
+    "markers": ("markers.py", (), "Check that marker comment counts did not rise"),
+    "markers-staged": (
+        "markers.py",
+        ("--staged",),
+        "Check staged changes so marker comment counts do not rise",
+    ),
+    "merge": ("merge.py", (), "Merge a verified branch through the merge judge"),
+    "merge-ready": ("merge_ready.py", (), "Judge whether a branch is ready to merge"),
+    "mutation-plan": ("mutation_plan.py", (), "Plan and shard mutation targets"),
+    "mutation-survivors": (
+        "mutation_survivors.py",
+        (),
+        "Judge mutation outcomes against the survivor register",
+    ),
+    "owed": ("owed.py", (), "Inspect and manage the upgrade owed ledger"),
+    "parallel": ("parallel.py", (), "Run tier gates in parallel with timing and summaries"),
+    "parser-fuzz": ("parser_fuzz.py", (), "Run adversarial parser fuzzing inputs"),
+    "pins": ("pins.py", (), "Check workflow actions and images are pinned by digest"),
+    "plugin-pin": ("plugin_pin.py", (), "Verify the active plugin tree matches binding.md"),
+    "prose": ("prose.py", (), "Check docs and comments against GLOSSARY.md avoid terms"),
+    "ratchet-lowered": ("lowered.py", (), "Verify no threshold in quality/thresholds.toml fell"),
+    "red-gates": ("red_gates.py", (), "Inspect failing gates from recent timing records"),
+    "report": ("report.py", (), "Produce and share a single-run report across reader gates"),
+    "route": ("route.py", (), "Compute the next recommended action for this repository"),
+    "run-time": ("run_time.py", (), "Inspect recorded run durations from timing records"),
+    "settings": ("settings_rules.py", ("--write",), "Write harness permission rules from manifest"),
+    "settings-check": (
+        "settings_rules.py",
+        ("--check",),
+        "Check harness permission rules match guards/manifest.toml",
+    ),
+    "snapshots": ("snapshots.py", ("--write",), "Write effective tool config snapshots"),
+    "snapshots-check": (
+        "snapshots.py",
+        ("--check",),
+        "Check effective tool configs match quality/snapshots/",
+    ),
+    "split": ("split.py", (), "Check whether a feature ticket should split"),
+    "staged-router": ("staged_router.py", (), "Filter staged files and route pre-commit commands"),
+    "suppressions": ("suppressions.py", (), "Check suppression directives did not rise"),
+    "suppressions-staged": (
+        "suppressions.py",
+        ("--staged",),
+        "Check staged changes so suppression directives do not rise",
+    ),
+    "tcp-fault-proxy": ("tcp_fault_proxy.py", (), "Inject TCP faults for storage resilience tests"),
+    "telemetry-sink": ("telemetry_sink.py", (), "Capture and verify OTLP telemetry spans and logs"),
+    "test-counts": ("test_counts.py", (), "Verify collected test counts did not fall"),
+    "test-stability": ("test_stability.py", (), "Run tests shuffled with fresh seeds"),
+    "tier2-projection": ("tier2_projection.py", (), "Project tier 2 suite runtime"),
+    "timed": ("timed.py", (), "Run a command in its own process group under a timeout"),
+    "triggers": ("triggers.py", (), "Check code triggers for owed safeguards and reviews"),
+    "upgrade": ("upgrade.py", (), "Plan or apply Ratchet plugin upgrades"),
+    "watch-ci": ("watch_ci.py", (), "Watch forge CI runs for the active branch"),
+    "with-pgroup": ("with_pgroup.py", (), "Run a command in a dedicated process group"),
+    "with-service": ("with_service.py", (), "Boot a service on a free port and run a probe"),
+}
 
 COMMANDS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "plugin-pin": ("plugin_pin.py", ()),
-    "ratchet-lowered": ("lowered.py", ()),
-    "settings-check": ("settings_rules.py", ("--check",)),
-    "settings": ("settings_rules.py", ("--write",)),
-    "conformance": ("conformance.py", (".",)),
-    "triggers": ("triggers.py", ()),
-    "incidents": ("conformance.py", ("--incidents", ".")),
-    "merge-ready": ("merge_ready.py", ()),
-    "merge": ("merge.py", ()),
-    "hooks-installed": ("hooks_installed.py", ()),
-    "hooks-install": ("hooks_install.py", ()),
-    "snapshots": ("snapshots.py", ("--write",)),
-    "snapshots-check": ("snapshots.py", ("--check",)),
-    "suppressions": ("suppressions.py", ()),
-    "suppressions-staged": ("suppressions.py", ("--staged",)),
-    "flags": ("flags.py", ()),
-    "flags-expired": ("flags.py", ("--expired",)),
-    "commits": ("commits.py", ()),
-    "markers": ("markers.py", ()),
-    "markers-staged": ("markers.py", ("--staged",)),
-    "prose": ("prose.py", ()),
-    "change-size": ("change_size.py", ()),
-    "bite-all": ("project_bite.py", ()),
-    "bite-changed": ("project_bite.py", ("--changed",)),
-    "bite-one": ("project_bite.py", ("--gate",)),
-    "bite-plantable": ("project_bite.py", ("--check-plantable",)),
-    "audit": ("audit.py", ()),
-    "route": ("route.py", ()),
-    "upgrade": ("upgrade.py", ()),
-    "parallel": ("parallel.py", ()),
-    "ci-jobs": ("ci_jobs.py", ()),
-    "budget": ("budget.py", ()),
-    "with-pgroup": ("with_pgroup.py", ()),
-    "staged-router": ("staged_router.py", ()),
-    "mutation-plan": ("mutation_plan.py", ()),
-    "test-counts": ("test_counts.py", ()),
+    name: (script, defaults) for name, (script, defaults, _desc) in REGISTRY.items()
 }
+
+DESCRIPTIONS: dict[str, str] = {
+    **{name: desc for name, (_script, _defaults, desc) in REGISTRY.items()},
+    "guard-diff": "List guard paths changed since the merge base",
+}
+
+SIMPLIFY_ALLOW = frozenset(
+    {
+        "ratchet-lowered",
+        "settings-check",
+        "settings",
+        "conformance",
+        "triggers",
+        "incidents",
+        "merge-ready",
+        "merge",
+        "hooks-installed",
+        "hooks-install",
+        "snapshots",
+        "snapshots-check",
+        "suppressions",
+        "suppressions-staged",
+        "flags",
+        "flags-expired",
+        "commits",
+        "markers",
+        "markers-staged",
+        "prose",
+        "change-size",
+        "bite-one",
+    }
+)
+
+
+def plugin_version(plugin_root: Path = PLUGIN_ROOT) -> str:
+    manifest = plugin_root / ".claude-plugin" / "plugin.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unknown"
+    version = data.get("version")
+    return version if isinstance(version, str) and version else "unknown"
 
 
 def resolve_command(name: str, extra: Sequence[str]) -> list[str] | None:
@@ -77,24 +198,6 @@ def resolve_command(name: str, extra: Sequence[str]) -> list[str] | None:
     return [sys.executable, "-E", "-s", str(SCRIPTS_DIR / script), *defaults, *extra]
 
 
-SIMPLIFY_SKIP = frozenset(
-    {
-        "plugin-pin",
-        "bite-all",
-        "bite-changed",
-        "bite-plantable",
-        "parallel",
-        "ci-jobs",
-        "budget",
-        "audit",
-        "route",
-        "upgrade",
-        "with-pgroup",
-        "staged-router",
-        "mutation-plan",
-        "test-counts",
-    }
-)
 RATCHET_RUN_DECL = "ratchet_run := plugin_py + ' \"' + ratchet_plugin + '/scripts/ratchet_run.py\"'"
 GUARD_DIFF_LINE = (
     "{{plugin_py}} -P -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -107,7 +210,7 @@ SIMPLIFY_ORDER: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
         (
             (name, script, defaults)
             for name, (script, defaults) in COMMANDS.items()
-            if name not in SIMPLIFY_SKIP
+            if name in SIMPLIFY_ALLOW
         ),
         key=lambda item: (-len(item[2]), item[0]),
     )
@@ -172,37 +275,119 @@ def _run_simplify(args: Sequence[str]) -> int:
     return 0
 
 
-def format_list() -> str:
-    names = sorted((*COMMANDS, "guard-diff"))
-    return "\n".join(names) + "\n"
+def format_list(*, indent: str = "") -> str:
+    names = sorted(DESCRIPTIONS)
+    width = max(len(name) for name in names)
+    return "\n".join(f"{indent}{name:<{width}}  {DESCRIPTIONS[name]}" for name in names) + "\n"
 
 
-def main(argv: Sequence[str]) -> int:
-    args = list(argv[1:])
+def _target_root(extra: Sequence[str]) -> Path:
+    for idx, arg in enumerate(extra):
+        if arg == "--root" and idx + 1 < len(extra):
+            return Path(extra[idx + 1]).resolve()
+        if arg.startswith("--root="):
+            return Path(arg.split("=", 1)[1]).resolve()
+    return Path.cwd().resolve()
+
+
+def _timing_destination(
+    name: str,
+    root: Path,
+    *,
+    explicit: Path | None,
+    disabled: bool,
+) -> Path | None:
+    if disabled or name in SELF_TIMED_COMMANDS:
+        return None
+    if explicit is not None:
+        return explicit if explicit.is_absolute() else (root / explicit)
+    if os.environ.get(TIMED_BY_RUNNER_ENV) or os.environ.get(BUDGET_GROUP_ENV):
+        return None
+    in_repo = (
+        (root / ".git").exists()
+        or (root / gatelib.STATE).is_dir()
+        or (root / gatelib.BINDING).is_file()
+    )
+    return root / runrecord.TIMING if in_repo else None
+
+
+def record_timing(dest: Path, *, key: str, seconds: float, exit_code: int, root: Path) -> None:
+    record: dict[str, object] = {
+        "key": key,
+        "seconds": round(seconds, 3),
+        "ceiling": None,
+        "status": "unbounded" if exit_code == 0 else "failed",
+        "exit": exit_code,
+        "standalone": True,
+        **runrecord.stamp(root),
+    }
+    runrecord.append(dest, record, root=root, who="ratchet-run")
+
+
+def _parse_leading_options(args: list[str]) -> tuple[Path | None, bool, list[str], str | None]:
+    explicit_timing: Path | None = None
+    no_timing = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--no-timing":
+            no_timing = True
+            index += 1
+        elif arg == "--timing":
+            if index + 1 >= len(args):
+                return None, False, [], "ratchet-run: --timing requires a path\n"
+            explicit_timing = Path(args[index + 1])
+            index += 2
+        elif arg.startswith("--timing="):
+            explicit_timing = Path(arg.split("=", 1)[1])
+            index += 1
+        else:
+            break
+    return explicit_timing, no_timing, args[index:], None
+
+
+def _handle_meta(args: list[str]) -> int | None:
     if not args or args[0] in ("-h", "--help"):
         sys.stdout.write(
-            "usage: ratchet_run.py [--list | --simplify-justfile PATH [--check]]"
-            " <command> [args...]\n\n"
-            "Available commands:\n"
-            + "\n".join(f"  {name}" for name in sorted((*COMMANDS, "guard-diff")))
-            + "\n"
+            "usage: ratchet_run.py [--version | --list | --simplify-justfile PATH [--check]]"
+            " [--timing PATH | --no-timing] <command> [args...]\n\n"
+            "Available commands:\n" + format_list(indent="  ")
         )
+        return 0
+    if args[0] in ("-V", "--version"):
+        sys.stdout.write(f"ratchet {plugin_version()}\n")
         return 0
     if args[0] == "--list":
         sys.stdout.write(format_list())
         return 0
     if args[0] == "--simplify-justfile" and args[1:]:
         return _run_simplify(args[1:])
+    return None
+
+
+def main(argv: Sequence[str]) -> int:
+    explicit_timing, no_timing, args, opt_err = _parse_leading_options(list(argv[1:]))
+    if opt_err is not None:
+        sys.stderr.write(opt_err)
+        return 2
+    meta_exit = _handle_meta(args)
+    if meta_exit is not None:
+        return meta_exit
     name, extra = args[0], args[1:]
     cmd = resolve_command(name, extra)
     if cmd is None:
         sys.stderr.write(f"ratchet-run: unknown command '{name}' (use --list)\n")
         return 2
     env = {**os.environ, "RATCHET_PLUGIN_DIR": str(PLUGIN_ROOT)}
+    started = time.monotonic()
     completed = subprocess.run(cmd, env=env, check=False)
-    if name == "guard-diff" and "--strict" not in extra:
-        return 0
-    return completed.returncode
+    elapsed = time.monotonic() - started
+    exit_code = 0 if (name == "guard-diff" and "--strict" not in extra) else completed.returncode
+    root = _target_root(extra)
+    dest = _timing_destination(name, root, explicit=explicit_timing, disabled=no_timing)
+    if dest is not None:
+        record_timing(dest, key=name, seconds=elapsed, exit_code=exit_code, root=root)
+    return exit_code
 
 
 if __name__ == "__main__":

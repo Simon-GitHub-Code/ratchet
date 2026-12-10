@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +31,7 @@ PLACEHOLDER = (
     " gates as readers of the shared suite report"
 )
 RUN = runrecord.RUN
+LOCK_WAIT_ENV = "RATCHET_REPORT_WAIT_FILE"
 FOLDER = gatelib.STATE / "reports"
 NAME = re.compile(r"[A-Za-z][\w-]*")
 COMMAND = re.compile(r"just ([A-Za-z_][\w-]*)(?: .*)?")
@@ -146,6 +149,14 @@ def _can_reuse(
     return matched and all((root / path).exists() for path in report.paths)
 
 
+def _record_lock_wait(seconds: float) -> None:
+    target = os.environ.get(LOCK_WAIT_ENV, "").strip()
+    if not target:
+        return
+    with contextlib.suppress(OSError), Path(target).open("a", encoding="utf-8") as handle:
+        handle.write(f"{max(0.0, seconds):.6f}\n")
+
+
 def obtain(
     root: Path,
     report: Report,
@@ -159,7 +170,9 @@ def obtain(
     folder.mkdir(parents=True, exist_ok=True)
     key = f"{report.name}-{shard}of{shards}"
     with (folder / f"{key}.lock").open("w") as lock:
+        wait_started = time.monotonic()
         fcntl.flock(lock, fcntl.LOCK_EX)
+        _record_lock_wait(time.monotonic() - wait_started)
         try:
             run = os.environ.get(RUN, "")
             content = content_id(root)

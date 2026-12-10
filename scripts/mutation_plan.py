@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import re
+import statistics
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,10 +13,12 @@ from typing import TYPE_CHECKING
 import gatelib
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 RANGE_SPEC = re.compile(r"^(?P<path>.+?):(?P<start>\d+)-(?P<end>\d+)$")
 WHOLE_FILE_LINES = 1_000_000
+WEIGHT_KEY_FIELDS = ("item", "path", "target", "key")
+WEIGHT_VALUE_FIELDS = ("weight", "seconds", "mutants", "cost")
 
 
 def parse_shard(spec: str) -> tuple[int, int]:
@@ -75,6 +80,113 @@ def shard_round_robin(items: Sequence[str], index: int, total: int) -> list[str]
     return [item for pos, item in enumerate(items) if (pos % total) + 1 == index]
 
 
+def _positive_finite(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < math.inf:
+        return float(value)
+    return None
+
+
+def parse_weight_spec(raw: str) -> tuple[str, float]:
+    target, sep, cost_raw = raw.rpartition("=")
+    target = target.strip()
+    if not sep or not target:
+        message = f"invalid weight '{raw}': expected TARGET=COST"
+        raise argparse.ArgumentTypeError(message)
+    try:
+        cost = float(cost_raw.strip())
+    except ValueError as error:
+        message = f"invalid weight '{raw}': cost must be a positive finite number"
+        raise argparse.ArgumentTypeError(message) from error
+    if not math.isfinite(cost) or cost <= 0:
+        message = f"invalid weight '{raw}': cost must be a positive finite number"
+        raise argparse.ArgumentTypeError(message)
+    return target, cost
+
+
+def _extract_record_weight(record: Mapping[str, object]) -> tuple[str, float] | None:
+    target = next(
+        (
+            val
+            for field in WEIGHT_KEY_FIELDS
+            if isinstance(val := record.get(field), str) and val.strip()
+        ),
+        None,
+    )
+    cost = next(
+        (
+            num
+            for field in WEIGHT_VALUE_FIELDS
+            if (num := _positive_finite(record.get(field))) is not None
+        ),
+        None,
+    )
+    return (target.strip(), cost) if target is not None and cost is not None else None
+
+
+def load_weights(path: Path) -> dict[str, float]:
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return {
+            str(key).strip(): num
+            for key, val in parsed.items()
+            if str(key).strip() and (num := _positive_finite(val)) is not None
+        }
+    samples: dict[str, list[float]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and (extracted := _extract_record_weight(row)) is not None:
+            samples.setdefault(extracted[0], []).append(extracted[1])
+    return {key: statistics.median(values) for key, values in samples.items()}
+
+
+def item_cost(item: str, weights: Mapping[str, float], *, root: Path | None = None) -> float:
+    if (direct := weights.get(item)) is not None and direct > 0:
+        return direct
+    match = RANGE_SPEC.match(item)
+    path = match["path"] if match else item
+    if (by_path := weights.get(path)) is not None and by_path > 0:
+        return by_path
+    if match:
+        return float(int(match["end"]) - int(match["start"]) + 1)
+    if root is not None and (candidate := root / path).is_file():
+        return float(
+            max(1, len(candidate.read_text(encoding="utf-8", errors="replace").splitlines()))
+        )
+    return 1.0
+
+
+def shard_weighted(
+    items: Sequence[str],
+    index: int,
+    total: int,
+    *,
+    weights: Mapping[str, float] | None = None,
+    root: Path | None = None,
+) -> list[str]:
+    lookup = weights or {}
+    scored = [(pos, item, item_cost(item, lookup, root=root)) for pos, item in enumerate(items)]
+    scored.sort(key=lambda entry: (-entry[2], entry[0]))
+    loads = [0.0] * total
+    bins: list[list[tuple[int, str]]] = [[] for _ in range(total)]
+    for pos, item, cost in scored:
+        target = min(range(total), key=lambda idx: (loads[idx], len(bins[idx]), idx))
+        bins[target].append((pos, item))
+        loads[target] += cost
+    return [item for _, item in sorted(bins[index - 1])]
+
+
 def render_diff(items: Sequence[str]) -> str:
     by_file: dict[str, list[tuple[int, int]]] = {}
     for item in items:
@@ -99,6 +211,10 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--glob", action="append", default=[], dest="includes")
     parser.add_argument("--exclude", action="append", default=[], dest="excludes")
     parser.add_argument("--shard", type=parse_shard, default=(1, 1))
+    parser.add_argument("--weights", type=Path)
+    parser.add_argument("--weight", action="append", default=[], type=parse_weight_spec)
+    parser.add_argument("--balance", action="store_true")
+    parser.add_argument("--root", type=Path, default=Path())
     parser.add_argument("--format", choices=("lines", "csv", "diff"), default="lines")
     parser.add_argument("items", nargs="*")
     options = parser.parse_args(argv[1:])
@@ -109,7 +225,14 @@ def main(argv: Sequence[str]) -> int:
     else:
         raw = sys.stdin.read().splitlines()
     planned = normalize_items(raw, includes=options.includes, excludes=options.excludes)
-    sliced = shard_round_robin(planned, *options.shard)
+    if options.weights is not None or options.weight or options.balance:
+        weights = load_weights(options.weights) if options.weights is not None else {}
+        weights.update(options.weight)
+        sliced = shard_weighted(
+            planned, *options.shard, weights=weights, root=options.root.resolve()
+        )
+    else:
+        sliced = shard_round_robin(planned, *options.shard)
     if not sliced:
         return 0
     if options.format == "csv":

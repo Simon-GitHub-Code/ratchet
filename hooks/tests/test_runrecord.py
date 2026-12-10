@@ -673,9 +673,18 @@ def test_a_record_its_owner_cannot_read_is_still_appended_on_a_line_of_its_own(
     assert list(runrecord.read(path)) == [FAULT, {"kind": "tier"}]
 
 
+_TIMING_HINTS = (
+    "parallel: one gate ",
+    "parallel: the lanes were full ",
+    "parallel: the order lost ",
+    "parallel: slower than usual: ",
+)
+
+
 def outputs(capsys: pytest.CaptureFixture[str]) -> list[str]:
     said = re.sub(r"; slowest: .*", "", capsys.readouterr().out)
-    return [re.sub(r"\d+\.\d+s", "Ns", line) for line in said.splitlines()]
+    lines = [re.sub(r"\d+\.\d+s", "Ns", line) for line in said.splitlines()]
+    return [line for line in lines if not line.startswith(_TIMING_HINTS)]
 
 
 def stuck(path: Path) -> str:

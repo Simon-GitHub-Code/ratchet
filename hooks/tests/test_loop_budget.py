@@ -776,3 +776,71 @@ def test_broad_uniform_slowdown_reports_noisy_runner_when_machine_unread(tmp_pat
         options=loop_budget.EvalOptions(tree="t1", run="r1"),
     )
     assert "noisy runner contention" not in small.line()
+
+
+def test_shard_skew_diagnostic_fires_above_30_percent_and_joins_within_and_over(
+    tmp_path: Path,
+) -> None:
+    assert loop_budget.shard_group_key("lint") is None
+    assert loop_budget.shard_group_key("only 1/1") is None
+    assert loop_budget.shard_group_key("bad 5/4") is None
+    assert loop_budget.shard_group_key("mutation-changed 2/4") == "mutation-changed */4"
+    assert loop_budget.shard_group_key("tier1 (mutation-changed, 3/4)") == (
+        "tier1 (mutation-changed, */4)"
+    )
+    assert loop_budget.shard_group_key("test-2of8") == "test-*of8"
+
+    balanced = [
+        GateTime("mutation-changed 1/4", 200.0),
+        GateTime("mutation-changed 2/4", 220.0),
+        GateTime("mutation-changed 3/4", 240.0),
+        GateTime("mutation-changed 4/4", 250.0),
+        GateTime("solo 1/2", 90.0),
+        GateTime("zero 1/2", 0.0),
+        GateTime("zero 2/2", 0.0),
+        GateTime("neg 1/2", -1.0),
+        GateTime("lint", 2.0),
+    ]
+    assert loop_budget.shard_skews(balanced) == []
+    assert loop_budget.shard_skew_summary(balanced) == ""
+
+    skewed = [
+        GateTime("mutation-changed 1/4", 208.0),
+        GateTime("mutation-changed 2/4", 240.0),
+        GateTime("mutation-changed 3/4", 260.0),
+        GateTime("mutation-changed 4/4", 391.0),
+    ]
+    found = loop_budget.shard_skews(skewed)
+    assert len(found) == 1
+    assert found[0].shard == "mutation-changed 4/4"
+    assert found[0].seconds == 391.0
+    assert found[0].median == 250.0
+    assert found[0].siblings == 4
+    assert found[0].ratio == pytest.approx(391.0 / 250.0)
+    summary = loop_budget.shard_skew_summary(skewed)
+    assert summary == "shard skew: mutation-changed 4/4 (391.0s vs 250.0s sibling median, 1.56x)"
+
+    root = pin_repo(tmp_path / "skew", change_pin=False)
+    (root / "quality/thresholds.toml").write_text(
+        "[ceilings.loop]\nseconds = 500\n", encoding="utf-8"
+    )
+    within = loop_budget.evaluate_run(
+        root,
+        reading=Reading(391.0, 1.0, machine_read=True),
+        gates=skewed,
+        options=loop_budget.EvalOptions(tree="t1", run="r1"),
+    )
+    assert within.judgement is loop_budget.WITHIN
+    assert summary in within.line()
+
+    (root / "quality/thresholds.toml").write_text(
+        "[ceilings.loop]\nseconds = 300\n", encoding="utf-8"
+    )
+    over = loop_budget.evaluate_run(
+        root,
+        reading=Reading(391.0, 1.0, machine_read=True),
+        gates=skewed,
+        options=loop_budget.EvalOptions(tree="t1", run="r1"),
+    )
+    assert over.judgement is loop_budget.OVER
+    assert summary in over.line()

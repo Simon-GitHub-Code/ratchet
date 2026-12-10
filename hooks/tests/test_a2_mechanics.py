@@ -180,3 +180,101 @@ def test_mutation_plan_normalize_shard_and_formats(
     monkeypatch.setattr(sys, "stdin", io.StringIO("src/a.rs:1-2\n"))
     assert mutation_plan.main(["mutation_plan.py"]) == 0
     assert capsys.readouterr().out == "src/a.rs:1-2\n"
+
+
+def test_mutation_plan_cost_weighted_lpt_sharding_and_weight_sources(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for bad in ("noequals", "=5", "a=bad", "a=0", "a=-3", "a=inf"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            mutation_plan.parse_weight_spec(bad)
+    assert mutation_plan.parse_weight_spec("src/a.rs=42.5") == ("src/a.rs", 42.5)
+
+    empty_w = tmp_path / "empty.json"
+    empty_w.write_text("  \n", encoding="utf-8")
+    assert mutation_plan.load_weights(empty_w) == {}
+
+    json_w = tmp_path / "weights.json"
+    json_w.write_text(
+        '{"src/heavy.rs": 300, "src/b.rs": 100, "src/c.rs": 100, "src/d.rs": 100,'
+        ' "bad_bool": true, "bad_zero": 0, "": 5}\n',
+        encoding="utf-8",
+    )
+    loaded_json = mutation_plan.load_weights(json_w)
+    assert loaded_json == {
+        "src/heavy.rs": 300.0,
+        "src/b.rs": 100.0,
+        "src/c.rs": 100.0,
+        "src/d.rs": 100.0,
+    }
+
+    jsonl_w = tmp_path / "weights.jsonl"
+    jsonl_w.write_text(
+        "not-json\n"
+        "\n"
+        "[1, 2]\n"
+        '{"path": "src/a.rs", "seconds": 10}\n'
+        '{"path": "src/a.rs", "seconds": 20}\n'
+        '{"target": "src/b.rs", "mutants": 5}\n'
+        '{"key": "src/c.rs:1-10", "cost": 8.5}\n'
+        '{"path": "src/ignored.rs", "seconds": -2}\n',
+        encoding="utf-8",
+    )
+    assert mutation_plan.load_weights(jsonl_w) == {
+        "src/a.rs": 15.0,
+        "src/b.rs": 5.0,
+        "src/c.rs:1-10": 8.5,
+    }
+
+    items = ["src/b.rs", "src/c.rs", "src/d.rs", "src/heavy.rs"]
+    shard1 = mutation_plan.shard_weighted(items, 1, 2, weights=loaded_json)
+    shard2 = mutation_plan.shard_weighted(items, 2, 2, weights=loaded_json)
+    assert shard1 == ["src/heavy.rs"]
+    assert shard2 == ["src/b.rs", "src/c.rs", "src/d.rs"]
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/big.rs").write_text("x\n" * 40, encoding="utf-8")
+    (tmp_path / "src/small.rs").write_text("y\n" * 5, encoding="utf-8")
+    assert mutation_plan.item_cost("src/a.rs:10-19", {"src/a.rs:10-19": 99.0}) == 99.0
+    assert mutation_plan.item_cost("src/a.rs:10-19", {"src/a.rs": 50.0}) == 50.0
+    assert mutation_plan.item_cost("src/a.rs:10-19", {}) == 10.0
+    assert mutation_plan.item_cost("src/big.rs", {}, root=tmp_path) == 40.0
+    assert mutation_plan.item_cost("src/missing.rs", {}, root=tmp_path) == 1.0
+
+    assert (
+        mutation_plan.main(
+            [
+                "mutation_plan.py",
+                "--shard",
+                "1/2",
+                "--weights",
+                str(json_w),
+                "--weight",
+                "src/heavy.rs=350",
+                "src/b.rs",
+                "src/c.rs",
+                "src/d.rs",
+                "src/heavy.rs",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == "src/heavy.rs\n"
+
+    assert (
+        mutation_plan.main(
+            [
+                "mutation_plan.py",
+                "--shard",
+                "2/2",
+                "--balance",
+                "--root",
+                str(tmp_path),
+                "src/big.rs",
+                "src/small.rs",
+                "src/tiny.rs:1-3",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == "src/small.rs\nsrc/tiny.rs:1-3\n"

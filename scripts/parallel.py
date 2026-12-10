@@ -135,6 +135,7 @@ import machine
 import markdown_text
 import pages_lane
 import project_bite
+import report as report_lib
 import runrecord
 import schedule
 
@@ -159,8 +160,18 @@ WINDOW = 2**20
 UNREADABLE = (ValueError, TypeError, KeyError, OverflowError, RecursionError)
 NO_RECORD: Mapping[str, float] = MappingProxyType({})
 NO_DEPS: Mapping[str, frozenset[str]] = MappingProxyType({})
-STRIPPED_ENV = (gatelib.REPOSITORY_VARIABLES - {"GIT_INDEX_FILE"}) | {budget.GROUP_ENV}
+TIMED_BY_RUNNER_ENV = "RATCHET_TIMED_BY_RUNNER"
+MIN_LOCK_WAIT_NOTE = 0.05
+STRIPPED_ENV = (gatelib.REPOSITORY_VARIABLES - {"GIT_INDEX_FILE"}) | {
+    budget.GROUP_ENV,
+    report_lib.LOCK_WAIT_ENV,
+}
 WAITING = re.compile(r"(?P<standing>later|none): \S.*")
+REPORT_PRODUCER_FAILURE = re.compile(
+    r"^report (?P<report>[A-Za-z][\w-]*): `(?P<producer>[^`]+)` exited (?P<status>\d+);"
+    r" `(?P<judge>[^`]+)` judges the failure$",
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,22 +213,23 @@ def profile_commands(root: Path) -> dict[str, str]:
 def profile_hint(scheduler: Scheduler) -> str | None:
     if len(scheduler.finished) < MIN_HINT_GATES:
         return None
-    slowest = max(scheduler.finished, key=lambda result: result.seconds)
-    median = statistics.median(result.seconds for result in scheduler.finished)
-    if slowest.seconds <= median:
+    slowest = max(scheduler.finished, key=lambda result: result.active_seconds)
+    median = statistics.median(result.active_seconds for result in scheduler.finished)
+    if slowest.active_seconds <= median:
         return None
     gate = shlex.split(slowest.name)[-1]
     if gate in scheduler.profile_commands:
         command = scheduler.profile_commands[gate]
         return (
-            f"parallel: {slowest.name} took {slowest.seconds:.1f}s (tier median {median:.1f}s);"
-            f" profile it with `{command}` to see where its time goes"
+            f"parallel: {slowest.name} took {slowest.active_seconds:.1f}s"
+            f" (tier median {median:.1f}s); profile it with `{command}` to see where its time goes"
         )
     if gate in scheduler.tools:
         return (
-            f"parallel: {slowest.name} took {slowest.seconds:.1f}s (tier median {median:.1f}s);"
-            f" run its tool with its profiling flag (and record `{gate}: <command>` under"
-            " Speed -> Profile in binding.md) to see where its time goes"
+            f"parallel: {slowest.name} took {slowest.active_seconds:.1f}s"
+            f" (tier median {median:.1f}s); run its tool with its profiling flag"
+            f" (and record `{gate}: <command>` under Speed -> Profile in binding.md)"
+            " to see where its time goes"
         )
     return None
 
@@ -227,6 +239,34 @@ def standing_of(output: str, *, tool: bool) -> Standing:
     if waiting is None or (waiting["standing"] == "none" and tool):
         return Standing.GREEN
     return Standing[waiting["standing"].upper()]
+
+
+def parse_report_failure(output: str) -> tuple[str, str, str] | None:
+    match = REPORT_PRODUCER_FAILURE.search(output)
+    if match is None:
+        return None
+    return match["report"], match["producer"], match["judge"]
+
+
+def read_lock_wait(path: Path | None, *, ceiling: float) -> float:
+    if path is None:
+        return 0.0
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return 0.0
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
+    total = 0.0
+    for line in raw.splitlines():
+        try:
+            value = float(line.strip())
+        except ValueError:
+            continue
+        if math.isfinite(value) and value > 0:
+            total += value
+    return min(ceiling, total)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +280,11 @@ class Finished:
     start: float = 0.0
     cpu: float | None = None
     work: Mapping[str, float] = field(default_factory=dict)
+    lock_wait: float = 0.0
+
+    @property
+    def active_seconds(self) -> float:
+        return max(0.0, self.seconds - self.lock_wait)
 
     @property
     def green(self) -> bool:
@@ -269,6 +314,11 @@ class Finished:
                 how = f"not run yet ({self.output.strip()})"
             case _:
                 how = f"not applicable ({self.output.strip()})"
+        if self.lock_wait >= MIN_LOCK_WAIT_NOTE:
+            return (
+                f"parallel: {self.name}: {how} in {self.seconds:.1f}s"
+                f" ({self.active_seconds:.1f}s active, {self.lock_wait:.1f}s report wait)"
+            )
         return f"parallel: {self.name}: {how} in {self.seconds:.1f}s"
 
 
@@ -282,6 +332,7 @@ class Live:
     lane: int = 0
     offset: float = 0.0
     cpu: float | None = None
+    wait_file: Path | None = None
 
 
 def say(text: str) -> None:
@@ -529,7 +580,13 @@ class Scheduler:
         self.jobs: int = options.jobs
         self.shares = shares(units, options.wide, alone=options.alone, jobs=options.jobs)
         self.fail_fast: bool = options.fail_fast
+        self.verbose: bool = bool(getattr(options, "verbose", False))
         self.partial: bool = bool(getattr(options, "partial", False))
+        self.all_gates: tuple[str, ...] = tuple(order)
+        self._buffered_green: list[Finished] = []
+        self.emitted_report_failures: set[tuple[str, str]] = set()
+        self.pending_report_failures: dict[tuple[str, str], Finished] = {}
+        self.collapsed_readers: dict[str, tuple[str, str]] = {}
         self.report_to: Path | None = options.report
         self.tree = runrecord.tree_id(self.root) if options.report else None
         self.tools = tools(self.root)
@@ -606,8 +663,13 @@ class Scheduler:
     def launch(self, name: str) -> Live | Finished:
         command = [*self.runner, *shlex.split(name)]
         log = tempfile.TemporaryFile()  # noqa: SIM115 # -- held until the gate is settled
+        wait_fd, wait_name = tempfile.mkstemp(prefix="ratchet-wait-")
+        os.close(wait_fd)
+        wait_file = Path(wait_name)
         say(f"parallel: {name}: started")
         env = {key: value for key, value in os.environ.items() if key not in STRIPPED_ENV}
+        env[report_lib.LOCK_WAIT_ENV] = str(wait_file)
+        env[TIMED_BY_RUNNER_ENV] = "1"
         if name in self.shares:
             env["RATCHET_JOBS"] = str(self.shares[name])
         used = {gate.lane for gate in self.live.values()}
@@ -627,6 +689,7 @@ class Scheduler:
                 )
             except OSError as error:
                 log.close()
+                wait_file.unlink(missing_ok=True)
                 return Finished(
                     name,
                     0.0,
@@ -637,7 +700,16 @@ class Scheduler:
                     cpu=0.0,
                 )
             self.monitor.register(process.pid)
-        return Live(name, process, log, started, shlex.split(name)[-1] in self.tools, lane, offset)
+        return Live(
+            name,
+            process,
+            log,
+            started,
+            shlex.split(name)[-1] in self.tools,
+            lane,
+            offset,
+            wait_file=wait_file,
+        )
 
     def settle_exited(self) -> None:
         for name, gate in list(self.live.items()):
@@ -659,6 +731,8 @@ class Scheduler:
         }
         if result.work:
             extra["work"] = dict(result.work)
+        if round(result.lock_wait, 3) > 0:
+            extra["lock_wait_s"] = round(result.lock_wait, 3)
         outcome = budget.Outcome(result.name, result.seconds, None, result.exit_code, extra=extra)
         stamp = runrecord.stamp(self.root, self.tree)
         budget.report(
@@ -692,11 +766,52 @@ class Scheduler:
             self.first_failed = True
         self._skip_dependents(result.name)
 
-    def settle(self, result: Finished) -> None:
-        alone = not self.board.done(result.name)
+    def _emit_output(self, result: Finished) -> None:
         if result.output:
             say(f"==> {result.name} <==")
             say(result.output.rstrip("\n"))
+
+    def _settle_failure_output(self, result: Finished) -> None:
+        failed_report = parse_report_failure(result.output)
+        if failed_report is None:
+            self._emit_output(result)
+            return
+        report_name, producer, judge = failed_report
+        key = (report_name, producer)
+        if key in self.emitted_report_failures:
+            self.collapsed_readers[result.name] = key
+            say(f"parallel: {result.name}: blocked by failed producer `{producer}`")
+            return
+        judge_in_run = any(matches_gate(gate, judge) for gate in self.all_gates)
+        if judge_in_run and not matches_gate(result.name, judge):
+            self.collapsed_readers[result.name] = key
+            self.pending_report_failures.setdefault(key, result)
+            say(f"parallel: {result.name}: blocked by failed producer `{producer}`")
+            return
+        self.emitted_report_failures.add(key)
+        self.pending_report_failures.pop(key, None)
+        self._emit_output(result)
+
+    def flush_settled_output(self) -> None:
+        for key, fallback in list(self.pending_report_failures.items()):
+            self.emitted_report_failures.add(key)
+            self.collapsed_readers.pop(fallback.name, None)
+            self._emit_output(fallback)
+        self.pending_report_failures.clear()
+        if not any(not result.green for result in self.finished):
+            for result in self._buffered_green:
+                self._emit_output(result)
+        self._buffered_green.clear()
+
+    def settle(self, result: Finished) -> None:
+        alone = not self.board.done(result.name)
+        if result.green:
+            if self.verbose:
+                self._emit_output(result)
+            elif result.output:
+                self._buffered_green.append(result)
+        else:
+            self._settle_failure_output(result)
         say(result.line())
         self.finished.append(result)
         self._record_gate(result, alone=alone)
@@ -723,6 +838,8 @@ class Scheduler:
                     say(f"==> {gate.name} (stopped after {elapsed:.1f}s) <==")
                     say(partial)
             gate.log.close()
+            if gate.wait_file is not None:
+                gate.wait_file.unlink(missing_ok=True)
             self.stopped.append(gate.name)
 
 
@@ -732,6 +849,7 @@ def collect(gate: Live, code: int) -> Finished:
     gate.log.seek(0)
     output = gate.log.read().decode("utf-8", errors="replace")
     gate.log.close()
+    lock_wait = read_lock_wait(gate.wait_file, ceiling=seconds)
     if left:
         output += f"parallel: {gate.name}: {gatelib.LEFT_RUNNING}\n"
     return Finished(
@@ -744,6 +862,7 @@ def collect(gate: Live, code: int) -> Finished:
         gate.offset,
         gate.cpu,
         budget.parse_work(output),
+        lock_wait,
     )
 
 
@@ -800,8 +919,8 @@ def best_schedule(
     jobs: int,
     constraints: Constraints | None = None,
 ) -> float:
-    seconds = {result.name: result.seconds for result in finished}
-    alone_wall = sum(result.seconds for result in finished if result.name in alone)
+    seconds = {result.name: result.active_seconds for result in finished}
+    alone_wall = sum(result.active_seconds for result in finished if result.name in alone)
     normal_names = {result.name for result in finished if result.name not in alone}
     if not normal_names:
         return alone_wall
@@ -862,14 +981,16 @@ def dominates(top: float, other: float) -> bool:
 
 def idle_bottleneck_line(scheduler: Scheduler, wall: float, idle: float) -> str | None:
     jobs = scheduler.jobs
-    seconds = {result.name: result.seconds for result in scheduler.finished}
-    slowest = max(scheduler.finished, key=lambda result: result.seconds)
+    seconds = {result.name: result.active_seconds for result in scheduler.finished}
+    slowest = max(scheduler.finished, key=lambda result: result.active_seconds)
     group = serial_bottleneck(scheduler, seconds)
     if group is not None:
         members, chain = group
-        beside = max((r.seconds for r in scheduler.finished if r.name not in members), default=0.0)
+        beside = max(
+            (r.active_seconds for r in scheduler.finished if r.name not in members), default=0.0
+        )
         if (
-            chain >= slowest.seconds
+            chain >= slowest.active_seconds
             and chain > BOTTLENECK_WALL_SHARE * wall
             and dominates(chain, beside)
         ):
@@ -879,20 +1000,23 @@ def idle_bottleneck_line(scheduler: Scheduler, wall: float, idle: float) -> str 
                 " time without it if they can run together"
             )
     second = (
-        sorted((r.seconds for r in scheduler.finished), reverse=True)[1]
+        sorted((r.active_seconds for r in scheduler.finished), reverse=True)[1]
         if len(scheduler.finished) > 1
         else 0.0
     )
     if len(scheduler.finished) == 1 or (
-        slowest.seconds > BOTTLENECK_WALL_SHARE * wall and dominates(slowest.seconds, second)
+        slowest.active_seconds > BOTTLENECK_WALL_SHARE * wall
+        and dominates(slowest.active_seconds, second)
     ):
         alone_note = ", --alone" if slowest.name in scheduler.measured_alone else ""
         return (
-            f"parallel: one gate {slowest.name} ({slowest.seconds:.1f}s{alone_note}) set the wall"
-            f" clock while other lanes stood idle ({idle:.1f}s idle across {jobs} lanes)"
+            f"parallel: one gate {slowest.name} ({slowest.active_seconds:.1f}s{alone_note}) set"
+            f" the wall clock while other lanes stood idle ({idle:.1f}s idle across {jobs} lanes)"
         )
     alone_total = sum(
-        result.seconds for result in scheduler.finished if result.name in scheduler.measured_alone
+        result.active_seconds
+        for result in scheduler.finished
+        if result.name in scheduler.measured_alone
     )
     if alone_total > BOTTLENECK_WALL_SHARE * wall and alone_total >= MIN_BOTTLENECK_GAP:
         return (
@@ -903,7 +1027,7 @@ def idle_bottleneck_line(scheduler: Scheduler, wall: float, idle: float) -> str 
 
 
 def wall_clock_line(scheduler: Scheduler, wall: float) -> str:
-    work = sum(result.seconds for result in scheduler.finished)
+    work = sum(result.active_seconds for result in scheduler.finished)
     jobs = scheduler.jobs
     if jobs == 1:
         return f"parallel: the lanes were full (1 lane, {work:.1f}s of check time in {wall:.1f}s)"
@@ -999,7 +1123,8 @@ def prior_gate_medians(
             and (not isinstance(run_id, str) or run_id == runrecord.NO_RUN)
         )
         if in_real or in_plain:
-            gate_times.setdefault(key, []).append(seconds)
+            lock_wait = loop_budget.finite_seconds(rec.get("lock_wait_s")) or 0.0
+            gate_times.setdefault(key, []).append(max(0.0, seconds - lock_wait))
     return {key: statistics.median(times[-SLOWER_HISTORY:]) for key, times in gate_times.items()}
 
 
@@ -1030,8 +1155,10 @@ def slower_than_usual(scheduler: Scheduler, wall: float, *, gates: list[str]) ->
     grew: list[tuple[float, str, float, float]] = []
     for result in scheduler.finished:
         median = medians.get(result.name)
-        if median is not None and result.seconds - median > 0:
-            grew.append((result.seconds - median, result.name, result.seconds, median))
+        if median is not None and result.active_seconds - median > 0:
+            grew.append(
+                (result.active_seconds - median, result.name, result.active_seconds, median)
+            )
     grew.sort(key=lambda item: item[0], reverse=True)
     top = grew[:SLOWER_TOP_GATES]
     if not top:
@@ -1040,9 +1167,17 @@ def slower_than_usual(scheduler: Scheduler, wall: float, *, gates: list[str]) ->
     return f"parallel: slower than usual: {wall:.1f}s vs {median_wall:.1f}s median; grew: {parts}"
 
 
+def _problem_line(scheduler: Scheduler, result: Finished) -> str:
+    if result.name in scheduler.collapsed_readers:
+        _report_name, producer = scheduler.collapsed_readers[result.name]
+        return f"{result.name}: blocked by failed producer `{producer}`"
+    how = "could not judge" if result.unjudged else "red"
+    return f"{result.name}: {how} (exit {result.exit_code})"
+
+
 def closing(scheduler: Scheduler, wall: float) -> list[str]:
-    slowest = max(scheduler.finished, key=lambda result: result.seconds)
-    work = sum(result.seconds for result in scheduler.finished)
+    slowest = max(scheduler.finished, key=lambda result: result.active_seconds)
+    work = sum(result.active_seconds for result in scheduler.finished)
     total = (
         len(scheduler.finished)
         + len(scheduler.stopped)
@@ -1065,18 +1200,13 @@ def closing(scheduler: Scheduler, wall: float) -> list[str]:
     checks = f"{total} checks" if finished == total else f"{finished} of {total} checks finished"
     say(
         f"parallel: {checks} in {wall:.1f}s ({work:.1f}s of check time): {tally}; "
-        f"slowest: {slowest.name} {slowest.seconds:.1f}s"
+        f"slowest: {slowest.name} {slowest.active_seconds:.1f}s"
     )
     say(wall_clock_line(scheduler, wall))
     if hint := profile_hint(scheduler):
         say(hint)
     problems = [
-        (
-            f"{result.name}: {'could not judge' if result.unjudged else 'red'} "
-            f"(exit {result.exit_code})"
-        )
-        for result in scheduler.finished
-        if not result.green
+        _problem_line(scheduler, result) for result in scheduler.finished if not result.green
     ]
     thresholds = gatelib.read_text(scheduler.root / gatelib.THRESHOLDS) or ""
     for result in scheduler.finished:
@@ -1266,6 +1396,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--fail-fast", action="store_true", help="stop at the first red gate")
     parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="print passing gate output even on red runs",
+    )
+    parser.add_argument(
         "--partial",
         action="store_true",
         help="subset run; skip checking Local caches paths owned by other jobs",
@@ -1289,7 +1424,7 @@ def judge_loop(
     monitor = scheduler.monitor.result()
     reading = loop_budget.Reading(wall, monitor.m, monitor.machine_read)
     gates = [
-        loop_budget.GateTime(result.name, result.seconds, result.green)
+        loop_budget.GateTime(result.name, result.active_seconds, result.green)
         for result in scheduler.finished
     ]
     return loop_budget.evaluate_run(
@@ -1318,6 +1453,7 @@ def finish_run(
     *,
     gates: list[str],
 ) -> int:
+    scheduler.flush_settled_output()
     wall_clock = wall_clock_line(scheduler, wall)
     problems = closing(scheduler, wall)
     if slower := slower_than_usual(scheduler, wall, gates=gates):

@@ -25,7 +25,7 @@ class Tier:
         return self
 
     def options(self) -> list[str]:
-        return ["--jobs", "1", "--root", str(self.root)]
+        return ["--jobs", "1", "--verbose", "--root", str(self.root)]
 
     def log(self) -> str:
         done = subprocess.run(  # noqa: S603 # -- a fixed argv; the runner is the plugin's own

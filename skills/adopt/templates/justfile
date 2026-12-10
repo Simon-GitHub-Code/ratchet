@@ -124,6 +124,7 @@ ui-preview *args:
     @echo "ui-preview: no preview notifier configured (wire your visual preview notifier here)"
 
 tier0_tree_gates := "fmt-check lint types imports deadcode lint-workflows secrets flags pins limits markers prose snapshots-check ratchet-lowered suppressions comments"
+tier0_fast_gates := "fmt-check markers-staged suppressions-staged"
 tier0_staged_gates := "fmt-check lint types imports deadcode lint-workflows secrets flags pins limits markers-staged prose snapshots-check ratchet-lowered suppressions-staged comments"
 tier0_gates := tier0_tree_gates + " commits"
 tier1_gates := "test coverage diff-coverage test-counts tests-changed test-stability-changed mutation-changed contracts-check audit duplication build smoke telemetry flag-states load-smoke bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults config-refusal graceful-stop"
@@ -177,7 +178,7 @@ tier0-tree: plugin-pin
     {{parallel}} {{serial0}} -- {{tier0_tree_gates}}
 
 tier0-staged: plugin-pin
-    {{hook_parallel}} {{serial0}} -- {{tier0_staged_gates}}
+    {{hook_parallel}} --fail-fast --first {{tier0_fast_gates}} {{serial0}} -- {{tier0_staged_gates}}
 
 [no-exit-message]
 pre-commit:
@@ -273,6 +274,9 @@ flags-expired: _plugin
 
 commits: _plugin
     {{plugin_py}} "{{ratchet_plugin}}/scripts/commits.py"
+
+fmt:
+    @echo "bind: formatter in write mode (auto-format the tree)"; exit 1
 
 fmt-check:
     @echo "bind: formatter --check"; exit 1
