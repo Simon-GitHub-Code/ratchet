@@ -265,18 +265,12 @@ def test_a_part_of_a_ticket_with_no_parent_line_and_no_answers_is_written_as_bef
     )
 
 
-def test_a_part_does_not_carry_the_size_its_parent_was_too_large_for(tmp_path: Path) -> None:
-    (tmp_path / "quality").mkdir()
-    (tmp_path / "quality" / "thresholds.toml").write_text(
-        "[ceilings.change]\nproduct_lines = 300\nproduct_files = 10\n"
-    )
+def test_a_part_does_not_carry_the_size_its_parent_was_too_large_for() -> None:
     sections = "## Conjecture\n\nIt helps.\n\n## Size\n\n- Product lines: ~500\n"
     parent = preflight.local_ticket(PARENT_REF, f"{PARENT}\n{sections}")
-    assert preflight.size_failure(parent, tmp_path) is not None
-    for index, part in enumerate(split.parts_of(HALVES)):
+    assert "## Size" in parent.body
+    for part in split.parts_of(HALVES):
         text, _ = split.child_body(parent, part, waits=[], label="ready-for-agent")
-        child = preflight.local_ticket(f".scratch/f/issues/0{index + 2}-p.md", text)
-        assert preflight.size_failure(child, tmp_path) is None
         assert "## Size" not in text
         assert "## Conjecture\n\nIt helps." in text
 
@@ -609,7 +603,6 @@ BUILT_ON_WHAT_IT_CALLS = {
         "operability_failure",
         "unlinked_part",
         "flag_of",
-        "size_failure",
         "parent_of",
         "reads",
         "blocker_ref",

@@ -390,22 +390,17 @@ def run_template(tmp_path: Path, settings: dict[str, str], *words: str) -> str:
     return done.stdout
 
 
-FIRST_SLICE_FILES = 20
-FIRST_SLICE_LINES = 683
-
-
 def test_the_change_size_ceiling_is_there_before_the_first_feature_and_its_first_slice_fits(
     tmp_path: Path,
 ) -> None:
     path = TEMPLATES / "quality/thresholds.toml"
     ceiling = tomllib.loads(path.read_text(encoding="utf-8"))["ceilings"]["change"]
-    assert ceiling["product_files"] >= FIRST_SLICE_FILES, "the first slice's files fit"
-    assert ceiling["product_lines"] >= FIRST_SLICE_LINES, "the first slice's lines fit"
+    assert ceiling == {"decision_points": 100, "architecture_parts": 4}
     (tmp_path / "quality").mkdir()
     shutil.copy(path, tmp_path / "quality/thresholds.toml")
-    assert change_size.ceilings(tmp_path) == change_size.Ceilings(40, 2500, 10000, 80, 5000), (
-        "the gate reads the template's ceilings"
-    )
+    assert change_size.ceilings(tmp_path) == change_size.Ceilings(
+        decision_points=100, architecture_parts=4
+    ), "the gate reads the template's ceilings"
 
 
 def test_the_binding_template_has_a_test_paths_row_the_gate_finds_unfilled() -> None:

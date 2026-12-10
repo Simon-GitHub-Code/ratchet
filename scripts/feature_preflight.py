@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Literal
 
 import application_types
-import change_size
 import companions
 import gatelib
 import hooks_installed
@@ -31,10 +30,6 @@ from ratchet_guards.tickets import TICKET_SUFFIX, TICKETS_DIRECTORY, TRACKER_DIR
 CONJECTURE = "## Conjecture"
 OPERABILITY = "## Operability"
 SIZE = "## Size"
-SIZE_LINE = re.compile(
-    r"^\s*[-*]\s*\*{0,2}Product (lines|files):?\*{0,2}:?\s*~?(\d[\d,]*)",
-    re.MULTILINE | re.IGNORECASE,
-)
 OPERABILITY_LINES = (
     ("Flag", "changed flags off and on", "the flag the behaviour ships behind"),
     ("Signal", "telemetry emitted", "the span, metric or log that shows it working"),
@@ -114,10 +109,6 @@ PRODUCES = {
     "parent": (
         "the owner points the ticket's `Parent:` line at its spec inside the repository, or at"
         " a ticket on the tracker"
-    ),
-    "size": (
-        "the orchestrator splits the ticket itself: the parts as tickets that block each other in"
-        " the tracker, the original marked split (`/ratchet:feature`, step 4, `tooLarge`)"
     ),
     "split": "build the parts it was split into; nothing is left to do for the ticket itself",
     "blocked": (
@@ -581,25 +572,6 @@ def flag_form(line: str) -> Flag:
     return Flag("appears") if re.findall(r"\w+", text.lower()) == FLAG_APPEARS else Flag()
 
 
-def size_failure(ticket: Ticket, root: Path) -> str | None:
-    limits = change_size.ceilings(root)
-    stated = {
-        kind.lower(): int(number.replace(",", ""))
-        for kind, number in SIZE_LINE.findall(section(ticket.body, SIZE))
-    }
-    over = [
-        f"{stated[kind]} product {kind}, ceiling {limit}"
-        for kind, limit in (
-            ("lines", limits.hard_product_lines),
-            ("files", limits.hard_product_files),
-        )
-        if limit is not None and stated.get(kind, 0) > limit
-    ]
-    if not over:
-        return None
-    return f"{ticket.ref}: `{SIZE}` estimates {'; '.join(over)}: one change would stop as too large"
-
-
 def operability_line(name: str) -> re.Pattern[str]:
     return re.compile(
         rf"^[-* \t]*\*{{0,2}}{name}(?::\*{{0,2}}|\*{{1,2}}:)[ \t]*(.*)$",
@@ -729,9 +701,6 @@ def check_ticket(report: Report, ticket: Ticket, label: str, *, root: Path, gh: 
     if failure is not None:
         report.fail("operability", failure)
     report.flag = flag_of(ticket, root, gh)
-    failure = size_failure(ticket, root)
-    if failure is not None:
-        report.fail("size", failure)
     if label not in ticket.labels:
         report.fail(
             "label", f"{ticket.ref} does not carry `{label}`; labels: {list(ticket.labels)}"

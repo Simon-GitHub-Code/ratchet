@@ -1292,7 +1292,7 @@ def test_the_readers_of_a_ticket_read_only_what_reads_names(
     assert opened_by(tmp_path, readers["preflight"]) == whole | status
 
 
-def test_a_ticket_that_states_a_size_over_the_product_ceiling_is_refused_before_a_spec_run(
+def test_preflight_does_not_refuse_tickets_on_raw_product_line_or_file_size_estimates(
     tmp_path: Path,
 ) -> None:
     root = repository(
@@ -1300,7 +1300,8 @@ def test_a_ticket_that_states_a_size_over_the_product_ceiling_is_refused_before_
         {
             "docs/process/binding.md": "# Binding\n\n- Life events: none\n",
             "quality/thresholds.toml": (
-                "[ceilings.change]\nproduct_files = 25\nproduct_lines = 1000\ntest_lines = 3000\n"
+                "[ceilings.change]\ndecision_points = 100\narchitecture_parts = 4\n"
+                "product_files = 25\nproduct_lines = 1000\n"
             ),
         },
     )
@@ -1310,29 +1311,8 @@ def test_a_ticket_that_states_a_size_over_the_product_ceiling_is_refused_before_
         body = BODY + text
         return run(root, "4", gh_returning(issue(body=body, labels=("ready-for-agent",))))
 
-    assert sized("\n## Size\n\n- Product lines: 1000\n- Product files: 25\n").ok
-    assert sized("").ok, "no estimate stated: the spec stage estimates the whole change"
-    report = sized("\n## Size\n\n- Product lines: ~1,200\n- Product files: 9\n")
-    assert checks(report) == ["size"]
-    assert "1200 product lines, ceiling 1000" in report.failures[0].detail
-    assert "9 product files" not in report.failures[0].detail
-    assert "orchestrator splits the ticket itself" in report.failures[0].produce
-    assert checks(sized("\n## Size\n\n- Product files: 26\n")) == ["size"]
-
-    write(
-        root,
-        "quality/thresholds.toml",
-        (
-            "[ceilings.change]\nproduct_files = 25\nproduct_files_hard = 60\n"
-            "product_lines = 1000\nproduct_lines_hard = 2500\ntest_lines = 3000\n"
-        ),
-    )
-    snapshot(root, "chore: add hard ceilings")
-    assert sized("\n## Size\n\n- Product lines: 1800\n- Product files: 40\n").ok
-    over_hard = sized("\n## Size\n\n- Product lines: 2600\n- Product files: 65\n")
-    assert checks(over_hard) == ["size"]
-    assert "2600 product lines, ceiling 2500" in over_hard.failures[0].detail
-    assert "65 product files, ceiling 60" in over_hard.failures[0].detail
+    assert sized("").ok
+    assert sized("\n## Size\n\n- Product lines: ~6,000\n- Product files: 95\n").ok
 
 
 def test_an_owed_item_an_agent_writes_stops_a_feature_and_names_the_step(tmp_path: Path) -> None:

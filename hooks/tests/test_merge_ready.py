@@ -3658,7 +3658,10 @@ def test_autonomous_change_size_ceiling_routes_to_owner_while_excluding_generate
         },
     )
     assert codes(repo) == ["size"]
-    assert any("over autonomous ceiling 4 (hard ceiling 12)" in line for line in judged(repo))
+    assert any(
+        "product lines: 6 added, over autonomous ceiling 4" in line and "ADR 0124" in line
+        for line in judged(repo)
+    )
 
     git(repo, "checkout", "-q", "main")
     branch(repo, "chore/safeguard-size")
@@ -3670,6 +3673,106 @@ def test_autonomous_change_size_ceiling_routes_to_owner_while_excluding_generate
     write(repo, "src/big.py", "".join(f"s{n} = {n}\n" for n in range(8)))
     commit(repo, "chore(method): safeguard entry-point")
     assert "size" not in codes(repo), "verified safeguard binding is exempt from size escalation"
+
+
+def test_complexity_and_architecture_parts_escalation_and_refactor_and_pre_deployed_exemptions(
+    tmp_path: Path,
+) -> None:
+    arch = (
+        "\n\n## Architecture\n\n"
+        "| Part | Path | May depend on |\n"
+        "| --- | --- | --- |\n"
+        "| core | `src/core/**` | nothing |\n"
+        "| api | `src/api/**` | core |\n"
+        "| web | `src/web/**` | api |\n\n"
+        "## Test paths\n\n- Tests: `tests/**`\n"
+    )
+    thresholds = THRESHOLDS + "\n[ceilings.change]\ndecision_points = 3\narchitecture_parts = 2\n"
+    base_files = {
+        **BASE,
+        BINDING: BASE[BINDING] + arch,
+        "quality/thresholds.toml": thresholds,
+        **{
+            f"src/core/m{n}.py": f"def f{n}(x):\n    if x:\n        return {n}\n    return 0\n"
+            for n in range(95)
+        },
+    }
+    repo = tmp_path / "deployed-option-c"
+    repository(repo, base_files)
+
+    branch(repo, "feature/over-decision-points")
+    change(
+        repo,
+        {
+            "src/core/complex.py": (
+                "def run(a, b, c, d):\n"
+                "    if a and b:\n"
+                "        return 1\n"
+                "    elif c:\n"
+                "        return 2\n"
+                "    for x in d:\n"
+                "        if x:\n"
+                "            return x\n"
+                "    return 0\n"
+            ),
+        },
+    )
+    assert codes(repo) == ["size"]
+    assert any(
+        "decision points: 4 added, over autonomous ceiling 3" in line for line in judged(repo)
+    )
+
+    git(repo, "checkout", "-q", "main")
+    branch(repo, "feature/over-parts")
+    change(
+        repo,
+        {
+            "src/core/x.py": "X = 1\n",
+            "src/api/y.py": "Y = 1\n",
+            "src/web/z.py": "Z = 1\n",
+        },
+    )
+    assert codes(repo) == ["size"]
+    assert any(
+        "architecture parts: 3 touched, over autonomous ceiling 2" in line for line in judged(repo)
+    )
+
+    git(repo, "checkout", "-q", "main")
+    branch(repo, "refactor/net-negative-95-files")
+    change(
+        repo,
+        {
+            **{f"src/core/m{n}.py": f"def f{n}():\n    return {n}\n" for n in range(95)},
+            "src/api/small.py": "A = 1\n",
+            "src/web/small.py": "W = 1\n",
+        },
+    )
+    assert codes(repo) == [], (
+        "net-negative refactor touching 97 files and 3 parts stays merge: agent"
+    )
+
+    pre = tmp_path / "pre-deployed-option-c"
+    repository(
+        pre,
+        {
+            **base_files,
+            BINDING: (BASE[BINDING] + arch).replace(LIVE, "- Life events: none\n"),
+        },
+    )
+    branch(pre, "feature/greenfield-big")
+    change(
+        pre,
+        {
+            "src/core/big.py": (
+                "def f(a, b, c, d):\n    if a:\n        return 1\n"
+                "    elif b:\n        return 2\n    while c:\n        break\n"
+                "    for x in d:\n        pass\n"
+            ),
+            "src/api/big.py": "API = 1\n",
+            "src/web/big.py": "WEB = 1\n",
+        },
+    )
+    assert codes(pre) == [], "pre-life:deployed greenfield build is exempt from size escalation"
 
 
 def test_verdict_record_routed_to_owner_for_guard_edits_never_auto_merges(root: Path) -> None:
