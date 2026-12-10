@@ -49,15 +49,20 @@ def test_a_directory_that_is_not_a_repository_gets_nothing(tmp_path: Path) -> No
     assert session.message(tmp_path / "loose", plugin(tmp_path)) is None
 
 
-def test_a_bare_repository_is_told_to_init_and_adopt(tmp_path: Path) -> None:
+def test_a_bare_repository_gets_one_quiet_safety_mode_line_and_skips_route(
+    tmp_path: Path,
+) -> None:
     root = checkout(tmp_path, stanza=False, binding=False)
-    line = session.message(root, plugin(tmp_path))
+    calls: list[list[str]] = []
+    line = session.message(root, plugin(tmp_path, route=True), calls.append)
     assert line is not None
-    assert line.startswith(f"Ratchet: {root} names no method.")
+    assert line.startswith(f"Ratchet Safety: active for {root}")
+    assert "\n" not in line
     assert ".ratchet-ignore" in line
     assert "/ratchet:init" in line
-    assert "/ratchet:adopt" in line
+    assert "names no method" not in line
     assert "## The stance" not in line
+    assert calls == []
 
 
 def test_a_ratchet_ignore_sentinel_silences_the_session_banner(tmp_path: Path) -> None:
@@ -83,7 +88,7 @@ def test_an_adopted_repository_gets_the_stance(tmp_path: Path) -> None:
     root = checkout(tmp_path, stanza=True, binding=True)
     text = session.message(root, plugin(tmp_path))
     assert text is not None
-    assert text.startswith(f"Ratchet: {root} is on the method.")
+    assert text.startswith(f"Ratchet Method: {root} is on the method.")
     assert text.endswith(STANCE.strip())
     assert "## Working" not in text
     assert session.message(root / "src/deep", plugin(tmp_path)) == text
@@ -158,12 +163,14 @@ def shim(payload: dict[str, object], cwd: Path) -> str:
 def test_the_shim_answers_each_event_in_its_form(tmp_path: Path) -> None:
     bare = checkout(tmp_path, stanza=False, binding=False)
     nudge = shim({"hook_event_name": "SessionStart", "cwd": str(bare)}, tmp_path)
-    assert nudge.startswith("Ratchet:")
+    assert nudge.startswith("Ratchet Safety:")
     adopted = checkout(tmp_path / "other", stanza=True, binding=True)
     text = shim({"hook_event_name": "SessionStart", "cwd": str(adopted)}, tmp_path)
+    assert text.startswith("Ratchet Method:")
     assert "## The stance" in text
     output = json.loads(shim({"hook_event_name": "SubagentStart", "cwd": str(adopted)}, tmp_path))
     assert "## The stance" in output["hookSpecificOutput"]["additionalContext"]
+    assert "Next, for the owner to type:" not in output["hookSpecificOutput"]["additionalContext"]
     assert shim({"cwd": str(tmp_path / "loose")}, tmp_path) == ""
 
 
@@ -196,11 +203,22 @@ def test_the_next_step_closes_every_message(tmp_path: Path) -> None:
         str(root),
         "--offline",
         "--json",
+        "--fast",
     ]
     adopted = session.message(checkout(tmp_path / "b", stanza=True, binding=True), plugin_root, run)
     assert adopted is not None
     assert "## The stance" in adopted
     assert adopted.endswith("Then: grill.")
+    sub_calls: list[list[str]] = []
+    sub = session.message(
+        checkout(tmp_path / "c", stanza=True, binding=True),
+        plugin_root,
+        sub_calls.append,
+        subagent=True,
+    )
+    assert sub is not None
+    assert "## The stance" in sub
+    assert sub_calls == []
 
 
 def test_a_route_that_cannot_answer_adds_nothing(tmp_path: Path) -> None:
@@ -313,7 +331,7 @@ def test_recording_changes_nothing_the_hook_prints(tmp_path: Path) -> None:
     root = adopted(tmp_path / "repo")
     payload = {"hook_event_name": "SessionStart", "cwd": str(root)}
     first = shim(payload, tmp_path)
-    assert first.startswith("Ratchet:")
+    assert first.startswith("Ratchet Safety:")
     assert shim(payload, tmp_path) == first
     assert first == f"{session.message(root)}\n"
 
@@ -539,3 +557,41 @@ def test_check_push_note_surfaces_only_on_forge_repos_defining_check_push(tmp_pa
     assert "Fast local loop (ADR 0113)" in note
     assert "changed Tier-1 and Tier-2 tests" in note
     assert "`just check-push`" in (session.message(root, plugin(tmp_path)) or "")
+
+
+def test_cached_trees_runs_copy_tree_id_once_and_change_size_handles_bad_toml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copy = plugin(tmp_path)
+    tree = plugin_pin.copy_tree_id(copy)
+    assert tree is not None
+    root = repos.repository(
+        tmp_path / "repo",
+        {
+            "AGENTS.md": STANZA,
+            "docs/process/binding.md": f"- Ratchet plugin: 1.0.0 at {'1' * 40} tree {tree}\n",
+        },
+    )
+    calls: list[Path] = []
+    real = plugin_pin.copy_tree_id
+
+    def counting(path: Path) -> str | None:
+        calls.append(path)
+        return real(path)
+
+    monkeypatch.setattr(plugin_pin, "copy_tree_id", counting)
+    with session.cached_trees():
+        session.record_plugin(root, copy)
+        assert session.unpinned(root, copy) == ""
+    assert calls == [copy]
+
+    thresholds = root / session.THRESHOLDS_FILE
+    thresholds.parent.mkdir(parents=True, exist_ok=True)
+    thresholds.write_text("not valid = [ _hard\n", encoding="utf-8")
+    assert session.change_size_note(root) == ""
+    thresholds.write_text("[other]\nproduct_lines_hard = 10\n", encoding="utf-8")
+    assert session.change_size_note(root) == ""
+    thresholds.write_text(
+        "[ceilings.change]\nproduct_lines = 100\nproduct_lines_hard = 50\n", encoding="utf-8"
+    )
+    assert session.change_size_note(root) == ""

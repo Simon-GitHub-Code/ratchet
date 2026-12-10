@@ -1,41 +1,50 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import argparse
-import datetime as dt
+import importlib
 import json
-import statistics
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import application_types
-import budget
 import companions
-import documents
-import drift
-import feature_preflight as preflight
-import flags
-import formal_model
 import gatelib
-import hooks_installed
-import justfile_text
-import loop_budget
-import machine
-import merge
-import merge_ready
-import owed
 import plugin_pin
-import project_bite
-import questions
-import queue_notes
-import runrecord
-import tier2_projection
-import triggers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    import feature_preflight as preflight
+    import formal_model
+    import queue_notes
+
+    TRACKER_SETUP: str
+    GRILL: str
+    SPEC: str
+    TICKETS: str
+    PULL_REQUEST: str
+
+_ATTR_MODULES = {"preflight": "feature_preflight", "merge_ready": "merge_ready"}
+_LAZY_COMPANION_ROLES = {
+    "TRACKER_SETUP": "tracker_setup",
+    "GRILL": "grill",
+    "SPEC": "to_spec",
+    "TICKETS": "to_tickets",
+}
+
+
+def __getattr__(name: str) -> object:
+    if name in _ATTR_MODULES:
+        module = importlib.import_module(_ATTR_MODULES[name])
+        globals()[name] = module
+        return module
+    if name in _LAZY_COMPANION_ROLES:
+        return companions.ref(_LAZY_COMPANION_ROLES[name])
+    if name == "PULL_REQUEST":
+        return pull_request_line()
+    raise AttributeError(name)
+
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 ISSUE_LIST_LIMIT = 1000
@@ -74,11 +83,6 @@ def pull_request_line() -> str:
     )
 
 
-TRACKER_SETUP = companions.ref("tracker_setup")
-GRILL = companions.ref("grill")
-SPEC = companions.ref("to_spec")
-TICKETS = companions.ref("to_tickets")
-PULL_REQUEST = pull_request_line()
 WAIT = "nothing: the merge job merges it once `ci` is green, or comments why the merge is yours"
 MERGE_FALLBACK = "the binding's `merge` entry point"
 NEXT = "/ratchet:next"
@@ -87,8 +91,9 @@ FILL = "/ratchet:fill"
 ARCHITECTURE = "/ratchet:architecture"
 ARCHITECTURE_RULE = "architecture"
 PRUNE = "/ratchet:prune"
-EVENTS_LOG = drift.EVENTS_LOG
-EVENTS_HEADER = drift.EVENTS_HEADER
+EVENTS_LOG = "events.tsv"
+EVENTS_HEADER = "date\tevent\tsign\tstatus"
+RECORDS_PREFIX = "records/"
 DECLINED = "declined"
 CHANGES = ".scratch/changes"
 BLOCKED_RUN = ": blocked run"
@@ -190,6 +195,8 @@ def records_missing(root: Path) -> str | None:
 
 
 def tracker_tickets(root: Path, gh: preflight.Runner) -> list[preflight.Ticket] | None:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     label = preflight.ready_label(root)
     output = gh(
         [
@@ -235,6 +242,8 @@ def tracker_tickets(root: Path, gh: preflight.Runner) -> list[preflight.Ticket] 
 
 
 def local_tickets(root: Path, *, ready: bool = True) -> list[preflight.Ticket]:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     label = preflight.ready_label(root)
     tickets = []
     for path in sorted(root.glob(LOCAL_TICKETS)):
@@ -246,6 +255,8 @@ def local_tickets(root: Path, *, ready: bool = True) -> list[preflight.Ticket]:
 
 
 def triage_step(root: Path) -> Step | None:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     waiting = [
         t
         for t in local_tickets(root, ready=False)
@@ -266,6 +277,8 @@ def triage_step(root: Path) -> Step | None:
 
 
 def unsplit_spec(root: Path) -> Step | None:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     for spec in sorted(root.glob(LOCAL_SPECS)):
         if not any((spec.parent / "issues").glob("*.md")):
             ref = spec.relative_to(root).as_posix()
@@ -288,6 +301,8 @@ def unsplit_spec(root: Path) -> Step | None:
 
 
 def unstated(ticket: preflight.Ticket, root: Path, gh: preflight.Runner) -> str | None:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     if preflight.conjecture_failure(ticket, root, gh) is not None:
         return "states no conjecture"
     if preflight.operability_failure(ticket, root, gh) is not None:
@@ -296,11 +311,15 @@ def unstated(ticket: preflight.Ticket, root: Path, gh: preflight.Runner) -> str 
 
 
 def then_expire(root: Path, ref: str, line: str) -> str:
+    import documents  # noqa: PLC0415 # -- lazy import for fast startup
+
     last = documents.closes(documents.work_tree(root), ref)
     return f"{line}, then run `{EXPIRE}`" if last else line
 
 
 def expire_step(root: Path) -> Step | None:
+    import documents  # noqa: PLC0415 # -- lazy import for fast startup
+
     left = sorted(documents.listed(documents.work_tree(root)))
     if not left:
         return None
@@ -317,6 +336,8 @@ def expire_step(root: Path) -> Step | None:
 
 
 def blocking(tickets: list[preflight.Ticket], root: Path, gh: preflight.Runner) -> Step | None:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     for ticket in tickets:
         for ref in ticket.blockers:
             blocker = preflight.fetch(preflight.blocker_ref(ticket, ref, root), root, gh)
@@ -368,6 +389,8 @@ def finished(root: Path, tickets: list[preflight.Ticket], merged: list[str]) -> 
 def blocked_runs(
     root: Path, default_branch: str, tickets: list[preflight.Ticket] | None = None
 ) -> dict[str, str]:
+    import queue_notes  # noqa: PLC0415 # -- lazy import for fast startup
+
     if not gatelib.has_refs(root, "refs/stash"):
         return {}
     by_branch = {own_branch(ticket): ticket for ticket in tickets or []}
@@ -418,10 +441,14 @@ def stalled(ticket: preflight.Ticket, runs: dict[str, str]) -> str | None:
 
 
 def own_branch(ticket: preflight.Ticket) -> str:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     return preflight.branch_of(ticket, preflight.slug_of(ticket.title, ticket.number))
 
 
 def releases(hold: queue_notes.Hold, ticket: preflight.Ticket, default_branch: str) -> list[str]:
+    import queue_notes  # noqa: PLC0415 # -- lazy import for fast startup
+
     ref = ticket.ref
     steps = []
     if queue_notes.SIZE in hold.kinds:
@@ -461,6 +488,8 @@ def owner_merge(default: str, name: str) -> str:
 
 
 def defect_kind(ticket: preflight.Ticket) -> str | None:
+    import application_types  # noqa: PLC0415 # -- lazy import for fast startup
+
     line = ticket.formal_model
     if line is None or line.defect is None:
         return None
@@ -469,6 +498,8 @@ def defect_kind(ticket: preflight.Ticket) -> str | None:
 
 
 def drain_hold(root: Path, ticket: preflight.Ticket) -> queue_notes.Hold | None:
+    import queue_notes  # noqa: PLC0415 # -- lazy import for fast startup
+
     return queue_notes.held(root, own_branch(ticket), ticket)
 
 
@@ -552,6 +583,8 @@ def build_step(ready: list[preflight.Ticket], queue: int, checkout: Checkout) ->
 
 
 def guard_words(kinds: list[str]) -> str:
+    import queue_notes  # noqa: PLC0415 # -- lazy import for fast startup
+
     return (
         ", or ask this session to make the guard edits with you here; their merge is yours"
         if queue_notes.GUARD in kinds
@@ -560,6 +593,8 @@ def guard_words(kinds: list[str]) -> str:
 
 
 def blocked_kinds(root: Path, ticket: preflight.Ticket) -> list[str]:
+    import queue_notes  # noqa: PLC0415 # -- lazy import for fast startup
+
     return queue_notes.texts(queue_notes.read_note(root, own_branch(ticket)).get("holds"))
 
 
@@ -578,6 +613,8 @@ def _no_ticket_why(gh: preflight.Runner | None, checkout: Checkout, *, local: bo
 
 
 def ticket_step(root: Path, gh: preflight.Runner | None, checkout: Checkout) -> Step:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     tickets, local, offline_gh = fetched_ready(root, gh)
     if not tickets:
         return (triage_step(root) or unsplit_spec(root) if local else None) or Step(
@@ -733,7 +770,7 @@ def adoption_step(root: Path) -> Step | None:
     return None
 
 
-def setup_step(root: Path) -> Step | None:
+def setup_step(root: Path, *, check_hooks: bool = True) -> Step | None:
     tracker_cmd = companions.ref("tracker_setup")
     if not names_method(root):
         return Step(INIT, "AGENTS.md does not name the method", tracker_cmd, "init")
@@ -754,6 +791,10 @@ def setup_step(root: Path) -> Step | None:
         )
     if adoption := adoption_step(root):
         return adoption
+    if not check_hooks:
+        return None
+    import hooks_installed  # noqa: PLC0415 # -- lazy import for fast startup
+
     hooks = hooks_installed.check(root)
     return None if hooks is None else Step(hooks.fix, hooks.detail, NEXT, "hooks")
 
@@ -767,6 +808,8 @@ def dirty_step(checkout: Checkout) -> Step:
             review(checkout),
             "change",
         )
+    import merge_ready  # noqa: PLC0415 # -- lazy import for fast startup
+
     paths = merge_ready.uncommitted(root)
     named = checkout.branch == default
     if named and paths and not merge_ready.not_records(root, merge_ready.default_ref(root), paths):
@@ -797,7 +840,7 @@ def dirty_step(checkout: Checkout) -> Step:
 
 
 def records_stopped(checkout: Checkout) -> Step | None:
-    if checkout.forge or not (checkout.branch or "").startswith(merge.RECORDS):
+    if checkout.forge or not (checkout.branch or "").startswith(RECORDS_PREFIX):
         return None
     again = merge_command(checkout.root, "--records")
     return Step(
@@ -811,10 +854,15 @@ def records_stopped(checkout: Checkout) -> Step | None:
 
 
 def owned_by_a_run(root: Path, name: str) -> bool:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+    import queue_notes  # noqa: PLC0415 # -- lazy import for fast startup
+
     return name.startswith(preflight.FEATURE_BRANCHES) or bool(queue_notes.read_note(root, name))
 
 
 def could_be_records(root: Path, default: str, name: str) -> bool:
+    import merge_ready  # noqa: PLC0415 # -- lazy import for fast startup
+
     listed = gatelib.git(root, "diff", "--name-only", "--no-renames", f"{default}...{name}")
     paths = (listed or "").split("\n")
     paths = [path for path in paths if path]
@@ -838,6 +886,8 @@ def checked_out(root: Path) -> set[str]:
 
 
 def unowned_branches(checkout: Checkout) -> list[str]:
+    import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
     root, default = checkout.root, checkout.default_branch
     if not gatelib.has_other_local_branches(
         root, default, checkout.branch, ignore_prefixes=preflight.FEATURE_BRANCHES
@@ -861,6 +911,8 @@ def unowned_branches(checkout: Checkout) -> list[str]:
 
 
 def waiting_records(checkout: Checkout) -> list[str]:
+    import merge  # noqa: PLC0415 # -- lazy import for fast startup
+
     root, default = checkout.root, checkout.default_branch
     return [
         name
@@ -875,6 +927,10 @@ def described(root: Path, default: str, name: str) -> bool:
 
 
 def owner_branch_waiting(checkout: Checkout) -> Step | None:
+    import formal_model  # noqa: PLC0415 # -- lazy import for fast startup
+    import merge  # noqa: PLC0415 # -- lazy import for fast startup
+    import merge_ready  # noqa: PLC0415 # -- lazy import for fast startup
+
     root, default = checkout.root, checkout.default_branch
     for name in unowned_branches(checkout):
         if name.startswith(f"{formal_model.NAMESPACE}/") or not described(root, default, name):
@@ -893,6 +949,9 @@ def owner_branch_waiting(checkout: Checkout) -> Step | None:
 
 
 def records_waiting(checkout: Checkout) -> Step | None:
+    import merge  # noqa: PLC0415 # -- lazy import for fast startup
+    import merge_ready  # noqa: PLC0415 # -- lazy import for fast startup
+
     root, default = checkout.root, checkout.default_branch
     waiting = waiting_records(checkout)
     if not waiting:
@@ -920,18 +979,18 @@ def records_waiting(checkout: Checkout) -> Step | None:
     )
 
 
-def decide(root: Path, gh: preflight.Runner | None) -> Step:
+def decide(root: Path, gh: preflight.Runner | None, *, fast: bool = False) -> Step:
     with gatelib.cached_git(), gatelib.cached_listings():
-        return _decide(root, gh)
+        return _decide(root, gh, fast=fast)
 
 
-def _decide(root: Path, gh: preflight.Runner | None) -> Step:
+def _decide(root: Path, gh: preflight.Runner | None, *, fast: bool = False) -> Step:
     checkout = observe(root)
     if checkout is None:
         return Step(
             INIT, f"{root} is not a git repository", companions.ref("tracker_setup"), "init"
         )
-    first = setup_step(root) or records_stopped(checkout)
+    first = setup_step(root, check_hooks=not fast) or records_stopped(checkout)
     if first is not None:
         return first
     if checkout.dirty:
@@ -964,6 +1023,8 @@ def _decide(root: Path, gh: preflight.Runner | None) -> Step:
 
 
 def fill_step(root: Path) -> Step | None:
+    import owed  # noqa: PLC0415 # -- lazy import for fast startup
+
     owing = owed.fill_first(root)
     if not owing:
         return None
@@ -979,6 +1040,9 @@ def fill_step(root: Path) -> Step | None:
 
 
 def review_step(root: Path, instead: Step, defects: frozenset[str]) -> Step | None:
+    import application_types  # noqa: PLC0415 # -- lazy import for fast startup
+    import triggers  # noqa: PLC0415 # -- lazy import for fast startup
+
     owing = triggers.reviews_owed(root)
     if not owing:
         return None
@@ -1014,6 +1078,9 @@ def review_step(root: Path, instead: Step, defects: frozenset[str]) -> Step | No
 
 
 def safeguard_step(root: Path, instead: Step, defects: frozenset[str]) -> Step | None:
+    import application_types  # noqa: PLC0415 # -- lazy import for fast startup
+    import triggers  # noqa: PLC0415 # -- lazy import for fast startup
+
     owing = [row for row in triggers.owed(root) if row.question not in defects]
     if not owing:
         return None
@@ -1062,6 +1129,8 @@ def formal_tickets(root: Path, gh: preflight.Runner | None) -> list[preflight.Ti
 
 
 def upkeep(root: Path, gh: preflight.Runner | None, checkout: Checkout) -> Upkeep:
+    import formal_model  # noqa: PLC0415 # -- lazy import for fast startup
+
     formal = formal_model.read(gatelib.read_text(root / BINDING) or "")
     if formal is None and not formal_model.started(root):
         return Upkeep()
@@ -1122,6 +1191,8 @@ def formal_step(upkeeping: Upkeep, checkout: Checkout, instead: Step) -> Step | 
 
 
 def architecture_step(root: Path, instead: Step) -> Step | None:
+    import owed  # noqa: PLC0415 # -- lazy import for fast startup
+
     owing = [entry for entry in owed.read(root).entries if entry.rule == ARCHITECTURE_RULE]
     if not owing:
         return None
@@ -1137,6 +1208,9 @@ def architecture_step(root: Path, instead: Step) -> Step | None:
 
 
 def prune_step(root: Path, instead: Step, default_branch: str) -> Step | None:
+    import documents  # noqa: PLC0415 # -- lazy import for fast startup
+    import owed  # noqa: PLC0415 # -- lazy import for fast startup
+
     owing = owed.comments(root)
     if owing:
         return Step(
@@ -1161,10 +1235,14 @@ def prune_step(root: Path, instead: Step, default_branch: str) -> Step | None:
 
 
 def declined_signs(root: Path) -> set[tuple[str, str]]:
+    import drift  # noqa: PLC0415 # -- lazy import for fast startup
+
     return {(c[1], c[2]) for c in drift.read_events(root)}
 
 
 def event_proposals(root: Path) -> list[str]:
+    import application_types  # noqa: PLC0415 # -- lazy import for fast startup
+
     declined = declined_signs(root)
     events = application_types.load().events
     lines = []
@@ -1180,6 +1258,10 @@ def event_proposals(root: Path) -> list[str]:
 
 
 def decline(root: Path, event: str) -> int:
+    import application_types  # noqa: PLC0415 # -- lazy import for fast startup
+    import drift  # noqa: PLC0415 # -- lazy import for fast startup
+    import questions  # noqa: PLC0415 # -- lazy import for fast startup
+
     if event == drift.EVENT:
         return drift.decline(root, today=questions.today())
     signs = application_types.signs_seen(root).get(event, {})
@@ -1208,6 +1290,10 @@ def pin_proposals(root: Path, plugin: Path = PLUGIN_ROOT) -> list[str]:
 
 
 def expired_switches(root: Path) -> list[str]:
+    import datetime as dt  # noqa: PLC0415 # -- lazy import for fast startup
+
+    import flags  # noqa: PLC0415 # -- lazy import for fast startup
+
     text = gatelib.read_text(root / flags.REGISTRY)
     if text is None:
         return []
@@ -1215,6 +1301,12 @@ def expired_switches(root: Path) -> list[str]:
 
 
 def loop_wait_proposal(root: Path, records: list[dict[str, object]]) -> list[str]:
+    import statistics  # noqa: PLC0415 # -- lazy import for fast startup
+
+    import justfile_text  # noqa: PLC0415 # -- lazy import for fast startup
+    import loop_budget  # noqa: PLC0415 # -- lazy import for fast startup
+    import runrecord  # noqa: PLC0415 # -- lazy import for fast startup
+
     has_state = (root / gatelib.THRESHOLDS).is_file() or (root / runrecord.TIMING).is_file()
     if adoption_step(root) is not None or not has_state or loop_budget.budget_of(root) is not None:
         return []
@@ -1242,6 +1334,8 @@ def loop_wait_proposal(root: Path, records: list[dict[str, object]]) -> list[str
 
 
 def last_unread_detail(records: list[dict[str, object]]) -> str:
+    import runrecord  # noqa: PLC0415 # -- lazy import for fast startup
+
     last = next(
         (
             rec
@@ -1255,6 +1349,9 @@ def last_unread_detail(records: list[dict[str, object]]) -> str:
 
 
 def not_judged_proposals(records: list[dict[str, object]]) -> list[str]:
+    import loop_budget  # noqa: PLC0415 # -- lazy import for fast startup
+    import questions  # noqa: PLC0415 # -- lazy import for fast startup
+
     found = loop_budget.trailing_not_judged(records)
     if found is None or found[1] < questions.STREAK:
         return []
@@ -1279,6 +1376,9 @@ def not_judged_proposals(records: list[dict[str, object]]) -> list[str]:
 
 
 def tier2_time_proposal(key: str, rec: dict[str, object]) -> str | None:
+    import loop_budget  # noqa: PLC0415 # -- lazy import for fast startup
+    import machine  # noqa: PLC0415 # -- lazy import for fast startup
+
     if rec.get("status") != "red":
         return None
     seconds = loop_budget.finite_seconds(rec.get("seconds"))
@@ -1306,6 +1406,9 @@ def tier2_time_proposal(key: str, rec: dict[str, object]) -> str | None:
 
 
 def tier2_time_proposals(root: Path, records: list[dict[str, object]]) -> list[str]:
+    import justfile_text  # noqa: PLC0415 # -- lazy import for fast startup
+    import runrecord  # noqa: PLC0415 # -- lazy import for fast startup
+
     justfile = gatelib.read_text(root / "justfile") or ""
     tier2 = frozenset(justfile_text.listed(justfile, "tier2_gates"))
 
@@ -1333,6 +1436,9 @@ def tier2_time_proposals(root: Path, records: list[dict[str, object]]) -> list[s
 
 
 def ceiling_proposals(root: Path) -> list[str]:
+    import budget  # noqa: PLC0415 # -- lazy import for fast startup
+    import runrecord  # noqa: PLC0415 # -- lazy import for fast startup
+
     text = gatelib.read_text(root / gatelib.THRESHOLDS)
     if not text:
         return []
@@ -1346,6 +1452,8 @@ def ceiling_proposals(root: Path) -> list[str]:
 
 
 def loop_proposals(root: Path) -> list[str]:
+    import runrecord  # noqa: PLC0415 # -- lazy import for fast startup
+
     records = list(runrecord.read(root / runrecord.TIMING))
     return (
         loop_wait_proposal(root, records)
@@ -1355,6 +1463,8 @@ def loop_proposals(root: Path) -> list[str]:
 
 
 def slow_bite_proposals(root: Path) -> list[str]:
+    import project_bite  # noqa: PLC0415 # -- lazy import for fast startup
+
     return [
         (
             f"`{project_bite.REGISTRY}` gate `{slow.gate}` bite `{slow.bite}` ran in"
@@ -1366,22 +1476,14 @@ def slow_bite_proposals(root: Path) -> list[str]:
     ]
 
 
-def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--root", default=".")
-    parser.add_argument("--offline", action="store_true", help="read no tracker")
-    parser.add_argument("--json", action="store_true", dest="as_json")
-    parser.add_argument("--decline", metavar="EVENT", help="the owner said no to this event")
-    options = parser.parse_args(argv[1:])
-    root = Path(options.root).resolve()
-    if options.decline:
-        return decline(root, options.decline)
-    gh: preflight.Runner | None = (
-        None if options.offline else lambda args: preflight.run_gh(args, cwd=root)
-    )
-    step = decide(root, gh)
+def _all_proposals(root: Path) -> list[str]:
+    import drift  # noqa: PLC0415 # -- lazy import for fast startup
+    import questions  # noqa: PLC0415 # -- lazy import for fast startup
+    import runrecord  # noqa: PLC0415 # -- lazy import for fast startup
+    import tier2_projection  # noqa: PLC0415 # -- lazy import for fast startup
+
     with runrecord.read_once():
-        also = (
+        return (
             pin_proposals(root)
             + questions.proposals(root)
             + event_proposals(root)
@@ -1392,6 +1494,31 @@ def main(argv: list[str]) -> int:
             + tier2_projection.proposals(root)
             + drift.proposals(root)
         )
+
+
+def main(argv: list[str]) -> int:
+    import argparse  # noqa: PLC0415 # -- lazy import for fast startup
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", default=".")
+    parser.add_argument("--offline", action="store_true", help="read no tracker")
+    parser.add_argument("--fast", action="store_true", help="skip hook probes and proposals")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--decline", metavar="EVENT", help="the owner said no to this event")
+    options = parser.parse_args(argv[1:])
+    root = Path(options.root).resolve()
+    if options.decline:
+        return decline(root, options.decline)
+    gh: preflight.Runner | None = None
+    if not options.offline:
+        import feature_preflight as preflight  # noqa: PLC0415 # -- lazy import for fast startup
+
+        def run_gh(args: Sequence[str]) -> str | None:
+            return preflight.run_gh(args, cwd=root)
+
+        gh = run_gh
+    step = decide(root, gh, fast=options.fast)
+    also = [] if options.fast else _all_proposals(root)
     if options.as_json:
         print(json.dumps({**asdict(step), "also": also}, indent=2))
     else:

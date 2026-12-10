@@ -150,8 +150,8 @@ def test_the_committed_manifest_wins_over_the_work_tree(tmp_path: Path) -> None:
     assert verdict.rule == P
     assert hook.reason(verdict).endswith(
         "Guard paths come from guards/manifest.toml as committed on the default branch. "
-        f"{RULES[P].way_out} If the call also did unrelated work, redo that in a tool call of "
-        "its own."
+        f"Next: {RULES[P].way_out} If the call also did unrelated work, redo that in a tool call "
+        "of its own."
     )
     on_a_branch(root)
     guard = hook.local_guard(root, plugin_root=tmp_path / "plugin")

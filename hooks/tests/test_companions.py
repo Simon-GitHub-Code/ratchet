@@ -44,15 +44,23 @@ def test_registry_matches_declared_companions_and_pipeline_defaults() -> None:
 
 
 def test_plugin_root_discovers_harnesses_and_picks_newest_claude_version(tmp_path: Path) -> None:
-    assert companions.plugin_root("mattpocock-skills", home=tmp_path) is None
+    empty_env: dict[str, str] = {}
+    assert companions.plugin_root("mattpocock-skills", home=tmp_path, environ=empty_env) is None
     cache = tmp_path / ".claude/plugins/cache/mattpocock/mattpocock-skills"
     (cache / "0.9.2/skills").mkdir(parents=True)
     (cache / "0.9.10/skills").mkdir(parents=True)
     (cache / "not-a-dir").write_text("", encoding="utf-8")
-    assert companions.plugin_root("mattpocock-skills", home=tmp_path) == cache / "0.9.10"
+    assert (
+        companions.plugin_root("mattpocock-skills", home=tmp_path, environ=empty_env)
+        == cache / "0.9.10"
+    )
     agy = tmp_path / ".gemini/config/plugins/mattpocock-skills"
     (agy / "skills").mkdir(parents=True)
-    assert companions.plugin_root("mattpocock-skills", home=tmp_path) == agy
+    assert (
+        companions.plugin_root("mattpocock-skills", home=tmp_path, environ=empty_env)
+        == cache / "0.9.10"
+    )
+    assert companions.plugin_root("mattpocock-skills", home=tmp_path, runtime="antigravity") == agy
     bad = tmp_path / "empty"
     bad.mkdir()
     assert companions.plugin_root("mattpocock-skills", overrides={"mattpocock-skills": bad}) is None
@@ -63,7 +71,8 @@ def test_plugin_root_discovers_harnesses_and_picks_newest_claude_version(tmp_pat
     )
     empty_cache = tmp_path / "empty_claude"
     (empty_cache / ".claude/plugins/cache/pstack-claude/pstack/1.0").mkdir(parents=True)
-    assert companions.plugin_root("pstack", home=empty_cache) is None
+    assert companions.plugin_root("pstack", home=empty_cache, environ=empty_env) is None
+    assert companions.plugin_root("unknown-plugin", home=empty_cache, environ=empty_env) is None
 
 
 def test_resolve_uses_direct_slug_standalone_fallback_and_detects_flag_drift(
@@ -229,3 +238,96 @@ def test_resolve_formats_antigravity_nested_owner_slugs_and_keeps_agent_flat(
         user_only=True,
     )
     assert companions.resolve("to_spec", home=claude_home).text == "/mattpocock-skills:to-spec"
+
+
+def test_cross_runtime_detection_prioritizes_active_harness_and_blocks_nested_leak(
+    tmp_path: Path,
+) -> None:
+    assert companions.detect_runtime({}) is None
+    assert companions.detect_runtime({"CLAUDECODE": "1"}) == "claude"
+    assert companions.detect_runtime({"CLAUDE_CODE_SSE_PORT": "1"}) == "claude"
+    assert (
+        companions.detect_runtime(
+            {"CLAUDE_PLUGIN_ROOT": "/h/.claude/plugins/cache/ratchet/ratchet/1.0"}
+        )
+        == "claude"
+    )
+    assert (
+        companions.detect_runtime(
+            {
+                "ANTIGRAVITY_AGENT": "1",
+                "CLAUDE_PLUGIN_ROOT": "/h/.gemini/config/plugins/ratchet",
+            }
+        )
+        == "antigravity"
+    )
+    assert companions.detect_runtime({"GEMINI_CLI": "1"}) == "antigravity"
+    assert companions.detect_runtime({"CODEX_THREAD_ID": "t1"}) == "codex"
+    assert companions.detect_runtime({"PI_CODING_AGENT_DIR": "/h/.pi/agent"}) == "pi"
+    assert companions.detect_runtime({"GROK_HOME": "/h/.grok"}) == "grok"
+    assert companions.detect_runtime({"OPENCODE_CONFIG": "/h/.config/opencode"}) == "opencode"
+    assert companions.detect_runtime({}, script_root=Path("/h/.codex/plugins/ratchet")) == "codex"
+
+    dual = tmp_path / "dual"
+    agy_plug = dual / ".gemini/config/plugins/mattpocock-skills"
+    claude_plug = dual / ".claude/plugins/cache/mattpocock/mattpocock-skills/1.0.0"
+    write_skill(agy_plug, "to-spec", "spec on issue tracker", category="engineering")
+    write_skill(claude_plug, "to-spec", "spec on issue tracker", category="engineering")
+    claude_env = {"CLAUDE_PLUGIN_ROOT": "/h/.claude/plugins/cache/ratchet/ratchet/1.0"}
+    agy_env = {
+        "ANTIGRAVITY_AGENT": "1",
+        "CLAUDE_PLUGIN_ROOT": "/h/.gemini/config/plugins/ratchet",
+    }
+    assert companions.plugin_root("mattpocock-skills", home=dual, environ=claude_env) == claude_plug
+    assert companions.resolve("to_spec", home=dual, environ=claude_env).text == (
+        "/mattpocock-skills:to-spec"
+    )
+    assert companions.plugin_root("mattpocock-skills", home=dual, environ=agy_env) == agy_plug
+    assert companions.resolve("to_spec", home=dual, environ=agy_env).text == (
+        "/mattpocock-skills:engineering:to-spec"
+    )
+
+    agy_only = tmp_path / "agy-only"
+    write_skill(
+        agy_only / ".gemini/config/plugins/mattpocock-skills",
+        "to-spec",
+        "spec on issue tracker",
+        category="engineering",
+    )
+    assert companions.resolve("to_spec", home=agy_only, environ=claude_env).text == (
+        "/mattpocock-skills:to-spec"
+    )
+
+
+def test_cross_runtime_plugin_paths_support_codex_pi_grok_and_opencode(tmp_path: Path) -> None:
+    codex_home = tmp_path / "codex"
+    codex_cached = codex_home / ".codex/plugins/cache/pstack-claude/pstack/0.5.0"
+    (codex_cached / "skills").mkdir(parents=True)
+    assert (
+        companions.plugin_root("pstack", home=codex_home, environ={"CODEX_THREAD_ID": "1"})
+        == codex_cached
+    )
+
+    pi_home = tmp_path / "pi"
+    pi_ext = pi_home / ".pi/agent/extensions/pstack"
+    (pi_ext / "skills").mkdir(parents=True)
+    assert (
+        companions.plugin_root("pstack", home=pi_home, environ={"PI_CODING_AGENT_DIR": "x"})
+        == pi_ext
+    )
+
+    grok_home = tmp_path / "grok"
+    grok_plug = grok_home / ".grok/installed-plugins/impeccable"
+    (grok_plug / "skills").mkdir(parents=True)
+    assert (
+        companions.plugin_root("impeccable", home=grok_home, environ={"GROK_HOME": "x"})
+        == grok_plug
+    )
+
+    opencode_home = tmp_path / "opencode"
+    oc_plug = opencode_home / ".config/opencode/plugins/impeccable"
+    (oc_plug / "skills").mkdir(parents=True)
+    assert (
+        companions.plugin_root("impeccable", home=opencode_home, environ={"OPENCODE_CONFIG": "x"})
+        == oc_plug
+    )

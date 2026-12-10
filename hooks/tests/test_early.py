@@ -48,10 +48,11 @@ def bash(command: str) -> dict[str, object]:
 
 
 def question(sentence: str, path: str) -> dict[str, str]:
+    rule = "workflow-write" if sentence == WORKFLOW else "instructions-write"
     return {
         "hookEventName": "PreToolUse",
         "permissionDecision": "ask",
-        "permissionDecisionReason": f"Ratchet: {sentence} ({path}). Allow it?",
+        "permissionDecisionReason": f"[ratchet:{rule}] {sentence} ({path}). Next: Allow it?",
     }
 
 

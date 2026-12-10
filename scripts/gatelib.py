@@ -5,25 +5,19 @@ import contextvars
 import errno
 import fnmatch
 import io
-import ipaddress
 import itertools
 import json
 import os
 import re
-import secrets
 import selectors
-import shutil
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
-import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, NamedTuple, cast
 from urllib.parse import urlsplit
@@ -32,8 +26,15 @@ import unproven
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable, Mapping
+    from http.client import HTTPConnection, HTTPSConnection
     from types import FrameType
     from typing import TextIO
+
+    class Told(HTTPConnection):
+        connecting: Callable[[Connection], None] | None = None
+
+    class ToldTLS(HTTPSConnection, Told): ...
+
 
 FALLBACK_BRANCHES = ("main", "master")
 BINDING = Path("docs/process/binding.md")
@@ -397,6 +398,9 @@ def atomic_write_bytes(
     prefix: str | None = None,
     preserve_mode: bool = False,
 ) -> None:
+    import shutil  # noqa: PLC0415 # -- only needed for atomic file writes
+    import tempfile  # noqa: PLC0415 # -- only needed for atomic file writes
+
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}." if prefix is None else prefix,
@@ -464,8 +468,12 @@ def copy_seen(root: Path, target: Path) -> dict[str, str]:
             copy.symlink_to(os.path.relpath(target / lands.relative_to(home), copy.parent))
             continue
         if lands.is_file():
+            import shutil  # noqa: PLC0415 # -- only needed when staging worktrees
+
             shutil.copy2(lands, copy)
         elif lands.is_dir():
+            import shutil  # noqa: PLC0415 # -- only needed when staging worktrees
+
             shutil.copytree(lands, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
         if link:
             foreign[name] = "leads outside the repository"
@@ -496,6 +504,8 @@ def share_history(root: Path, target: Path, head: str) -> None:
     (mine / "objects/info/alternates").write_text(f"{held / 'objects'}\n", encoding="utf-8")
     for name in ("shallow", "info/exclude", "logs/HEAD"):
         if (held / name).is_file():
+            import shutil  # noqa: PLC0415 # -- only needed when sharing git history
+
             (mine / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(held / name, mine / name)
     listed = git_bytes(root, "for-each-ref", "--format=%(objectname) %(refname) %(symref)")
@@ -593,7 +603,11 @@ def created(text: str) -> Want:
 
 def thresholds(root: Path) -> dict[str, object]:
     path = root / THRESHOLDS
-    return tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if not path.is_file():
+        return {}
+    import tomllib  # noqa: PLC0415 # -- only needed when reading thresholds.toml
+
+    return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
 def table(data: dict[str, object], *keys: str) -> dict[str, object]:
@@ -743,6 +757,8 @@ def free_port() -> int:
         ephemeral = int(PORT_RANGE.read_text(encoding="utf-8").split()[0])
     except (OSError, ValueError, IndexError):
         ephemeral = DYNAMIC_PORTS
+    import secrets  # noqa: PLC0415 # -- only needed when picking a free port
+
     below = max(0, ephemeral - UNPRIVILEGED)
     start = UNPRIVILEGED + secrets.randbelow(below) if below else UNPRIVILEGED
     for port in itertools.chain(range(start, ephemeral), range(UNPRIVILEGED, start)):
@@ -839,6 +855,8 @@ def connection(service: tuple[object, ...], client: tuple[object, ...]) -> Conne
 
 
 def end(address: tuple[object, ...]) -> tuple[str, int]:
+    import ipaddress  # noqa: PLC0415 # -- only needed for loopback normalization
+
     host, port = address[:2]
     ip = ipaddress.ip_address(str(host))
     mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
@@ -915,27 +933,43 @@ def reach(
     sock.settimeout(timeout)
 
 
-class Told(HTTPConnection):
-    connecting: Callable[[Connection], None] | None = None
+@lru_cache(maxsize=1)
+def _told_classes() -> tuple[type, type]:
+    from http.client import (  # noqa: PLC0415 # -- only needed for HTTP checks
+        HTTPConnection,
+        HTTPSConnection,
+    )
 
-    def connect(self) -> None:
-        failed: OSError = socket.gaierror(f"{self.host} has no address")
-        for family, kind, proto, _, address in socket.getaddrinfo(
-            self.host, self.port, type=socket.SOCK_STREAM
-        ):
-            sock = socket.socket(family, kind, proto)
-            try:
-                reach(sock, address, timeout=self.timeout, connecting=self.connecting)
-            except OSError as error:
-                sock.close()
-                failed = error
-            else:
-                self.sock = sock
-                return
-        raise failed
+    class Told(HTTPConnection):
+        connecting: Callable[[Connection], None] | None = None
+
+        def connect(self) -> None:
+            failed: OSError = socket.gaierror(f"{self.host} has no address")
+            for family, kind, proto, _, address in socket.getaddrinfo(
+                self.host, self.port, type=socket.SOCK_STREAM
+            ):
+                sock = socket.socket(family, kind, proto)
+                try:
+                    reach(sock, address, timeout=self.timeout, connecting=self.connecting)
+                except OSError as error:
+                    sock.close()
+                    failed = error
+                else:
+                    self.sock = sock
+                    return
+            raise failed
+
+    class ToldTLS(HTTPSConnection, Told): ...
+
+    return Told, ToldTLS
 
 
-class ToldTLS(HTTPSConnection, Told): ...
+def __getattr__(name: str) -> object:
+    if name == "Told":
+        return _told_classes()[0]
+    if name == "ToldTLS":
+        return _told_classes()[1]
+    raise AttributeError(name)
 
 
 def http_status(
@@ -950,7 +984,8 @@ def http_status(
     if parts.scheme not in ("http", "https") or not parts.hostname:
         message = f"not an http(s) URL with a host: {url}"
         raise ValueError(message)
-    connect = ToldTLS if parts.scheme == "https" else Told
+    told_http, told_https = _told_classes()
+    connect = told_https if parts.scheme == "https" else told_http
     connection = connect(parts.hostname, parts.port, timeout=timeout)
     connection.connecting = connecting
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
@@ -977,6 +1012,8 @@ def git_raw(root: Path, *args: str, env: dict[str, str] | None = None) -> str | 
 
 
 def reviewed_tree(root: Path, ref: str, record: str) -> str | None:
+    import tempfile  # noqa: PLC0415 # -- only needed when reading a reviewed tree
+
     with tempfile.TemporaryDirectory() as scratch:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
         steps = (

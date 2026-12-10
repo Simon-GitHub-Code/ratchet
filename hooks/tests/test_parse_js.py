@@ -186,7 +186,8 @@ console.log(JSON.stringify({{ ocTicketBlocked, piAllow: piAllow ?? null, piAsk }
     )
     assert done.stdout.strip() == (
         '{"ocTicketBlocked":true,"piAllow":null,'
-        '"piAsk":{"block":true,"reason":"Ratchet: This marks a ticket ready for agents to build '
-        "without you, which is yours to decide (01-a.md gets the status `agent:ready`). Allow it? "
+        '"piAsk":{"block":true,"reason":"[ratchet:agent-ready-label] This marks a ticket ready '
+        "for agents to build without you, which is yours to decide (01-a.md gets the status "
+        "`agent:ready`). Next: Allow it? "
         'No one can approve this in a session without a UI."}}'
     )

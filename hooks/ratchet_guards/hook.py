@@ -6,9 +6,7 @@ import json
 import os
 import re
 import signal
-import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +29,7 @@ from ratchet_guards.refs import MAIN_BRANCHES, REMOTE
 from ratchet_guards.verdict import OWNER_ASKS, Decision, Verdict, strictest
 
 if TYPE_CHECKING:
+    import subprocess
     from collections.abc import Callable, Generator, Mapping
     from types import FrameType
 
@@ -98,6 +97,8 @@ LATE = (
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 STANDARD_MANIFEST = "skills/adopt/templates/guards/manifest.toml"
 _SYSTEM_TEMP = Path("/tmp")  # noqa: S108 # -- checking whether a target lives in system temp
+_TRIVIAL_NOOPS = frozenset({"echo", "true", "false", ":"})
+_SHELL_META = frozenset("|&;<>()$`'\"\\{}\n\r#*?[~=")
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +146,8 @@ class LocalFilesystem:
         return nearest if tree is None else self._within(tree, path)
 
     def _temp_roots(self) -> tuple[Path, ...]:
+        import tempfile  # noqa: PLC0415 # -- only needed when removing a checkout in temp
+
         home = self.canonical(self.home)
         roots = [self.canonical(_SYSTEM_TEMP)]
         candidates = [Path(tempfile.gettempdir())]
@@ -229,6 +232,8 @@ class LocalFilesystem:
 def _run(
     cwd: Path, *args: str, timeout: float = GIT_TIMEOUT_SECONDS
 ) -> subprocess.CompletedProcess[str] | None:
+    import subprocess  # noqa: PLC0415 # -- only needed when querying git
+
     try:
         return subprocess.run(  # noqa: S603 # -- a fixed argv, no shell
             ["git", "-C", str(cwd), *args],  # noqa: S607 # -- git is resolved from PATH on purpose
@@ -419,8 +424,17 @@ def decide(payload: object, guard: Guard) -> Verdict | None:
     return _judge(call, target, Context(Path(cwd)), guard=guard)
 
 
+def _is_trivial_noop(command: str) -> bool:
+    if _SHELL_META.intersection(command):
+        return False
+    words = command.split()
+    return bool(words) and words[0] in _TRIVIAL_NOOPS
+
+
 def _judge(call: Call, target: str, context: Context, *, guard: Guard) -> Verdict | None:
     if call.tool == "Bash":
+        if _is_trivial_noop(target):
+            return None
         from ratchet_guards import bash  # noqa: PLC0415 # -- only needed for shell calls
 
         return strictest(bash.check(target, context, guard))
@@ -611,21 +625,22 @@ def _hit_verdict(hit: Hit, more: str = "", rule: str | None = None) -> Verdict:
 
 
 def reason(verdict: Verdict) -> str:
+    prefix = f"[ratchet:{verdict.rule}]"
     if verdict.rule in OWNER_ASKS:
-        return f"Ratchet: {verdict.because} ({verdict.detail}). {verdict.way_out}"
+        return f"{prefix} {verdict.because} ({verdict.detail}). Next: {verdict.way_out}"
     stop = "" if verdict.detail.endswith(".") else "."
     if verdict.source:
         stop += f" {verdict.source}"
     if verdict.decision is Decision.DENY:
         return (
-            f"Ratchet guard denied this tool call; no part of it ran. It {verdict.because}: "
-            f"{verdict.detail}{stop} {verdict.way_out} If the call also did unrelated work, redo "
-            f"that in a tool call of its own."
+            f"{prefix} Ratchet guard denied this tool call; no part of it ran. It "
+            f"{verdict.because}: {verdict.detail}{stop} Next: {verdict.way_out} If the call also "
+            "did unrelated work, redo that in a tool call of its own."
         )
     return (
-        f"Ratchet: an agent asks to run a tool call that {verdict.because}: {verdict.detail}"
-        f"{stop} {verdict.way_out} Approve only if you have read them and want this change in "
-        f"now."
+        f"{prefix} An agent asks to run a tool call that {verdict.because}: {verdict.detail}"
+        f"{stop} Next: {verdict.way_out} Approve only if you have read them and want this "
+        "change in now."
     )
 
 
@@ -743,7 +758,9 @@ def standard_manifest(plugin_root: Path) -> Manifest:
 
 def local_guard(root: Path, plugin_root: Path = PLUGIN_ROOT, project: Path | None = None) -> Guard:
     filesystem = LocalFilesystem(project or root)
-    manifest = with_plugin_group(read_manifest(root, filesystem), plugin_root)
+    manifest = functools.lru_cache(maxsize=1)(
+        lambda: with_plugin_group(read_manifest(root, filesystem), plugin_root)
+    )
     standard = functools.lru_cache(maxsize=1)(lambda: standard_manifest(plugin_root))
     return Guard(Locator(manifest, filesystem, standard), GitRepoState())
 

@@ -996,3 +996,7 @@ def test_atomic_write_creates_replaces_preserves_mode_and_cleans_up_on_error(
     monkeypatch.undo()
     assert target.read_text(encoding="utf-8") == "second\n"
     assert [p.name for p in target.parent.iterdir()] == ["file.txt"]
+    assert gatelib.Told.__name__ == "Told"
+    assert gatelib.ToldTLS.__name__ == "ToldTLS"
+    with pytest.raises(AttributeError):
+        _ = gatelib.nonexistent_attr_for_test

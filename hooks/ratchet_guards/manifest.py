@@ -1,10 +1,15 @@
-import tomllib
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath
 
-from ratchet_guards.early import CI_WATCH_STATE, FEATURE_STARTS, LOG_NAME, PLUGIN_RECORD
+from ratchet_guards.early import (
+    CI_WATCH_STATE,
+    FEATURE_STARTS,
+    LOG_NAME,
+    MANIFEST_CACHE,
+    PLUGIN_RECORD,
+)
 from ratchet_guards.globs import matches, normalised, regex
 
 MANIFEST_PATH = "guards/manifest.toml"
@@ -192,6 +197,11 @@ CI_WATCH_REASON = (
     "The CI watch record tracking the push or pull request the stop hook waits on. Only the "
     "CI watch hook writes it, so an agent cannot clear or forge it."
 )
+MANIFEST_CACHE_GROUP = "manifest-cache"
+MANIFEST_CACHE_REASON = (
+    "The cached default-branch guard manifest. Only the guard hook writes it, so an agent "
+    "cannot poison or clear it."
+)
 GIT_STATE = Manifest(
     (
         Group(GIT_STATE_GROUP, GIT_STATE_REASON, GIT_STATE_PATTERNS, EditRule.DENY, source=""),
@@ -214,6 +224,13 @@ GIT_STATE = Manifest(
             CI_WATCH_GROUP,
             CI_WATCH_REASON,
             (f".git/{CI_WATCH_STATE}",),
+            EditRule.DENY,
+            source="",
+        ),
+        Group(
+            MANIFEST_CACHE_GROUP,
+            MANIFEST_CACHE_REASON,
+            (f".git/{MANIFEST_CACHE}",),
             EditRule.DENY,
             source="",
         ),
@@ -343,6 +360,8 @@ def _door(table: object) -> Door:
 
 
 def parse(text: str) -> Manifest:
+    import tomllib  # noqa: PLC0415 # -- only needed when parsing a manifest
+
     try:
         document = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:

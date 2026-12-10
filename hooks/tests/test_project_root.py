@@ -120,8 +120,9 @@ def test_a_submodule_the_default_branch_records_is_judged_by_its_own_manifest(
     recorded = answer(root, write(root, root / "vendor/library/.claude/settings.json"))
     assert recorded["permissionDecision"] == "deny"
     assert recorded["permissionDecisionReason"].startswith(
-        "Ratchet guard denied this tool call; no part of it ran. It edits a guard path that only "
-        "the owner changes, by hand, outside Claude Code: .claude/settings.json is in guard group"
+        "[ratchet:guard-path-locked] Ratchet guard denied this tool call; no part of it ran. "
+        "It edits a guard path that only the owner changes, by hand, outside an agent session: "
+        ".claude/settings.json is in guard group"
     )
     loose = answer(root, write(root, root / "vendor/loose/.claude/settings.json"))
     assert loose["permissionDecision"] == "ask"

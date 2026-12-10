@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -18,6 +19,24 @@ if TYPE_CHECKING:
 REGISTRY = Path(__file__).resolve().with_name("companions.json")
 OWNER = "owner"
 AGENT = "agent"
+DEFAULT_RUNTIMES = ("claude", "codex", "grok", "pi", "opencode", "antigravity")
+_PATH_RUNTIMES = (
+    (".gemini", "antigravity"),
+    (".claude", "claude"),
+    (".codex", "codex"),
+    (".pi", "pi"),
+    (".grok", "grok"),
+    ("opencode", "opencode"),
+)
+_ENV_PREFIX_RUNTIMES = (
+    ("ANTIGRAVITY_", "antigravity"),
+    ("GEMINI_", "antigravity"),
+    ("CODEX_", "codex"),
+    ("PI_", "pi"),
+    ("GROK_", "grok"),
+    ("OPENCODE_", "opencode"),
+)
+_CLAUDE_ENV_KEYS = frozenset({"CLAUDECODE", "CLAUDE_CONFIG_DIR", "CLAUDE_PLUGIN_ROOT"})
 OPTIONAL_PLUGINS: dict[str, str] = {
     "mattpocock-skills": "mattpocock",
     "pstack": "pstack-claude",
@@ -97,8 +116,10 @@ def _version_key(path: Path) -> tuple[tuple[int, str], ...]:
     return tuple((int(part), "") if part.isdigit() else (-1, part) for part in parts)
 
 
-def _claude_root(home: Path, plugin: str, marketplace: str) -> Path | None:
-    folder = home / ".claude/plugins/cache" / marketplace / plugin
+def _cached_root(cache_root: Path, plugin: str, marketplace: str) -> Path | None:
+    if not marketplace:
+        return None
+    folder = cache_root / marketplace / plugin
     if not folder.is_dir():
         return None
     versions = [
@@ -107,31 +128,99 @@ def _claude_root(home: Path, plugin: str, marketplace: str) -> Path | None:
     return max(versions, key=_version_key) if versions else None
 
 
+def _runtime_from_path(raw: str | Path | None) -> str | None:
+    if not raw:
+        return None
+    parts = Path(raw).parts
+    return next((runtime for marker, runtime in _PATH_RUNTIMES if marker in parts), None)
+
+
+def detect_runtime(
+    environ: Mapping[str, str] | None = None, *, script_root: Path | None = None
+) -> str | None:
+    env = os.environ if environ is None else environ
+    resolved_script = REGISTRY.parent if script_root is None and environ is None else script_root
+    from_path = _runtime_from_path(env.get("CLAUDE_PLUGIN_ROOT")) or _runtime_from_path(
+        resolved_script
+    )
+    if from_path is not None:
+        return from_path
+    for prefix, runtime in _ENV_PREFIX_RUNTIMES:
+        if any(key.startswith(prefix) for key in env):
+            return runtime
+    if any(key in _CLAUDE_ENV_KEYS or key.startswith("CLAUDE_CODE_") for key in env):
+        return "claude"
+    return None
+
+
+def _runtime_candidates(base: Path, plugin: str, *, market: str, runtime: str) -> list[Path]:
+    if runtime == "claude":
+        found = _cached_root(base / ".claude/plugins/cache", plugin, market)
+        return [found] if found is not None else []
+    if runtime == "codex":
+        found = _cached_root(base / ".codex/plugins/cache", plugin, market)
+        return [
+            *([found] if found is not None else []),
+            base / ".codex/plugins" / plugin,
+            base / ".codex/skills" / plugin,
+        ]
+    if runtime == "pi":
+        return [
+            base / ".pi/agent/extensions" / plugin,
+            base / ".pi/agent/packages" / plugin,
+            base / ".pi/agent/skills" / plugin,
+            base / ".pi/plugins" / plugin,
+        ]
+    if runtime == "grok":
+        found = _cached_root(base / ".grok/plugins/cache", plugin, market)
+        return [
+            base / ".grok/installed-plugins" / plugin,
+            *([found] if found is not None else []),
+            base / ".grok/plugins" / plugin,
+        ]
+    if runtime == "opencode":
+        return [base / ".config/opencode/plugins" / plugin]
+    return [base / ".gemini/config/plugins" / plugin]
+
+
 def plugin_root(
-    plugin: str, *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
+    plugin: str,
+    *,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    runtime: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> Path | None:
     if overrides and plugin in overrides:
         chosen = overrides[plugin]
         return chosen if (chosen / "skills").is_dir() else None
     base = home or Path.home()
     market = declared_plugins().get(plugin, "")
-    candidates = [
-        base / ".gemini/config/plugins" / plugin,
-        *([found] if market and (found := _claude_root(base, plugin, market)) else []),
-        base / ".codex/plugins" / plugin,
-        base / ".grok/installed-plugins" / plugin,
-        base / ".config/opencode/plugins" / plugin,
-    ]
-    return next((path for path in candidates if (path / "skills").is_dir()), None)
+    active = runtime if runtime is not None else detect_runtime(environ)
+    order = (
+        (active, *(name for name in DEFAULT_RUNTIMES if name != active))
+        if active in DEFAULT_RUNTIMES
+        else DEFAULT_RUNTIMES
+    )
+    for name in order:
+        for candidate in _runtime_candidates(base, plugin, market=market, runtime=name):
+            if (candidate / "skills").is_dir():
+                return candidate
+    return None
 
 
 def installed_plugins(
-    *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
+    *,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    runtime: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     return frozenset(
         plugin
         for plugin in declared_plugins()
-        if plugin_root(plugin, home=home, overrides=overrides) is not None
+        if plugin_root(plugin, home=home, overrides=overrides, runtime=runtime, environ=environ)
+        is not None
     )
 
 
@@ -155,6 +244,23 @@ def read_skill(path: Path, *, group: str = "") -> SkillMeta:
 
 def _is_antigravity_root(root: Path) -> bool:
     return ".gemini" in root.parts and "plugins" in root.parts
+
+
+def _uses_nested_slugs(root: Path, active: str | None) -> bool:
+    return _is_antigravity_root(root) and active in (None, "antigravity")
+
+
+def _nested_groups(root: Path) -> list[str]:
+    skills_dir = root / "skills"
+    return [
+        child.name
+        for child in sorted(skills_dir.iterdir())
+        if child.is_dir()
+        and any(
+            grandchild.is_dir() and (grandchild / "SKILL.md").is_file()
+            for grandchild in child.iterdir()
+        )
+    ]
 
 
 def find_slug(root: Path, slug: str) -> SkillMeta | None:
@@ -185,8 +291,7 @@ def _format(plugin: str, slug: str, kind: str, *, group: str = "", nested: bool 
     return f"{plugin}:{slug}"
 
 
-def _match_renamed(role: Role, root: Path) -> Resolution:
-    nested = _is_antigravity_root(root)
+def _match_renamed(role: Role, root: Path, *, nested: bool) -> Resolution:
     candidates = [
         skill
         for skill in scan_skills(root)
@@ -216,10 +321,16 @@ def _match_renamed(role: Role, root: Path) -> Resolution:
 
 
 def resolve(
-    role_name: str, *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
+    role_name: str,
+    *,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    runtime: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> Resolution:
     role = roles()[role_name]
-    root = plugin_root(role.plugin, home=home, overrides=overrides)
+    active = runtime if runtime is not None else detect_runtime(environ)
+    root = plugin_root(role.plugin, home=home, overrides=overrides, runtime=active, environ=environ)
     if root is None:
         return Resolution(
             role=role.name,
@@ -229,6 +340,7 @@ def resolve(
             text=role.fallback,
             installed=False,
         )
+    nested = _uses_nested_slugs(root, active)
     direct = find_slug(root, role.slug)
     if direct is not None:
         note = (
@@ -246,26 +358,35 @@ def resolve(
                 direct.slug,
                 role.kind,
                 group=direct.group,
-                nested=_is_antigravity_root(root),
+                nested=nested,
             ),
             drifted=bool(note),
             note=note,
         )
-    return _match_renamed(role, root)
+    return _match_renamed(role, root, nested=nested)
 
 
 def ref(
-    role_name: str, *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
+    role_name: str,
+    *,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    runtime: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> str:
-    return resolve(role_name, home=home, overrides=overrides).text
+    return resolve(role_name, home=home, overrides=overrides, runtime=runtime, environ=environ).text
 
 
 def pipeline_map(
-    *, home: Path | None = None, overrides: Mapping[str, Path] | None = None
+    *,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    runtime: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     found: dict[str, str] = {}
     for name in PIPELINE_ROLES:
-        res = resolve(name, home=home, overrides=overrides)
+        res = resolve(name, home=home, overrides=overrides, runtime=runtime, environ=environ)
         found[name] = res.text if res.installed and res.slug is not None else ""
     return found
 
@@ -275,10 +396,10 @@ def antigravity_slug_note(
 ) -> str:
     examples: list[str] = []
     for plugin in sorted(declared_plugins()):
-        root = plugin_root(plugin, home=home, overrides=overrides)
+        root = plugin_root(plugin, home=home, overrides=overrides, runtime="antigravity")
         if root is None:
             continue
-        groups = sorted({skill.group for skill in scan_skills(root) if skill.group})
+        groups = _nested_groups(root)
         if not groups:
             continue
         sample = ", ".join(f"/{plugin}:{group}:<skill>" for group in groups)

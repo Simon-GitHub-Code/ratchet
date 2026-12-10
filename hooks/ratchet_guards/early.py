@@ -1,5 +1,5 @@
 from enum import Enum
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 INSTRUCTION_NAMES = frozenset({"claude.md", "claude.local.md", "agents.md", "gemini.md"})
 INSTRUCTION_DIRECTORY = ".claude"
@@ -13,7 +13,47 @@ LOG_NAME = "ratchet-guard-events.jsonl"
 PLUGIN_RECORD = "ratchet-plugin"
 FEATURE_STARTS = "ratchet-feature-starts"
 CI_WATCH_STATE = "ratchet-ci-watch.json"
+MANIFEST_CACHE = ".ratchet-manifest-cache.json"
 PLACEHOLDER = "_substitution_"
+_GITDIR_PREFIX = "gitdir:"
+
+
+def _resolve_git_pointer(base: Path, raw: str) -> Path | None:
+    if not raw:
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        target = (base / target).resolve()
+    return target if target.is_dir() else None
+
+
+def _gitdir_from_file(checkout: Path, marker: Path) -> Path | None:
+    try:
+        line = marker.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not line.startswith(_GITDIR_PREFIX):
+        return None
+    return _resolve_git_pointer(checkout, line.removeprefix(_GITDIR_PREFIX).strip())
+
+
+def git_common_dir(checkout: Path) -> Path | None:
+    marker = checkout / ".git"
+    if marker.is_dir():
+        return marker
+    if not marker.is_file():
+        return None
+    gitdir = _gitdir_from_file(checkout, marker)
+    if gitdir is None:
+        return None
+    commondir = gitdir / "commondir"
+    if not commondir.is_file():
+        return gitdir
+    try:
+        rel = commondir.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    return _resolve_git_pointer(gitdir, rel) if rel else gitdir
 
 
 class Kind(Enum):

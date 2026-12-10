@@ -1964,3 +1964,17 @@ def test_merged_features_returns_empty_when_packed_refs_has_no_feature_branches(
     root = repository(tmp_path / "repo")
     (root / ".git/packed-refs").write_text("# pack-refs with: peeled fully-peeled sorted \n")
     assert route.merged_features(root, "main") == []
+
+
+def test_fast_mode_skips_hook_probe_and_proposals_and_getattr_rejects_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Out
+) -> None:
+    monkeypatch.setattr(hooks_installed, "check", REAL_CHECK)
+    root = repository(tmp_path / "repo", ADOPTED)
+    assert route.main(["route", "--root", str(root), "--offline", "--json", "--fast"]) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["stage"] != "hooks"
+    assert parsed["also"] == []
+    assert "pull request" in route.PULL_REQUEST
+    with pytest.raises(AttributeError):
+        _ = route.nonexistent_attr_for_test

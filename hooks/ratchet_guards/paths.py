@@ -65,9 +65,12 @@ class Acting:
 
 @dataclass(frozen=True, slots=True)
 class Locator:
-    manifest: Manifest
+    manifest: Manifest | Callable[[], Manifest]
     filesystem: Filesystem
     standard: Manifest | Callable[[], Manifest] = EMPTY
+
+    def _session_manifest(self) -> Manifest:
+        return self.manifest if isinstance(self.manifest, Manifest) else self.manifest()
 
     def _standard_manifest(self) -> Manifest:
         return self.standard if isinstance(self.standard, Manifest) else self.standard()
@@ -75,10 +78,11 @@ class Locator:
     def _views(
         self, canonical: Path, *, removing_from: Path | None = None
     ) -> Iterator[tuple[str, Scope, Manifest]]:
-        yield canonical.as_posix(), Scope.ABSOLUTE, self.manifest
+        session = self._session_manifest()
+        yield canonical.as_posix(), Scope.ABSOLUTE, session
         home = self.filesystem.home
         if canonical.is_relative_to(home):
-            yield canonical.relative_to(home).as_posix(), Scope.HOME, self.manifest
+            yield canonical.relative_to(home).as_posix(), Scope.HOME, session
         checkout = self.filesystem.guarded_checkout(canonical)
         if checkout is not None:
             disposable = (
@@ -126,7 +130,7 @@ class Locator:
                 self._match(
                     manifest, relative.as_posix(), destructive=destructive, scope=Scope.REPOSITORY
                 )
-                for manifest in (self.manifest, self._standard_manifest(), GIT_STATE)
+                for manifest in (self._session_manifest(), self._standard_manifest(), GIT_STATE)
             ):
                 found.append(word)
         return found

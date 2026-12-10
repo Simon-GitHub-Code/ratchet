@@ -6,14 +6,16 @@ from itertools import dropwhile, islice, pairwise, product
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from ratchet_guards import environment, interpreters, writes
+from ratchet_guards import environment
 from ratchet_guards.options import Options, Spec, scan
 from ratchet_guards.shell import PLACEHOLDER, Script, SimpleCommand, parse
 from ratchet_guards.verdict import Verdict
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+    from types import ModuleType
 
+    from ratchet_guards import interpreters
     from ratchet_guards.context import Context, Guard
     from ratchet_guards.git import Switch
 
@@ -299,7 +301,14 @@ def _reads_script_from_stdin(words: Sequence[str]) -> bool:
     return "-c" not in options.flags and ("-s" in options.flags or not options.operands)
 
 
+def _interpreters() -> ModuleType:
+    from ratchet_guards import interpreters  # noqa: PLC0415 # -- only needed for interpreter calls
+
+    return interpreters
+
+
 def _interpreter_call(words: Sequence[str]) -> interpreters.Invocation | None:
+    interpreters = _interpreters()
     _, rest = _assignments(words)
     if not rest:
         return None
@@ -583,7 +592,9 @@ class _Checker:
         self, pipeline: Sequence[SimpleCommand], heredocs: Sequence[str], context: Context
     ) -> list[Verdict]:
         command = pipeline[-1]
-        verdicts = self._writes(command.writes, (), context, verb=_REDIRECT)
+        verdicts = (
+            self._writes(command.writes, (), context, verb=_REDIRECT) if command.writes else []
+        )
         verdicts += self.words(command.words, context)
         if _reads_script_from_stdin(command.words):
             verdicts += self._fed(pipeline, heredocs, context)
@@ -602,7 +613,10 @@ class _Checker:
     def _fed_interpreter(
         self, pipeline: Sequence[SimpleCommand], heredocs: Sequence[str], context: Context
     ) -> list[Verdict]:
-        call = _interpreter_call(pipeline[-1].words)
+        last = pipeline[-1]
+        if len(pipeline) == 1 and not last.heredocs and not last.herestrings:
+            return []
+        call = _interpreter_call(last.words)
         if call is None or not call.reads_stdin:
             return []
         return self._programs(call, _stdin_texts(pipeline, heredocs), context)
@@ -633,7 +647,7 @@ class _Checker:
         ]
         if not analysis.writes:
             return verdicts
-        names = interpreters.named_paths(program)
+        names = _interpreters().named_paths(program)
         if names:
             from ratchet_guards import tickets  # noqa: PLC0415 # -- only when paths appear
 
@@ -648,14 +662,14 @@ class _Checker:
         verdicts += self.guard.writes(
             context,
             hits,
-            lambda hit: interpreters.detail(
+            lambda hit: _interpreters().detail(
                 call.name, hit.path, hit.group.name, call=analysis.call_name
             ),
         )
         verdicts += self.guard.unfollowed(
             context, locator.literal(names), destructive=analysis.removes, by=call.name
         )
-        written = interpreters.written_names(program)
+        written = _interpreters().written_names(program)
         return verdicts + self.guard.acting(locator.named(written, context.cwd))
 
     def _writes(
@@ -731,15 +745,19 @@ class _Checker:
         declared = environment.declared(words)
         if declared:
             return self._environment(declared, context)
+        if head in _NO_EFFECT:
+            return []
         inner = self._deeper()
         verdicts = [
             v for script in _inner_scripts(head, words) for v in inner.script(script, context)
         ]
-        call = interpreters.invocation(head, words[1:])
+        call = _interpreters().invocation(head, words[1:])
         if call is not None:
             verdicts += self._programs(call, call.programs, context)
         commands = _exec_commands(words) if head == "find" else []
         verdicts += [v for command in commands for v in inner.words(command, context)]
+        from ratchet_guards import writes  # noqa: PLC0415 # -- only needed for write-capable commands
+
         touched = writes.touched(head, words[1:])
         return verdicts + self._writes(touched.written, touched.removed, context, verb=head)
 
