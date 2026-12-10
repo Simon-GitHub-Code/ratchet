@@ -9,7 +9,8 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -57,6 +58,37 @@ PIPELINE_ROLES = (
 NESTED_SKILL_PARTS = 3
 PLAYBOOK_PATH = Path(".agents/playbooks/ratchet.md")
 PLAYBOOK_CHECKER = Path("skills/poteto-mode/scripts/check-playbooks.mjs")
+USER_CONFIG_ENV = "RATCHET_USER_CONFIG"
+USER_CONFIG_REL = Path(".ratchet/config.toml")
+REPO_CONFIG_NAME = "ratchet.toml"
+STAGE_ROLES = ("spec", "holdout", "write", "critic", "review", "fix", "ui")
+LEGACY_TO_STAGE: dict[str, str] = {
+    "architect": "spec",
+    "codebase_design": "spec",
+    "tdd": "write",
+    "interrogate": "critic",
+    "blast_radius": "critic",
+    "benchmark_checklist": "critic",
+    "code_review": "review",
+    "diagnosing_bugs": "fix",
+    "attack_the_premise": "fix",
+    "ui_design": "ui",
+}
+STAGE_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("spec", ("spec", "architect", "design")),
+    ("holdout", ("holdout", "acceptance")),
+    ("write", ("write", "tdd", "implement")),
+    ("critic", ("critic", "interrogate", "blast", "audit")),
+    ("review", ("review",)),
+    ("fix", ("fix", "debug", "diagnos")),
+    ("ui", ("ui", "frontend")),
+)
+_USER_SKILL_DIRS = (
+    ".claude/skills",
+    ".gemini/skills",
+    ".codex/skills",
+    ".pi/agent/skills",
+)
 _FRONTMATTER = re.compile(r"^---\s*\n(.*?)\n---", re.DOTALL)
 _HEADER_BYTES = 4096
 
@@ -89,6 +121,28 @@ class Resolution:
     drifted: bool = False
     note: str = ""
     installed: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigLayer:
+    path: Path | None = None
+    preamble_files: tuple[str, ...] = ()
+    preamble_lines: tuple[str, ...] = ()
+    roles: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    playbooks: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CompanionConfig:
+    worker_preamble: str = ""
+    preamble_lines: tuple[str, ...] = ()
+    roles: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    explicit_user_roles: frozenset[str] = frozenset()
+    playbooks: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    user_config: Path | None = None
+    repo_config: Path | None = None
 
 
 def declared_plugins() -> dict[str, str]:
@@ -183,6 +237,88 @@ def _runtime_candidates(base: Path, plugin: str, *, market: str, runtime: str) -
     return [base / ".gemini/config/plugins" / plugin]
 
 
+def _runtime_order(
+    runtime: str | None = None, environ: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
+    active = runtime if runtime is not None else detect_runtime(environ)
+    if active in DEFAULT_RUNTIMES:
+        return (active, *(name for name in DEFAULT_RUNTIMES if name != active))
+    return DEFAULT_RUNTIMES
+
+
+def _scan_cache_plugins(cache_root: Path, found: dict[str, Path]) -> None:
+    if not cache_root.is_dir():
+        return
+    for market in sorted(cache_root.iterdir()):
+        if not market.is_dir():
+            continue
+        for plug_dir in sorted(market.iterdir()):
+            if not plug_dir.is_dir() or plug_dir.name == "ratchet" or plug_dir.name in found:
+                continue
+            versions = [
+                child
+                for child in plug_dir.iterdir()
+                if child.is_dir() and (child / "skills").is_dir()
+            ]
+            if versions:
+                found[plug_dir.name] = max(versions, key=_version_key)
+
+
+def _scan_flat_plugins(folder: Path, found: dict[str, Path]) -> None:
+    if not folder.is_dir():
+        return
+    for child in sorted(folder.iterdir()):
+        if (
+            child.is_dir()
+            and child.name != "ratchet"
+            and child.name not in found
+            and (child / "skills").is_dir()
+        ):
+            found[child.name] = child
+
+
+def _scan_runtime_plugins(base: Path, runtime: str, found: dict[str, Path]) -> None:
+    cache_dirs = {
+        "claude": (base / ".claude/plugins/cache",),
+        "codex": (base / ".codex/plugins/cache",),
+        "grok": (base / ".grok/plugins/cache",),
+    }
+    flat_dirs = {
+        "codex": (base / ".codex/plugins", base / ".codex/skills"),
+        "pi": (
+            base / ".pi/agent/extensions",
+            base / ".pi/agent/packages",
+            base / ".pi/agent/skills",
+            base / ".pi/plugins",
+        ),
+        "grok": (base / ".grok/installed-plugins", base / ".grok/plugins"),
+        "opencode": (base / ".config/opencode/plugins",),
+        "antigravity": (base / ".gemini/config/plugins",),
+    }
+    for cache_dir in cache_dirs.get(runtime, ()):
+        _scan_cache_plugins(cache_dir, found)
+    for flat_dir in flat_dirs.get(runtime, ()):
+        _scan_flat_plugins(flat_dir, found)
+
+
+def discover_plugins(
+    *,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    runtime: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Path]:
+    found: dict[str, Path] = (
+        {name: chosen for name, chosen in overrides.items() if (chosen / "skills").is_dir()}
+        if overrides
+        else {}
+    )
+    base = home or Path.home()
+    for name in _runtime_order(runtime, environ):
+        _scan_runtime_plugins(base, name, found)
+    return found
+
+
 def plugin_root(
     plugin: str,
     *,
@@ -196,13 +332,7 @@ def plugin_root(
         return chosen if (chosen / "skills").is_dir() else None
     base = home or Path.home()
     market = declared_plugins().get(plugin, "")
-    active = runtime if runtime is not None else detect_runtime(environ)
-    order = (
-        (active, *(name for name in DEFAULT_RUNTIMES if name != active))
-        if active in DEFAULT_RUNTIMES
-        else DEFAULT_RUNTIMES
-    )
-    for name in order:
+    for name in _runtime_order(runtime, environ):
         for candidate in _runtime_candidates(base, plugin, market=market, runtime=name):
             if (candidate / "skills").is_dir():
                 return candidate
@@ -377,17 +507,306 @@ def ref(
     return resolve(role_name, home=home, overrides=overrides, runtime=runtime, environ=environ).text
 
 
-def pipeline_map(
+def _expand_path(raw: str, *, home: Path | None = None) -> Path:
+    base = home or Path.home()
+    if raw == "~":
+        return base
+    if raw.startswith("~/"):
+        return base / raw[2:]
+    return Path(raw).expanduser()
+
+
+def user_config_path(
+    *,
+    home: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    env = os.environ if environ is None else environ
+    override = env.get(USER_CONFIG_ENV, "").strip()
+    if override:
+        return _expand_path(override, home=home)
+    return (home or Path.home()) / USER_CONFIG_REL
+
+
+def _string_list(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return (cleaned,) if cleaned else ()
+    if isinstance(value, list):
+        return tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+    return ()
+
+
+def _parse_roles_table(raw: object) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not isinstance(raw, dict):
+        return ()
+    return tuple(
+        (key.strip(), _string_list(val))
+        for key, val in raw.items()
+        if isinstance(key, str) and key.strip()
+    )
+
+
+def _load_config_layer(path: Path) -> ConfigLayer:
+    if not path.is_file():
+        return ConfigLayer()
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        return ConfigLayer(path=path, warnings=(f"{path}: unreadable TOML ({error})",))
+    raw_comp = data.get("companions")
+    comp: dict[str, object] = raw_comp if isinstance(raw_comp, dict) else {}
+    files = (
+        *_string_list(data.get("worker_preamble_files")),
+        *_string_list(comp.get("worker_preamble_files")),
+    )
+    lines = (
+        *_string_list(data.get("worker_preamble_lines")),
+        *_string_list(comp.get("worker_preamble_lines")),
+    )
+    return ConfigLayer(
+        path=path,
+        preamble_files=files,
+        preamble_lines=lines,
+        roles=_parse_roles_table(comp.get("roles")),
+        playbooks=_string_list(comp.get("playbooks")),
+    )
+
+
+def _is_skill_installed(
+    skill: str,
+    *,
+    discovered: Mapping[str, Path],
+    root: Path | None,
+    home: Path | None,
+) -> bool:
+    cleaned = skill.strip().lstrip("/")
+    if ":" in cleaned:
+        parts = cleaned.split(":")
+        plug_root = discovered.get(parts[0])
+        return plug_root is not None and find_slug(plug_root, parts[-1]) is not None
+    base = home or Path.home()
+    local_dirs = [base / rel for rel in _USER_SKILL_DIRS]
+    if root is not None:
+        local_dirs = [root / ".agents/skills", root / ".claude/skills", *local_dirs]
+    if any((folder / cleaned / "SKILL.md").is_file() for folder in local_dirs):
+        return True
+    return any(find_slug(plug_root, cleaned) is not None for plug_root in discovered.values())
+
+
+def _resolve_preamble_layer(
+    layer: ConfigLayer,
+    *,
+    base: Path,
+    home: Path | None,
+    record_missing: bool,
+) -> tuple[list[str], list[str]]:
+    lines: list[str] = []
+    warnings: list[str] = []
+    for raw in layer.preamble_files:
+        expanded = _expand_path(raw, home=home)
+        resolved = (expanded if expanded.is_absolute() else base / expanded).resolve(strict=False)
+        if resolved.is_file():
+            lines.append(f"Read {resolved} before anything else.")
+        elif record_missing:
+            warnings.append(f"missing worker preamble file: {resolved}")
+    lines.extend(layer.preamble_lines)
+    return lines, warnings
+
+
+def _dedupe(items: Sequence[str]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.append(item)
+    return tuple(seen)
+
+
+def _merge_roles(
+    user_layer: ConfigLayer,
+    repo_layer: ConfigLayer,
+    *,
+    discovered: Mapping[str, Path],
+    root: Path | None,
+    home: Path | None,
+) -> tuple[dict[str, tuple[str, ...]], list[str]]:
+    repo_roles = dict(repo_layer.roles)
+    user_roles = dict(user_layer.roles)
+    merged: dict[str, tuple[str, ...]] = {}
+    warnings: list[str] = []
+    for role_name in dict.fromkeys((*repo_roles, *user_roles)):
+        from_user = role_name in user_roles
+        raw_skills = user_roles[role_name] if from_user else repo_roles[role_name]
+        kept: list[str] = []
+        for skill in raw_skills:
+            if _is_skill_installed(skill, discovered=discovered, root=root, home=home):
+                kept.append(skill)
+            elif from_user:
+                warnings.append(f"uninstalled skill for role {role_name!r}: {skill}")
+        if kept:
+            merged[role_name] = _dedupe(kept)
+    return merged, warnings
+
+
+def resolve_config(
+    *,
+    root: Path | None = None,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> CompanionConfig:
+    u_path = user_config_path(home=home, environ=environ)
+    user_layer = _load_config_layer(u_path)
+    repo_layer = _load_config_layer(root / REPO_CONFIG_NAME) if root is not None else ConfigLayer()
+    discovered = discover_plugins(home=home, overrides=overrides, environ=environ)
+    user_lines, user_warnings = _resolve_preamble_layer(
+        user_layer, base=u_path.parent, home=home, record_missing=True
+    )
+    repo_lines, _ = _resolve_preamble_layer(
+        repo_layer,
+        base=root if root is not None else Path.cwd(),
+        home=home,
+        record_missing=False,
+    )
+    preamble_lines = _dedupe((*user_lines, *repo_lines))
+    merged_roles, role_warnings = _merge_roles(
+        user_layer, repo_layer, discovered=discovered, root=root, home=home
+    )
+    playbooks = tuple(
+        pb for pb in repo_layer.playbooks if root is not None and (root / pb).is_file()
+    )
+    return CompanionConfig(
+        worker_preamble="\n".join(preamble_lines),
+        preamble_lines=preamble_lines,
+        roles=merged_roles,
+        explicit_user_roles=frozenset(name for name, _ in user_layer.roles),
+        playbooks=playbooks,
+        warnings=(*user_layer.warnings, *repo_layer.warnings, *user_warnings, *role_warnings),
+        user_config=user_layer.path,
+        repo_config=repo_layer.path,
+    )
+
+
+def worker_preamble(
+    *,
+    root: Path | None = None,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    return resolve_config(
+        root=root, home=home, overrides=overrides, environ=environ
+    ).worker_preamble
+
+
+def stage_roles(
+    *,
+    root: Path | None = None,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, list[str]]:
+    cfg = resolve_config(root=root, home=home, overrides=overrides, environ=environ)
+    return {stage: list(cfg.roles[stage]) for stage in STAGE_ROLES if stage in cfg.roles}
+
+
+def _match_stage_hint(slug: str) -> str | None:
+    lowered = slug.lower()
+    for stage, hints in STAGE_HINTS:
+        if any(hint in lowered for hint in hints):
+            return stage
+    return None
+
+
+def _suggest_stage_roles(
+    discovered: Mapping[str, Path],
+    *,
+    home: Path | None,
+    overrides: Mapping[str, Path] | None,
+    runtime: str | None,
+    environ: Mapping[str, str] | None,
+) -> dict[str, list[str]]:
+    suggestions: dict[str, list[str]] = {}
+    for legacy_name, stage in LEGACY_TO_STAGE.items():
+        res = resolve(legacy_name, home=home, overrides=overrides, runtime=runtime, environ=environ)
+        if res.installed and res.slug is not None:
+            suggestions.setdefault(stage, []).append(f"{res.plugin}:{res.slug}")
+    for plug_name, plug_root in sorted(discovered.items()):
+        for skill in scan_skills(plug_root):
+            if skill.user_only:
+                continue
+            stage = _match_stage_hint(skill.slug)
+            if stage is None:
+                continue
+            ident = f"{plug_name}:{skill.slug}"
+            bucket = suggestions.setdefault(stage, [])
+            if ident not in bucket:
+                bucket.append(ident)
+    return suggestions
+
+
+def discover_snippet(
     *,
     home: Path | None = None,
     overrides: Mapping[str, Path] | None = None,
     runtime: str | None = None,
     environ: Mapping[str, str] | None = None,
+) -> str:
+    discovered = discover_plugins(home=home, overrides=overrides, runtime=runtime, environ=environ)
+    if not discovered:
+        return ""
+    workers = [
+        str(worker)
+        for _name, plug_root in sorted(discovered.items())
+        for worker in sorted(plug_root.rglob("worker.md"))
+        if worker.is_file()
+    ]
+    suggestions = _suggest_stage_roles(
+        discovered, home=home, overrides=overrides, runtime=runtime, environ=environ
+    )
+    lines: list[str] = []
+    if workers:
+        lines.append("worker_preamble_files = [")
+        lines.extend(f"  {json.dumps(path)}," for path in workers)
+        lines.append("]")
+    if suggestions:
+        if lines:
+            lines.append("")
+        lines.append("[companions.roles]")
+        lines.extend(
+            f"{stage} = {json.dumps(suggestions[stage])}"
+            for stage in STAGE_ROLES
+            if stage in suggestions
+        )
+    if not lines:
+        names = ", ".join(sorted(discovered))
+        lines.extend(
+            [
+                "[companions.roles]",
+                f"# Discovered plugins ({names}); map skills to: {', '.join(STAGE_ROLES)}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def pipeline_map(
+    *,
+    root: Path | None = None,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    runtime: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
+    cfg = resolve_config(root=root, home=home, overrides=overrides, environ=environ)
     found: dict[str, str] = {}
     for name in PIPELINE_ROLES:
-        res = resolve(name, home=home, overrides=overrides, runtime=runtime, environ=environ)
-        found[name] = res.text if res.installed and res.slug is not None else ""
+        if name in cfg.explicit_user_roles:
+            found[name] = cfg.roles[name][0] if name in cfg.roles else ""
+        elif name in cfg.roles:
+            found[name] = cfg.roles[name][0]
+        else:
+            res = resolve(name, home=home, overrides=overrides, runtime=runtime, environ=environ)
+            found[name] = res.text if res.installed and res.slug is not None else ""
     return found
 
 
@@ -473,24 +892,88 @@ def parse_plugin_dirs(values: Sequence[str]) -> dict[str, Path]:
     return found
 
 
-def main(argv: list[str]) -> int:
+def config_payload(
+    *,
+    root: Path | None = None,
+    home: Path | None = None,
+    overrides: Mapping[str, Path] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    cfg = resolve_config(root=root, home=home, overrides=overrides, environ=environ)
+    return {
+        "worker_preamble": cfg.worker_preamble,
+        "worker_preamble_lines": list(cfg.preamble_lines),
+        "roles": {stage: list(cfg.roles[stage]) for stage in STAGE_ROLES if stage in cfg.roles},
+        "all_roles": {name: list(skills) for name, skills in sorted(cfg.roles.items())},
+        "pipeline": pipeline_map(root=root, home=home, overrides=overrides, environ=environ),
+        "playbooks": list(cfg.playbooks),
+        "warnings": list(cfg.warnings),
+        "user_config": str(cfg.user_config) if cfg.user_config is not None else None,
+        "repo_config": str(cfg.repo_config) if cfg.repo_config is not None else None,
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--require-installed", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--preamble", action="store_true")
+    parser.add_argument("--roles", action="store_true")
+    parser.add_argument("--config", action="store_true")
+    parser.add_argument("--discover", action="store_true")
     parser.add_argument("--home", type=Path)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--plugin-dir", action="append", default=[])
-    options = parser.parse_args(argv[1:])
+    return parser
+
+
+def _dispatch_query(
+    options: argparse.Namespace,
+    overrides: Mapping[str, Path],
+) -> int | None:
+    if options.preamble:
+        text = worker_preamble(root=options.root, home=options.home, overrides=overrides)
+        if text:
+            print(text)
+        return 0
+    if options.roles:
+        resolved_roles = resolve_config(
+            root=options.root, home=options.home, overrides=overrides
+        ).roles
+        print(json.dumps({k: list(v) for k, v in sorted(resolved_roles.items())}, indent=2))
+        return 0
+    if options.config:
+        payload = config_payload(root=options.root, home=options.home, overrides=overrides)
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+    if options.discover:
+        snippet = discover_snippet(home=options.home, overrides=overrides)
+        if snippet:
+            print(snippet, end="")
+        return 0
+    if options.as_json:
+        cfg = resolve_config(root=options.root, home=options.home, overrides=overrides)
+        resolved: dict[str, object] = {
+            name: ref(name, home=options.home, overrides=overrides) for name in roles()
+        }
+        resolved["worker_preamble"] = cfg.worker_preamble
+        resolved["roles"] = {k: list(v) for k, v in sorted(cfg.roles.items())}
+        print(json.dumps(resolved, indent=2, sort_keys=True))
+        return 0
+    return None
+
+
+def main(argv: list[str]) -> int:
+    options = _build_parser().parse_args(argv[1:])
     try:
         overrides = parse_plugin_dirs(options.plugin_dir)
     except ValueError as error:
         print(f"companions: {error}", file=sys.stderr)
         return 2
-    if options.as_json:
-        resolved = {name: ref(name, home=options.home, overrides=overrides) for name in roles()}
-        print(json.dumps(resolved, indent=2, sort_keys=True))
-        return 0
+    handled = _dispatch_query(options, overrides)
+    if handled is not None:
+        return handled
     problems = check_all(
         home=options.home,
         overrides=overrides,
