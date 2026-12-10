@@ -117,6 +117,26 @@ TIER_LISTS = {
     ),
 }
 MERGE_WORKFLOW = "merge.yml"
+REUSABLE_WORKFLOW_TARGETS = {
+    "ci.yml": "reusable-ci.yml",
+    "deep.yml": "reusable-deep.yml",
+    "merge.yml": "reusable-merge.yml",
+}
+REUSABLE_MERGE_SHAPE = (
+    ("workflow_run:", "runs it after `ci`, as the default branch holds it"),
+    (
+        "workflows: [ci, deep]",
+        "runs the merge job when a deep run finishes as well as `ci` (ADR 0077)",
+    ),
+    (
+        "workflow_dispatch:",
+        "lets the deep workflow wake the merge job when a deep run ends (ADR 0077)",
+    ),
+    ("issues: write", "may close the issues a merged change says it closes"),
+    ("contents: write", "may merge what the judge passes"),
+    ("pull-requests: write", "may say what the judge found on a pull request"),
+    ("actions: write", "may start tier 2 on the default branch after a merge"),
+)
 TIER1_FLAG = "--tier1"
 TIER1_ARGUMENT = '--tier1 "$tier1"'
 TIER2_FLAG = '--tier2 "$tier2"'
@@ -2109,7 +2129,7 @@ def clashing_suites(root: Path, found: list[suites.Suite]) -> Iterable[Finding]:
 def later_tier_setup(root: Path, binding: str, found: list[suites.Suite]) -> Iterable[Finding]:
     workflow = read(root / WORKFLOWS / "ci.yml")
     rows = project_bite.gate_rows(binding)
-    if workflow is None or "tests-changed" in workflow:
+    if workflow is None or "tests-changed" in workflow or is_reusable_caller("ci.yml", workflow):
         return
     if any(changed_tests.later(rows, suite) for suite in found):
         yield agent(
@@ -2297,8 +2317,55 @@ def check_speed(root: Path) -> Iterable[Finding]:
         yield from matrix_cache_finding(root, path, path.read_text(encoding="utf-8"))
 
 
+def is_reusable_caller(name: str, content: str) -> bool:
+    expected = REUSABLE_WORKFLOW_TARGETS.get(name)
+    if expected is None:
+        return False
+    calls = plugin_pin.reusable_calls(content)
+    return bool(calls) and all(target == expected for target, _ in calls)
+
+
+def reusable_caller_findings(root: Path, path: Path, content: str) -> Iterable[Finding]:
+    rel = str(path.relative_to(root))
+    if not re.search(r"^permissions:", content, re.MULTILINE):
+        yield agent(f"{rel}: reusable caller declares no top-level `permissions:` block")
+    elif re.search(r"^permissions:\s*write-all\b", content, re.MULTILINE):
+        yield agent(
+            f"{rel}: reusable caller must declare least-privilege permissions, not `write-all`"
+        )
+    if "concurrency:" not in content:
+        yield agent(f"{rel}: nothing cancels superseded runs ('concurrency:' absent)")
+    if path.name == "deep.yml" and DEEP_FINISH_MARKER not in content:
+        yield agent(
+            f"{rel}: nothing lets a deep run that started finish ('{DEEP_FINISH_MARKER}' absent)"
+        )
+    input_refs = plugin_pin.reusable_input_refs(content)
+    use_refs = {ref for _, ref in plugin_pin.reusable_calls(content)}
+    if not input_refs:
+        yield agent(
+            f"{rel}: reusable caller omits `with.ratchet_ref`, so the reusable workflow"
+            " cannot pin the plugin checkout"
+        )
+    elif set(input_refs) != use_refs:
+        yield agent(
+            f"{rel}: reusable caller `with.ratchet_ref` does not match the workflow `uses:` ref"
+        )
+    for ref in sorted(use_refs):
+        if not plugin_pin.COMMIT.fullmatch(ref):
+            yield agent(
+                f"{rel}: reusable caller references '@{ref}', not a 40-character commit SHA"
+            )
+
+
 def workflow_speed_findings(root: Path, path: Path) -> Iterable[Finding]:
     content = path.read_text(encoding="utf-8")
+    if is_reusable_caller(path.name, content):
+        yield from reusable_caller_findings(root, path, content)
+        return
+    yield from _copied_workflow_speed_findings(root, path, content)
+
+
+def _copied_workflow_speed_findings(root: Path, path: Path, content: str) -> Iterable[Finding]:
     for marker, meaning in CI_SHAPE:
         builds = path.name != MERGE_WORKFLOW or marker != "cache"
         if builds and marker not in content:
@@ -3899,7 +3966,13 @@ def is_comment(line: str) -> bool:
 
 def check_merge_workflow(root: Path) -> Iterable[Finding]:
     unmet = "nothing merges a change the judge passes"
-    return forge_workflow(root, MERGE_WORKFLOW, unmet=unmet, shape=MERGE_SHAPE)
+    text = read(root / WORKFLOWS / MERGE_WORKFLOW)
+    shape = (
+        REUSABLE_MERGE_SHAPE
+        if text is not None and is_reusable_caller(MERGE_WORKFLOW, text)
+        else MERGE_SHAPE
+    )
+    return forge_workflow(root, MERGE_WORKFLOW, unmet=unmet, shape=shape)
 
 
 def check_weekly_workflow(root: Path) -> Iterable[Finding]:
@@ -4698,7 +4771,9 @@ OFFERED = frozenset({OWN_JOB_LIST})
 def job_list_findings(
     found: ci_jobs.Lists | ci_jobs.Own, known: ci_jobs.Facts, *, justfile: str, workflow: str
 ) -> Iterable[Finding]:
-    if isinstance(found, ci_jobs.Own) and ci_jobs.SCRIPT in workflow:
+    if isinstance(found, ci_jobs.Own) and (
+        ci_jobs.SCRIPT in workflow or is_reusable_caller("ci.yml", workflow)
+    ):
         refused = (
             f"{found.reason}, and `{ci_jobs.SCRIPT}` in `{WORKFLOWS / 'ci.yml'}` reads it, so the"
             f" shape job refuses it; write `{ci_jobs.JOBS}` as one plain string of gates of"
@@ -5777,6 +5852,50 @@ def mutations() -> list[Mutation]:
         *documents_mutations(),
         *off_ci_mutations(),
         *timeout_mutations(),
+        *reusable_mutations(),
+    ]
+
+
+def install_reusable_workflows(root: Path, templates: Path, *, commit: str = "0" * 40) -> None:
+    source = templates / "reusable" / WORKFLOWS
+    for name in REUSABLE_WORKFLOW_TARGETS:
+        text = (source / name).read_text(encoding="utf-8")
+        (root / WORKFLOWS / name).write_text(
+            text.replace(PLUGIN_CHECKOUT_PLACEHOLDER, commit), encoding="utf-8"
+        )
+
+
+def reusable_pristine_failures(pristine: Path, templates: Path) -> list[str]:
+    with tempfile.TemporaryDirectory() as scratch:
+        copy = Path(scratch) / "reusable"
+        shutil.copytree(pristine, copy, symlinks=True)
+        install_reusable_workflows(copy, templates)
+        return failures(copy)
+
+
+def reusable_mutations() -> list[Mutation]:
+    pinned = "0" * 40
+
+    def with_reusable(name: str, old: str, new: str) -> Callable[[Path], None]:
+        def mutate(root: Path) -> None:
+            install_reusable_workflows(root, ADOPT_TEMPLATES, commit=pinned)
+            rewrite(str(WORKFLOWS / name), old, new)(root)
+
+        return mutate
+
+    return [
+        (
+            "reusable caller pinned to a branch instead of a commit",
+            with_reusable("ci.yml", f"@{pinned}", "@main"),
+        ),
+        (
+            "reusable caller with mismatched ratchet_ref",
+            with_reusable("ci.yml", f'ratchet_ref: "{pinned}"', f'ratchet_ref: "{"1" * 40}"'),
+        ),
+        (
+            "reusable caller missing ratchet_ref",
+            with_reusable("ci.yml", f'    with:\n      ratchet_ref: "{pinned}"\n', ""),
+        ),
     ]
 
 
@@ -7079,7 +7198,7 @@ def self_test(
         scratch_path = Path(scratch)
         pristine = scratch_path / "pristine"
         build(pristine)
-        found = failures(pristine)
+        found = failures(pristine) or reusable_pristine_failures(pristine, templates)
         if found:
             print("self-test: the pristine templates fail:")
             for line in found:
