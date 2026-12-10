@@ -22,6 +22,7 @@ import gatelib
 import justfile_text
 import loop_budget
 import markdown_text
+import migrate_toml
 import owed
 import plugin_pin
 import ratchet_run
@@ -1026,8 +1027,11 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="upgrade.py")
     parser.add_argument("--root", type=Path, default=Path())
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--to-toml", action="store_true")
     options = parser.parse_args(argv[1:])
     root = options.root.resolve()
+    if options.to_toml:
+        return migrate_toml.run_cli(root, apply=options.apply)
     result = plan(root, plugin_pin.PLUGIN)
     if isinstance(result, Refused):
         print(f"upgrade: refused. {result.reason}")
