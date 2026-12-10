@@ -313,8 +313,10 @@ jobs:
           import hashlib
           import http.server
           import json
+          import os
           import statistics
           import subprocess
+          import sys
           import tarfile
           import tempfile
           import threading
@@ -344,7 +346,7 @@ jobs:
               sums_path = release_dir / "SHA256SUMS"
               sums_path.write_text(f"{digest}  {asset}\n", encoding="utf-8")
               subprocess.run(
-                  ["python3", "scripts/ratchet_bin.py", "verify", str(tar_path), str(sums_path), asset],
+                  [sys.executable, "scripts/ratchet_bin.py", "verify", str(tar_path), str(sums_path), asset],
                   check=True,
               )
 
@@ -359,9 +361,9 @@ jobs:
               try:
                   port = server.server_address[1]
                   cache = root / "cache"
-                  env = {"RATCHET_RELEASE_BASE_URL": f"http://127.0.0.1:{port}"}
+                  env = {**os.environ, "RATCHET_RELEASE_BASE_URL": f"http://127.0.0.1:{port}"}
                   resolved = subprocess.run(
-                      ["python3", "scripts/ratchet_bin.py", "resolve", "--cache-dir", str(cache)],
+                      [sys.executable, "scripts/ratchet_bin.py", "resolve", "--cache-dir", str(cache)],
                       capture_output=True,
                       text=True,
                       env=env,
