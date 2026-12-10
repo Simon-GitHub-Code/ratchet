@@ -179,6 +179,7 @@ CONCRETE: dict[Said, object] = {
         "parent": None,
         "deployed": True,
         "flag": {"form": "unasked", "key": None},
+        "companions": None,
         "failures": [{"check": "label", "detail": "unlabelled", "produce": "the owner labels"}],
         "output": "",
     },
