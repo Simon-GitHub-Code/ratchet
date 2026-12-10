@@ -2,6 +2,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use ratchet_core::adopt::{
+    AdoptOptions, SafeguardOptions, adopt_instant_floor, materialize_safeguards,
+};
 use ratchet_core::fleet::{
     FleetScanOptions, SshHostConfig, default_fleet_config_path, default_versions_dir,
     load_fleet_config, scan_fleet,
@@ -41,6 +44,8 @@ Commands:
   status [--json]                          Show concise repository ratchet status
   dispute [--list | --new <s> --reason <t>]  List or create dispute records
   docs [--write]                           Render read-only binding.md from ratchet.toml
+  adopt [--repo <d>] [--pack <id>] [--apply] [--force] [--json]  Adopt 5-minute Instant Floor
+  safeguard [--repo <d>] [--trigger <t>] [--apply] [--json]      Materialize owed safeguards
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
   stats [--repo <r>] [--dir <d>] [--since-days <n>] [--record-json <j>] [--json]  Show or record telemetry stats
@@ -560,6 +565,167 @@ fn run_docs_command(
         write_line(stdout, &format!("wrote {}", dest.display()))
     } else {
         write_text(stdout, &rendered)
+    }
+}
+
+fn run_adopt_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut repo = cwd.to_path_buf();
+    let mut registry = cwd.join("packs");
+    let mut pack_id: Option<String> = None;
+    let mut apply = false;
+    let mut force = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet adopt: --repo requires a directory");
+                    return ExitCode::Usage;
+                };
+                repo = PathBuf::from(val);
+                i += 2;
+            }
+            "--registry" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet adopt: --registry requires a directory");
+                    return ExitCode::Usage;
+                };
+                registry = PathBuf::from(val);
+                i += 2;
+            }
+            "--pack" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet adopt: --pack requires a pack id");
+                    return ExitCode::Usage;
+                };
+                pack_id = Some((*val).to_owned());
+                i += 2;
+            }
+            "--apply" => {
+                apply = true;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet adopt: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let opts = AdoptOptions {
+        pack_id,
+        apply,
+        force,
+    };
+    match adopt_instant_floor(&repo, &registry, &opts) {
+        Ok(report) => {
+            if json_mode {
+                write_line(stdout, &report.to_json())
+            } else {
+                write_text(stdout, &report.format_text())
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet adopt: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
+fn run_safeguard_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut repo = cwd.to_path_buf();
+    let mut registry = cwd.join("packs");
+    let mut pack_id: Option<String> = None;
+    let mut triggers: Vec<String> = Vec::new();
+    let mut apply = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet safeguard: --repo requires a directory");
+                    return ExitCode::Usage;
+                };
+                repo = PathBuf::from(val);
+                i += 2;
+            }
+            "--registry" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet safeguard: --registry requires a directory");
+                    return ExitCode::Usage;
+                };
+                registry = PathBuf::from(val);
+                i += 2;
+            }
+            "--pack" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet safeguard: --pack requires a pack id");
+                    return ExitCode::Usage;
+                };
+                pack_id = Some((*val).to_owned());
+                i += 2;
+            }
+            "--trigger" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet safeguard: --trigger requires an application type"
+                    );
+                    return ExitCode::Usage;
+                };
+                triggers.push((*val).to_owned());
+                i += 2;
+            }
+            "--apply" => {
+                apply = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet safeguard: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let opts = SafeguardOptions {
+        pack_id,
+        triggers,
+        apply,
+    };
+    match materialize_safeguards(&repo, &registry, &opts) {
+        Ok(report) => {
+            if json_mode {
+                write_line(stdout, &report.to_json())
+            } else {
+                write_text(stdout, &report.format_text())
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet safeguard: {err}");
+            ExitCode::Error
+        }
     }
 }
 
@@ -1166,6 +1332,8 @@ pub fn run_in_dir(
         ["status", rest @ ..] => run_status_command(rest, cwd, stdout, stderr),
         ["dispute", rest @ ..] => run_dispute_command(rest, cwd, stdout, stderr),
         ["docs", rest @ ..] => run_docs_command(rest, cwd, stdout, stderr),
+        ["adopt", rest @ ..] => run_adopt_command(rest, cwd, stdout, stderr),
+        ["safeguard", rest @ ..] => run_safeguard_command(rest, cwd, stdout, stderr),
         ["migrate", rest @ ..] => run_migrate_command(rest, cwd, stdout, stderr),
         ["pack", rest @ ..] => run_pack_command(rest, cwd, stdout, stderr),
         ["stats", rest @ ..] => run_stats_command(rest, cwd, stdout, stderr),
@@ -1809,6 +1977,195 @@ tool = "demo"
             assert_eq!(code, ExitCode::Error, "expected Error for {fail:?}");
             assert_ne!(err, "");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopt_command_end_to_end() {
+        let dir = temp_workspace("adopt-e2e");
+        let repo = dir.join("sample-app");
+        let _ = fs::create_dir_all(&repo);
+        let _ = fs::write(repo.join("Cargo.toml"), "[package]\nname = \"sample\"\n");
+        let registry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+        let repo_s = repo.to_string_lossy().into_owned();
+        let reg_s = registry.to_string_lossy().into_owned();
+        let sys = SystemExecutor;
+
+        let (c0, out0, err0) = invoke_dir(
+            &["adopt", "--repo", &repo_s, "--registry", &reg_s],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c0, ExitCode::Ok);
+        assert_eq!(err0, "");
+        assert!(out0.contains("[project]"));
+        assert!(!out0.contains("later:"));
+
+        let (c1, out1, _) = invoke_dir(
+            &[
+                "adopt",
+                "--repo",
+                &repo_s,
+                "--registry",
+                &reg_s,
+                "--apply",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c1, ExitCode::Ok);
+        assert!(out1.contains("\"applied\":true"));
+        assert!(out1.contains("\"selected_pack\":\"rust-cargo\""));
+
+        let (c_refuse, _, err_refuse) = invoke_dir(
+            &["adopt", "--repo", &repo_s, "--registry", &reg_s, "--apply"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_refuse, ExitCode::Error);
+        assert!(err_refuse.contains("--force"));
+
+        let (c_force, out_force, _) = invoke_dir(
+            &[
+                "adopt",
+                "--repo",
+                &repo_s,
+                "--registry",
+                &reg_s,
+                "--pack",
+                "rust-cargo",
+                "--apply",
+                "--force",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_force, ExitCode::Ok);
+        assert!(out_force.contains("adopted instant floor"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safeguard_command_end_to_end() {
+        let dir = temp_workspace("safeguard-e2e");
+        let repo = dir.join("sample-app");
+        let _ = fs::create_dir_all(&repo);
+        let _ = fs::write(repo.join("Cargo.toml"), "[package]\nname = \"sample\"\n");
+        let registry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+        let repo_s = repo.to_string_lossy().into_owned();
+        let reg_s = registry.to_string_lossy().into_owned();
+        let sys = SystemExecutor;
+
+        let (c_adopt, _, _) = invoke_dir(
+            &["adopt", "--repo", &repo_s, "--registry", &reg_s, "--apply"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_adopt, ExitCode::Ok);
+
+        let _ = fs::create_dir_all(repo.join("migrations"));
+        let _ = fs::write(repo.join("migrations/001.sql"), "CREATE TABLE x(id INT);\n");
+
+        let (s0, sout0, _) = invoke_dir(
+            &["safeguard", "--repo", &repo_s, "--registry", &reg_s],
+            &dir,
+            &sys,
+        );
+        assert_eq!(s0, ExitCode::Ok);
+        assert!(sout0.contains("code:stored-format"));
+
+        let (s1, sout1, _) = invoke_dir(
+            &[
+                "safeguard",
+                "--repo",
+                &repo_s,
+                "--registry",
+                &reg_s,
+                "--pack",
+                "rust-cargo",
+                "--apply",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(s1, ExitCode::Ok);
+        assert!(sout1.contains("\"applied\":true"));
+        assert!(sout1.contains("persistence"));
+
+        let (s2, sout2, _) = invoke_dir(
+            &[
+                "safeguard",
+                "--repo",
+                &repo_s,
+                "--registry",
+                &reg_s,
+                "--trigger",
+                "code:entry-point",
+                "--apply",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(s2, ExitCode::Ok);
+        assert!(sout2.contains("wire-compat"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopt_and_safeguard_usage_and_error_paths() {
+        let dir = temp_workspace("adopt-errors");
+        let repo = dir.join("app");
+        let _ = fs::create_dir_all(&repo);
+        let registry = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("packs");
+        let repo_s = repo.to_string_lossy().into_owned();
+        let reg_s = registry.to_string_lossy().into_owned();
+        let sys = SystemExecutor;
+
+        for bad in [
+            &["adopt", "--repo"][..],
+            &["adopt", "--registry"][..],
+            &["adopt", "--pack"][..],
+            &["adopt", "--bogus"][..],
+            &["safeguard", "--repo"][..],
+            &["safeguard", "--registry"][..],
+            &["safeguard", "--pack"][..],
+            &["safeguard", "--trigger"][..],
+            &["safeguard", "--bogus"][..],
+        ] {
+            let (code, _, err) = invoke_dir(bad, &dir, &sys);
+            assert_eq!(code, ExitCode::Usage, "expected Usage for {bad:?}");
+            assert_ne!(err, "");
+        }
+
+        let (c_adopt, _, _) = invoke_dir(
+            &["adopt", "--repo", &repo_s, "--registry", &reg_s, "--apply"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_adopt, ExitCode::Ok);
+
+        let (bad_sg, _, bad_sg_err) = invoke_dir(
+            &[
+                "safeguard",
+                "--repo",
+                &repo_s,
+                "--registry",
+                &reg_s,
+                "--trigger",
+                "code:does-not-exist",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(bad_sg, ExitCode::Error);
+        assert!(bad_sg_err.contains("unknown trigger"));
 
         let _ = fs::remove_dir_all(&dir);
     }
