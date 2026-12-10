@@ -108,3 +108,21 @@ def test_help_overview_and_per_command_text_and_json(
     safety.mkdir()
     assert help_cmd.main(["help_cmd.py", "--root", str(safety), "--home", str(tmp_path)]) == 0
     assert "Ratchet Safety" in capsys.readouterr().out
+
+    assert (
+        help_cmd.main(
+            [
+                "help_cmd.py",
+                "--root",
+                str(root),
+                "--home",
+                str(tmp_path),
+                "--command",
+                "/ratchet:conjecture",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    alias_json = json.loads(capsys.readouterr().out)
+    assert alias_json["command"]["name"] == "spec"

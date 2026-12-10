@@ -477,13 +477,16 @@ DISPUTE_SECTIONS = (
     "## Recommendation",
 )
 PR_SECTIONS = (
-    "## Conjecture",
+    "## Intent & Invariants",
     "## Operability",
     "## Criticism",
     "## Guard paths",
     "## Decisions",
     "## Gates",
 )
+PR_SECTION_ALIASES: dict[str, tuple[str, ...]] = {
+    "## Intent & Invariants": ("## Intent & Invariants", "## Conjecture"),
+}
 LOCKED_PATTERNS = {".claude/settings.json", ".claude/hooks/**"}
 GUARDED_PATTERNS = {"guards/**"}
 DEEP_RECORD = f".git/{unproven.RECORD}"
@@ -5601,7 +5604,8 @@ def check_pr_template(root: Path) -> Iterable[Finding]:
         )
         return
     for heading in PR_SECTIONS:
-        if not markdown_text.has_section(text, heading):
+        aliases = PR_SECTION_ALIASES.get(heading, (heading,))
+        if not any(markdown_text.has_section(text, candidate) for candidate in aliases):
             problem = f"has no '{heading}' section"
             yield missing_section(relative, problem, heading, template_text=wanted)
 
@@ -6213,6 +6217,10 @@ def artefact_mutations() -> list[Mutation]:
         (
             "pull-request template missing a section",
             rewrite(DEFAULT_PR_TEMPLATE, "## Guard paths", "## Guards"),
+        ),
+        (
+            "pull-request template missing intent or conjecture section",
+            rewrite(DEFAULT_PR_TEMPLATE, "## Intent & Invariants", "## Notes"),
         ),
         (
             "CI workflow checking the plugin out at a placeholder",

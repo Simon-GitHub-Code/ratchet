@@ -4,7 +4,7 @@ Agreed on <YYYY-MM-DD> from the owner's answers at init and adoption. Lasting de
 
 ## In the owner's words
 
-<Each question the owner answered at init and adoption, with the answer word for word where the record kept it: `/ratchet:conjecture` says what each one became.>
+<Each question the owner answered at init and adoption, with the answer word for word where the record kept it: `/ratchet:spec` says what each one became.>
 
 ## Purpose
 

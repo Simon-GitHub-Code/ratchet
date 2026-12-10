@@ -160,7 +160,7 @@ def test_the_conjecture_alone_asks_whether_new_behaviour_arrives_switched_off() 
     assert registry()["conjecture.flag"] == Entry(
         key="conjecture.flag",
         table="ask",
-        skills=("conjecture",),
+        skills=("spec",),
         kind="product",
         text=(
             "<what this adds, as someone using it would notice it>: should it stay hidden until"
@@ -296,7 +296,7 @@ def test_all_open_questions_of_a_step_go_in_one_message() -> None:
     for page in places:
         text = " ".join((SKILLS / page).read_text(encoding="utf-8").split())
         assert ONE_MESSAGE in text, page
-    for page in ("init/templates/AGENTS.md", "conjecture/SKILL.md"):
+    for page in ("init/templates/AGENTS.md", "spec/SKILL.md"):
         text = " ".join((SKILLS / page).read_text(encoding="utf-8").split())
         assert "join the same message as the spec's" in text, page
     assert ONE_MESSAGE in " ".join(PIPELINE.read_text(encoding="utf-8").split())

@@ -182,19 +182,21 @@ def test_the_fork_test_has_one_wording_the_spec_role_and_the_conjecture_skill_sh
     prompt = " ".join(workflow.read_text(encoding="utf-8").split())
     for text in shared:
         assert text in prompt, text
-    conjecture = (SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8")
+    conjecture = (SKILLS / "spec/SKILL.md").read_text(encoding="utf-8")
     assert "[the fork test](../method/pipeline.md#the-fork-test)" in conjecture
     assert "what they can do" not in conjecture, "the skill cites the test and does not restate it"
+    alias = (SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8")
+    assert "../spec/SKILL.md" in alias
 
 
 def test_the_conjecture_skill_writes_the_block_the_preflight_asks() -> None:
-    conjecture = (SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8")
+    conjecture = (SKILLS / "spec/SKILL.md").read_text(encoding="utf-8")
     for name, _, says in preflight.OPERABILITY_LINES:
         assert f"`- {name}:` {says}" in conjecture, name
 
 
 def test_the_conjecture_says_what_each_thing_the_owner_said_became() -> None:
-    conjecture = (SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8")
+    conjecture = (SKILLS / "spec/SKILL.md").read_text(encoding="utf-8")
     assert "*What you asked for*" in conjecture
     for became in ("**built**", "**assumed**", "**left out**", "**added**"):
         assert became in conjecture, became
@@ -418,7 +420,7 @@ def test_the_rule_on_asking_has_one_meaning_in_each_place_an_agent_reads_it(page
 
 
 def test_the_conjecture_asks_every_open_fork_and_cites_what_it_built() -> None:
-    conjecture = " ".join((SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8").split())
+    conjecture = " ".join((SKILLS / "spec/SKILL.md").read_text(encoding="utf-8").split())
     assert "one thing at most" not in conjecture
     assert "Ask every such fork before you write anything, all in one message" in conjecture
     assert "Never write that no question was needed while a row says `(left open)`" in conjecture
@@ -452,7 +454,7 @@ def test_the_conjecture_table_never_slips_a_product_choice_in_as_added() -> None
         "| (left open) Undo after re-pasting the same address | **added**: refused | Notes |\n"
     )
     assert len(table_problems(verifier)) == 2
-    conjecture = (SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8")
+    conjecture = (SKILLS / "spec/SKILL.md").read_text(encoding="utf-8")
     unindented = re.sub(r"^ +", "", conjecture, flags=re.MULTILINE)
     example = unindented.split("```markdown\n| You said | Became | Where |\n", 1)[1]
     example = example.split("```", 1)[0]
@@ -493,11 +495,11 @@ def fork_rule_problems(step: str) -> list[str]:
 
 
 def test_the_conjecture_steps_say_how_each_fork_is_written() -> None:
-    page = (SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8")
+    page = (SKILLS / "spec/SKILL.md").read_text(encoding="utf-8")
     text = re.sub(r"^```.*?^```", "", page, flags=re.MULTILINE | re.DOTALL)
     conjecture = " ".join(text.split())
     step_2 = conjecture.split("2. **Draft from the record", 1)[1].split(" 3. **", 1)[0]
-    step_3 = conjecture.split("3. **One conjecture", 1)[1].split(" 4. **", 1)[0]
+    step_3 = conjecture.split("3. **One intent section", 1)[1].split(" 4. **", 1)[0]
     assert fork_rule_problems(step_2) == []
     assert fork_rule_problems(step_3) == []
     assert "A `(left open)` row is never marked **added** or **assumed**" in step_2
@@ -509,7 +511,7 @@ def test_the_conjecture_steps_say_how_each_fork_is_written() -> None:
 
 
 def conjecture_step(number: int) -> str:
-    page = flat("conjecture/SKILL.md")
+    page = flat("spec/SKILL.md")
     return page.split(f" {number}. **", 1)[1].split(f" {number + 1}. **", 1)[0]
 
 
@@ -536,7 +538,7 @@ def test_a_ticket_that_lacks_only_its_size_gets_the_size_and_a_large_one_is_writ
     )
     assert "autonomous auto-merge ceilings" in step_2
     assert "not written as one" not in step_2
-    step_5 = flat("conjecture/SKILL.md").split(" 5. **", 1)[1]
+    step_5 = flat("spec/SKILL.md").split(" 5. **", 1)[1]
     assert "**Green, or red on `size` alone:** the last line is the next command" in step_5
 
 
@@ -576,7 +578,7 @@ def criteria_digest(command: str, body: str, tmp_path: Path) -> str:
 def test_a_conjecture_is_drafted_again_when_its_criteria_change_and_only_then(
     tmp_path: Path,
 ) -> None:
-    page = (SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8")
+    page = (SKILLS / "spec/SKILL.md").read_text(encoding="utf-8")
     reference = page.split("\n## The criteria digest\n", 1)[1]
     found = re.search(r"\*\*The body is a file\*\*.*`([^`]+)`$", reference, re.MULTILINE)
     assert found, "the page gives the command for a body in a file"
@@ -610,7 +612,7 @@ def test_a_conjecture_is_drafted_again_when_its_criteria_change_and_only_then(
 def test_a_digest_command_that_cannot_run_is_not_read_as_changed_criteria(
     via: str, tmp_path: Path
 ) -> None:
-    page = (SKILLS / "conjecture/SKILL.md").read_text(encoding="utf-8")
+    page = (SKILLS / "spec/SKILL.md").read_text(encoding="utf-8")
     reference = page.split("\n## The criteria digest\n", 1)[1]
     found = re.search(r"\*\*The body is a file\*\*.*`([^`]+)`$", reference, re.MULTILINE)
     assert found, "the page gives the command for a body in a file"

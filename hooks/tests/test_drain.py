@@ -252,8 +252,10 @@ def test_the_preflight_refuses_a_ticket_and_says_what_produces_the_piece(tmp_pat
     drafted = drain.plan(offline(project(tmp_path, **files)))
     by = {entry.ref: entry for entry in drafted.tickets}
     assert by[ALPHA].state == "refused"
-    assert by[ALPHA].why[0].startswith(f"conjecture: {ALPHA} has no `## Conjecture` section")
-    assert "/ratchet:conjecture" in by[ALPHA].why[0]
+    assert (
+        by[ALPHA].why[0].startswith(f"conjecture: {ALPHA} has no `## Intent & Invariants` section")
+    )
+    assert "/ratchet:spec" in by[ALPHA].why[0]
     assert by[BETA].why == ("blocked: blocker 09 was not found",)
     assert by[GAMMA].why == (
         "blocked: blocker .scratch/f/issues/04-delta.md is still open and is not agent-ready",
@@ -970,10 +972,10 @@ def test_the_report_says_what_merged_what_waits_and_every_assumption(
         ),
         "- `.scratch/f/issues/04-delta.md` Delta: refused",
         (
-            "  - conjecture: .scratch/f/issues/04-delta.md has no `## Conjecture` section and names"
-            " no parent -> the owner adds `## Conjecture` to the ticket, or to its parent spec:"
-            " `/ratchet:conjecture <ticket>` drafts it (the approach, the observation that would"
-            " refute it, the alternatives and the criticism that kills each)"
+            "  - conjecture: .scratch/f/issues/04-delta.md has no `## Intent & Invariants`"
+            " section and names no parent -> the owner adds `## Intent & Invariants` (or legacy"
+            " `## Conjecture`) to the ticket, or to its parent spec: `/ratchet:spec <ticket>`"
+            " drafts it (the approach, invariants, falsification check, and rejected alternatives)"
         ),
         "",
         "## Assumptions",

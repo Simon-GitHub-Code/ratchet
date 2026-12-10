@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+import adr_tripwires
 import application_types
 import conformance
 import doctor
@@ -45,7 +46,7 @@ AREAS: dict[str, tuple[str, ...]] = {
     "speed": ("budgets", "runtime-health", "hook-latency"),
     "ci": ("plugin-pin", "pin-cache", "hooks", "owed", "opt-ins", "worktrees"),
     "formal": ("formal-model", "triggers"),
-    "lifecycle": ("life-events", "triggers", "records", "binding-review"),
+    "lifecycle": ("life-events", "triggers", "records", "adr-tripwires", "binding-review"),
 }
 
 FIX_ACTIONS: dict[str, str] = {
@@ -65,6 +66,9 @@ FIX_ACTIONS: dict[str, str] = {
     "runtime-health": "narrow slow or flaky gates and rebalance skewed mutation shards",
     "records": (
         "resolve open disputes via `/ratchet:dispute` or prune stale pages via `/ratchet:prune`"
+    ),
+    "adr-tripwires": (
+        "review tripped ADR tripwires, fix the regression, or supersede the refuted ADR"
     ),
     "worktrees": "clean orphan temp worktrees with `git worktree prune` or `git worktree remove`",
 }
@@ -429,6 +433,33 @@ def records_section(root: Path) -> Section:
     return Section("records", "green", "no open disputes, expired flags or stale pages")
 
 
+def adr_tripwires_section(root: Path, *, run_commands: bool = False) -> Section:
+    evaluations = adr_tripwires.evaluate_repo(root, run_commands=run_commands)
+    if not evaluations:
+        return Section("adr-tripwires", "green", "no ADR tripwires declared")
+    tripped = [item for item in evaluations if item.status == "tripped"]
+    errors = [item for item in evaluations if item.status == "error"]
+    ok = sum(item.status == "ok" for item in evaluations)
+    skipped = sum(item.status == "skipped" for item in evaluations)
+    no_data = sum(item.status == "no_data" for item in evaluations)
+    if tripped or errors:
+        items = [f"refuted (tripped): {item.adr_path}: {item.detail}" for item in tripped] + [
+            f"invalid tripwire: {item.adr_path}: {item.detail}" for item in errors
+        ]
+        return Section(
+            "adr-tripwires",
+            "red",
+            f"{len(tripped)} tripped, {len(errors)} error(s), {ok} ok",
+            tuple(items),
+        )
+    parts = [f"{ok} ok"]
+    if no_data:
+        parts.append(f"{no_data} no-data")
+    if skipped:
+        parts.append(f"{skipped} skipped (--run-tripwire-commands)")
+    return Section("adr-tripwires", "green", ", ".join(parts))
+
+
 def binding_review_section(binding: str) -> Section:
     rows = project_bite.gate_rows(binding)
     bound = 0
@@ -462,6 +493,7 @@ def selected_sections(areas: Sequence[str] | None) -> set[str] | None:
 class AuditOptions:
     fast: bool = False
     areas: tuple[str, ...] = ()
+    run_tripwire_commands: bool = False
 
 
 def audit(
@@ -507,6 +539,10 @@ def audit(
             ("budgets", lambda: budgets_section(root, binding)),
             ("runtime-health", lambda: runtime_health_section(root)),
             ("records", lambda: records_section(root)),
+            (
+                "adr-tripwires",
+                lambda: adr_tripwires_section(root, run_commands=opts.run_tripwire_commands),
+            ),
             ("worktrees", lambda: worktrees_section(root)),
             ("binding-review", lambda: binding_review_section(binding)),
         )
@@ -728,6 +764,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-hook-probe", action="store_true")
     parser.add_argument("--hook-timeout", type=float, default=None)
     parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--run-tripwire-commands", action="store_true")
     parser.add_argument("--area", action="append", choices=tuple(AREAS), default=[])
     parser.add_argument("--fix-plan", action="store_true")
     parser.add_argument("--snapshot", type=Path, default=None)
@@ -744,6 +781,7 @@ def main(argv: list[str]) -> int:
         options.no_hook_probe
         or options.hook_timeout is not None
         or options.fast
+        or options.run_tripwire_commands
         or bool(options.area)
     )
     sections = (
@@ -752,7 +790,11 @@ def main(argv: list[str]) -> int:
             plugin_path,
             probe_hooks=not options.no_hook_probe,
             hook_timeout=options.hook_timeout,
-            options=AuditOptions(fast=options.fast, areas=tuple(options.area)),
+            options=AuditOptions(
+                fast=options.fast,
+                areas=tuple(options.area),
+                run_tripwire_commands=options.run_tripwire_commands,
+            ),
         )
         if has_audit_opts
         else audit(root_path, plugin_path)
