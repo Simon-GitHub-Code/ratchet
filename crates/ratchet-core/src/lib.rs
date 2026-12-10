@@ -1,11 +1,13 @@
 pub mod adopt;
 pub mod config;
 pub mod crypto;
+pub mod fleet;
 pub mod git;
 pub mod json;
 pub mod migrate;
 pub mod packs;
 pub mod runner;
+pub mod telemetry;
 pub mod toml;
 
 pub use config::{CONFIG_FILENAME, CURRENT_SCHEMA_VERSION, ConfigError, RatchetConfig};

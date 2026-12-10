@@ -94,6 +94,7 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
         ("--expired",),
         "Check for feature flags past their removal date",
     ),
+    "fleet": ("fleet.py", ("fleet",), "Scan local and configured remote Ratchet repositories"),
     "forge-runs": ("forge_runs.py", (), "Inspect CI run status and loop budgets on the forge"),
     "gate-cache": ("gate_cache.py", (), "Run a local gate with content-addressed caching"),
     "high-assurance": (
@@ -157,6 +158,7 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     ),
     "split": ("split.py", (), "Check whether a feature ticket should split"),
     "staged-router": ("staged_router.py", (), "Filter staged files and route pre-commit commands"),
+    "stats": ("fleet.py", ("stats",), "Show or record unified local-first telemetry stats"),
     "suppressions": ("suppressions.py", (), "Check suppression directives did not rise"),
     "suppressions-staged": (
         "suppressions.py",

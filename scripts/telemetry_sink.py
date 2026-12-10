@@ -11,13 +11,16 @@ import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import gatelib
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
+TELEMETRY_SCHEMA_VERSION = 1
+EVENTS_FILENAME = "events.jsonl"
 SIGNALS = ("traces", "metrics", "logs")
 PATHS = {f"/v1/{name}": name for name in SIGNALS}
 JSON_KEYS = {
@@ -196,6 +199,46 @@ def exporter_env(port: int) -> dict[str, str]:
     return env
 
 
+def default_telemetry_dir() -> Path:
+    override = os.environ.get("RATCHET_TELEMETRY_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".ratchet" / "telemetry"
+
+
+def record_event(event: Mapping[str, object], *, telemetry_dir: Path | None = None) -> Path:
+    kind = event.get("kind")
+    repo = event.get("repo")
+    if not isinstance(kind, str) or not kind.strip():
+        msg = "telemetry event requires a non-empty 'kind'"
+        raise ValueError(msg)
+    if not isinstance(repo, str) or not repo.strip():
+        msg = "telemetry event requires a non-empty 'repo'"
+        raise ValueError(msg)
+    version = event.get("version", TELEMETRY_SCHEMA_VERSION)
+    if version != TELEMETRY_SCHEMA_VERSION or isinstance(version, bool):
+        msg = f"unsupported telemetry schema version {version!r}"
+        raise ValueError(msg)
+    ts = event.get("ts")
+    normalized_ts = int(time.time()) if ts is None else ts
+    if not isinstance(normalized_ts, int) or isinstance(normalized_ts, bool) or normalized_ts < 0:
+        msg = "telemetry event 'ts' must be a non-negative integer"
+        raise ValueError(msg)
+    payload: dict[str, object] = {
+        **event,
+        "version": TELEMETRY_SCHEMA_VERSION,
+        "ts": normalized_ts,
+        "kind": kind.strip(),
+        "repo": repo.strip(),
+    }
+    target_dir = default_telemetry_dir() if telemetry_dir is None else telemetry_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / EVENTS_FILENAME
+    with dest.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    return dest
+
+
 def serve(receiver: Receiver) -> None:
     signal.pthread_sigmask(signal.SIG_BLOCK, gatelib.INTERRUPTS)
     receiver.serve_forever(0.02)
@@ -209,6 +252,7 @@ def main(argv: list[str]) -> int:
         "--wait", type=float, default=10.0, help="seconds to wait after the command"
     )
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--telemetry-dir", default=None)
     rest = argv[1:]
     split = rest.index("--") if "--" in rest else len(rest)
     options = parser.parse_args(rest[:split])
@@ -218,6 +262,7 @@ def main(argv: list[str]) -> int:
     if unknown or not required or not command:
         parser.error("needs signals from traces,metrics,logs and a command after --")
     interrupted = 0
+    started = time.monotonic()
     with Receiver(options.port) as receiver, gatelib.interrupts_raise():
         threading.Thread(target=serve, args=(receiver,), daemon=True).start()
         try:
@@ -232,6 +277,22 @@ def main(argv: list[str]) -> int:
     problems += receiver.judge(required, options.service)
     if not problems:
         print(f"telemetry_sink: {', '.join(required)} arrived for service.name {options.service!r}")
+    if options.telemetry_dir or os.environ.get("RATCHET_TELEMETRY_ENABLED") == "1":
+        dest_dir = Path(options.telemetry_dir) if options.telemetry_dir else default_telemetry_dir()
+        record_event(
+            {
+                "kind": "gate_run",
+                "repo": Path.cwd().name or "repo",
+                "branch": "",
+                "gate": "telemetry-sink",
+                "tier": "1",
+                "status": "pass" if not problems else "fail",
+                "duration_s": round(time.monotonic() - started, 4),
+                "cache_hit": None,
+                "caught_defect": bool(problems),
+            },
+            telemetry_dir=dest_dir,
+        )
     status = gatelib.report("telemetry_sink", problems)
     return interrupted or status
 
