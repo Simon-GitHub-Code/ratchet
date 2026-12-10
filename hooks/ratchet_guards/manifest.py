@@ -13,6 +13,7 @@ from ratchet_guards.early import (
 from ratchet_guards.globs import matches, normalised, regex
 
 MANIFEST_PATH = "guards/manifest.toml"
+TEST_CONTRACTS_GROUP = "test-contracts"
 COMMITTED = "Guard paths come from guards/manifest.toml as committed on the default branch."
 MANIFEST_GROUP = "manifest-file"
 MANIFEST_REASON = (
@@ -120,6 +121,10 @@ class Group:
     def additive(self) -> bool:
         return self.edit is EditRule.APPEND
 
+    @property
+    def additive_locked(self) -> bool:
+        return self.edit is EditRule.APPEND and self.name == TEST_CONTRACTS_GROUP
+
     def excludes(self, path: PurePosixPath) -> bool:
         return any(matches(str(path), pattern) for pattern in self.excluded)
 
@@ -162,7 +167,14 @@ class Manifest:
         below = [group for group, pattern in self._patterns(scope) if pattern.startswith(prefix)]
         holding = self.group_of(directory, scope=scope)
         first = below[0] if below else holding
-        return next((group for group in (*below, holding) if group and group.locked), first)
+        return next(
+            (
+                group
+                for group in (*below, holding)
+                if group and (group.locked or group.additive_locked)
+            ),
+            first,
+        )
 
     def patterns(self) -> list[str]:
         return [pattern for group in self.groups for pattern in group.patterns]

@@ -7,6 +7,13 @@ from pathlib import PurePosixPath
 
 GLOSSARY = "GLOSSARY.md"
 ADR_DIRECTORY = ("docs", "adr")
+CONTRACT_TEST_DIRS = (
+    ("tests", "contracts"),
+    ("tests", "regressions"),
+    ("tests", "acceptance"),
+)
+GROUND_TRUTH_DIR = ("tests", "ground-truth")
+_CONTRACT_DIR_DEPTH = 2
 SIMULATED_TOOLS = frozenset({"Edit", "Write", "MultiEdit"})
 ADDITIONS = "additions:"
 NOT_ADDITIVE = "not additive:"
@@ -288,6 +295,29 @@ def _adr_additions(name: str, before: Before, after: str) -> list[str]:
     return [f"ADR {number:04d} {title.group(1).strip()}"]
 
 
+def _ground_truth_additions(path: str, before: Before) -> list[str]:
+    if before.text is not None:
+        msg = "ground-truth fixtures are immutable once committed"
+        raise NotAdditiveError(msg)
+    return [f"ground-truth fixture {path}"]
+
+
+def _contract_test_additions(path: str, before: Before, after: str) -> list[str]:
+    if before.text is None:
+        return [f"contract test {path}"]
+    old_lines = [line for line in before.text.splitlines() if line.strip()]
+    new_lines = [line for line in after.splitlines() if line.strip()]
+    kept = 0
+    for line in new_lines:
+        if kept < len(old_lines) and line == old_lines[kept]:
+            kept += 1
+    if kept < len(old_lines):
+        msg = "modifies or removes existing contract test lines"
+        raise NotAdditiveError(msg)
+    added = len(new_lines) - len(old_lines)
+    return [f"{added} line(s) added to {path}"] if added else []
+
+
 def additions(path: str, before: Before, after: str | None) -> list[str]:
     record = PurePosixPath(path)
     if after is None:
@@ -297,7 +327,11 @@ def additions(path: str, before: Before, after: str | None) -> list[str]:
         return _glossary_additions(before.text, after)
     if record.parent.parts[-2:] == ADR_DIRECTORY:
         return _adr_additions(record.name, before, after)
-    msg = f"{record.name} is neither a GLOSSARY.md nor a record under docs/adr/"
+    if len(record.parts) > _CONTRACT_DIR_DEPTH and record.parts[:2] == GROUND_TRUTH_DIR:
+        return _ground_truth_additions(path, before)
+    if len(record.parts) > _CONTRACT_DIR_DEPTH and record.parts[:2] in CONTRACT_TEST_DIRS:
+        return _contract_test_additions(path, before, after)
+    msg = f"{record.name} is neither a GLOSSARY.md nor a record under docs/adr/ nor a test contract"
     raise NotAdditiveError(msg)
 
 

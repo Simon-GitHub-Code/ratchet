@@ -522,7 +522,9 @@ def _patch(tool_input: dict[str, object], cwd: Path, guard: Guard) -> Verdict | 
         path = cwd / section.path
         destructive = section.verb in PATCH_DESTRUCTIVE or section.moved
         hit = guard.locator.classify(path, destructive=destructive)
-        if hit is None or not (hit.group.locked or guard.lands_now(context, hit.at)):
+        if hit is None or not (
+            hit.group.locked or hit.group.additive_locked or guard.lands_now(context, hit.at)
+        ):
             continue
         if destructive:
             verdicts.append(_hit_verdict(hit))
@@ -545,7 +547,9 @@ def _patch(tool_input: dict[str, object], cwd: Path, guard: Guard) -> Verdict | 
 
 def _edit(call: Call, path: Path, context: Context, *, guard: Guard) -> Verdict | None:
     hit = guard.locator.classify(path, destructive=False)  # pragma: no mutate # -- None is False
-    if hit is None or not (hit.group.locked or guard.lands_now(context, hit.at)):
+    if hit is None or not (
+        hit.group.locked or hit.group.additive_locked or guard.lands_now(context, hit.at)
+    ):
         return None
     return _edit_hit(
         call.reported,
@@ -620,7 +624,11 @@ def _manifest_edit(
 
 def _hit_verdict(hit: Hit, more: str = "", rule: str | None = None) -> Verdict:
     detail = f"{hit.path} is in guard group '{hit.group.name}'. {hit.group.reason}{more}"
-    named = rule or ("guard-path-locked" if hit.group.locked else "guard-path-default")
+    named = rule or (
+        "guard-path-locked"
+        if hit.group.locked or hit.group.additive_locked
+        else "guard-path-default"
+    )
     return Verdict(named, detail, hit.group.source)
 
 

@@ -1460,10 +1460,28 @@ def test_the_template_marks_the_glossary_and_the_adrs_and_nothing_else_additive(
     manifest = parse((templates / MANIFEST_PATH).read_text(encoding="utf-8"))
     additive = [group for group in manifest.groups if group.additive]
     assert [(group.name, group.patterns) for group in additive] == [
-        ("records", ("docs/adr/**", "GLOSSARY.md"))
+        ("records", ("docs/adr/**", "GLOSSARY.md")),
+        (
+            "test-contracts",
+            (
+                "tests/contracts/**",
+                "tests/regressions/**",
+                "tests/acceptance/**",
+                "tests/ground-truth/**",
+            ),
+        ),
     ]
     assert manifest.group_of("docs/adr/0002-x.md") is additive[0]
     assert manifest.group_of("GLOSSARY.md") is additive[0]
+    assert additive[0].additive_locked is False
+    assert additive[1].additive_locked is True
+    for contract_path in (
+        "tests/contracts/api.txt",
+        "tests/regressions/bug-1.txt",
+        "tests/acceptance/flow.txt",
+        "tests/ground-truth/expected.json",
+    ):
+        assert manifest.group_of(contract_path) is additive[1]
     for path in ("GLOSSARY-MAP.md", "AGENTS.md", "docs/process/binding.md", "DESIGN.md"):
         group = manifest.group_of(path)
         assert group is not None, path
@@ -1472,6 +1490,156 @@ def test_the_template_marks_the_glossary_and_the_adrs_and_nothing_else_additive(
     assert records.additions("GLOSSARY.md", Before(glossary), glossary + CLICK) == [
         "term Click (avoid: hit, visit)"
     ]
+
+
+def test_test_contracts_and_ground_truth_additivity_rules() -> None:
+    assert records.additions("tests/contracts/api.txt", Before(None), "case 1\n") == [
+        "contract test tests/contracts/api.txt"
+    ]
+    assert records.additions(
+        "tests/regressions/r1.txt", Before("case 1\n\ncase 2\n"), "case 1\ncase 2\ncase 3\n"
+    ) == ["1 line(s) added to tests/regressions/r1.txt"]
+    assert records.additions("tests/acceptance/a1.txt", Before("case 1\n"), "case 1\n\n") == []
+    with pytest.raises(
+        records.NotAdditiveError, match="modifies or removes existing contract test lines"
+    ):
+        records.additions("tests/contracts/api.txt", Before("case 1\ncase 2\n"), "case 1\ncase X\n")
+    with pytest.raises(
+        records.NotAdditiveError, match="modifies or removes existing contract test lines"
+    ):
+        records.additions("tests/contracts/api.txt", Before("case 1\ncase 2\n"), "case 2\ncase 1\n")
+    assert records.additions("tests/ground-truth/v1.json", Before(None), '{"a": 1}\n') == [
+        "ground-truth fixture tests/ground-truth/v1.json"
+    ]
+    with pytest.raises(
+        records.NotAdditiveError, match="ground-truth fixtures are immutable once committed"
+    ):
+        records.additions(
+            "tests/ground-truth/v1.json", Before('{"a": 1}\n'), '{"a": 1}\n{"b": 2}\n'
+        )
+    assert (
+        records.note("tests/contracts/api.txt", Before("case 1\n"), None)
+        == "not additive: it is deleted"
+    )
+    assert (
+        records.note("tests/ground-truth/v1.json", Before('{"a": 1}\n'), None)
+        == "not additive: it is deleted"
+    )
+
+
+def test_test_contracts_hook_enforces_additivity_on_feature_branches() -> None:
+    manifest = parse(
+        '[[group]]\nname = "other-tests"\nreason = "Other tests."\n'
+        'paths = ["tests/other/**"]\n\n'
+        '[[group]]\nname = "test-contracts"\nreason = "Contract tests are additive."\n'
+        'edit = "append"\n'
+        'paths = ["tests/contracts/**", "tests/regressions/**", '
+        '"tests/acceptance/**", "tests/ground-truth/**"]\n'
+    )
+    assert manifest.group_below("tests") is manifest.groups[1]
+
+    contract_path = "/repo/tests/contracts/api.txt"
+    truth_path = "/repo/tests/ground-truth/v1.json"
+    filesystem = FakeFilesystem(
+        manifest=manifest,
+        contents={contract_path: "case 1\n", truth_path: '{"v": 1}\n'},
+        merged={
+            "tests/contracts/api.txt": "case 1\n",
+            "tests/ground-truth/v1.json": '{"v": 1}\n',
+        },
+    )
+    guard = make_guard(FakeRepo(branch="feat/work"), manifest=manifest, filesystem=filesystem)
+
+    assert (
+        hook.decide(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": "tests/contracts/new.txt", "content": "new\n"},
+                "cwd": str(ROOT),
+            },
+            guard,
+        )
+        is None
+    )
+    assert (
+        hook.decide(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": "tests/ground-truth/v2.json", "content": "{}\n"},
+                "cwd": str(ROOT),
+            },
+            guard,
+        )
+        is None
+    )
+    assert (
+        hook.decide(
+            {
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "tests/contracts/api.txt",
+                    **edit("case 1\n", "case 1\ncase 2\n"),
+                },
+                "cwd": str(ROOT),
+            },
+            guard,
+        )
+        is None
+    )
+
+    denied_edit = hook.decide(
+        {
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": "tests/contracts/api.txt",
+                **edit("case 1\n", "case changed\n"),
+            },
+            "cwd": str(ROOT),
+        },
+        guard,
+    )
+    assert denied_edit is not None
+    assert denied_edit.rule == "guard-path-locked"
+    assert "modifies or removes existing contract test lines" in denied_edit.detail
+
+    denied_truth = hook.decide(
+        {
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": "tests/ground-truth/v1.json",
+                "content": '{"v": 1}\n{"v": 2}\n',
+            },
+            "cwd": str(ROOT),
+        },
+        guard,
+    )
+    assert denied_truth is not None
+    assert denied_truth.rule == "guard-path-locked"
+    assert "ground-truth fixtures are immutable once committed" in denied_truth.detail
+
+    denied_patch_delete = hook.decide(
+        {
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "input": "*** Begin Patch\n*** Delete File: tests/contracts/api.txt\n*** End Patch"
+            },
+            "cwd": str(ROOT),
+        },
+        guard,
+    )
+    assert denied_patch_delete is not None
+    assert denied_patch_delete.rule == "guard-path-locked"
+
+    denied_shell = hook.decide(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "rm tests/contracts/api.txt"},
+            "cwd": str(ROOT),
+        },
+        guard,
+    )
+    assert denied_shell is not None
+    assert denied_shell.rule == "guard-path-write"
 
 
 WORDS = st.sampled_from(["alias", "key", "hit", "visit", "pointer", "handle", "ref"])

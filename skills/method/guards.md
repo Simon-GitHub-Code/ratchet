@@ -62,7 +62,8 @@ An addition to a record, in a group marked `edit = "append"`, passes on the defa
 
 - **A glossary** passes when everything the merge base holds is still there, in order and under the same heading (each term with the lines that define it, each `_Avoid_` item, each heading, each line outside the entries), and what came in is a term, an `_Avoid_` item or a cluster heading.
 - **A decision record** passes when the file is new, named `NNNN-<slug>.md` with a number above every one the merge base holds, has a title, carries no `Relaxes:` line and does not speak of superseding.
-- **Everything else on those paths** is denied on the default branch, with the reason: a changed definition, a renamed or moved term, a dropped `_Avoid_` item, an edited ADR, and anything the hook cannot read (a term defined twice, an indented `_Avoid_` line, a tool whose result it cannot compute, which today is every tool but Claude Code's three). On a branch it passes, and the merge judge reads it.
+- **A test contract (`test-contracts` group)** covers `tests/contracts/**`, `tests/regressions/**`, `tests/acceptance/**`, and `tests/ground-truth/**`. Creating a brand-new file in any of those directories passes, and appending new test cases or lines to an existing file under `tests/contracts/`, `tests/regressions/`, or `tests/acceptance/` passes when every non-blank line the merge base holds remains in the same relative order. Modifying or deleting an existing line or file — or making any edit to an existing file under `tests/ground-truth/` — is denied by the hook on every branch (not just the default branch), and shell writes or deletes to those paths are denied on every branch.
+- **Everything else on those paths** is denied on the default branch (and on every branch for `test-contracts`), with the reason: a changed definition, a renamed or moved term, a dropped `_Avoid_` item, an edited ADR, a modified or deleted contract test or ground-truth fixture, and anything the hook cannot read (a term defined twice, an indented `_Avoid_` line, a tool whose result it cannot compute). On a branch, non-additive edits to `records` pass and the merge judge reads them.
 
 ### A file that acts at once: ask
 
@@ -148,7 +149,7 @@ The `guard-diff` entry point (tier 1) lists every changed path that matches the 
 
 A change reaches the default branch in one of two ways: the merge judge passes it and it merges itself, or the owner merges it. The judge is `scripts/merge_ready.py`, behind the `merge-ready` entry point.
 
-The owner merges when any of these holds, each under its own heading below: a guard path changed, a one-way door (from the first commit for an asked project's flag registry, and once `deployed` or holding `irreplaceable-data` for the rest), new surface with no flag (from the first commit in an asked project unless the ticket carries the owner's no with no open yes, or a `yes` ticket whose key is missing or on), an altered recorded output once `depended-on` (`expect-output`), a line cut from or deletion of another unit's steering file (`steering-cut`), a labelled ticket or its spec changed in any change (save a build closing its own ticket), a dispute, no clean approval, or the setting.
+The owner merges when any of these holds, each under its own heading below: a guard path changed, a one-way door (from the first commit for an asked project's flag registry, and once `deployed` or holding `irreplaceable-data` for the rest), new surface with no flag (from the first commit in an asked project unless the ticket carries the owner's no with no open yes, or a `yes` ticket whose key is missing or on), an altered recorded output once `depended-on` (`expect-output`), modified or deleted assertions in pre-existing tests (`test-contract-change`), a line cut from or deletion of another unit's steering file (`steering-cut`), a labelled ticket or its spec changed in any change (save a build closing its own ticket), a dispute, no clean approval, or the setting.
 
 ### A guard path changed
 
@@ -186,6 +187,10 @@ The surface check reads the `on = "removal"` doors (a route, a command or an exp
 ### An altered recorded output
 
 Once the binding's `- Life events:` line declares `depended-on`, altering or removing a recorded output that existed at the merge base sends the merge to the owner (`expect-output`), because re-accepting an expected output changes what tests claim the software already promised. `scripts/expect_outputs.py` reads the binding's `## Recorded outputs` table at the merge base (so a branch cannot narrow what is watched): for a row with no `Pattern`, any modification, deletion or rename of a matching file that existed at the merge base counts as altered; for a row with a `Pattern` (inline expectations inside a test file), any change to or removal of a merge-base line matching `Pattern` counts as altered. Newly added recorded outputs pass, and before `depended-on` is declared the judge prints a `note:` letting the change through.
+
+### A modified or deleted pre-existing test assertion
+
+Ordinary test files outside `test-contracts` stay editable on branches so agents can refactor unit tests without tripping CI red. At merge time, `scripts/test_tamper.py` reads `## Test paths` from `docs/process/binding.md` at the merge base and inspects deleted diff lines in pre-existing test files (plus deleted test files). Modifying or deleting a pre-existing assertion or deleting a pre-existing test file sends the merge to the owner with reason `test-contract-change` (ADR 0125), while adding new test files, appending new assertions, or editing non-assertion test helpers stays eligible for autonomous merge.
 
 ### A cut to another unit's steering file
 
@@ -272,7 +277,7 @@ Tier 2 with no forge is what `merge.py --deep` records. It proves the default br
 
 - The verdict record is written by an agent, so an agent can forge it. It says the pipeline ran and what it concluded, and every other reason above (agreement on labelled tickets and their specs included, save closing the found ticket) is read from the diff and holds against a forged record. What records alone refuse outside agreement (an unagreed ticket closed, or a new ADR in a change with a verdict record) still meets only the guard rules and the hook's ask on the label.
 - The review's independence rests on the pipeline's sight lines, which an agent runs.
-- Tests are not guard paths, so a change that weakens its own tests meets only the count, coverage and mutation gates; once `depended-on` is declared, existing recorded outputs listed under `## Recorded outputs` also require the owner's merge when altered (`expect-output`), while newly added recorded outputs or assertions outside `## Recorded outputs` meet only those gates and the review.
+- Ordinary unit tests outside `test-contracts` remain editable on branches: modifying or deleting a pre-existing assertion or deleting a test file is escalated to the owner at merge time (`test-contract-change`), while newly added test assertions or non-assertion setup changes meet only the count, coverage, mutation gates and the review. Once `depended-on` is declared, existing recorded outputs listed under `## Recorded outputs` also require the owner's merge when altered (`expect-output`).
 - A flag whose default is set outside `flags.toml` is not seen.
 - Whether the behaviour actually sits behind the switch, which the review holds.
 - Surface no `on = "removal"` door lists, such as a screen no snapshot records: `unflagged` sees only the surface those doors list (and a `yes` ticket's key check in `flags.toml`).
@@ -289,6 +294,7 @@ Tier 2 with no forge is what `merge.py --deep` records. It proves the default br
   - a one-way door, once the project is `deployed` or holds `irreplaceable-data`, and the flag registry's doors from the first commit in an asked project
   - new surface with no flag once `deployed`, or before `deployed` when not under the owner's no with no open yes in flight, and any `yes` ticket whose key is missing, on, permanent, or unused
   - an altered recorded output once `depended-on` (`expect-output`)
+  - modified or deleted assertions in pre-existing tests or deleted test files (`test-contract-change`)
   - a line cut from or deletion of another unit's steering file (`steering-cut`, save whole-unit deletion under `documents.py expire`)
   - any change to a labelled ticket, the spec it inherits from, or a blocker's open state (save a build closing its own found ticket to `resolved`)
   - a dispute

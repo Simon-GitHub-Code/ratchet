@@ -33,6 +33,7 @@ import project_bite
 import queue_notes
 import split
 import test_counts
+import test_tamper
 import unproven
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
@@ -1749,6 +1750,20 @@ def steering_reasons(change: Change, manifest: Manifest, found: FoundTicket | No
     ]
 
 
+def test_tamper_reasons(change: Change) -> list[Reason]:
+    findings = test_tamper.detect(change.root, change.fork, change.head)
+    if not findings:
+        return []
+    files = sorted(dict.fromkeys(finding.path for finding in findings))
+    return [
+        Reason(
+            "test-contract-change",
+            f"{', '.join(files)}: modifies or deletes {len(findings)} pre-existing test"
+            " assertion(s) or test file(s); the owner merges test-contract changes (ADR 0125)",
+        )
+    ]
+
+
 def expect_reasons(change: Change) -> list[Reason]:
     paths = expect_outputs.altered(change.root, change.fork, head=change.head)
     if not paths:
@@ -1901,6 +1916,7 @@ def _judge(
         *agreement_reasons(change, manifest, found),
         *record_reasons(change, manifest),
         *retirement_reasons(change),
+        *test_tamper_reasons(change),
     ]
 
 
