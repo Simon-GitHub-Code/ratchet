@@ -13,7 +13,7 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 The owner types `/ratchet:drain` once and steps away, so nothing asks the owner anything until the report is printed.
 
 - **The input.** Agent-ready tickets carrying the method's `## Conjecture` and `## Operability` sections and the owner's agent-ready label (`ready-for-agent`, mapped in `docs/agents/triage-labels.md`).
-- **The Workflow call.** Call the Workflow tool by the workflow's name, `ratchet:pipeline`, in every Workflow call on this page. A harness that lists no plugin workflow by name takes `scriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.js"` instead (or `ScriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.py"` with `Args` on a harness whose workflow tool runs Python scripts, which delegates to the same `workflows/pipeline.js` definition), once you have read that file.
+- **The Workflow call.** Call the Workflow tool by the workflow's name, `ratchet:pipeline`, in every Workflow call on this page. A harness that lists no plugin workflow by name takes `scriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.js"` instead (or `ScriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.py"` with `Args` on a harness whose workflow tool runs workflow scripts, which delegates to the same `workflows/pipeline.js` definition), once you have read that file.
 - **The turn.** Stay in the turn until every workflow you start has returned.
 - `scripts/drain.py` decides the order, the cap, each ticket's state, quarantine isolation, and the report.
 - The merge judge merges and `D update` rebases: never merge by hand and never rebase by hand. Open questions go to the owner at step 7: never answer a question for the owner.

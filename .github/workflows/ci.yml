@@ -166,7 +166,7 @@ jobs:
         if: needs.lane.outputs.lane == 'full'
       - run: uv sync --frozen
         if: needs.lane.outputs.lane == 'full'
-      - run: python3 scripts/budget.py gates --over report --report .ratchet/timing.jsonl -- python3 scripts/parallel.py --runner just --report .ratchet/timing.jsonl -- lint types parse-workflow parse-adapters conformance-self-test lowered-smoke bite
+      - run: python3 scripts/budget.py gates --over report --report .ratchet/timing.jsonl -- python3 scripts/parallel.py --runner just --report .ratchet/timing.jsonl -- lint types leaks parse-workflow parse-adapters conformance-self-test lowered-smoke bite
         if: needs.lane.outputs.lane == 'full'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'

@@ -33,8 +33,12 @@ def test_ratchet_run_help_list_version_and_unknown(
     lines = capsys.readouterr().out.splitlines()
     listed = {line.split()[0] for line in lines}
     assert {
+        "application-types",
         "build-cache",
+        "companions",
         "conformance",
+        "criteria-digest",
+        "documents",
         "guard-diff",
         "merge-ready",
         "plugin-pin",
@@ -90,11 +94,12 @@ def test_ratchet_run_dispatches_commands_and_guard_diff(
 
     assert ratchet_run.main(["ratchet_run.py", "settings-check", "--root", str(tmp_path)]) == 1
     assert seen[-1][-3:] == ["--check", "--root", str(tmp_path)]
-    assert seen[-1][3].endswith("scripts/settings_rules.py")
+    assert "-B" in seen[-1]
+    assert seen[-1][4].endswith("scripts/settings_rules.py")
     assert not (tmp_path / runrecord.TIMING).exists()
 
     assert ratchet_run.main(["ratchet_run.py", "guard-diff"]) == 0
-    assert "ratchet_guards" in seen[-1][3]
+    assert any("ratchet_guards" in arg for arg in seen[-1])
 
     assert ratchet_run.main(["ratchet_run.py", "guard-diff", "--strict"]) == 1
     assert "--strict" in seen[-1]

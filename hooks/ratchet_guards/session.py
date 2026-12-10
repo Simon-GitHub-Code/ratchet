@@ -28,6 +28,7 @@ INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 STANZA = "ratchet:method"
 METHOD_SKILL = Path("skills/method/SKILL.md")
 STANCE_HEADING = "## The stance"
+STANCE_BUDGET_BYTES = 700
 SUBAGENT_EVENT = "SubagentStart"
 
 IGNORE_FILE = Path(".ratchet-ignore")

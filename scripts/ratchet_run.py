@@ -26,6 +26,11 @@ SELF_TIMED_COMMANDS = frozenset({"parallel", "budget", "ci-jobs"})
 REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "acceptance": ("acceptance.py", (), "Run acceptance checks against the served deliverable"),
     "already-proven": ("already_proven.py", (), "Check whether a commit is already proven in CI"),
+    "application-types": (
+        "application_types.py",
+        (),
+        "Print the binding rows narrowed by application types",
+    ),
     "audit": ("audit.py", (), "Run a read-only compliance scorecard across the repository"),
     "bite": ("bite.py", (), "Verify built-in plugin gates bite on planted faults"),
     "bite-all": ("project_bite.py", (), "Run every bound gate bite proof"),
@@ -44,12 +49,23 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "ci-jobs": ("ci_jobs.py", (), "Compute and run CI tier job groups"),
     "comments": ("comments.py", (), "Check changed files for prose comments"),
     "commits": ("commits.py", (), "Check commit subjects against the repository convention"),
+    "companions": (
+        "companions.py",
+        (),
+        "Detect optional companion plugins and verify playbooks",
+    ),
     "conformance": ("conformance.py", (".",), "Check repository conformance to the Ratchet method"),
     "coverage-groups": (
         "coverage_groups.py",
         (),
         "Check or ratchet coverage groups against a coverage report",
     ),
+    "criteria-digest": (
+        "criteria_digest.py",
+        (),
+        "Compute the SHA-1 digest of a ticket or spec criteria section",
+    ),
+    "documents": ("documents.py", (), "Inspect stale documentation citations and prune passes"),
     "drain": ("drain.py", (), "Drain queued feature worktrees through the merge judge"),
     "drift": ("drift.py", (), "Check repository docs and bindings for drift"),
     "feature-preflight": (
@@ -180,6 +196,9 @@ def resolve_command(name: str, extra: Sequence[str]) -> list[str] | None:
     if name == "guard-diff":
         return [
             sys.executable,
+            "-E",
+            "-s",
+            "-B",
             "-P",
             "-c",
             (
@@ -195,7 +214,7 @@ def resolve_command(name: str, extra: Sequence[str]) -> list[str] | None:
     if entry is None:
         return None
     script, defaults = entry
-    return [sys.executable, "-E", "-s", str(SCRIPTS_DIR / script), *defaults, *extra]
+    return [sys.executable, "-E", "-s", "-B", str(SCRIPTS_DIR / script), *defaults, *extra]
 
 
 RATCHET_RUN_DECL = "ratchet_run := plugin_py + ' \"' + ratchet_plugin + '/scripts/ratchet_run.py\"'"

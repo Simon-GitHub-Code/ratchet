@@ -110,18 +110,18 @@ You never need to remember the order. `/ratchet:next` reads the repository and y
 ```text
 next: /ratchet:init
 why: AGENTS.md does not name the method
-then: /mattpocock-skills:setup-matt-pocock-skills
+then: /ratchet:adopt
 ```
 
-Every Ratchet command ends by naming the next one, and so does the start of every session.
+When `mattpocock-skills` is installed, `then:` names `/mattpocock-skills:setup-matt-pocock-skills` before `/ratchet:adopt`. Every Ratchet command ends by naming the next one, and so does the start of every session.
 
 ## Day to day
 
 A feature goes from an idea to a merge in five steps. You type the first four, and each one is short.
 
-1. **Describe it.** `/mattpocock-skills:to-spec` turns a conversation into a spec.
+1. **Describe it.** Write a spec (a tracker issue or `.scratch/<feature>/spec.md`), or use `/mattpocock-skills:to-spec` when `mattpocock-skills` is installed.
 2. **State the bet.** `/ratchet:conjecture <spec>` writes down how it will be built, what would show that approach wrong, and what each thing you said became. It asks you, in one message, every product choice your words did not settle.
-3. **Split it.** `/mattpocock-skills:to-tickets` cuts the spec into tickets and applies the agent-ready label. The label is your agreement that a ticket may be built, so applying it asks you once.
+3. **Split it.** Split the spec into tickets and apply the agent-ready label (directly in your tracker, or via `/mattpocock-skills:to-tickets` when `mattpocock-skills` is installed). The label is your agreement that a ticket may be built, so applying it asks you once.
 4. **Build it.** `/ratchet:feature` builds every agent-ready ticket while you are away, each in its own work tree, and merges them one at a time. `/ratchet:feature <ticket>` builds one. If you would sooner stay at the keyboard, ask this session to build the ticket with you here instead.
 5. **Read the report.** It says what merged, and what waits for you and why. Each change lists what was assumed on your behalf.
 
@@ -161,7 +161,7 @@ Carrying on is free in both cases until a change adds another of the same kind.
 - **Standalone or composed.** Ratchet runs standalone with zero required dependencies. It optionally composes with any subset of [`mattpocock-skills`](https://github.com/mattpocock/skills) (how the work is done), [`pstack`](https://github.com/michael-denyer/pstack-claude) (style and specialist levers), and [`impeccable`](https://github.com/pbakaus/impeccable) (visual and product design), auto-detecting whichever ones are installed.
 - **Time at adoption.** Measured on empty repositories, one run at a time: 35 and 42 minutes where the language's tools were quick to install and run, 81 minutes where adoption first installed the language's tools, and still unfinished after 87 minutes where they were slowest to set up. A repository with code takes longer, because the safeguards its code already needs are set up at once.
 - **Agents.** A ticket built while you are away takes five agents, or seven when its plan is sent back once, or nine when the review also finds a blocker and it gets its one fix pass. After you declare that people rely on the project, a critic and its fix loop join and the most is twelve. A ticket judged again behind another merge takes one more, or two when its rebase conflicted or its check went red. A run over several tickets states its largest possible count before it starts.
-- **Your keystrokes.** Four or five questions at init, one setup command, up to seven questions at adoption (ten on a repository that already has code), and on GitHub one merge of the adoption (on another forge, every merge until its merge job is written). After that: tickets, the agent-ready label, product questions, and the merges the checks leave to you.
+- **Your keystrokes.** Four or five questions at init, one optional setup command if `mattpocock-skills` is installed, up to seven questions at adoption (ten on a repository that already has code), and on GitHub one merge of the adoption (on another forge, every merge until its merge job is written). After that: tickets, the agent-ready label, product questions, and the merges the checks leave to you.
 
 ## How it works
 
@@ -218,15 +218,15 @@ justfile                     one entry point per tier and per gate
 
 ## Which lane fits?
 
-You do not need the full unattended pipeline for every task. Pick the lane that fits what you are doing right now:
+You do not need the full unattended pipeline for every task. Pick the lane that fits what you are doing right now (companion skills listed below are optional; every lane works standalone without them):
 
 | Need | Lane | What handles it |
 | --- | --- | --- |
-| Explore an idea or UI without gate friction | **Spike & Explore** | `mattpocock-skills:prototype` or `pstack:arena` in a throwaway directory (drop `.ratchet-ignore` to silence the session banner) |
-| Pair on one ticket or fix | **Interactive Build** | `pstack:poteto-mode` (reads `.agents/playbooks/ratchet.md` so it obeys Ratchet's guards, `mattpocock-skills:tdd`, and merge judge) |
+| Explore an idea or UI without gate friction | **Spike & Explore** | Throwaway directory with `.ratchet-ignore` to silence the session banner (or `mattpocock-skills:prototype` / `pstack:arena` when installed) |
+| Pair on one ticket or fix | **Interactive Build** | Pair directly on a branch with `just check` (or `pstack:poteto-mode` when installed, which reads `.agents/playbooks/ratchet.md` to obey Ratchet's guards, `mattpocock-skills:tdd`, and merge judge) |
 | Ship one or more ready tickets while away | **Unattended Pipeline** | `/ratchet:feature [ticket]` (preflight, isolated spec/implement/review roles, merge judge, single report) |
-| Diagnose a hard bug or performance regression | **Bug & Perf** | `mattpocock-skills:diagnosing-bugs` (and `pstack:benchmark-checklist` before trusting a speedup) |
-| Deepen modules, prune debt, or bind new checks | **Maintain & Harden** | `/mattpocock-skills:improve-codebase-architecture`, `/ratchet:prune`, `/ratchet:safeguard`, `pstack:correct` |
+| Diagnose a hard bug or performance regression | **Bug & Perf** | Hypothesis-driven diagnosis with a red regression test (or `mattpocock-skills:diagnosing-bugs` and `pstack:benchmark-checklist` when installed) |
+| Deepen modules, prune debt, or bind new checks | **Maintain & Harden** | `/ratchet:prune`, `/ratchet:safeguard`, `/ratchet:architecture` (plus `/mattpocock-skills:improve-codebase-architecture` and `pstack:correct` when installed) |
 
 ## Commands
 
@@ -234,7 +234,7 @@ Each command is yours to type. Claude Code refuses them to an agent, so the orde
 
 | Command | What it does |
 | --- | --- |
-| `/ratchet:init` | Lays down the bare bones of a repository: `AGENTS.md`, the companion plugins' setup, the first commit, the remote. |
+| `/ratchet:init` | Lays down the bare bones of a repository: `AGENTS.md`, standalone tracker config or setup for installed optional companions, the first commit, and the remote. |
 | `/ratchet:adopt` | Brings a repository onto the method: the binding, the floor, the guards, CI and the records. |
 | `/ratchet:next` | Prints the command to type next, why, and the step after it. |
 | `/ratchet:conjecture <ticket or spec>` | Writes the approach, what would refute it, the alternatives it killed, and what each thing you said became. |
@@ -245,7 +245,7 @@ Each command is yours to type. Claude Code refuses them to an agent, so the orde
 | `/ratchet:prune` | Sweeps owed comment cleanups (`comments`) or stale docs and pages (`pages`) on a branch of its own. |
 | `/ratchet:audit` | Runs a read-only compliance audit across conformance, pin, hooks, settings, triggers, formal-model sync, owed debt, opt-ins, budgets, records, and binding honesty. |
 
-Agents load one more skill, `ratchet:method`, by themselves. It is the method in full.
+Agents load one more skill, `ratchet:method`, by themselves. It is a compact routing index and behavioral card that links to on-demand topic pages in `skills/method/`.
 
 ## Harness support
 
@@ -303,8 +303,8 @@ Ratchet asks agents to say where their work is weakest. The same applies here.
 
 | Read | For |
 | --- | --- |
-| [`skills/method/SKILL.md`](skills/method/SKILL.md) | The founding document: the words, the eleven commitments every repository keeps, how work runs. |
-| [`skills/method/`](skills/method/) | One page per subject: the merge rule, tiers, the ratchet, guards and disputes, the pipeline, records, the route, the architecture, verifiable shape. |
+| [`skills/method/SKILL.md`](skills/method/SKILL.md) | The compact method routing index and behavioral card; links to on-demand topic pages. |
+| [`skills/method/`](skills/method/) | One page per subject: the contract and vocabulary, day-to-day working playbooks, the merge rule, tiers, the ratchet, guards and disputes, the pipeline, records, the route, the architecture, verifiable shape. |
 | [`docs/gates.md`](docs/gates.md) | Every gate the plugin ships, its tier and the question it answers. |
 | [`docs/layout.md`](docs/layout.md) | What each directory of the plugin holds. |
 | [`docs/model/`](docs/model/README.md) | The plugin's state machines as explicit models, each with a page and tests that hold the code to it. |
@@ -324,7 +324,7 @@ cd ratchet
 just check
 ```
 
-`just check` runs lint and strict types, the test suite under 100% line and branch coverage of the gate scripts and the guard, the suite again on Python 3.11, the conformance self-test, every shipped gate against a synthetic violation, the lowered gate on the repository's own thresholds, a parse of the workflow and the adapters, and `claude plugin validate`. The method says gates are themselves gated; this is where that applies to the method. The gates of a tier run at once, after one environment sync, so no two `uv run` race to build it.
+`just check` runs lint and strict types (guarding the Python 3.11 runtime floor statically per ADR 0119), the shipped-skill stack-leak check (`leaks`), the test suite on pinned Python 3.14 under 100% line and branch coverage of the gate scripts and the guard, the conformance self-test, every shipped gate against a synthetic violation, the lowered gate on the repository's own thresholds, a parse of the workflow and the adapters, and `claude plugin validate`. The method says gates are themselves gated; this is where that applies to the method. The gates of a tier run at once, after one environment sync, so no two `uv run` race to build it.
 
 CI splits `test` into `test_shards` jobs. `conftest.py` places each test by a hash of its node id, so the slices match on every machine with no timing file or extra dependency; a long parametrised test spreads its cases with `shard_slot(n)`, and `just shard-check` proves the slices partition the suite.
 
@@ -340,7 +340,7 @@ Ratchet is not accepting contributions yet. It is pre-1.0 and its commitments st
 
 ## Credits
 
-Ratchet composes with three plugins and depends on their authors' work: [mattpocock-skills](https://github.com/mattpocock/skills), [pstack](https://github.com/michael-denyer/pstack-claude) in its port for Claude Code of the Cursor original, and [impeccable](https://github.com/pbakaus/impeccable).
+Ratchet runs standalone and optionally composes with three companion plugins, drawing on their authors' work: [mattpocock-skills](https://github.com/mattpocock/skills), [pstack](https://github.com/michael-denyer/pstack-claude) in its port for Claude Code of the Cursor original, and [impeccable](https://github.com/pbakaus/impeccable).
 
 The merge rule follows Karl Popper and David Deutsch, and its statement as a rule over open criticisms follows Dennis Hackethal's Veritula. The reading of tests as refutation follows Dave Farley. [The research notes](docs/research/critical-rationalism.md) cite each source.
 
