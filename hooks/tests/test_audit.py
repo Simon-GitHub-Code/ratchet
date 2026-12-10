@@ -199,6 +199,26 @@ def test_formal_section_checks_manifest_cache_and_planted_fault_specs(
     assert "invariant broken" in failed_cache.items[0]
 
 
+def test_formal_section_surfaces_deep_formal_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(audit.formal_model, "read", lambda _b: None)
+    deep_only = tmp_path / "formal-deep-only"
+    audit.formal_deep.record_deep_check(
+        deep_only, engine="policy", target="authz", passed=True, detail="ok"
+    )
+    deep_green = audit.formal_section(deep_only, "", "main")
+    assert deep_green.status == "green"
+    assert "1/1 deep formal check(s) passing" in deep_green.summary
+
+    audit.formal_deep.record_deep_check(
+        deep_only, engine="conservation", target="ledger", passed=False, detail="drift 1/3"
+    )
+    deep_red = audit.formal_section(deep_only, "", "main")
+    assert deep_red.status == "red"
+    assert any("conservation:ledger" in item for item in deep_red.items)
+
+
 def test_owed_and_opt_ins_sections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(audit.owed, "read", lambda _r: owed.Ledger((), ("bad toml",)))

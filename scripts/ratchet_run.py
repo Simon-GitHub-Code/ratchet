@@ -114,7 +114,12 @@ REGISTRY: dict[str, tuple[str, tuple[str, ...], str]] = {
     "formal": (
         "formal.py",
         (),
-        "Initialize, check, and render traces for executable formal models",
+        "Initialize, check, render traces, and run deep formal verification engines",
+    ),
+    "formal-deep": (
+        "formal_deep.py",
+        (),
+        "Run trace conformance, policy proofs, lockstep refinement, and conservation checks",
     ),
     "gate-cache": ("gate_cache.py", (), "Run a local gate with content-addressed caching"),
     "high-assurance": (

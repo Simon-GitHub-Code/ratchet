@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod dst;
 pub mod fleet;
 pub mod formal;
+pub mod formal_deep;
 pub mod git;
 pub mod json;
 pub mod migrate;

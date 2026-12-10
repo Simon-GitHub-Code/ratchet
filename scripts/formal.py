@@ -1193,21 +1193,32 @@ def _cmd_trace(options: argparse.Namespace) -> int:
     return 0
 
 
+DEEP_SUBCOMMANDS = frozenset({"trace-check", "policy", "refine", "conservation"})
+
+
+def _dispatch_local(options: argparse.Namespace) -> int:
+    if options.command == "init":
+        return _cmd_init(options)
+    if options.command == "check":
+        return _cmd_check(options)
+    return _cmd_trace(options)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv[1:])
     if raw and raw[0] == "dst":
         return dst.main(["dst.py", *raw[1:]])
+    if raw and raw[0] in DEEP_SUBCOMMANDS:
+        import formal_deep  # noqa: PLC0415 # -- avoids circular import at module load
+
+        return formal_deep.main(["formal_deep.py", *raw])
     options = _build_parser().parse_args(raw)
     if not options.offline and getattr(options, "root", None) in {None, Path()}:
         native_code = _delegate_native(options.command, raw[1:])
         if native_code is not None:
             return native_code
     try:
-        if options.command == "init":
-            return _cmd_init(options)
-        if options.command == "check":
-            return _cmd_check(options)
-        return _cmd_trace(options)
+        return _dispatch_local(options)
     except (FormalError, dst.DstError, OSError) as exc:
         sys.stderr.write(f"formal: {exc}\n")
         return 1

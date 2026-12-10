@@ -100,10 +100,14 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
         "fuzzing": ("guarded-crash",),
         "symbolic checking": ("related-fields",),
         "accessibility": ("forced-colors", "reduced-motion"),
-        "authorization and tenant isolation": ("unprotected-route", "cross-tenant-read"),
+        "authorization and tenant isolation": (
+            "unprotected-route",
+            "cross-tenant-read",
+            "policy-escalation-gap",
+        ),
         "sensitive data kept out of logs": ("secret-logged",),
         "execution determinism and replay": ("ambient-nondeterminism", "replay-drift"),
-        "exact-value and unit safety": ("imprecise-or-untyped-quantity",),
+        "exact-value and unit safety": ("imprecise-or-untyped-quantity", "conservation-leak"),
         "differential oracle agreement": ("oracle-divergence",),
         "idempotency and concurrent write safety": (
             "duplicate-action",

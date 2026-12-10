@@ -17,6 +17,7 @@ import doctor
 import documents
 import fleet
 import formal as formal_engine
+import formal_deep
 import formal_model
 import gatelib
 import hooks_installed
@@ -337,10 +338,28 @@ def _formal_manifest_issues(
     return reds, warns, [m.name for m in models], passing, len(models)
 
 
+def _deep_formal_metrics(root: Path) -> tuple[list[str], int, int]:
+    checks = formal_deep.load_deep_cache(root)
+    if not checks:
+        return [], 0, 0
+    reds: list[str] = []
+    passing = 0
+    for key, rec in sorted(checks.items()):
+        if rec.get("passed") is True:
+            passing += 1
+        else:
+            detail = rec.get("detail", "")
+            reds.append(f"deep formal check `{key}` failed: {detail}")
+    return reds, passing, len(checks)
+
+
 def formal_section(root: Path, binding: str, branch: str) -> Section:
     formal = formal_model.read(binding)
     reds, warns, _names, passing, total = _formal_manifest_issues(root)
-    if formal is None and total == 0 and not reds:
+    deep_reds, deep_passing, deep_total = _deep_formal_metrics(root)
+    reds.extend(deep_reds)
+    deep_note = f", deep={deep_passing}/{deep_total}" if deep_total > 0 else ""
+    if formal is None and total == 0 and deep_total == 0 and not reds:
         return Section("formal-model", "green", "no formal model declared")
     behind = formal_model.behind(root, branch, formal) if formal is not None else None
     if behind is not None:
@@ -354,11 +373,11 @@ def formal_section(root: Path, binding: str, branch: str) -> Section:
         return Section(
             "formal-model",
             "red",
-            f"{len(reds)} formal verification failure(s) ({passing}/{total} passing)",
+            f"{len(reds)} formal verification failure(s) ({passing}/{total} passing{deep_note})",
             (*reds, *warns),
         )
     if warns:
-        if behind is not None and total == 0:
+        if behind is not None and total == 0 and deep_total == 0:
             head = f" (head {behind.commit[:12]})" if behind.commit else ""
             note = (
                 f"update the formal model against `{branch}` and advance `- Synced:` in"
@@ -373,13 +392,17 @@ def formal_section(root: Path, binding: str, branch: str) -> Section:
         return Section(
             "formal-model",
             "warn",
-            f"{len(warns)} formal warning(s) ({passing}/{total} passing)",
+            f"{len(warns)} formal warning(s) ({passing}/{total} passing{deep_note})",
             tuple(warns),
         )
     if total > 0:
         sync_note = f", synced at {formal.synced[:12]}" if formal is not None else ""
-        return Section("formal-model", "green", f"{passing}/{total} model(s) passing{sync_note}")
-    return Section("formal-model", "green", f"synced at {formal.synced[:12]}" if formal else "ok")
+        summary = f"{passing}/{total} model(s) passing{deep_note}{sync_note}"
+    elif deep_total > 0:
+        summary = f"{deep_passing}/{deep_total} deep formal check(s) passing"
+    else:
+        summary = f"synced at {formal.synced[:12]}" if formal else "ok"
+    return Section("formal-model", "green", summary)
 
 
 def owed_section(root: Path) -> Section:

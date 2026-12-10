@@ -6394,6 +6394,14 @@ def bite_mutations() -> list[Mutation]:
             "deterministic simulation gate without simulated-partition-split proof",
             reregister('\nproof = "simulated-partition-split"\n', "\n"),
         ),
+        (
+            "authorization gate missing policy-escalation proof",
+            reregister('\nproof = "policy-escalation-gap"\n', "\n"),
+        ),
+        (
+            "exact-value gate without conservation-leak proof",
+            reregister('\nproof = "conservation-leak"\n', "\n"),
+        ),
         ("bite that does not say why the gate is red", reregister('expect = "a fault"\n', "")),
         (
             "bite with an empty expect pattern list",
