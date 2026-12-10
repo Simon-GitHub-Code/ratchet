@@ -94,7 +94,7 @@ Every question also has a trigger in the same file (ADR 0028): `always`, `code:<
 
 `Life events` lists the events the owner has declared, from `deployed`, `irreplaceable-data` and `depended-on` (`none` until then). A declared event owes its rows in the same way and is never red. The route proposes an event when it sees a sign of it; only the owner declares one.
 
-`Stakes` is `standard` (default when absent) or `high-consequence` (ADR 0101, ADR 0102, ADR 0121). Under `high-consequence`, mutation, rollback and log-redaction triggers promote to code arrival (`code:source`, `code:stored-format` and `code:entry-point`), the six `high-consequence` catalogue questions apply (under `standard` stakes they may be written `none: standard stakes` without an ADR, or omitted), the pipeline's `critic` and its fix loop promote ON even before `depended-on` is declared, one-way doors and altered recorded outputs are never waived before life events are declared, and changes touching `## Absolute paths` (or `absolute = true` coverage groups) route to the owner for human review.
+`Stakes` is `standard` (default when absent) or `high-consequence` (ADR 0101, ADR 0102, ADR 0121, ADR 0126). Under `high-consequence`, full mutation, rollback and log-redaction triggers promote to code arrival (`code:source`, `code:stored-format` and `code:entry-point`), the six `high-consequence` catalogue questions apply (under `standard` stakes they may be written `none: standard stakes` without an ADR, or omitted), the pipeline's `critic` and its fix loop promote ON even before `depended-on` is declared, one-way doors and altered recorded outputs are never waived before life events are declared, and changes touching `## Absolute paths` (or `absolute = true` coverage groups) route to the owner for human review.
 
 For `static security analysis`, state in the row or beside it whether the gate reads product code or every file with its reason; when narrowed to product code, record what is given up and which gates still read test files (such as secrets scan, typed lint, and import rules), and keep exclusions visible in the gate's command rather than a hidden ignore file.
 
@@ -104,12 +104,12 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | lint, near-all rules | | 0 | | `just lint` |
 | strict types | | 0 | | `just types` |
 | dependency direction | | 0 | | `just imports` |
-| dead code and dependency hygiene | | 0 | | `just deadcode` |
+| dead code and dependency hygiene | | 0 | unused code, undeclared/unused dependencies, and single-caller cross-file pass-through wrappers | `just deadcode` |
 | scripts and CI lint | | 0 | | `just lint-workflows` |
 | secrets | | 0 | | `just secrets` |
 | feature flags declared | `ratchet` plugin `scripts/flags.py` | 0 | `flags.toml`, and the merge base's copy | `just flags` |
 | pins and least privilege | `ratchet` plugin `scripts/pins.py` plus the lockfile check | 0 | | `just pins` |
-| size and complexity limits | | 0 | the Limits section below | `just limits` |
+| size and complexity limits | | 0 | the Limits section below (complexity, nesting, LCOM4 cohesion, efferent coupling, parameter count) | `just limits` |
 | marker comments did not rise | `ratchet` plugin `scripts/markers.py` | 0 | the merge base's own counts | `just markers` |
 | prose vocabulary | `ratchet` plugin `scripts/prose.py` | 0 | `GLOSSARY.md` | `just prose` |
 | effective-config snapshots | `ratchet` plugin `scripts/snapshots.py` | 0 | `quality/snapshots/` | `just snapshots-check` |
@@ -126,7 +126,8 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | changed-code mutation | the mutation tool, judged by `ratchet` plugin `scripts/mutation_survivors.py` | 1 | `quality/mutation-register.toml` | `just mutation-changed` |
 | contract drift | | 1 | | `just contracts-check` |
 | shipped-dependency audit | | 1 | any advisory fails | `just audit` |
-| duplication | | 1 | | `just duplication` |
+| duplication | | 1 | whole-repo ceiling and diff-scoped zero new product clones (35-50+ tokens), exempting Test paths | `just duplication` |
+| hotspot complexity did not rise | | 1 | merge base peak and total cognitive complexity on high-churn hotspot files | `just hotspot-complexity` |
 | build | | 1 | | `just build` |
 | starts and answers | `ratchet` plugin `scripts/with_service.py` on the runner's `boot` and `ready` | 1 | | `just smoke` |
 | telemetry emitted | | 1 | the Telemetry section below | `just telemetry` |
@@ -339,7 +340,7 @@ Where expect tests keep recorded outputs (files or inline snapshots) beside the 
 
 ## Limits
 
-<The ceilings the gates hold, per path group where they differ: strict Tier 0 structural limits on cognitive and cyclomatic complexity, nesting depth, cohesion, coupling, and parameter count with no hard raw function-length or file-length cliffs, and tests exempt from duplication checks (ADR 0108, ADR 0120, ADR 0124); soft complexity-weighted and architectural-breadth `change-size` escalation (`merge: owner`) once `deployed`; performance (latency, allocation, bundle size); load (the arrival rate the `load` gate drives, the percentile latency and the error rate it must hold, the concurrency and seconds of the `load-smoke`). Split complex functions rather than raising complexity limits, and prefer cohesive deep modules over shallow spillover files.>
+<The ceilings the gates hold, per path group where they differ: strict Tier 0 structural limits on cognitive and cyclomatic complexity, nesting depth, module cohesion (`LCOM4 <= 1` or bounded connected components), efferent coupling (`Ce` / fan-out), and parameter count replacing hard raw function-length and file-length cliffs, single-caller cross-file pass-through wrapper checks in `deadcode`, diff-scoped zero-new-clones (35-50+ tokens) over product code with `## Test paths` exempt from duplication checks, and the Tier 1 hotspot complexity ratchet blocking complexity increases on existing high-churn/high-complexity files (ADR 0108, ADR 0120, ADR 0124, ADR 0126); soft complexity-weighted and architectural-breadth `change-size` escalation (`merge: owner`) once `deployed`; performance (latency, allocation, bundle size); load (the arrival rate the `load` gate drives, the percentile latency and the error rate it must hold, the concurrency and seconds of the `load-smoke`). Split complex functions and mixed-responsibility modules rather than raising structural limits, and prefer cohesive deep modules over shallow spillover files.>
 
 ## Telemetry
 

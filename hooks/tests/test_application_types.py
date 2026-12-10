@@ -74,7 +74,11 @@ def test_every_proof_a_question_requires_is_described_and_every_description_is_r
         "lint, near-all rules": ("silent-catch",),
         "strict types": ("type-escape",),
         "dependency direction": ("intra-part-cycle", "adapter-wired-outside-root"),
+        "dead code and dependency hygiene": ("pass-through-wrapper",),
+        "size and complexity limits": ("split-responsibility-module",),
         "no prose comments": ("prose-comment", "doc-comment"),
+        "duplication": ("new-clone-introduced",),
+        "hotspot complexity did not rise": ("hotspot-complexity-rose",),
         "telemetry emitted": ("outside-the-seam",),
         "changed flags off and on": ("broken-flag-state",),
         "load smoke": ("erroring-route",),
@@ -455,8 +459,10 @@ def test_stakes_profile_promotes_triggers_and_gates_high_stakes_questions() -> N
         "'- Stakes:' names 'critical'; write one of standard, high-consequence"
     )
 
-    assert SHIPPED.trigger_of("changed-code mutation") == "life:depended-on"
+    assert SHIPPED.trigger_of("changed-code mutation") == "code:source"
     assert SHIPPED.trigger_of("changed-code mutation", "high-consequence") == "code:source"
+    assert SHIPPED.trigger_of("hotspot complexity did not rise") == "code:source"
+    assert SHIPPED.trigger_of("full mutation") == "life:depended-on"
     assert SHIPPED.trigger_of("full mutation", "high-consequence") == "code:source"
     assert SHIPPED.trigger_of("rolls back safely", "high-consequence") == "code:stored-format"
     assert SHIPPED.trigger_of("sensitive data kept out of logs", "high-consequence") == (

@@ -482,7 +482,9 @@ BOLD_NAME = re.compile(r"^- \*\*([^*]+)\*\*")
 BACKTICKED_WORD = re.compile(r"`([^`\s]+)`")
 ITEM_BREAK = re.compile(r"^(#|[-*+] |\d+[.)] |>|```|~~~|\||<|---|\*\*\*|___)")
 RUNS_JUST = re.compile(r"^just\s+@?([A-Za-z_][\w-]*)")
-OVER_THE_CHANGE = frozenset({"diff-coverage", "test-counts", "mutation-changed"})
+OVER_THE_CHANGE = frozenset(
+    {"diff-coverage", "test-counts", "mutation-changed", "hotspot-complexity"}
+)
 CARRIED_GATES = frozenset({"tests-changed", "comments"})
 CHANGED_TESTS_STOPS = "changed tests run"
 SHOWN = 3
@@ -6184,6 +6186,22 @@ def bite_mutations() -> list[Mutation]:
         (
             "dependency direction gate without adapter-wired-outside-root proof",
             reregister('\nproof = "adapter-wired-outside-root"\n', "\n"),
+        ),
+        (
+            "duplication gate without new-clone-introduced proof",
+            reregister('\nproof = "new-clone-introduced"\n', "\n"),
+        ),
+        (
+            "size and complexity limits gate without split-responsibility-module proof",
+            reregister('\nproof = "split-responsibility-module"\n', "\n"),
+        ),
+        (
+            "dead code gate without pass-through-wrapper proof",
+            reregister('\nproof = "pass-through-wrapper"\n', "\n"),
+        ),
+        (
+            "hotspot complexity gate without hotspot-complexity-rose proof",
+            reregister('\nproof = "hotspot-complexity-rose"\n', "\n"),
         ),
         ("bite that does not say why the gate is red", reregister('expect = "a fault"\n', "")),
         (

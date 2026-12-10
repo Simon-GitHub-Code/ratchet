@@ -165,6 +165,10 @@ transient-storage-fault = "a dropped storage connection, reset or transient seri
 aborted-request-leaks-lock = "a client disconnecting mid-request while a write holds a transaction or lock leaks connections, locks or partial state"
 complexity-blowup = "a pathological but syntactically valid untrusted input triggers superlinear CPU time or unbounded memory growth past the declared ceiling"
 query-plan-regression = "a critical read or tenant-scoped query degrades to an unindexed full table scan at realistic row scale"
+new-clone-introduced = "a newly added or edited product block duplicating 35 to 50 tokens or more against product code in the diff or repository"
+split-responsibility-module = "a module mixing unrelated responsibilities past the LCOM4 cohesion cap (connected components > ceiling) or efferent coupling (fan-out) cap"
+pass-through-wrapper = "a single-caller cross-file pass-through forwarding wrapper or dead indirection layer that adds no boundary, invariant, or transformation"
+hotspot-complexity-rose = "a change touching a high-churn, high-complexity hotspot file (ranked by commit frequency times complexity) that strictly increases its peak or total cognitive complexity"
 
 [[question]]
 name = "lint, near-all rules"
@@ -179,6 +183,23 @@ proofs = ["type-escape"]
 [[question]]
 name = "no prose comments"
 proofs = ["prose-comment", "doc-comment"]
+
+[[question]]
+name = "dead code and dependency hygiene"
+proofs = ["pass-through-wrapper"]
+
+[[question]]
+name = "size and complexity limits"
+proofs = ["split-responsibility-module"]
+
+[[question]]
+name = "duplication"
+proofs = ["new-clone-introduced"]
+
+[[question]]
+name = "hotspot complexity did not rise"
+trigger = "code:source"
+proofs = ["hotspot-complexity-rose"]
 
 [[question]]
 name = "unit, property and fitness tests"
@@ -292,8 +313,7 @@ trigger = "code:source"
 [[question]]
 name = "changed-code mutation"
 directives = true
-trigger = "life:depended-on"
-high-consequence-trigger = "code:source"
+trigger = "code:source"
 
 [[question]]
 name = "full mutation"

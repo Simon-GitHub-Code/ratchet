@@ -127,7 +127,7 @@ tier0_tree_gates := "fmt-check lint types imports deadcode lint-workflows secret
 tier0_fast_gates := "fmt-check markers-staged suppressions-staged"
 tier0_staged_gates := "fmt-check lint types imports deadcode lint-workflows secrets flags pins limits markers-staged prose snapshots-check ratchet-lowered suppressions-staged comments"
 tier0_gates := tier0_tree_gates + " commits"
-tier1_gates := "test coverage diff-coverage test-counts tests-changed test-stability-changed mutation-changed contracts-check audit duplication build smoke telemetry flag-states load-smoke bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults config-refusal graceful-stop"
+tier1_gates := "test coverage diff-coverage test-counts tests-changed test-stability-changed mutation-changed contracts-check audit duplication hotspot-complexity build smoke telemetry flag-states load-smoke bite api-check data-compat doctests sast authz-check log-redaction determinism exact-values oracle idempotency fail-closed schema-integrity iac artefact-scan type-coverage doc-coverage change-size guard-diff settings-check conformance triggers incidents rollback dependency-faults config-refusal graceful-stop"
 tier2_gates := "mutation api-deep symbolic fuzz e2e test-stability reproducible sanitizers dast pentest telemetry-e2e flags-expired a11y storage-faults resource-bounds query-plans formal bite-all"
 push_gates := "tests-changed build contracts-check change-size guard-diff settings-check conformance triggers incidents"
 
@@ -291,7 +291,7 @@ imports:
     @echo "bind: dependency-direction tool"; exit 1
 
 deadcode:
-    @echo "bind: dead code and dependency hygiene"; exit 1
+    @echo "bind: dead code, dependency hygiene, and single-caller cross-file pass-through wrapper check"; exit 1
 
 lint-workflows:
     @echo "bind: shell and CI workflow linters"; exit 1
@@ -304,7 +304,7 @@ pins: _plugin
     @echo "bind: lockfile matches manifest, no floating range (the stack's lock --check)"; exit 1
 
 limits:
-    @echo "bind: size and complexity rules plus the fitness test, numbers from the binding's Limits"; exit 1
+    @echo "bind: complexity, nesting, LCOM4 cohesion, efferent coupling, and parameter-count rules plus fitness test, numbers from the binding's Limits"; exit 1
 
 markers: _plugin
     {{plugin_py}} "{{ratchet_plugin}}/scripts/markers.py"
@@ -341,7 +341,10 @@ audit:
     @echo "bind: audit shipped dependencies"; exit 1
 
 duplication:
-    @echo "bind: clone detector with a ceiling"; exit 1
+    @echo "bind: clone detector over product code (exempting Test paths) enforcing both the whole-repo ceiling and diff-scoped zero new product clones (35-50+ tokens)"; exit 1
+
+hotspot-complexity:
+    @echo "bind: through changed, for any changed product file in the repository's high-churn/high-complexity hotspots (commit frequency times complexity at {base}), fail if peak or total cognitive complexity strictly increased"; exit 1
 
 build:
     @echo "bind: build the deliverable"; exit 1
