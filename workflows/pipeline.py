@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import importlib.util
+import inspect
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +15,14 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 STREAM_LIMIT = 16 * 1024 * 1024
+TERMINATE_GRACE = 2.0
+EFFORT_TO_MODEL = {
+    "low": "flash",
+    "medium": "inherit",
+    "high": "pro",
+    "xhigh": "pro",
+    "max": "pro",
+}
 
 HOST_JS = r"""
 const fs = require('node:fs')
@@ -30,6 +42,7 @@ rl.on('line', line => {
     started = true
     const phase = name => send({ op: 'phase', name: String(name) })
     const log = (...parts) => send({ op: 'log', line: parts.map(String).join(' ') })
+    const checkpoint = data => send({ op: 'checkpoint', data })
     const agent = (prompt, options = {}) => new Promise((resolve, reject) => {
       const id = nextId++
       pending.set(id, { resolve, reject })
@@ -38,11 +51,13 @@ rl.on('line', line => {
         id,
         prompt: String(prompt),
         label: options && options.label ? String(options.label) : '',
+        phase: options && options.phase ? String(options.phase) : null,
+        effort: options && options.effort ? String(options.effort) : null,
         schema: options && options.schema ? options.schema : { type: 'string' },
       })
     })
-    const fn = new AsyncFunction('args', 'agent', 'phase', 'log', source)
-    Promise.resolve(fn(msg.args, agent, phase, log)).then(
+    const fn = new AsyncFunction('args', 'agent', 'phase', 'log', 'checkpoint', source)
+    Promise.resolve(fn(msg.args, agent, phase, log, checkpoint)).then(
       result => { send({ op: 'done', result }); rl.close() },
       error => {
         const message = error && error.stack ? error.stack : String(error)
@@ -102,6 +117,29 @@ def resolve_pipeline_js(
     return None
 
 
+def resolve_preflight_script(workflow_args: object, js_path: Path) -> Path:
+    if isinstance(workflow_args, dict):
+        given = workflow_args.get("preflight")
+        if isinstance(given, str) and given.strip():
+            return Path(given)
+    return js_path.resolve().parents[1] / "scripts/feature_preflight.py"
+
+
+def _load_checkpoint_module(js_path: Path) -> Any:
+    scripts_dir = js_path.resolve().parents[1] / "scripts"
+    module_path = scripts_dir / "run_checkpoint.py"
+    if not module_path.is_file():
+        return None
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    spec = importlib.util.spec_from_file_location("_ratchet_run_checkpoint", module_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 STANCE_HEADING = "## The stance"
 METHOD_SKILL = Path("skills/method/SKILL.md")
 
@@ -119,6 +157,142 @@ def load_stance(js_path: Path) -> str:
     return (body if end < 0 else body[:end]).strip()
 
 
+async def _terminate_proc(proc: asyncio.subprocess.Process, *, force: bool) -> None:
+    if proc.returncode is not None:
+        return
+    if force:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=TERMINATE_GRACE)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+
+
+def _preflight_error(detail: str, produce: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "number": None,
+        "title": "",
+        "slug": "",
+        "branch": "",
+        "base": "",
+        "label": "",
+        "critic": True,
+        "critic_reason": "",
+        "parent": None,
+        "deployed": True,
+        "flag": {"form": "unasked", "key": None},
+        "companions": None,
+        "failures": [{"check": "script", "detail": detail, "produce": produce}],
+        "output": detail,
+    }
+
+
+def _normalize_preflight(parsed: dict[str, Any], combined: str) -> dict[str, Any]:
+    flag = parsed.get("flag")
+    normalized_flag = (
+        {"form": str(flag.get("form", "unasked")), "key": flag.get("key")}
+        if isinstance(flag, dict)
+        else {"form": "unasked", "key": None}
+    )
+    companions = parsed.get("companions")
+    return {
+        "ok": bool(parsed.get("ok")),
+        "number": parsed.get("number"),
+        "title": str(parsed.get("title") or ""),
+        "slug": str(parsed.get("slug") or ""),
+        "branch": str(parsed.get("branch") or ""),
+        "base": str(parsed.get("base") or ""),
+        "label": str(parsed.get("label") or ""),
+        "critic": bool(parsed.get("critic", True)),
+        "critic_reason": str(parsed.get("critic_reason") or ""),
+        "parent": parsed.get("parent"),
+        "deployed": bool(parsed.get("deployed", True)),
+        "flag": normalized_flag,
+        "companions": companions if isinstance(companions, dict) else None,
+        "failures": parsed.get("failures") if isinstance(parsed.get("failures"), list) else [],
+        "output": combined,
+    }
+
+
+async def run_preflight_direct(
+    workflow_args: dict[str, Any],
+    *,
+    js_path: Path,
+) -> dict[str, Any]:
+    script = resolve_preflight_script(workflow_args, js_path)
+    if not script.is_file():
+        return _preflight_error(
+            f"preflight script not found: {script}",
+            "install the ratchet plugin; the skill passes the script path as args.preflight",
+        )
+    ref = str(workflow_args.get("ref") or "").strip()
+    root = str(workflow_args.get("root") or ".").strip() or "."
+    argv = [sys.executable, "-E", "-s", "-B", str(script), ref, "--root", root]
+    base = workflow_args.get("base")
+    if isinstance(base, str) and base.strip():
+        argv.extend(["--base", base.strip()])
+    branch = workflow_args.get("branch")
+    if isinstance(branch, str) and branch.strip():
+        argv.extend(["--branch", branch.strip()])
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_bytes, stderr_bytes = await proc.communicate()
+    except BaseException:
+        await _terminate_proc(proc, force=True)
+        raise
+    stdout_text = stdout_bytes.decode("utf-8", "replace")
+    stderr_text = stderr_bytes.decode("utf-8", "replace")
+    combined = (stdout_text + ("\n" if stdout_text and stderr_text else "") + stderr_text).strip()
+    try:
+        parsed: object = json.loads(stdout_text)
+    except ValueError:
+        return _preflight_error(
+            combined or f"preflight exited {proc.returncode} without JSON output",
+            "the pipeline built a wrong preflight command; report this command line and its"
+            " output against the ratchet plugin",
+        )
+    if not isinstance(parsed, dict):
+        return _preflight_error(
+            combined,
+            "the pipeline built a wrong preflight command; report this command line and its"
+            " output against the ratchet plugin",
+        )
+    return _normalize_preflight(parsed, combined)
+
+
+def _agent_kwargs(
+    agent: Callable[..., Awaitable[Any]],
+    *,
+    schema: object,
+    role: str | None,
+    phase_name: str | None,
+    effort: str | None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"schema": schema, "role": role}
+    try:
+        params = inspect.signature(agent).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if phase_name and ("phase" in params or has_varkw):
+        kwargs["phase"] = phase_name
+    if effort:
+        if "effort" in params or has_varkw:
+            kwargs["effort"] = effort
+        model = EFFORT_TO_MODEL.get(effort)
+        if model and ("model" in params or has_varkw):
+            kwargs["model"] = model
+    return kwargs
+
+
 async def run_pipeline(
     workflow_args: object,
     *,
@@ -129,6 +303,9 @@ async def run_pipeline(
     pipeline_js: str | Path | None = None,
     node_bin: str | None = None,
     inject_stance: bool = True,
+    direct_preflight: bool = True,
+    preflight_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    resume: bool = False,
 ) -> Any:
     js_path = (
         Path(pipeline_js)
@@ -148,6 +325,28 @@ async def run_pipeline(
             "node executable was not found on PATH",
             "Install Node 20+ on PATH so workflows/pipeline.py can execute workflows/pipeline.js",
         )
+    args_dict = dict(workflow_args) if isinstance(workflow_args, dict) else workflow_args
+    cp_mod = _load_checkpoint_module(js_path)
+    cp_root = (
+        Path(str(args_dict["root"])).resolve()
+        if isinstance(args_dict, dict)
+        and isinstance(args_dict.get("root"), str)
+        and args_dict["root"]
+        else None
+    )
+    cp_ref = (
+        str(args_dict.get("ref") or "").strip()
+        if isinstance(args_dict, dict)
+        else (args_dict.strip() if isinstance(args_dict, str) else "")
+    )
+    want_resume = resume or (isinstance(args_dict, dict) and args_dict.get("resume") is True)
+    if isinstance(args_dict, dict) and want_resume:
+        args_dict["resume"] = True
+        if cp_mod is not None and cp_root is not None and cp_ref and "checkpoint" not in args_dict:
+            loaded = cp_mod.load(cp_root, cp_ref)
+            if loaded is not None:
+                args_dict["checkpoint"] = loaded
+
     proc = await asyncio.create_subprocess_exec(
         node,
         "--no-warnings",
@@ -172,26 +371,47 @@ async def run_pipeline(
             await proc.stdin.drain()
 
     stance_text = load_stance(js_path) if inject_stance else ""
+    current_phase: str | None = None
+
+    def set_phase(name: str) -> None:
+        nonlocal current_phase
+        if name and name != current_phase:
+            current_phase = name
+            phase(name)
 
     async def handle_agent(msg: dict[str, Any]) -> None:
         req_id = msg["id"]
-        prompt = msg["prompt"]
-        if stance_text and STANCE_HEADING not in prompt:
-            prompt = f"{stance_text}\n\n{prompt}"
+        label = msg["label"] or None
+        msg_phase = msg.get("phase")
+        msg_effort = msg.get("effort")
+        if isinstance(msg_phase, str) and msg_phase:
+            set_phase(msg_phase)
         try:
-            answer = await agent(
-                prompt,
+            if direct_preflight and label == "preflight" and isinstance(args_dict, dict):
+                runner = preflight_runner or run_preflight_direct
+                answer = await runner(args_dict, js_path=js_path)
+                await send({"op": "reply", "id": req_id, "ok": True, "result": answer})
+                return
+            prompt = msg["prompt"]
+            if stance_text and STANCE_HEADING not in prompt:
+                prompt = f"{stance_text}\n\n{prompt}"
+            call_kwargs = _agent_kwargs(
+                agent,
                 schema=msg["schema"],
-                role=msg["label"] or None,
+                role=label,
+                phase_name=msg_phase if isinstance(msg_phase, str) else None,
+                effort=msg_effort if isinstance(msg_effort, str) else None,
             )
+            answer = await agent(prompt, **call_kwargs)
             await send({"op": "reply", "id": req_id, "ok": True, "result": answer})
         except Exception as exc:
             await send({"op": "reply", "id": req_id, "ok": False, "error": str(exc)})
 
-    await send({"op": "start", "args": workflow_args})
+    await send({"op": "start", "args": args_dict})
     result: Any = None
     done = False
     error_message = ""
+    stderr_bytes = b""
     try:
         while raw_line := await proc.stdout.readline():
             line = raw_line.decode("utf-8").strip()
@@ -200,9 +420,13 @@ async def run_pipeline(
             msg = json.loads(line)
             op = msg.get("op")
             if op == "phase":
-                phase(msg["name"])
+                set_phase(str(msg["name"]))
             elif op == "log":
                 log(msg["line"])
+            elif op == "checkpoint":
+                data = msg.get("data")
+                if cp_mod is not None and cp_root is not None and cp_ref and isinstance(data, dict):
+                    cp_mod.save(cp_root, cp_ref, data)
             elif op == "agent":
                 task = asyncio.create_task(handle_agent(msg))
                 tasks.add(task)
@@ -219,9 +443,11 @@ async def run_pipeline(
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        proc.stdin.close()
-        stderr_bytes = await proc.stderr.read()
-        await proc.wait()
+        with contextlib.suppress(Exception):
+            proc.stdin.close()
+        await _terminate_proc(proc, force=not (done or error_message))
+        with contextlib.suppress(Exception):
+            stderr_bytes = await proc.stderr.read()
 
     if error_message:
         raise RuntimeError(error_message)

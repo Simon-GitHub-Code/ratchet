@@ -52,7 +52,9 @@ Pick the mode from what the owner typed:
    - **Exit 1:** a role committed, pushed or opened a pull request, or you committed before this check, or a finding the run treated as owed quotes what its record does not hold. Run `git stash push -u -m "<branch>: blocked run"`, then `git switch <base>`. Tell the owner what the check printed, and stop. Never commit on that branch.
    - **Exit 2 or 3:** the start, the result or the present state cannot be read, and none of them is a pass. Report what it printed and stop.
 
-   **The run errors instead of returning** (an agent died): resume it once. If it errors again, tell the owner which stage died and stop.
+   **Checkpoints and `--resume`.** Each completed stage is persisted atomically in `.ratchet/runs/<ticket>.json`. When a run is interrupted (crash, timeout, or paused waiting for owner answers), pass `"resume": true` in `args` to resume from the last completed stage without repeating completed work.
+
+   **The run errors instead of returning** (an agent died): resume it once (with `"resume": true`). If it errors again, tell the owner which stage died and stop.
 
    **The run's time, when it returns and before step 4 clears the work:** run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/run_time.py" end --root .`, then the same command with `line` in place of `end`. State the line it prints with the result.
 
@@ -65,7 +67,7 @@ Pick the mode from what the owner typed:
    Then, for each of these the result holds:
    - **`designApprovalRequired`:** print the result's concise `programDesign` card (`fileTreeDiff`, `callStackDiff`, `keySignatures`, and which risk triggers fired; ADR 0109) directly in the terminal and ask `architecture.program-design` as [Questions for the owner](#questions-for-the-owner) says. When the owner confirms the layout, record `- Design approved: <summary>` under `## Answers` on the ticket and rerun the pipeline with `"designApproved": true` in `args`. When the owner requests shape changes, record their steering under `## Answers` and rerun from step 1.
    - **`openQuestions`:** ask each as `feature.open-question`, as [Questions for the owner](#questions-for-the-owner) says. When every one is answered and there is no guard edit, build the ticket again from step 1 in the same turn.
-   - **`guardEdits`:** list them. The owner lands them on the default branch, or asks this session to make the guard edits and build the ticket while present.
+   - **`guardEdits`:** declaring `guardEdits` in Spec no longer aborts before Implement. The pipeline builds the branch, runs verification and independent review, and routes the green PR to `merge: owner` (`mergeRoute: "owner"` in the result and `verdictRecord`; zero-touch `merge: agent` is forbidden). If a run still stopped on `openQuestions` alongside `guardEdits`, list both for the owner.
    - **`tooLarge`:** split it yourself and go on, as [Too large](#too-large-the-agent-splits-it) says. Splitting by size is no product decision, so the owner is asked nothing and is told afterwards, in the hand-over.
    - **A dispute:** relay it to the owner.
    - **`unresolvedBlockingFindings`, and `reviewIssues` when a review ran:** list each blocker or major in the hand-over with the record it breaks and the sentence it quotes. A result with `stop` `carried` ran no review, so its findings are in `unresolvedBlockingFindings` alone; its `openQuestions` hold each critic finding no role classified, with the critic's view as the first option.
@@ -139,7 +141,7 @@ Run every command below from the repository's own checkout, on the default branc
 
    1. **Not approved.**
       - **A result with `tooLarge`** is split as [Too large](#too-large-the-agent-splits-it) says, or parked there when its split is refused. The parts join the plan and the drain goes on.
-      - **Any other `verdict` than `approve`** parks the ticket. Write the result to a file made with `mktemp` and run `D close <ticket> --outcome parked --result <file> --root .`. It removes the work tree, sets what the agents left aside as a file under the git directory with a `kept:` line that names the file and `drain.py restore <branch>`, and holds the ticket until each kind of hold the result names is met. A file that holds no JSON object is refused and nothing is closed: write the result there again and rerun the close.
+      - **Any other `verdict` than `approve`** quarantines the ticket so the drain does not loop infinitely while independent queued tickets continue. Write the result to a file made with `mktemp` and run `D quarantine <ticket> --result <file> --root .` (or `D close <ticket> --outcome parked --result <file> --root .`). It removes the work tree, sets what the agents left aside as a file under the git directory with a `kept:` line that names the file and `drain.py restore <branch>`, records the quarantine reason in `.ratchet/queue/quarantine.json`, and holds the ticket until each kind of hold the result names is met. A file that holds no JSON object is refused and nothing is closed: write the result there again and rerun.
       - Keep the result's `openQuestions` for step 7.
    2. **Commit.** On `approve`:
       - First run `D check <ticket> --final --root .`. On any exit but 0, settle it as [The publish check](#the-publish-check) says, and commit nothing.

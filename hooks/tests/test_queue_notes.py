@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import feature_preflight as preflight
+import queue_notes
 from merge_ready import Reason, report
 from queue_notes import (
     SPLIT,
@@ -162,3 +163,26 @@ def test_a_ticket_edited_while_open_is_split_no_more_and_a_closed_one_keeps_its_
     assert split_into(root, "feat/a", edited) is None
     closed = preflight.local_ticket("01-a.md", "# A\nStatus: done\n")
     assert split_into(root, "feat/a", closed) == ["02-b.md"]
+
+
+def test_quarantine_holds_ticket_without_note_until_edited_or_cleared(tmp_path: Path) -> None:
+    root = repository(tmp_path, {"justfile": "a\n"})
+    text = "# A\nStatus: ready-for-agent\n"
+    ticket = preflight.local_ticket("01-a.md", text)
+    queue_notes.clear_quarantine(root, "feat/a")
+    queue_notes.record_quarantine(
+        root,
+        "feat/a",
+        {"digest": digest(ticket), "reasons": ["quarantined: stuck"]},
+    )
+    queue_notes.clear_quarantine(root, "feat/other")
+    found = held(root, "feat/a", ticket)
+    assert found is not None
+    assert found.reasons == ["quarantined: stuck"]
+    edited_ticket = preflight.local_ticket("01-a.md", text + "fixed\n")
+    assert held(root, "feat/a", edited_ticket) is None
+    queue_notes.clear_quarantine(root, "feat/a")
+    assert held(root, "feat/a", ticket) is None
+    assert queue_notes.transient(["ci-flake: timeout", "rebase: index.lock"]) is True
+    assert queue_notes.transient(["record: bad"]) is False
+    assert queue_notes.transient([]) is False

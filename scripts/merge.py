@@ -358,10 +358,30 @@ def attempt(
     held = None if unproven.cannot_hold(deep, old, bound=bound) else deep
     asked = merge_ready.Asked(current=True, deep=held)
     reasons = merge_ready.judge(root, f"{HEADS}{default}", head, asked=asked)
+    fixing_tier2 = False
+    if (
+        reasons
+        and held is not None
+        and held.runs is not None
+        and any(reason.code == unproven.TIER2 for reason in reasons)
+    ):
+        change = merge_ready.read(root, f"{HEADS}{default}", head)
+        if isinstance(change, merge_ready.Change) and merge_ready.declares_tier2_fix(change):
+            rejudged = merge_ready.judge(
+                root,
+                f"{HEADS}{default}",
+                head,
+                asked=merge_ready.Asked(
+                    current=True, deep=held, pr_tier2="green", fixes_tier2=True
+                ),
+            )
+            if not rejudged:
+                reasons = []
+                fixing_tier2 = True
     if reasons:
         return reasons, ""
     merged = gatelib.git(tree, "rev-parse", "HEAD") or ""
-    gate = TIER2 if merge_ready.adopts(root, f"{HEADS}{default}", head) else CHECK
+    gate = TIER2 if fixing_tier2 or merge_ready.adopts(root, f"{HEADS}{default}", head) else CHECK
     red = run_check(tree, gate) or land(root, default, old=old, new=merged)
     return ([red] if red else []), merged
 

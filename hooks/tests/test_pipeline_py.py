@@ -4,18 +4,22 @@ import ast
 import asyncio
 import io
 import json
+import time
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import run_checkpoint
+from tests.repos import branch, commit, repository, write
 from tests.test_pipeline import (
     CHECKED,
     IMPLEMENTED,
     PREFLIGHT,
     REJUDGE,
     REVIEW,
+    SPECIFIED,
     _run,
 )
 
@@ -118,22 +122,46 @@ def test_pipeline_py_matches_pipeline_js_on_full_feature_and_rejudge() -> None:
         "review": REVIEW,
     }
     js_out = _run(workflow_args, **answers)
-    py_out = exec_top_level(workflow_args, answers)
-    assert py_out["result"] == js_out["result"]
-    assert py_out["result"]["verdict"] == "approve"
-    assert py_out["labels"] == js_out["labels"]
     ns = load_pipeline_module()
+    labels: list[str] = []
+    prompts: dict[str, str] = {}
+    schemas: dict[str, Any] = {}
+    phases: list[str] = []
+    logs: list[str] = []
+
+    async def capture_agent(
+        prompt: str, *, schema: object = None, role: str | None = None
+    ) -> object:
+        label = role or ""
+        labels.append(label)
+        prompts[label] = prompt
+        schemas[label] = schema
+        return answers.get(label)
+
+    py_result = asyncio.run(
+        ns["run_pipeline"](
+            workflow_args,
+            agent=capture_agent,
+            phase=phases.append,
+            log=lambda *parts: logs.append(" ".join(map(str, parts))),
+            pipeline_js=PIPELINE_JS,
+            direct_preflight=False,
+        )
+    )
+    assert py_result == js_out["result"]
+    assert py_result["verdict"] == "approve"
+    assert labels == js_out["labels"]
     expected_stance = ns["load_stance"](PIPELINE_JS)
     assert expected_stance.startswith("## The stance")
     assert "critical rationalist" in expected_stance
     for label, js_prompt in js_out["prompts"].items():
-        py_prompt = py_out["prompts"][label]
+        py_prompt = prompts[label]
         assert py_prompt.startswith(f"{expected_stance}\n\n")
         assert py_prompt.removeprefix(f"{expected_stance}\n\n") == js_prompt
-    assert py_out["schemas"] == js_out["schemas"]
-    assert py_out["logs"] == js_out["logs"]
-    assert "Preflight" in py_out["phases"]
-    assert "Review" in py_out["phases"]
+    assert schemas == js_out["schemas"]
+    assert logs == js_out["logs"]
+    assert "Preflight" in phases
+    assert "Review" in phases
 
     no_stance_prompts: dict[str, str] = {}
 
@@ -152,6 +180,7 @@ def test_pipeline_py_matches_pipeline_js_on_full_feature_and_rejudge() -> None:
             log=lambda *_parts: None,
             pipeline_js=PIPELINE_JS,
             inject_stance=False,
+            direct_preflight=False,
         )
     )
     assert no_stance_prompts == js_out["prompts"]
@@ -162,6 +191,162 @@ def test_pipeline_py_matches_pipeline_js_on_full_feature_and_rejudge() -> None:
         exec_top_level(rejudge_args, rejudge_answers)["result"]
         == _run(rejudge_args, **rejudge_answers)["result"]
     )
+
+
+def test_pipeline_py_runs_preflight_directly_with_zero_llm_calls(tmp_path: Path) -> None:
+    ticket_rel = ".scratch/demo/issues/01-demo.md"
+    ticket_body = (
+        "# 1: Demo feature\n\n"
+        "Status: ready-for-agent\n\n"
+        "## Conjecture\n\n"
+        "Adding a deterministic preflight removes an LLM round trip while preserving checks.\n\n"
+        "## Acceptance criteria\n\n"
+        "- [ ] It works.\n"
+    )
+    repo = repository(tmp_path, {ticket_rel: ticket_body})
+    branch(repo, "feature/1-demo-feature")
+    write(repo, "README.md", "ok\n")
+    commit(repo, "docs: seed")
+
+    workflow_args = {
+        "ref": ticket_rel,
+        "root": str(repo),
+        "base": "main",
+        "branch": "feature/1-demo-feature",
+        "preflight": str(PIPELINE_JS.parents[1] / "scripts/feature_preflight.py"),
+    }
+    answers: dict[str, Any] = {
+        "spec": {**SPECIFIED, "slug": "demo-feature"},
+        "ticket-check": CHECKED,
+        "implement": IMPLEMENTED,
+        "review": REVIEW,
+    }
+    started = time.monotonic()
+    py_out = exec_top_level(workflow_args, answers)
+    elapsed = time.monotonic() - started
+    assert py_out["result"]["verdict"] == "approve"
+    assert "preflight" not in py_out["labels"]
+    assert py_out["labels"] == ["spec", "ticket-check", "implement", "review"]
+    assert elapsed < 5.0
+    saved = run_checkpoint.load(repo, ticket_rel)
+    assert saved is not None
+    assert saved["stage"] == "done"
+
+
+def test_pipeline_py_honors_effort_phase_resume_and_terminates_on_cancel(tmp_path: Path) -> None:
+    ns = load_pipeline_module()
+    seen_calls: list[dict[str, Any]] = []
+    seen_phases: list[str] = []
+
+    effort_js = tmp_path / "effort.js"
+    effort_js.write_text(
+        "const a = await agent('hello', {\n"
+        "  label: 'probe', phase: 'Inspect', effort: 'low', schema: { type: 'string' },\n"
+        "})\n"
+        "const b = await agent('deep', {\n"
+        "  label: 'deep', phase: 'Deep', effort: 'high', schema: { type: 'string' },\n"
+        "})\n"
+        "return { a, b }\n",
+        encoding="utf-8",
+    )
+
+    async def aware_agent(prompt: str, **kwargs: object) -> str:
+        seen_calls.append({"prompt": prompt, **kwargs})
+        return f"{kwargs.get('role')}:{kwargs.get('effort')}:{kwargs.get('model')}"
+
+    out = asyncio.run(
+        ns["run_pipeline"](
+            {},
+            agent=aware_agent,
+            phase=seen_phases.append,
+            log=lambda *_: None,
+            pipeline_js=effort_js,
+            inject_stance=False,
+        )
+    )
+    assert out == {"a": "probe:low:flash", "b": "deep:high:pro"}
+    assert seen_phases == ["Inspect", "Deep"]
+    assert seen_calls[0]["phase"] == "Inspect"
+    assert seen_calls[1]["model"] == "pro"
+
+    hanging_js = tmp_path / "hang.js"
+    hanging_js.write_text(
+        "await agent('wait forever', { label: 'stuck', schema: { type: 'string' } })\n"
+        "return { ok: true }\n",
+        encoding="utf-8",
+    )
+
+    async def cancel_mid_run() -> None:
+        started = asyncio.Event()
+
+        async def slow_agent(prompt: str, *, schema: object = None, role: str | None = None) -> str:
+            del prompt, schema, role
+            started.set()
+            await asyncio.sleep(60)
+            return "never"
+
+        task = asyncio.create_task(
+            ns["run_pipeline"](
+                {},
+                agent=slow_agent,
+                phase=lambda _: None,
+                log=lambda *_: None,
+                pipeline_js=hanging_js,
+                inject_stance=False,
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_mid_run())
+
+    missing_preflight = asyncio.run(
+        ns["run_preflight_direct"](
+            {"ref": "4", "root": str(tmp_path), "preflight": str(tmp_path / "missing.py")},
+            js_path=PIPELINE_JS,
+        )
+    )
+    assert missing_preflight["ok"] is False
+    assert missing_preflight["failures"][0]["check"] == "script"
+
+    run_checkpoint.save(
+        tmp_path,
+        "4",
+        {
+            "stage": "implement",
+            "stages": {
+                "preflight": {**PREFLIGHT, "critic": False},
+                "spec": SPECIFIED,
+                "settledSpec": SPECIFIED,
+                "ticketCheck": CHECKED,
+                "implement": IMPLEMENTED,
+            },
+            "state": {"filesChanged": ["src/links.py"]},
+        },
+    )
+    resumed_labels: list[str] = []
+
+    async def resume_agent(
+        prompt: str, *, schema: object = None, role: str | None = None
+    ) -> object:
+        del prompt, schema
+        resumed_labels.append(role or "")
+        return REVIEW
+
+    resumed_result = asyncio.run(
+        ns["run_pipeline"](
+            {"ref": "4", "root": str(tmp_path), "resume": True},
+            agent=resume_agent,
+            phase=lambda _: None,
+            log=lambda *_: None,
+            pipeline_js=PIPELINE_JS,
+            inject_stance=False,
+        )
+    )
+    assert resumed_result["verdict"] == "approve"
+    assert resumed_labels == ["review"]
 
 
 def test_pipeline_py_handles_parallel_agents_and_error_propagation(tmp_path: Path) -> None:

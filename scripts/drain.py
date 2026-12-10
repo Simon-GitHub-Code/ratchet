@@ -34,6 +34,7 @@ import queue_notes
 import route
 import run_time
 import split
+import unproven
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
 from ratchet_guards import records
@@ -171,7 +172,9 @@ NOT_OURS = "the queue's work trees go in a directory only this user can write; r
 NOT_A_TREE = "it is not a work tree of this repository or an empty directory, so it stays"
 MERGE = "merge"
 SLOWEST = 3
-LOCKED = frozenset({"open", "update", "check", "close", "clean", "report", "split", "restore"})
+LOCKED = frozenset(
+    {"open", "update", "check", "close", "quarantine", "clean", "report", "split", "restore"}
+)
 EXPIRED = "docs(documents): delete expired plans and keep their answers"
 SIDES = {frozenset({1, 2}): "--ours", frozenset({1, 3}): "--theirs"}
 OWED_RED = re.compile(r"triggers: '([^']+)' gained \d+ instance")
@@ -872,6 +875,21 @@ def pipeline_agents(root: Path) -> int:
     return PIPELINE_AGENTS if runs_critic else YOUNG_PIPELINE_AGENTS
 
 
+def fixes_tier2(ticket: preflight.Ticket) -> bool:
+    if any(label.casefold() == "fixes-tier2" for label in ticket.labels):
+        return True
+    return bool(merge_ready.TIER2_FIX.search(f"{ticket.title}\n{ticket.body}"))
+
+
+def tier2_red_on_base(root: Path, base: str) -> bool:
+    deep = unproven.recorded(merge.read_record(root), start="")
+    if not deep.runs or not any(run.state == unproven.RED for run in deep.runs):
+        return False
+    line = gatelib.chain(root, base, [run.commit for run in deep.runs])
+    hold = unproven.held(line, deep, gated=False, bound=None)
+    return hold is not None and hold.code == unproven.TIER2
+
+
 def plan(drain: Drain) -> Plan:
     root = drain.root
     base = merge_ready.default_ref(root)
@@ -896,6 +914,9 @@ def plan(drain: Drain) -> Plan:
     ]
     building = sum(Path(entry.worktree) in seen.trees for entry in entries)
     buildable = [entry.ref for entry in entries if entry.state == BUILDABLE]
+    if tier2_red_on_base(root, base):
+        by_ref = {ticket.ref: ticket for ticket in tickets}
+        buildable.sort(key=lambda ref: not fixes_tier2(by_ref[ref]))
     to_build = sum(entry.state in {BUILDABLE, WAITING} for entry in entries)
     return Plan(
         base=base,
@@ -968,6 +989,7 @@ def open_ticket(drain: Drain, ref: str) -> int:
         discard(drain.root, tree, entry.branch)
         return 1
     opened = now().isoformat(timespec="seconds")
+    queue_notes.clear_quarantine(drain.root, entry.branch)
     path = queue_notes.note_path(drain.root, entry.branch)
     prior = queue_notes.loaded(gatelib.read_text(path))
     keep = prior.get("reported") is False and prior.get("outcome") not in {None, MERGED}
@@ -1342,34 +1364,56 @@ def close(  # noqa: PLR0913 -- the note's parts
             return
         message = f"{ticket.ref} merged, and a merge is not unsaid by closing it as {outcome}"
         raise RefusedError(message)
-    retry = outcome == WAITS and queue_notes.mechanical(reasons)
+    transient_retry = outcome == WAITS and queue_notes.transient(reasons)
+    retry = transient_retry or (outcome == WAITS and queue_notes.mechanical(reasons))
+    retry_limit = queue_notes.TRANSIENT_RETRIES if transient_retry else queue_notes.RETRIES
     before = prior.get("attempts")
     same = prior.get("digest") == queue_notes.digest(ticket) and isinstance(before, int)
     counted = 0 if prior.get("discarding") else 1
     attempts = (before if same and isinstance(before, int) else 0) + counted if retry else 0
-    exhausted = retry and attempts >= queue_notes.RETRIES
+    exhausted = retry and attempts >= retry_limit
     if exhausted:
         errored = all(queue_notes.code_of(r) == queue_notes.ERRORED for r in reasons)
         why = (
-            f"the pipeline run errored on each of {attempts} tries, each resumed once: an agent"
-            " kept dying, which the drain cannot resolve itself"
-            if errored
+            "transient failure persisted after 1 automatic retry; quarantined for the owner"
+            if transient_retry
             else (
-                f"retried {attempts} times and each left it waiting for the same kind of reason,"
-                " which the drain cannot resolve itself"
+                f"the pipeline run errored on each of {attempts} tries, each resumed once: an agent"
+                " kept dying, which the drain cannot resolve itself"
+                if errored
+                else (
+                    f"retried {attempts} times and each left it waiting for the same kind of"
+                    " reason, which the drain cannot resolve itself"
+                )
             )
         )
         reasons = [why, *reasons]
+    held_now = outcome != MERGED and (exhausted or not retry)
     who: dict[str, object] = {
         "ref": ticket.ref,
         "title": ticket.title,
         "digest": queue_notes.digest(ticket),
         "branch": branch,
-        "hold": outcome != MERGED and (exhausted or not retry),
+        "hold": held_now,
         "attempts": attempts,
         **({"children": children} if children is not None else {}),
     }
     stays = settle(root, who, outcome=outcome, reasons=reasons, result=result)
+    if outcome == MERGED:
+        queue_notes.clear_quarantine(root, branch)
+    elif held_now:
+        queue_notes.record_quarantine(
+            root,
+            branch,
+            {
+                "ref": ticket.ref,
+                "title": ticket.title,
+                "branch": branch,
+                "digest": who["digest"],
+                "reasons": [*reasons, *stays],
+                "quarantinedAt": now().isoformat(timespec="seconds"),
+            },
+        )
     print(f"closed: {who['ref']}: {outcome}")
     for line in stays:
         print(f"kept: {line}")
@@ -1878,6 +1922,17 @@ def acted(drain: Drain, ticket: preflight.Ticket, options: argparse.Namespace) -
         return split_ticket(drain, ticket, options)
     result = result_of(options.result)
     reasons = [*options.reason, *reasons_of(result)]
+    if options.action == "quarantine":
+        quarantine_reasons = reasons or ["quarantined: blocked or failed during drain"]
+        close(
+            drain.root,
+            ticket,
+            outcome=PARKED,
+            reasons=quarantine_reasons,
+            result=result,
+        )
+        print(f"quarantined: {ticket.ref}: {'; '.join(quarantine_reasons)}")
+        return 0
     close(
         drain.root,
         ticket,
@@ -2424,7 +2479,8 @@ WHOLE: dict[str, Callable[[Drain, argparse.Namespace], int]] = {
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=[*WHOLE, "open", "update", "check", "land", "close", "split"]
+        "action",
+        choices=[*WHOLE, "open", "update", "check", "land", "close", "quarantine", "split"],
     )
     parser.add_argument(
         "ref",

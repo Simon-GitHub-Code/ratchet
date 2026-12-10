@@ -550,3 +550,29 @@ def test_main_parses_register_wait_and_legacy_wait_alias(
     assert "--register-wait" in help_text
     assert "--wait" in help_text
     assert "does not cap total CI watch duration" in help_text
+
+
+def test_parse_failure_cards_and_transient_classification() -> None:
+    assert watch_ci.parse_failure_cards("") == []
+    assert watch_ci.parse_failure_cards("   \n") == []
+    assert watch_ci.parse_failure_cards("plain failure output") == [
+        {"job": "ci", "step": "unknown", "excerpt": "plain failure output"}
+    ]
+    structured = (
+        "watch-ci: ci (#99): failure\n"
+        "--- failed jobs for #99 (ci) ---\n"
+        "Job: lint\n"
+        "Step: Check style\n"
+        "E501 line too long\n"
+        "--- failed jobs for #100 (ci) ---\n"
+        "Job: test\n"
+        "Step: Run suite\n"
+        "AssertionError: expected 1\n"
+    )
+    assert watch_ci.parse_failure_cards(structured) == [
+        {"job": "lint", "step": "Check style", "excerpt": "E501 line too long"},
+        {"job": "test", "step": "Run suite", "excerpt": "AssertionError: expected 1"},
+    ]
+    assert watch_ci.is_transient_failure("runner lost communication with the server") is True
+    assert watch_ci.is_transient_failure("fatal: Unable to create .git/index.lock") is True
+    assert watch_ci.is_transient_failure("AssertionError: expected 2 got 1") is False

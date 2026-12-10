@@ -24,6 +24,42 @@ JOB_LOG_PARTS = 3
 ERROR_CONTEXT = re.compile(
     r"(?i)\b(panic|fatal|error|failed|exception|traceback|assertionerror)\b|::error::|^E\s{2,}|^FAIL\b"
 )
+TRANSIENT_FAILURE = re.compile(
+    r"(?i)\b(?:etimedout|econnreset|econnrefused|eai_again|epipe|502|503|504|"
+    r"rate[\s-]?limit|timed?\s*out|flak(?:y|e)|transient|connection\s+reset|"
+    r"runner\s+lost\s+communication|operation\s+was\s+canceled|"
+    r"could\s+not\s+resolve\s+host|no\s+workflow\s+runs\s+registered|"
+    r"index\.lock|cannot\s+lock\s+ref|non-fast-forward|failed\s+to\s+push\s+some\s+refs)\b"
+)
+
+
+def is_transient_failure(text: str) -> bool:
+    return bool(TRANSIENT_FAILURE.search(text))
+
+
+def parse_failure_cards(output: str) -> list[dict[str, str]]:
+    text = output.strip()
+    if not text:
+        return []
+    cards: list[tuple[str, str, list[str]]] = []
+    job = ""
+    step = "unknown"
+    excerpt: list[str] = []
+    active = False
+    for line in text.splitlines():
+        if line.startswith("Job: "):
+            if active:
+                cards.append((job, step, excerpt))
+            job, step, excerpt, active = line[5:].strip(), "unknown", [], True
+        elif active and line.startswith("Step: "):
+            step = line[6:].strip()
+        elif active and not line.startswith("--- failed "):
+            excerpt.append(line)
+    if active:
+        cards.append((job, step, excerpt))
+    if not cards:
+        return [{"job": "ci", "step": "unknown", "excerpt": text}]
+    return [{"job": j, "step": s, "excerpt": "\n".join(lines).strip()} for j, s, lines in cards]
 
 
 @dataclass(frozen=True, slots=True)

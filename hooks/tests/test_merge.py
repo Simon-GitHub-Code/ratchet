@@ -1441,3 +1441,50 @@ def test_the_hook_lets_merge_deep_write_its_record_and_refuses_an_agent_s_write_
         reason = said["permissionDecisionReason"]
         assert ".git/ratchet-deep.jsonl" in reason
         assert "local-git" in reason
+
+
+def test_local_merge_runs_check_deep_for_explicit_tier2_fix_when_tier2_is_red(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deep_cmd = 'python3 -c \'import os, sys; sys.exit(int(os.environ.get("DEEP_EXIT", "0")))\''
+    root = proving(tmp_path / "repo", deep=deep_cmd)
+    monkeypatch.setenv("DEEP_EXIT", "1")
+    assert prove(root) == 1
+    capsys.readouterr()
+
+    monkeypatch.setenv("DEEP_EXIT", "0")
+    assert run(root) == 1
+    assert "tier2: tier 2 is red" in capsys.readouterr().out
+
+    git(root, "checkout", "-q", FEATURE)
+    git(root, "reset", "--hard", "HEAD~2")
+    write(root, "src/a.py", "x = 42\n")
+    commit(root, "fix(tier2): repair deep check")
+    assert merge_ready.write_record(root, json.dumps(VERDICT)) == 0
+    commit(root, "docs(thing): verdict record")
+    git(root, "checkout", "-q", "main")
+
+    monkeypatch.setenv("DEEP_EXIT", "1")
+    assert run(root) == 1
+    assert "gates: " in capsys.readouterr().out
+
+    monkeypatch.setenv("DEEP_EXIT", "0")
+    assert run(root) == 0
+    assert "merged: `feature/4-thing` into `main`" in capsys.readouterr().out
+
+    root2 = proving(tmp_path / "repo-other-reason", deep=deep_cmd)
+    monkeypatch.setenv("DEEP_EXIT", "1")
+    assert prove(root2) == 1
+    git(root2, "checkout", "-q", FEATURE)
+    git(root2, "reset", "--hard", "HEAD~2")
+    write(root2, "src/a.py", "x = 7\n")
+    write(root2, "lint.toml", "changed\n")
+    commit(root2, "fix(tier2): also touches guard path")
+    assert merge_ready.write_record(root2, json.dumps(VERDICT)) == 0
+    commit(root2, "docs(thing): verdict record")
+    git(root2, "checkout", "-q", "main")
+    monkeypatch.setenv("DEEP_EXIT", "0")
+    capsys.readouterr()
+    assert run(root2) == 1
+    out = capsys.readouterr().out
+    assert "guard: lint.toml" in out

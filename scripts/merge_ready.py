@@ -74,6 +74,10 @@ TREE = re.compile(r"[0-9a-f]{40,64}")
 APPROVE = gatelib.APPROVE
 TIER_STATES = ("green", "red", "none")
 RED = "red"
+TIER2_FIX = re.compile(
+    r"\bfix(?:es|ing)?\s+(?:the\s+)?(?:red\s+)?tier[\s-]*2\b|\bfix\(\s*tier[\s-]*2\s*\)\s*:",
+    re.IGNORECASE,
+)
 DOOR_EVENTS = frozenset({"deployed", "irreplaceable-data"})
 SURFACE_EVENTS = frozenset({"deployed"})
 EXPECT_EVENTS = frozenset({"depended-on"})
@@ -1350,6 +1354,10 @@ def record_problems(data: dict[str, object], slug: str, tree: str | None) -> lis
             problems.append(f"its `{key}` is not a list of texts")
         elif items:
             problems.append(f"{len(items)} {what}(s): {'; '.join(items)}")
+    planned_guards = listed(data.get("guardEdits"))
+    if data.get("mergeRoute") == "owner" or planned_guards:
+        suffix = f" ({', '.join(planned_guards)})" if planned_guards else ""
+        problems.append(f"routed to merge: owner for planned guard edits{suffix}")
     return problems
 
 
@@ -1384,6 +1392,19 @@ class Asked:
     tier1: str = "none"
     tier2: str = "none"
     deep: unproven.Deep | None = None
+    pr_tier2: str = "none"
+    fixes_tier2: bool = False
+
+
+def declares_tier2_fix(change: Change) -> bool:
+    messages = git(
+        change.root, "log", "--no-merges", "--format=%B", f"{change.fork}..{change.head}"
+    )
+    return bool(messages and TIER2_FIX.search(messages))
+
+
+def lifts_tier2_hold(change: Change, asked: Asked) -> bool:
+    return asked.pr_tier2 == "green" and (asked.fixes_tier2 or declares_tier2_fix(change))
 
 
 def declared_bound(text: str | None) -> tuple[int | None, str]:
@@ -1406,7 +1427,13 @@ def declared_bound(text: str | None) -> tuple[int | None, str]:
     return data, ""
 
 
-def deep_reasons(change: Change, deep: unproven.Deep) -> list[Reason]:
+def deep_reasons(
+    change: Change,
+    deep: unproven.Deep,
+    *,
+    asked: Asked,
+    notes: list[str],
+) -> list[Reason]:
     gated = any(
         row.tier == "2" and (row.bound or project_bite.SHIPPED.fullmatch(row.tool))
         for row in project_bite.gate_rows(change.before(BINDING) or "")
@@ -1416,10 +1443,22 @@ def deep_reasons(change: Change, deep: unproven.Deep) -> list[Reason]:
     hold = unproven.held(line, deep, gated=gated, bound=bound)
     if hold is None:
         return []
+    if hold.code == unproven.TIER2 and deep.runs is not None and lifts_tier2_hold(change, asked):
+        notes.append(
+            "tier2-red hold lifted: change explicitly fixes tier 2 "
+            "and its own tier 2 check is green"
+        )
+        return []
     return [Reason(hold.code, hold.text + (why if hold.code == unproven.UNPROVEN else ""))]
 
 
-def setting_reasons(change: Change, base_ref: str, asked: Asked) -> list[Reason]:
+def setting_reasons(
+    change: Change,
+    base_ref: str,
+    asked: Asked,
+    *,
+    notes: list[str],
+) -> list[Reason]:
     reasons = []
     default = (
         base_ref.removeprefix("refs/remotes/").removeprefix("refs/heads/").removeprefix("origin/")
@@ -1436,6 +1475,12 @@ def setting_reasons(change: Change, base_ref: str, asked: Asked) -> list[Reason]
         )
     for tier, state in (("1", asked.tier1), ("2", asked.tier2)):
         if state == RED:
+            if tier == "2" and lifts_tier2_hold(change, asked):
+                notes.append(
+                    "tier2-red hold lifted: change explicitly fixes tier 2 and its own tier 2"
+                    " check is green"
+                )
+                continue
             reasons.append(
                 Reason(
                     f"tier{tier}",
@@ -1444,7 +1489,7 @@ def setting_reasons(change: Change, base_ref: str, asked: Asked) -> list[Reason]
                 )
             )
     if asked.deep is not None:
-        reasons.extend(deep_reasons(change, asked.deep))
+        reasons.extend(deep_reasons(change, asked.deep, asked=asked, notes=notes))
     return reasons
 
 
@@ -1814,7 +1859,7 @@ def _judge(
             " so there is no gate before it to loosen; its own gates judge it (ADR 0031)"
         )
         return [
-            *setting_reasons(change, base_ref, asked or Asked()),
+            *setting_reasons(change, base_ref, asked or Asked(), notes=notes),
             *unlike_template(brought),
             *smuggled(change),
             *file_reasons(change, brought),
@@ -1826,7 +1871,7 @@ def _judge(
     slug = verdict_slug(change)
     found = None if slug is None else ticket_of(change, slug)
     return [
-        *setting_reasons(change, base_ref, asked or Asked()),
+        *setting_reasons(change, base_ref, asked or Asked(), notes=notes),
         *file_reasons(change, manifest),
         *guard_reasons(change, manifest),
         *stakes_reasons(change),
@@ -1941,6 +1986,8 @@ def main(argv: list[str]) -> int:
     deep_or_word = parser.add_mutually_exclusive_group()
     deep_or_word.add_argument("--tier2", choices=TIER_STATES)
     deep_or_word.add_argument("--deep", type=Path)
+    parser.add_argument("--pr-tier2", choices=TIER_STATES, default="none")
+    parser.add_argument("--fixes-tier2", action="store_true")
     parser.add_argument("--report", type=Path)
     options = parser.parse_args(argv[2:] if recording else argv[1:])
     root = Path(options.root).resolve()
@@ -1954,7 +2001,15 @@ def main(argv: list[str]) -> int:
         return write_record(root, raw)
     deep = None if options.deep is None else unproven.read(options.deep)
     tier2 = options.tier2 or "none"
-    asked = Asked(options.target, options.current, tier1=options.tier1, tier2=tier2, deep=deep)
+    asked = Asked(
+        options.target,
+        options.current,
+        tier1=options.tier1,
+        tier2=tier2,
+        deep=deep,
+        pr_tier2=options.pr_tier2,
+        fixes_tier2=options.fixes_tier2,
+    )
     notes: list[str] = []
     reasons = judge(root, base, options.head, asked=asked, notes=notes)
     print(render(reasons), end="")

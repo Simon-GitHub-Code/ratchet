@@ -334,6 +334,7 @@ function kept(result) {
     unstated: (result.unstated || []).filter(e => e.of).length,
     questions: (result.openQuestions || []).length,
     guardEdits: (result.guardEdits || []).length,
+    mergeRoute: result.mergeRoute ?? null,
     preflight: Boolean(result.preflight),
     forcedBy: result.verdictForcedBy || [],
     iterations: result.iterations ?? 0,
@@ -565,7 +566,6 @@ def stopped(result: dict[str, Any]) -> Ending:
         )
     stops = [
         (Stop.QUESTION, result["questions"] > 0),
-        (Stop.GUARD_EDIT, result["guardEdits"] > 0),
         (Stop.NO_TICKET, result["preflight"] and result["ref"] is None),
         (Stop.PREFLIGHT, result["preflight"]),
     ]
@@ -599,4 +599,5 @@ def ending(raw: dict[str, Any]) -> Ending:
         carried=result["carried"] > 0,
         unstated=result["unstated"] > 0,
         assumes_role=CASE_QUESTION in result["assumptions"],
+        owner_merge=result["mergeRoute"] == "owner",
     )
