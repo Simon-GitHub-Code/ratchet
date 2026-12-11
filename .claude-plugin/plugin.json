@@ -1,6 +1,6 @@
 {
   "name": "ratchet",
-  "version": "0.28.1",
+  "version": "0.29.0",
   "icon": "./.claude-plugin/icon.png",
   "description": "Ratchet: deterministic quality gates and guard rails for agent-authored code. Tiered checks that only tighten, ceilings that only fall, harness-enforced protected paths, and automated merge judgement; runs standalone in Claude Code, Grok, Codex, Antigravity, pi and OpenCode, and optionally composes with mattpocock-skills, pstack and impeccable.",
   "author": {
