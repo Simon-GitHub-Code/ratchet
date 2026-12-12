@@ -9,9 +9,44 @@ use crate::json::{JsonValue, parse_json};
 
 pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
 pub const EVENTS_FILENAME: &str = "events.jsonl";
+pub const REPO_TELEMETRY_REL: &str = ".ratchet/telemetry.jsonl";
 pub const PRUNE_CANDIDATE_SECONDS: f64 = 30.0;
+pub const PRUNE_MIN_RUNS: u64 = 25;
+pub const PRUNE_EXEMPT_GATES: [&str; 26] = [
+    "secrets",
+    "secrets-staged",
+    "pins",
+    "flags",
+    "flags-expired",
+    "ratchet-lowered",
+    "lint-workflows",
+    "guard-diff",
+    "settings-check",
+    "snapshots-check",
+    "markers",
+    "markers-staged",
+    "suppressions",
+    "suppressions-staged",
+    "commits",
+    "change-size",
+    "incidents",
+    "triggers",
+    "conformance",
+    "ssrf-refusal",
+    "authz-check",
+    "supply-chain",
+    "error-envelopes",
+    "wire-compat",
+    "fail-closed",
+    "log-redaction",
+];
 const SECONDS_PER_DAY: u64 = 86_400;
 const SECONDS_PER_WEEK: f64 = 604_800.0;
+
+#[must_use]
+pub fn is_prune_exempt_gate(gate: &str) -> bool {
+    PRUNE_EXEMPT_GATES.contains(&gate)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TelemetryError {
@@ -848,9 +883,55 @@ pub fn append_event(dir: &Path, event: &TelemetryEvent) -> Result<PathBuf, Telem
     Ok(dest)
 }
 
-#[must_use]
-pub fn read_events(dir: &Path) -> Vec<TelemetryEvent> {
-    let path = dir.join(EVENTS_FILENAME);
+#[allow(clippy::missing_errors_doc)]
+pub fn append_repo_telemetry(
+    repo_root: &Path,
+    event: &TelemetryEvent,
+) -> Result<PathBuf, TelemetryError> {
+    let dir = repo_root.join(".ratchet");
+    fs::create_dir_all(&dir).map_err(|e| TelemetryError::Io(e.to_string()))?;
+    let dest = dir.join("telemetry.jsonl");
+    write_append_line(&dest, &event.to_json()).map_err(|e| TelemetryError::Io(e.to_string()))?;
+    Ok(dest)
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub fn emit_gate_run_telemetry(
+    repo_root: &Path,
+    project_name: &str,
+    gate_name: &str,
+    tier: &str,
+    passed: bool,
+    duration_ms: u64,
+    cache_hit: bool,
+) {
+    let repo = if project_name.trim().is_empty() {
+        infer_repo_name(repo_root)
+    } else {
+        project_name.trim().to_owned()
+    };
+    let branch = crate::git::git_dirs(repo_root)
+        .and_then(|d| crate::git::read_head(&d.git_dir))
+        .and_then(|h| h.branch().map(str::to_owned))
+        .unwrap_or_default();
+    let event = TelemetryEvent {
+        version: TELEMETRY_SCHEMA_VERSION,
+        ts: now_epoch_secs(),
+        payload: TelemetryPayload::GateRun {
+            repo,
+            branch,
+            gate: gate_name.to_owned(),
+            tier: tier.to_owned(),
+            status: String::from(if passed { "pass" } else { "fail" }),
+            duration_s: (duration_ms as f64) / 1000.0,
+            cache_hit: Some(cache_hit),
+            caught_defect: !passed,
+        },
+    };
+    let _ = append_repo_telemetry(repo_root, &event);
+}
+
+fn read_events_file(path: &Path) -> Vec<TelemetryEvent> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -865,6 +946,16 @@ pub fn read_events(dir: &Path) -> Vec<TelemetryEvent> {
         }
     }
     out
+}
+
+#[must_use]
+pub fn read_events(dir: &Path) -> Vec<TelemetryEvent> {
+    read_events_file(&dir.join(EVENTS_FILENAME))
+}
+
+#[must_use]
+pub fn ingest_telemetry_jsonl(path: &Path) -> Vec<TelemetryEvent> {
+    read_events_file(path)
 }
 
 #[must_use]
@@ -1070,6 +1161,7 @@ pub fn ingest_formal_cache(path: &Path, repo_name: &str) -> Vec<TelemetryEvent> 
 #[must_use]
 pub fn ingest_repo_local(repo_root: &Path, repo_name: &str) -> Vec<TelemetryEvent> {
     let mut out = ingest_timing_jsonl(&repo_root.join(".ratchet/timing.jsonl"), repo_name);
+    out.extend(ingest_telemetry_jsonl(&repo_root.join(REPO_TELEMETRY_REL)));
     out.extend(ingest_events_tsv(
         &repo_root.join(".ratchet/events.tsv"),
         repo_name,
@@ -1106,6 +1198,11 @@ struct StatsAccumulator {
     cache_measured: u64,
     green_cycle_sum: f64,
     green_cycle_count: u64,
+    gate_fail_since: BTreeMap<(String, String, String), u64>,
+    gate_recovery_sum: f64,
+    gate_recovery_count: u64,
+    gate_pass_duration_sum: f64,
+    gate_pass_count: u64,
     min_ts: Option<u64>,
     max_ts: Option<u64>,
     friction_counts: BTreeMap<String, u64>,
@@ -1124,6 +1221,8 @@ impl StatsAccumulator {
         }
         match &ev.payload {
             TelemetryPayload::GateRun {
+                repo,
+                branch,
                 gate,
                 duration_s,
                 cache_hit,
@@ -1139,8 +1238,20 @@ impl StatsAccumulator {
                 }
                 let entry = self.gate_agg.entry(gate.clone()).or_default();
                 entry.runs += 1;
+                let key = (repo.clone(), branch.clone(), gate.clone());
                 if *caught_defect {
                     entry.failed_runs += 1;
+                    self.gate_fail_since.entry(key).or_insert(ev.ts);
+                } else {
+                    self.gate_pass_duration_sum += *duration_s;
+                    self.gate_pass_count += 1;
+                    if let Some(fail_ts) = self.gate_fail_since.remove(&key) {
+                        #[allow(clippy::cast_precision_loss)]
+                        let elapsed = ev.ts.saturating_sub(fail_ts) as f64;
+                        let recovery = if elapsed > 0.0 { elapsed } else { *duration_s };
+                        self.gate_recovery_sum += recovery;
+                        self.gate_recovery_count += 1;
+                    }
                 }
                 entry.total_duration_s += *duration_s;
                 entry.durations.push(*duration_s);
@@ -1224,8 +1335,10 @@ fn build_gate_efficiency(gate_agg: BTreeMap<String, GateBucket>) -> Vec<GateEffi
             } else {
                 0.0
             };
-            let prune_candidate =
-                defects_caught == 0 && total_duration_s >= PRUNE_CANDIDATE_SECONDS;
+            let prune_candidate = runs >= PRUNE_MIN_RUNS
+                && !is_prune_exempt_gate(&gate)
+                && defects_caught == 0
+                && total_duration_s >= PRUNE_CANDIDATE_SECONDS;
             let recommendation = if prune_candidate {
                 format!(
                     "prune or demote to tier 2 (0 catches across {runs} runs, {total_duration_s:.1}s total, p95={p95_duration_s:.1}s)"
@@ -1310,8 +1423,15 @@ pub fn compute_stats(
         autonomy_rate: (acc.merge_verdicts_total > 0)
             .then(|| (acc.agent_merges as f64) / (acc.merge_verdicts_total as f64)),
         owner_interrupts_per_week: (owner_interrupts_total as f64) / weeks,
-        mean_time_to_green_s: (acc.green_cycle_count > 0)
-            .then(|| acc.green_cycle_sum / (acc.green_cycle_count as f64)),
+        mean_time_to_green_s: if acc.green_cycle_count > 0 {
+            Some(acc.green_cycle_sum / (acc.green_cycle_count as f64))
+        } else if acc.gate_recovery_count > 0 {
+            Some(acc.gate_recovery_sum / (acc.gate_recovery_count as f64))
+        } else if acc.gate_pass_count > 0 {
+            Some(acc.gate_pass_duration_sum / (acc.gate_pass_count as f64))
+        } else {
+            None
+        },
         top_guard_friction,
         cache_hit_ratio: (acc.cache_measured > 0)
             .then(|| (acc.cache_hits as f64) / (acc.cache_measured as f64)),
@@ -1332,9 +1452,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        GuardAction, MergeMode, TelemetryError, TelemetryEvent, TelemetryPayload, append_event,
-        compute_stats, default_telemetry_dir, float_json, infer_repo_name, ingest_events_tsv,
-        ingest_formal_cache, ingest_repo_local, ingest_timing_jsonl, now_epoch_secs,
+        GuardAction, MergeMode, PRUNE_EXEMPT_GATES, PRUNE_MIN_RUNS, TelemetryError, TelemetryEvent,
+        TelemetryPayload, append_event, append_repo_telemetry, compute_stats,
+        default_telemetry_dir, float_json, infer_repo_name, ingest_events_tsv, ingest_formal_cache,
+        ingest_repo_local, ingest_timing_jsonl, is_prune_exempt_gate, now_epoch_secs,
         parse_event_json, parse_timestamp_str, read_events, resolve_telemetry_dir,
     };
 
@@ -1599,12 +1720,17 @@ mod tests {
 
     #[allow(clippy::too_many_lines)]
     fn sample_metrics_events(now: u64) -> Vec<TelemetryEvent> {
-        vec![
+        let mut events = vec![
             make_gate(now - 100, "lint", 2.0, Some(true), true),
             make_gate(now - 90, "lint", 0.0, Some(false), false),
-            make_gate(now - 80, "slow-zero", 60.0, None, false),
             make_gate(now - 75, "zero-dur-a", 0.0, None, false),
             make_gate(now - 70, "zero-dur-b", 0.0, None, false),
+        ];
+        for idx in 0..PRUNE_MIN_RUNS {
+            events.push(make_gate(now - 80, "slow-zero", 2.4, None, false));
+            let _ = idx;
+        }
+        events.extend(vec![
             TelemetryEvent {
                 version: 1,
                 ts: now - 60,
@@ -1708,7 +1834,8 @@ mod tests {
                     test_name: String::from("old"),
                 },
             },
-        ]
+        ]);
+        events
     }
 
     #[test]
@@ -1717,8 +1844,8 @@ mod tests {
         let events = sample_metrics_events(now);
 
         let stats = compute_stats(&events, Some("alpha"), Some(7), now);
-        assert_eq!(stats.total_events, 17);
-        assert_eq!(stats.gate_runs_total, 5);
+        assert_eq!(stats.total_events, 41);
+        assert_eq!(stats.gate_runs_total, 29);
         assert_eq!(stats.bite_runs_total, 2);
         assert_eq!(stats.guard_decisions_total, 5);
         assert_eq!(stats.merge_verdicts_total, 4);
@@ -1730,7 +1857,7 @@ mod tests {
         assert!((stats.owner_interrupts_per_week - 5.0).abs() < 1e-6);
         assert!((stats.mean_time_to_green_s.unwrap_or(0.0) - 200.0).abs() < 1e-6);
         assert!((stats.cache_hit_ratio.unwrap_or(0.0) - 0.5).abs() < 1e-6);
-        assert!((stats.flake_rate.unwrap_or(0.0) - 0.2).abs() < 1e-6);
+        assert!((stats.flake_rate.unwrap_or(0.0) - (1.0 / 29.0)).abs() < 1e-6);
         assert_eq!(stats.top_guard_friction.len(), 3);
         assert_eq!(stats.top_guard_friction[0].rule, "thresholds");
         assert_eq!(stats.top_guard_friction[0].count, 2);
@@ -1784,5 +1911,84 @@ mod tests {
         assert!(empty_text.contains("top_guard_friction:        none"));
         assert!(empty_text.contains("per_gate_efficiency:       none"));
         assert!(empty.to_json().contains("\"autonomy_rate\":null"));
+    }
+
+    #[test]
+    fn prune_candidates_require_min_runs_and_exempt_security_invariant_gates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_800_000_000_u64;
+        let mut events = Vec::new();
+        for _ in 0..(PRUNE_MIN_RUNS - 1) {
+            events.push(make_gate(
+                now - 50,
+                "under-min-runs",
+                3.0,
+                Some(false),
+                false,
+            ));
+        }
+        for &exempt in &PRUNE_EXEMPT_GATES {
+            assert!(is_prune_exempt_gate(exempt));
+            for _ in 0..PRUNE_MIN_RUNS {
+                events.push(make_gate(now - 40, exempt, 2.0, Some(false), false));
+            }
+        }
+        assert!(!is_prune_exempt_gate("custom-slow"));
+        for _ in 0..PRUNE_MIN_RUNS {
+            events.push(make_gate(now - 30, "custom-slow", 2.0, Some(true), false));
+        }
+
+        let stats = compute_stats(&events, Some("alpha"), Some(7), now);
+        for row in &stats.per_gate_efficiency {
+            if row.gate == "custom-slow" {
+                assert!(row.prune_candidate);
+            } else {
+                assert!(
+                    !row.prune_candidate,
+                    "gate {} must not be prune_candidate",
+                    row.gate
+                );
+            }
+        }
+
+        let recovery_events = vec![
+            make_gate(now - 60, "lint", 1.5, Some(false), true),
+            make_gate(now - 40, "lint", 1.0, Some(true), false),
+            make_gate(now - 10, "types", 2.0, Some(false), true),
+            make_gate(now - 10, "types", 4.0, Some(false), false),
+        ];
+        let rec_stats = compute_stats(&recovery_events, Some("alpha"), None, now);
+        assert!((rec_stats.mean_time_to_green_s.unwrap_or(0.0) - 12.0).abs() < 1e-6);
+        assert!((rec_stats.cache_hit_ratio.unwrap_or(0.0) - 0.25).abs() < 1e-6);
+
+        let green_only = vec![
+            make_gate(now - 20, "lint", 2.0, Some(true), false),
+            make_gate(now - 10, "types", 4.0, Some(false), false),
+        ];
+        let green_stats = compute_stats(&green_only, Some("alpha"), None, now);
+        assert!((green_stats.mean_time_to_green_s.unwrap_or(0.0) - 3.0).abs() < 1e-6);
+
+        let dir = temp_dir("repo-telemetry");
+        let ev = make_gate(now, "lint", 1.25, Some(true), false);
+        let written = append_repo_telemetry(&dir, &ev)?;
+        assert!(written.ends_with(".ratchet/telemetry.jsonl"));
+        let ingested = ingest_repo_local(&dir, "alpha");
+        assert_eq!(ingested.len(), 1);
+        assert_eq!(ingested[0], ev);
+
+        let blocker = dir.join("file-blocker");
+        fs::write(&blocker, "x")?;
+        assert!(matches!(
+            append_repo_telemetry(&blocker, &ev),
+            Err(TelemetryError::Io(_))
+        ));
+        let dir_as_file = dir.join("bad-dest");
+        fs::create_dir_all(dir_as_file.join(".ratchet/telemetry.jsonl"))?;
+        assert!(matches!(
+            append_repo_telemetry(&dir_as_file, &ev),
+            Err(TelemetryError::Io(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
