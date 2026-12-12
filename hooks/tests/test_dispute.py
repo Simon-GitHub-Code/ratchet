@@ -35,8 +35,8 @@ CLOSED_DISPUTE = (
 def test_dispute_skill_runs_dispute_script_and_ends_with_route() -> None:
     text = (SKILLS / "dispute/SKILL.md").read_text(encoding="utf-8")
     assert "disable-model-invocation: true" in text
-    assert 'scripts/dispute.py" --root .' in text
-    assert 'scripts/route.py" --root .' in text
+    assert "ratchet dispute --root ." in text
+    assert "ratchet route --root ." in text
 
 
 def test_list_find_and_parse_disputes(tmp_path: Path) -> None:

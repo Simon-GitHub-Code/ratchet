@@ -67,7 +67,7 @@ LEXICON = _names(
     ("eslint", r"\beslint\b|\bprettier\b|\bvitest\b|\bjest\b|\bstryker\b", True),
     ("hypothesis", r"\bhypothesis\b(?= (?:test|librar|strateg|property))", True),
     ("clippy", r"\bclippy\b|\bproptest\b", True),
-    ("gradle", r"\bgradle\b|\bmaven\b|\bjunit\b(?!\s+xml\b)", True),
+    ("gradle", r"\bgradle\b|\bmaven\b|\bjunit\b(?!(?:\s+xml|-slice)\b)", True),
     ("SQLite", r"\bsqlite\b", True),
     ("PostgreSQL", r"\bpostgres(?:ql)?\b|\bmysql\b|\bredis\b|\bmongodb\b", True),
     ("Docker", r"\bdocker\b|\bkubernetes\b", True),

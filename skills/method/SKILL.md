@@ -7,7 +7,7 @@ description: The Ratchet method says what must be true before a merge. Load when
 
 Every change is a **conjecture** that **stands** only while no **criticism** of it is **open**. Deterministic **gates** run in **tiers**, only **ratchet** tighter, and record every exception in writing.
 
-Ratchet works **standalone** with zero required dependencies and optionally composes with installed companions (`mattpocock-skills`, `pstack`, `impeccable`) via `scripts/companions.py`; Ratchet wins on merge safety. Read [contract.md](contract.md) for composition precedence, vocabulary, and all eleven commitments.
+Ratchet works **standalone** with zero required dependencies and optionally composes with installed companions (`mattpocock-skills`, `pstack`, `impeccable`) via `ratchet companions`; Ratchet wins on merge safety. Read [contract.md](contract.md) for composition precedence, vocabulary, and all eleven commitments.
 
 ## The stance
 

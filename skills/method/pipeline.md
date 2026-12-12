@@ -107,7 +107,7 @@ Coverage and mutation testing only judge lines and branches that exist. Both `cr
 - **Sees:** the ticket with its comments and `## Answers`, its parent's `## Conjecture`, `## Operability` and `## Answers`, whether the project is deployed as the preflight read it, the readings the ticket check settled, the spec, the uncommitted diff, `AGENTS.md`, the glossary, `docs/adr/`, the binding, `docs/disputes/`, `DESIGN.md`, generated contract artefacts.
 - **Never sees:** the implementer's notes, the critic's findings.
 - **Judges:**
-  - axis A, the spec: criteria narrowed, tests weakened, behaviour added; holds each recorded output added-by-recording or altered (from `recordedOutputs` and `scripts/expect_outputs.py`) to a justifying spec criterion, grading one with no justifying criterion as a `blocker`; once `depended-on` is declared, altering an existing recorded output sends the merge to the owner (`expect-output`), like `unflagged` for new surface;
+  - axis A, the spec: criteria narrowed, tests weakened, behaviour added; holds each recorded output added-by-recording or altered (from `recordedOutputs` and `ratchet expect-outputs`) to a justifying spec criterion, grading one with no justifying criterion as a `blocker`; once `depended-on` is declared, altering an existing recorded output sends the merge to the owner (`expect-output`), like `unflagged` for new surface;
   - axis B, the standards, the telemetry, the flag, and the 5-class [Cross-Boundary Interaction Rubric](#cross-boundary-interaction-rubric) (ADR 0121) among them;
   - axis C, guard paths;
   - axis D, the ticket, and axis E, the inputs: starting from the readings the ticket check settled, and not arguing them again, whether the change as built still keeps each promise and decides each input case as `spec.md` states, or as the settled reading states where the run kept the promise from the ticket or assumed the case;
@@ -130,13 +130,13 @@ Every grade the critique and the review apply, blocker, major or minor, is in on
 
 The script is a pure function of its arguments and the agents' structured results, so it resumes cleanly.
 
-0. **Preflight.** `scripts/feature_preflight.py` on the ticket checks that:
+0. **Preflight.** `ratchet feature-preflight` on the ticket checks that:
    - the ticket exists, is open and was not split;
    - `## Conjecture` and `## Operability` are stated;
    - the ticket's own `## Size` passes no product ceiling;
    - the agent-ready label is present, and no ticket it is blocked by is still open;
    - the tree is clean and `HEAD` is on the branch;
-   - in an adopted repository, a commit would run tier 0 (`scripts/hooks_installed.py`, which prints the repair when the commit hooks are missing, since the pipeline's commits would otherwise skip tier 0);
+   - in an adopted repository, a commit would run tier 0 (`ratchet gate hooks-installed`, which prints the repair when the commit hooks are missing, since the pipeline's commits would otherwise skip tier 0);
    - no owed item an agent writes from the repository alone is still unwritten.
 
    The skill runs it before the workflow and spawns nothing while it is red. The workflow runs it again as its first stage, through one low-effort agent that types the command and relays its JSON.
@@ -162,7 +162,7 @@ The script is a pure function of its arguments and the agents' structured result
    - A fix round or a Reconcile over the product ceiling (or the whole test ceiling, the critic's tests being in by then) stops the run the same way, as `tooLarge` with the stage `fix round N` or `the reconcile`, before the re-critique or the review. The drain splits it as for any other too-large stop.
 4. **Critique,** once the project declares `depended-on` or `Stakes: high-consequence` (ADR 0121); skipped before.
 5. **Fix loop,** once the project declares `depended-on` or `Stakes: high-consequence`. While a blocker or major finding remains that no kept passing test resolves, or a test the critic kept is failing (whatever the finding's severity), up to two rounds: a *fresh* fix agent (it has not seen the previous implementer's reasoning), then re-critique, each finding saying by `carries` which earlier finding it still is, plus a search for new breakage.
-   - A blocker or major carries `breaks`: the record it breaks and the sentence it quotes. The role runs `scripts/quotes.py` over its findings and returns the output. A finding whose quote the output does not show found is no finding: the script moves it to `unstated`, and no fix round starts for it.
+   - A blocker or major carries `breaks`: the record it breaks and the sentence it quotes. The role runs `ratchet quotes` over its findings and returns the output. A finding whose quote the output does not show found is no finding: the command moves it to `unstated`, and no fix round starts for it.
    - A finding that is carried into the next critique and is still owed after the round it was owed in starts no further round: the run ends there, refused with it unresolved, and the review does not run. A new blocker or major still gets the second round.
 6. **Review.** When the critic does not run (standard stakes before `depended-on`), a review that lists fixable blockers, whatever its verdict says, gets one fix pass: the same fresh fix agent, given those issues, then the review again. A fixable blocker is a blocker or major issue in the change itself; not a promise of the ticket the change lost, not a question for the owner, not a too-large stop. If the second review approves, the run goes on as approved. If it still refuses, the ticket is parked as before.
    - A review with any `dropped` promise or undecided case gets no fix pass at all, even beside fixable blockers.
@@ -237,7 +237,7 @@ The orchestrator is the `/ratchet:feature` skill's session. It runs the prefligh
 
 ## The drain
 
-`/ratchet:feature` with no ticket builds every agent-ready ticket. `scripts/drain.py` holds everything about it that needs no judgement, and the skill runs the pipelines.
+`/ratchet:feature` with no ticket builds every agent-ready ticket. `ratchet drain` holds everything about it that needs no judgement, and the skill runs the pipelines.
 
 - **Merging is serial.** One result is settled at a time.
 - **The judge merges.** With a forge, the skill opens the pull request and watches it.

@@ -1,8 +1,10 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -30,7 +32,7 @@ def test_adopt_asks_its_product_questions_first_and_chooses_tools_itself() -> No
     assert "interactive" not in ADOPT
     assert not (SKILLS / "adopt/presets").exists()
     assert "preset" not in ADOPT
-    assert 'scripts/ratchet_run.py" --no-timing application-types <type>...' in ADOPT
+    assert "ratchet application-types <type>..." in ADOPT
     assert "never from this plugin" in ADOPT
     assert "**A gate with nothing to run is red.**" in ADOPT
     assert "**A bite for every gate you bind.**" in ADOPT
@@ -39,8 +41,8 @@ def test_adopt_asks_its_product_questions_first_and_chooses_tools_itself() -> No
 
 def test_adopt_binds_the_floor_and_what_has_arrived_and_builds_no_skeleton() -> None:
     assert "walking skeleton" not in ADOPT
-    assert 'scripts/ratchet_run.py" --no-timing triggers --count' in ADOPT
-    assert 'scripts/ratchet_run.py" --no-timing triggers --json' in ADOPT
+    assert "ratchet triggers --count" in ADOPT
+    assert "ratchet triggers --json" in ADOPT
     assert '`@echo "later: <trigger>"`' in ADOPT
     assert "On an empty repository none of the three is asked." in ADOPT
 
@@ -51,7 +53,7 @@ def test_adopt_provisions_what_the_first_slice_needs_and_rehearses_it() -> None:
     assert "**A key a declared type needs is never removed to quiet a gate.**" in ADOPT
     assert 'no rule leaves a config to "the change that brings" something' in ADOPT
     assert "`just start` and the address it prints" in ADOPT
-    assert 'scripts/ratchet_run.py" --no-timing guard-diff --root . --base HEAD' in ADOPT
+    assert "ratchet gate guard-diff --root . --base HEAD" in ADOPT
     assert "--root . --base HEAD` lists no guard path" in ADOPT
     assert 'Set the four to "none"' not in ADOPT
     assert "Slice one is the one step 11's design brief names. When the brief names none" in ADOPT
@@ -158,13 +160,11 @@ def test_a_split_plan_is_checked_before_drain_split_runs_it() -> None:
     too_large = FEATURE.split("## Too large: the agent splits it", 1)[1].split(" ## ", 1)[0]
     checked = (
         (
-            "run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode"
-            ' "${CLAUDE_PLUGIN_ROOT}/scripts/split.py" check <ticket> --plan <file>'
+            "run `ratchet split check <ticket> --plan <file>"
             " --root .`. It judges the plan as `split` will and files nothing."
         ),
         (
-            "run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode"
-            ' "${CLAUDE_PLUGIN_ROOT}/scripts/drain.py" split <ticket> --plan <file>'
+            "run `ratchet drain split <ticket> --plan <file>"
             " --root .`, only with a plan the check passed."
         ),
     )
@@ -230,12 +230,20 @@ def test_init_leaves_the_agent_skills_block_to_the_tracker_setup() -> None:
 
 
 def test_every_ratchet_skill_ends_with_the_route() -> None:
-    for name in ("init", "adopt", "safeguard", "architecture", "prune"):
+    for name in (
+        "init",
+        "adopt",
+        "safeguard",
+        "architecture",
+        "prune",
+        "feature",
+        "drain",
+        "upgrade",
+        "doctor",
+        "dispute",
+    ):
         text = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
-        assert 'scripts/ratchet_run.py" --no-timing route --root .' in text, name
-    for name in ("feature", "drain", "upgrade", "doctor", "dispute"):
-        text = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
-        assert 'scripts/route.py" --root .' in text, name
+        assert "ratchet route --root ." in text, name
 
 
 def test_the_safeguard_skill_asks_nothing_and_commits_as_the_gate_accepts() -> None:
@@ -253,7 +261,7 @@ def test_the_architecture_skill_asks_once_and_only_when_the_architecture_changes
     assert "**Assume** `architecture.holds`" in review
     assert review.count("**Ask**") == 1
     assert "**Ask** `architecture.change`" in review
-    assert 'scripts/ratchet_run.py" --no-timing triggers --root . --reviews' in review
+    assert "ratchet triggers --root . --reviews" in review
     for line in ("- Architecture review:", "- Outcome:", "- Decided: YYYY-MM-DD"):
         assert f"`{line}" in review, line
     assert commits.SUBJECT.match("docs(adr): architecture review for stored data")
@@ -559,15 +567,33 @@ CRITERIA_BODY = (
 )
 
 
+def _ratchet_shim(tmp_path: Path) -> Path:
+    shim_dir = tmp_path / "shim-bin"
+    shim_dir.mkdir(exist_ok=True)
+    shim = shim_dir / "ratchet"
+    shim.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -E -s -B"
+        f' {shlex.quote(str(SKILLS.parent / "scripts/ratchet_run.py"))} --no-timing "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return shim_dir
+
+
 def criteria_digest(command: str, body: str, tmp_path: Path) -> str:
     path = tmp_path / "ticket.md"
     path.write_bytes(body.encode("utf-8"))
     run = command.replace("<file>", str(path)).replace("<heading>", "## Acceptance criteria")
     bash = shutil.which("bash")
     assert bash
+    shim_dir = _ratchet_shim(tmp_path)
     done = subprocess.run(  # noqa: S603 # -- the page's own command, run on a file the test wrote
         [bash, "-c", run],
-        env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(SKILLS.parent)},
+        env={
+            **os.environ,
+            "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "CLAUDE_PLUGIN_ROOT": str(SKILLS.parent),
+        },
         capture_output=True,
         text=True,
         check=True,
@@ -631,7 +657,12 @@ def test_a_digest_command_that_cannot_run_is_not_read_as_changed_criteria(
         for name, value in os.environ.items()
         if name not in {"CLAUDE_PLUGIN_ROOT", "RATCHET_PLUGIN_DIR", "RATCHET_PLUGIN"}
     }
-    fallback_env = {**unset, "RATCHET_PLUGIN_DIR": str(SKILLS.parent)}
+    shim_dir = _ratchet_shim(tmp_path)
+    fallback_env = {
+        **unset,
+        "PATH": f"{shim_dir}{os.pathsep}/usr/bin:/bin",
+        "RATCHET_PLUGIN_DIR": str(SKILLS.parent),
+    }
     fallback = subprocess.run(  # noqa: S603 # -- the page's own command with fallback plugin env
         [bash, "-c", run],
         env=fallback_env,
@@ -641,7 +672,7 @@ def test_a_digest_command_that_cannot_run_is_not_read_as_changed_criteria(
         check=True,
     )
     assert re.fullmatch(r"[0-9a-f]{40}", fallback.stdout.strip())
-    empty_env = {**unset, "HOME": str(tmp_path)}
+    empty_env = {**unset, "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
     done = subprocess.run(  # noqa: S603 # -- the page's own command with no plugin copy present
         [bash, "-c", run],
         env=empty_env,
@@ -964,7 +995,7 @@ def test_adopt_binding_and_method_docs_cover_expect_tests_and_recorded_outputs()
     assert "expect-output" in pipeline_doc
     guards_doc = flat("method/guards.md")
     assert "expect-output" in guards_doc
-    assert "scripts/expect_outputs.py" in guards_doc
+    assert "ratchet expect-outputs" in guards_doc
 
 
 def test_the_safeguard_skill_requires_acceptance_criteria_on_filed_tickets() -> None:

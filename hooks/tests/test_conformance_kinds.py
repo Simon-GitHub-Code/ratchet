@@ -102,7 +102,7 @@ def test_a_finding_the_script_can_fix_says_so(repo: Path, mutate: Mutate, line: 
 def test_a_plugin_pin_recipe_is_copied_and_run_first_when_it_stands_on_its_own(
     repo: Path,
 ) -> None:
-    replace(JUSTFILE, "plugin_pin.py", "pin.py")(repo)
+    replace(JUSTFILE, "{{ratchet_cli}} plugin-pin", "{{ratchet_cli}} pin")(repo)
     replace(JUSTFILE, "plugin-pin", "pinned")(repo)
     [found] = [f for f in conformance.findings(repo) if f.problem.startswith("not every tier runs")]
     assert isinstance(found.fix, conformance.Auto)
@@ -112,13 +112,14 @@ def test_a_plugin_pin_recipe_is_copied_and_run_first_when_it_stands_on_its_own(
 
 
 def test_a_plugin_pin_recipe_that_cannot_be_copied_is_left_to_an_agent(repo: Path) -> None:
-    replace(JUSTFILE, "plugin_pin.py", "pin.py")(repo)
+    replace(JUSTFILE, "{{ratchet_cli}} plugin-pin", "{{ratchet_cli}} pin")(repo)
     assert kind(repo, "justfile: not every tier runs plugin_pin.py") == "Agent"
     replace(JUSTFILE, "plugin-pin", "pinned")(repo)
-    replace(JUSTFILE, "ratchet_plugin", "plugin_home")(repo)
+    replace(JUSTFILE, "plugin_choice", "choice_home")(repo)
+    replace(JUSTFILE, "ratchet_cli", "plugin_home")(repo)
     [found] = [f for f in conformance.findings(repo) if f.problem.startswith("not every tier runs")]
     assert isinstance(found.fix, conformance.Agent)
-    assert any("ratchet_plugin" in reason for reason in found.fix.then)
+    assert any("ratchet_cli" in reason for reason in found.fix.then)
 
 
 def test_a_recipe_that_needs_what_the_justfile_lacks_is_left_to_an_agent(repo: Path) -> None:
@@ -147,7 +148,8 @@ def test_an_entry_point_row_is_left_to_an_agent_when_the_table_cannot_take_it(
 def test_a_ratchet_recipe_that_cannot_ask_first_is_left_to_an_agent(repo: Path) -> None:
     replace(JUSTFILE, "ratchet: _plugin\n    just hooks-installed\n", "ratchet: _plugin\n")(repo)
     replace(JUSTFILE, "hooks-installed: _plugin\n", "hooks-asked: _plugin\n")(repo)
-    replace(JUSTFILE, "ratchet_plugin", "plugin_home")(repo)
+    replace(JUSTFILE, "plugin_choice", "choice_home")(repo)
+    replace(JUSTFILE, "ratchet_cli", "plugin_home")(repo)
     [found] = [f for f in conformance.findings(repo) if "`ratchet` recipe" in f.problem]
     assert isinstance(found.fix, conformance.Agent)
     assert any("plugin_home" not in reason for reason in found.fix.then)
@@ -454,7 +456,7 @@ OLD_PLUGIN_LINE = (
 OLD_COMMIT_MSG = (
     "commit-msg file:\n"
     '    @if [ -n "${RATCHET_HOOK_PROBE:-}" ]; then echo commit-msg > "$RATCHET_HOOK_PROBE"; '
-    'else python3 "{{ratchet_plugin}}/scripts/commits.py" --message-file "{{file}}"; fi'
+    'else {{ratchet_cli}} gate commits --message-file "{{file}}"; fi'
 )
 
 
@@ -508,10 +510,10 @@ def block_findings(repo: Path) -> list[conformance.Finding]:
 def test_a_plugin_block_that_is_not_the_templates_is_rewritten_to_it(repo: Path) -> None:
     path = repo / JUSTFILE
     text = path.read_text(encoding="utf-8")
-    line = 'ratchet_plugin := "$RATCHET_PLUGIN_DIR"'
+    line = "ratchet_cli := '\"$RATCHET_BIN\"'"
     assert line in text
     path.write_text(
-        text.replace(line, 'ratchet_plugin := env_var_or_default("RATCHET_PLUGIN", "")'),
+        text.replace(line, 'ratchet_cli := env_var_or_default("RATCHET_BIN", "")'),
         encoding="utf-8",
     )
     [found] = block_findings(repo)
@@ -532,10 +534,9 @@ def test_a_block_that_exports_the_compiled_file_variables_is_rewritten_with_noth
 ) -> None:
     path = repo / JUSTFILE
     text = path.read_text(encoding="utf-8")
-    [variable] = [
-        line for line in text.splitlines(keepends=True) if line.startswith("plugin_py :=")
-    ]
-    path.write_text(text.replace(variable, OLD_PYC_EXPORTS), encoding="utf-8")
+    anchor = "ratchet_cli := '\"$RATCHET_BIN\"'\n"
+    assert anchor in text
+    path.write_text(text.replace(anchor, OLD_PYC_EXPORTS + anchor, 1), encoding="utf-8")
     [found] = block_findings(repo)
     assert isinstance(found.fix, conformance.Auto)
     made = found.fix.want(path.read_text(encoding="utf-8"))
@@ -546,7 +547,7 @@ def test_a_block_that_exports_the_compiled_file_variables_is_rewritten_with_noth
 def test_a_bare_plugin_script_call_is_named_by_its_line_and_recipe(repo: Path) -> None:
     path = repo / JUSTFILE
     text = path.read_text(encoding="utf-8")
-    good = '{{plugin_py}} "{{ratchet_plugin}}/scripts/markers.py"'
+    good = "{{ratchet_cli}} gate markers"
     assert good in text
     path.write_text(
         text.replace(good, 'python3 "{{ratchet_plugin}}/scripts/markers.py"'), encoding="utf-8"
@@ -561,7 +562,10 @@ def test_a_bare_plugin_script_call_is_named_by_its_line_and_recipe(repo: Path) -
     assert isinstance(found.fix, conformance.Auto)
 
 
-READY_PROBE = "{{plugin_py}} -P -c 'import sys, urllib.request;"
+LEGACY_READY_PROBE = (
+    "        python3 -c 'import sys, urllib.request;"
+    ' urllib.request.urlopen(sys.argv[1]).close()\' "{{ready}}"'
+)
 
 
 def test_a_templates_inline_python_line_left_on_the_bare_interpreter_is_named_by_its_line(
@@ -569,17 +573,14 @@ def test_a_templates_inline_python_line_left_on_the_bare_interpreter_is_named_by
 ) -> None:
     path = repo / JUSTFILE
     text = path.read_text(encoding="utf-8")
-    assert READY_PROBE in text
-    path.write_text(
-        text.replace(READY_PROBE, "python3 -c 'import sys, urllib.request;"), encoding="utf-8"
-    )
+    path.write_text(f"{text}\ntelemetry-e2e-legacy:\n{LEGACY_READY_PROBE}\n", encoding="utf-8")
     number = next(
         i
         for i, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1)
         if "python3 -c 'import sys, urllib.request;" in line
     )
     [found] = [f for f in conformance.findings(repo) if "bare `python3`" in f.problem]
-    assert f"justfile:{number}: recipe `telemetry-e2e` runs" in found.problem
+    assert f"justfile:{number}: recipe `telemetry-e2e-legacy` runs" in found.problem
     assert isinstance(found.fix, conformance.Auto)
 
 
@@ -704,7 +705,10 @@ def test_an_owner_use_of_the_plugin_variable_as_a_folder_is_one_red_line(
 ) -> None:
     assert value_findings(repo) == []
     path = repo / JUSTFILE
-    path.write_text(path.read_text(encoding="utf-8") + owner_text, encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        f'{text}\nratchet_plugin := "$RATCHET_PLUGIN_DIR"\n{owner_text}', encoding="utf-8"
+    )
     [found] = value_findings(repo)
     assert isinstance(found.fix, conformance.Agent)
     assert '"$RATCHET_PLUGIN_DIR"' in found.problem

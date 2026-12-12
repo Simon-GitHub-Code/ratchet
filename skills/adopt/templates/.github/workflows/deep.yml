@@ -26,9 +26,11 @@ jobs:
         with: { sparse-checkout: "justfile\ndocs/process/binding.md\nquality/", sparse-checkout-cone-mode: false }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - id: shards
         run: |
-          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --deep --output "$GITHUB_OUTPUT"
+          "$RATCHET_BIN" ci jobs --deep --output "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .ratchet/bite-timing.jsonl
@@ -37,7 +39,7 @@ jobs:
             bite-timing-${{ runner.os }}-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: bite-timing, path: .ratchet/bite-timing.jsonl, if-no-files-found: ignore }
-      - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --shard-check "${{ steps.shards.outputs.count }}" --timing .ratchet/bite-timing.jsonl
+      - run: '"$RATCHET_BIN" bite --shard-check "${{ steps.shards.outputs.count }}" --timing .ratchet/bite-timing.jsonl'
   tier2:
     if: needs.shape.outputs.tier2 != '[]'
     runs-on: ubuntu-latest
@@ -52,6 +54,8 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -62,7 +66,7 @@ jobs:
           restore-keys: |
             tier2-${{ runner.os }}-${{ matrix.gate }}-
       - { name: "bind: toolchain setup, pinned, with the setup action's own cache on", run: exit 1 }
-      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}" --tier tier2 --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"
+      - run: '"$RATCHET_BIN" ci budget "${{ matrix.gate }}" --tier tier2 --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with: { name: "timing-${{ matrix.gate }}", path: .ratchet/timing.jsonl }
@@ -81,6 +85,8 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -95,7 +101,7 @@ jobs:
         continue-on-error: true
         with: { name: bite-timing, path: .ratchet }
       - { name: "bind: toolchain setup, pinned, with the setup action's own cache on", run: exit 1 }
-      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}" --tier tier2 --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"
+      - run: '"$RATCHET_BIN" ci budget "${{ matrix.gate }}" --tier tier2 --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"'
         env:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ needs.shape.outputs.count }}
@@ -121,12 +127,14 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         continue-on-error: true
         with: { pattern: "timing-bite-all-*", path: .ratchet/bite-timings }
       - id: merge-timing
         run: |
-          python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --merge-timing .ratchet/bite-timings --out .ratchet/bite-timing.jsonl
+          "$RATCHET_BIN" bite --merge-timing .ratchet/bite-timings --out .ratchet/bite-timing.jsonl
           if [ -s .ratchet/bite-timing.jsonl ]; then echo "has_timing=true" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         if: steps.merge-timing.outputs.has_timing == 'true'
@@ -139,5 +147,5 @@ jobs:
             success:success:success|success:success:skipped|success:skipped:success|success:skipped:skipped) state=green ;;
           esac
           (gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/deep.yml/runs" -f "branch=$DEFAULT_BRANCH" -f per_page=100 || true) \
-            | python3 "$RATCHET_PLUGIN/scripts/forge_runs.py" speaks --tip "origin/$DEFAULT_BRANCH" --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --state "$state" >> "$GITHUB_STEP_SUMMARY"
+            | "$RATCHET_BIN" ci forge-runs speaks --tip "origin/$DEFAULT_BRANCH" --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --state "$state" >> "$GITHUB_STEP_SUMMARY"
           gh workflow run merge.yml --ref "$DEFAULT_BRANCH" || echo "::warning::merge.yml could not be dispatched"

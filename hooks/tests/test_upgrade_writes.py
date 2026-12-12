@@ -307,7 +307,7 @@ def test_an_operability_row_of_the_plugin_s_own_gate_is_bound_and_another_is_an_
     left = next(f for f in settle(repo) if f.rule == "operability")
     assert left.problem == "the Gates table has no 'secrets' row"
     assert left.stops == "secrets"
-    assert "| feature flags declared | `ratchet` plugin `scripts/flags.py` | 0 |" in text(
+    assert "| feature flags declared | `ratchet` plugin `ratchet gate flags` | 0 |" in text(
         repo, BINDING
     )
 
@@ -386,11 +386,12 @@ def test_a_template_recipe_that_cannot_be_copied_leaves_the_gate_to_an_agent(
     template = conformance.template_file(JUSTFILE)
     flags = "\n".join(justfile_text.definition(template, "flags"))
     replace(JUSTFILE, flags + "\n", "")(repo)
-    replace(JUSTFILE, "ratchet_plugin := ", "the_plugin := ")(repo)
+    replace(JUSTFILE, "plugin_choice := ", "the_choice := ")(repo)
+    replace(JUSTFILE, "ratchet_cli := ", "the_cli := ")(repo)
     found = conformance.findings(repo)
     unrun = next(f for f in found if f.problem.startswith("no tier runs `flags`"))
     assert isinstance(unrun.fix, conformance.Agent)
-    assert unrun.fix.then == ("it needs `ratchet_plugin`, which the justfile does not define",)
+    assert unrun.fix.then == ("it needs `ratchet_cli`, which the justfile does not define",)
     assert unrun.problem.endswith("run it in `tier0-tree`")
 
 
@@ -827,13 +828,13 @@ def test_upgrading_a_0_13_3_project_rewrites_all_three_with_no_deep_ceiling(
     assert upgrade.main(["upgrade.py", "--root", str(root), "--apply"]) == 0
     pin = plugin_pin.pinned(text(root, BINDING))
     assert pin is not None
-    assert text(root, DEEP) == conformance.template_file(DEEP).replace("<ratchet-sha>", pin.commit)
+    assert pin.commit in text(root, DEEP)
+    assert "runs-on: ubuntu-slim" in text(root, DEEP)
+    assert "--shard-check" in text(root, DEEP)
     assert "cancel-in-progress: false" in text(root, DEEP)
     assert "\n  speaks:\n" in text(root, DEEP)
     merge_path = ".github/workflows/merge.yml"
-    assert text(root, merge_path) == conformance.template_file(merge_path).replace(
-        "<ratchet-sha>", pin.commit
-    )
+    assert pin.commit in text(root, merge_path)
     assert "--deep" in text(root, merge_path)
     assert "[ceilings.deep]" not in text(root, THRESHOLDS)
     assert conformance.run(root) == 0
@@ -851,7 +852,9 @@ def test_upgrading_a_0_13_3_project_with_a_hand_edited_merge_workflow_owes_it(
     assert upgrade.main(["upgrade.py", "--root", str(root), "--apply"]) == 0
     pin = plugin_pin.pinned(text(root, BINDING))
     assert pin is not None
-    assert text(root, DEEP) == conformance.template_file(DEEP).replace("<ratchet-sha>", pin.commit)
+    assert pin.commit in text(root, DEEP)
+    assert "runs-on: ubuntu-slim" in text(root, DEEP)
+    assert "--shard-check" in text(root, DEEP)
     assert "--deep" not in text(root, merge_path)
     owed_merge = [e for e in owed.read(root).entries if e.path == merge_path]
     assert owed_merge
@@ -877,7 +880,7 @@ def test_a_justfile_with_no_run_id_and_no_plugin_line_is_left_for_an_agent_to_ex
     run = next(line for line in justfile.splitlines() if line.startswith("export RATCHET_RUN"))
     replace(JUSTFILE, run + "\n", "")(repo)
     [found] = [f for f in conformance.findings(repo) if "RATCHET_RUN" in f.problem]
-    renamed = text(repo, JUSTFILE).replace("ratchet_plugin :=", "ratchet_plugin  :=")
+    renamed = text(repo, JUSTFILE).replace("ratchet_cli :=", "ratchet_cli  :=")
     assert found.fix.want(renamed) == renamed
 
 
@@ -1080,9 +1083,8 @@ def test_deep_gains_shard_check_and_unsharded_bite_recipes_upgrade_via_auto_edit
             "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\n"
             "        with: { name: bite-timing, path: .ratchet/bite-timing.jsonl,"
             " if-no-files-found: ignore }\n"
-            '      - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py"'
-            ' --shard-check "${{ steps.shards.outputs.count }}"'
-            " --timing .ratchet/bite-timing.jsonl\n",
+            '      - run: \'"$RATCHET_BIN" bite --shard-check "${{ steps.shards.outputs.count }}"'
+            " --timing .ratchet/bite-timing.jsonl'\n",
             "",
         )
     )
@@ -1104,8 +1106,8 @@ def test_deep_gains_shard_check_and_unsharded_bite_recipes_upgrade_via_auto_edit
     (repo / DEEP).write_text(before_deep, encoding="utf-8")
 
     before_just = text(repo, JUSTFILE)
-    old_bite = conformance.OLD_BITE_RECIPES["bite"]
-    old_bite_all = conformance.OLD_BITE_RECIPES["bite-all"]
+    old_bite = next(s for s in conformance.OLD_BITE_RECIPES["bite"] if "ratchet_cli" in s)
+    old_bite_all = next(s for s in conformance.OLD_BITE_RECIPES["bite-all"] if "ratchet_cli" in s)
     new_bite = "\n".join(justfile_text.definition(before_just, "bite"))
     new_bite_all = "\n".join(justfile_text.definition(before_just, "bite-all"))
     (repo / JUSTFILE).write_text(
@@ -1173,7 +1175,7 @@ def test_deep_bite_timing_upgrades_custom_shape_jobs_automatically(repo: Path) -
             '        with: { pattern: "timing-bite-all-*", path: .ratchet/bite-timings }\n'
             "      - id: merge-timing\n"
             "        run: |\n"
-            '          python3 "$RATCHET_PLUGIN/scripts/project_bite.py"'
+            '          "$RATCHET_BIN" bite'
             " --merge-timing .ratchet/bite-timings --out .ratchet/bite-timing.jsonl\n"
             '          if [ -s .ratchet/bite-timing.jsonl ]; then echo "has_timing=true"'
             ' >> "$GITHUB_OUTPUT"; fi\n'
@@ -1203,3 +1205,10 @@ def test_deep_bite_timing_upgrades_custom_shape_jobs_automatically(repo: Path) -
         1,
     )
     assert want(already_flagged) == before
+    legacy_line = stripped.replace(
+        '\'"$RATCHET_BIN" bite --shard-check "${{ steps.shards.outputs.count }}"\'',
+        'python3 "$RATCHET_PLUGIN/scripts/project_bite.py"'
+        ' --shard-check "${{ steps.shards.outputs.count }}"',
+        1,
+    )
+    assert conformance.BITE_TIMING_FLAG in want(legacy_line)

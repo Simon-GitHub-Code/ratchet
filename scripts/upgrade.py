@@ -298,10 +298,13 @@ def _has_bound_build(justfile: str) -> bool:
 
 def _needs_adr0097(justfile: str) -> bool:
     code = justfile_text.code_of(justfile)
-    needs_fuzz = justfile_text.defines_recipe(justfile, "fuzz") and not justfile_text.runs(
-        justfile, "fuzz", "parser_fuzz.py"
+    needs_fuzz = justfile_text.defines_recipe(justfile, "fuzz") and not (
+        justfile_text.runs(justfile, "fuzz", "parser_fuzz.py")
+        or justfile_text.runs(justfile, "fuzz", "parser-fuzz")
     )
-    needs_oracle = "coverage_groups.py" in code and "--check-unrecorded" not in code
+    needs_oracle = (
+        "coverage_groups.py" in code or "coverage-groups" in code
+    ) and "--check-unrecorded" not in code
     return needs_fuzz or needs_oracle
 
 
@@ -530,7 +533,8 @@ def _v028_opt_ins(sandbox: Path, justfile: str) -> list[tuple[str, str]]:
 def _v023_opt_ins(binding: str, justfile: str) -> list[tuple[str, str]]:
     opt_ins: list[tuple[str, str]] = []
     code = justfile_text.code_of(justfile)
-    if "scripts/report.py" in code and "--reuse-tree" not in code:
+    uses_report = "scripts/report.py" in code or "ci report" in code
+    if uses_report and "--reuse-tree" not in code:
         opt_ins.append(
             (
                 "Local shared-report reuse (`report.py --reuse-tree`)",
@@ -542,8 +546,10 @@ def _v023_opt_ins(binding: str, justfile: str) -> list[tuple[str, str]]:
                 ),
             )
         )
-    if "scripts/gate_cache.py" not in code and justfile_text.defines_variable(
-        justfile, "tier0_gates"
+    if (
+        "scripts/gate_cache.py" not in code
+        and "ci gate-cache" not in code
+        and justfile_text.defines_variable(justfile, "tier0_gates")
     ):
         opt_ins.append(
             (
@@ -556,8 +562,9 @@ def _v023_opt_ins(binding: str, justfile: str) -> list[tuple[str, str]]:
             )
         )
     if (
-        "scripts/report.py" in code
+        uses_report
         and "scripts/junit_slice.py" not in code
+        and "quality junit-slice" not in code
         and "## Shared reports" in binding
     ):
         opt_ins.append(

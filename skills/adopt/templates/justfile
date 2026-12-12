@@ -2,93 +2,31 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 plugin_choice := ```
     [ -n "${RATCHET_HOOK_PROBE:-}" ] && exit 0
-    pin_line=$(sed -n 's/^- Ratchet plugin: \([^ ]*\) at [0-9a-f]\{40\} tree \([0-9a-f]\{40\}\)[ \t\r]*$/\1 \2/p' docs/process/binding.md 2>/dev/null | head -n 1 || true)
-    want_ver=${pin_line%% *}; want=${pin_line#* }; [ "$want_ver" = "$pin_line" ] && { want_ver=; want=; }
-    checked=${RATCHET_PLUGIN_CHECKED:-}
-    rec=${RATCHET_PLUGIN:-}; file=0
-    if [ -n "$want" ] && [ "${checked:0:41}" = "D$want" ] && [ "${checked:41:1}" = " " ]; then rec=${checked:42}
-    elif [ -z "$rec" ]; then common=$(git rev-parse --git-common-dir 2>/dev/null) && rec=$(cat "$common/ratchet-plugin" 2>/dev/null) || rec=; file=1; fi
-    [ -n "$rec" ] || exit 0
-    rec=${rec%/}
-    treeof() {
-      python3 -I - "$1" 2>/dev/null <<-'PY'
-	import hashlib, os, stat, sys
-	def h(kind, body): return hashlib.sha1(b"%s %d\0" % (kind, len(body)) + body).digest()
-	def walk(folder, rel):
-	    out = []
-	    for name in os.listdir(folder):
-	        path = rel + name
-	        if path in (".git", ".claude-plugin/commit", ".in_use", ".orphaned_at", "package-lock.json", "hooks.json", "plugin.json", "hooks/hooks.json", "skills/init/templates/CLAUDE.md") or name == "__pycache__": continue
-	        full = os.path.join(folder, name); mode = os.lstat(full).st_mode; raw = os.fsencode(name)
-	        if stat.S_ISLNK(mode): out.append((raw, b"120000", h(b"blob", os.fsencode(os.readlink(full)))))
-	        elif stat.S_ISDIR(mode):
-	            sub = walk(full, path + "/")
-	            if sub: out.append((raw + b"/", b"40000", sub))
-	        elif stat.S_ISREG(mode):
-	            with open(full, "rb") as handle: out.append((raw, b"100755" if mode & stat.S_IXUSR else b"100644", h(b"blob", handle.read())))
-	    return h(b"tree", b"".join(kind + b" " + raw.rstrip(b"/") + b"\0" + digest for raw, kind, digest in sorted(out))) if out else None
-	print((walk(sys.argv[1], "") or h(b"tree", b"")).hex())
-	PY
-    }
-    if [ -z "$want" ]; then printf 'Rdocs/process/binding.md pins no tree id, so the plugin at %s cannot be checked: upgrade this project with `python3 %s/scripts/upgrade.py --apply`' "$rec" "$rec"; exit 0; fi
-    have=$(treeof "$rec") || have=
-    if [ "$have" = "$want" ]; then printf 'D%s %s' "$want" "$rec"; exit 0; fi
-    if [ "$file" = 1 ]; then
-      safe_ver=; case "$want_ver" in ""|.|..|*/*) ;; *) safe_ver=$want_ver ;; esac
-      roots=("${rec%/*}" "${RATCHET_VERSIONS_DIR:-${HOME:+${HOME}/.ratchet/versions}}" "${CLAUDE_CONFIG_DIR:+${CLAUDE_CONFIG_DIR}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.claude/plugins/cache/ratchet/ratchet}" "${CODEX_HOME:+${CODEX_HOME}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.codex/plugins/cache/ratchet/ratchet}")
-      if [ -n "$safe_ver" ]; then
-        for root in "${roots[@]}"; do
-          [ -n "$root" ] && [ -d "$root" ] || continue
-          direct="$root/$safe_ver"
-          [ "$direct" != "$rec" ] && [ -f "$direct/.claude-plugin/plugin.json" ] && [ "$(treeof "$direct" || true)" = "$want" ] && { printf 'D%s %s' "$want" "$direct"; exit 0; }
-        done
-      fi
-      for root in "${roots[@]}"; do
-        [ -n "$root" ] && [ -d "$root" ] || continue
-        for sibling in "$root"/*/; do
-          sibling=${sibling%/}
-          [ "$sibling" != "$rec" ] && [ "$sibling" != "$root/$safe_ver" ] && [ -f "$sibling/.claude-plugin/plugin.json" ] && [ "$(treeof "$sibling" || true)" = "$want" ] && { printf 'D%s %s' "$want" "$sibling"; exit 0; }
-        done
-      done
+    if [ -n "${RATCHET_BIN:-}" ] && [ -f "$RATCHET_BIN" ] && [ -x "$RATCHET_BIN" ]; then
+      printf '%s' "$RATCHET_BIN"; exit 0
     fi
-    if [ ! -d "$rec" ]; then printf 'Rthe plugin at %s is gone, and no copy on disk has the tree %s that docs/process/binding.md pins: install the plugin release the pin names, then start an agent session here once, or set RATCHET_PLUGIN to its folder' "$rec" "$want"; exit 0; fi
-    printf 'Rthe plugin at %s is tree %s, not the %s that docs/process/binding.md pins, and no copy on disk matches: upgrade this project with `python3 %s/scripts/upgrade.py --apply`, or install the plugin release the pin names' "$rec" "${have:-unreadable}" "$want" "$rec"
+    rec=${RATCHET_PLUGIN:-}
+    if [ -z "$rec" ]; then
+      common=$(git rev-parse --git-common-dir 2>/dev/null) && rec=$(cat "$common/ratchet-plugin" 2>/dev/null) || rec=
+    fi
+    rec=${rec%/}
+    if [ -n "$rec" ] && [ -x "$rec/hooks/ratchet-hook.sh" ]; then
+      resolved=$(CLAUDE_PLUGIN_ROOT="$rec" "$rec/hooks/ratchet-hook.sh" --resolve 2>/dev/null) && [ -n "$resolved" ] && { printf '%s' "$resolved"; exit 0; }
+    fi
+    for root in "${RATCHET_VERSIONS_DIR:-${HOME:+${HOME}/.ratchet/versions}}" "${CLAUDE_CONFIG_DIR:+${CLAUDE_CONFIG_DIR}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.claude/plugins/cache/ratchet/ratchet}" "${CODEX_HOME:+${CODEX_HOME}/plugins/cache/ratchet/ratchet}" "${HOME:+${HOME}/.codex/plugins/cache/ratchet/ratchet}"; do
+      [ -n "$root" ] && [ -d "$root" ] || continue
+      for candidate in "$root"/*/hooks/ratchet-hook.sh; do
+        [ -x "$candidate" ] || continue
+        resolved=$(CLAUDE_PLUGIN_ROOT="${candidate%/hooks/ratchet-hook.sh}" "$candidate" --resolve 2>/dev/null) && [ -n "$resolved" ] && { printf '%s' "$resolved"; exit 0; }
+      done
+    done
+    found=$(command -v ratchet 2>/dev/null || true)
+    if [ -n "$found" ] && [ -f "$found" ] && [ -x "$found" ]; then
+      printf '%s' "$found"; exit 0
+    fi
 ```
-plugin_tree := replace_regex(plugin_choice, '(?s)^R.*|^D([0-9a-f]{40}) .*', '$1')
-plugin_pyc := ```
-    d=${TMPDIR:-/tmp}/ratchet-pyc-$(id -u)
-    if [ "${RATCHET_PYC_PREFIX:-}" = "O$d" ]; then printf '%s' "$RATCHET_PYC_PREFIX"; exit 0; fi
-    mkdir -m 700 -- "$d" 2>/dev/null || true
-    privately() {
-      python3 -I - "$1" 2>/dev/null <<-'PY'
-	import os, pwd, stat, sys
-	try: found = os.lstat(sys.argv[1])
-	except OSError: print("Rnot there and cannot be made"); sys.exit()
-	if stat.S_ISLNK(found.st_mode): print("Ra link")
-	elif not stat.S_ISDIR(found.st_mode): print("Rnot a folder")
-	elif found.st_uid != os.getuid():
-	    try: owner = pwd.getpwuid(found.st_uid).pw_name
-	    except KeyError: owner = str(found.st_uid)
-	    print("Rowned by " + owner)
-	elif found.st_mode & 0o022: print("Rmode %o" % stat.S_IMODE(found.st_mode))
-	else: print("O")
-	PY
-    }
-    verdict=$(privately "$d") || verdict=
-    if [ "$verdict" = O ]; then printf 'O%s' "$d"; exit 0; fi
-    case "$verdict" in R?*) why=${verdict#R} ;; *) why="not checked, since the check did not answer" ;; esac
-    printf 'Rplugin: compiled files are not cached, since %s is %s, so every plugin script compiles from source on each start; remove %s and the next run makes a private one' "$d" "$why" "$d"
-```
-plugin_pyc_ok := if plugin_tree == "" { "" } else { replace_regex(plugin_pyc, '(?s)^R.*|^O', '') }
-export RATCHET_PYC_PREFIX := if plugin_pyc_ok == "" { "" } else { "O" + plugin_pyc_ok }
-pyc_said := env_var_or_default("RATCHET_PYC_SAID", "")
-export RATCHET_PYC_SAID := "1"
-export RATCHET_PYC_NOTE := if plugin_tree == "" { "" } else if pyc_said != "" { "" } else { replace_regex(plugin_pyc, '(?s)^O.*|^R', '') }
-plugin_py := if plugin_pyc_ok == "" { "python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode" } else { "python3 -E -s -X " + quote("pycache_prefix=" + plugin_pyc_ok + "/" + plugin_tree) }
-export RATCHET_PLUGIN_DIR := replace_regex(plugin_choice, '(?s)^R.*|^D[0-9a-f]{40} ', '')
-export RATCHET_PLUGIN_REFUSAL := replace_regex(plugin_choice, '(?s)^D.*|^R', '')
-export RATCHET_PLUGIN_CHECKED := replace_regex(plugin_choice, '(?s)^R.*', '')
-ratchet_plugin := "$RATCHET_PLUGIN_DIR"
+export RATCHET_BIN := plugin_choice
+ratchet_cli := '"$RATCHET_BIN"'
 export RATCHET_RUN := env_var_or_default("RATCHET_RUN", uuid())
 
 boot := "bind: the command that builds and starts the deliverable in the foreground, such as ./server --host {host} --port {port}"
@@ -96,9 +34,9 @@ ready := "bind: the URL that answers once it is up, such as http://127.0.0.1:{po
 boot_timeout := "30"
 listens := "none"
 service := "bind: the service.name every signal carries"
-booted := plugin_py + ' "' + ratchet_plugin + '/scripts/with_service.py" --boot ' + quote(boot) + ' --ready ' + quote(ready) + ' --timeout ' + boot_timeout + if listens == "none" { "" } else { ' --listens ' + quote(listens) }
+booted := ratchet_cli + ' ci with-service --boot ' + quote(boot) + ' --ready ' + quote(ready) + ' --timeout ' + boot_timeout + if listens == "none" { "" } else { ' --listens ' + quote(listens) }
 
-flags_on := "bind: NAME=VALUE, the flag seam's override with each key of flags.py --temporary on"
+flags_on := "bind: NAME=VALUE, the flag seam's override with each key of ratchet gate flags --temporary on"
 probed := booted + ' --env "' + flags_on + '"'
 
 shard := env_var_or_default("SHARD", "1")
@@ -149,10 +87,10 @@ hook_jobs := RATCHET_HOOK_JOBS
 
 alone := "--alone mutation test-stability"
 
-parallel := plugin_py + ' "' + ratchet_plugin + '/scripts/parallel.py" --runner "' + just_executable() + '" --report .ratchet/timing.jsonl --jobs ' + jobs + ' ' + alone
-hook_parallel := plugin_py + ' "' + ratchet_plugin + '/scripts/parallel.py" --runner "' + just_executable() + '" --report .ratchet/timing.jsonl --jobs ' + hook_jobs + ' ' + alone
+parallel := ratchet_cli + ' check --runner "' + just_executable() + '" --report .ratchet/timing.jsonl --jobs ' + jobs + ' ' + alone
+hook_parallel := ratchet_cli + ' check --runner "' + just_executable() + '" --report .ratchet/timing.jsonl --jobs ' + hook_jobs + ' ' + alone
 
-changed := plugin_py + ' "' + ratchet_plugin + '/scripts/changed.py"'
+changed := ratchet_cli + ' ci changed'
 
 install:
     @true
@@ -165,11 +103,10 @@ comments-list *files:
 
 [no-exit-message]
 _plugin:
-    @if [ -n "${RATCHET_PYC_NOTE:-}" ]; then printf '%s\n' "$RATCHET_PYC_NOTE" >&2; fi; if [ -n "${RATCHET_PLUGIN_REFUSAL:-}" ]; then printf '%s\n' "$RATCHET_PLUGIN_REFUSAL"; exit 1; fi; if [ -z "${RATCHET_PLUGIN_DIR:-}" ]; then echo "no plugin recorded for this repository: start an agent session here once, or set RATCHET_PLUGIN to the plugin's folder"; exit 1; fi
+    @if [ -z "${RATCHET_BIN:-}" ] || [ ! -f "$RATCHET_BIN" ] || [ ! -x "$RATCHET_BIN" ]; then echo "no compiled ratchet binary found: set RATCHET_BIN, install ratchet on PATH, or start an agent session here once"; exit 1; fi
 
 plugin-pin: _plugin
-    @test -f "{{ratchet_plugin}}/scripts/plugin_pin.py" || { echo "plugin-pin: no Ratchet plugin at $RATCHET_PLUGIN_DIR, or one older than the pin check; set RATCHET_PLUGIN to a checkout of the commit docs/process/binding.md pins"; exit 1; }
-    @{{plugin_py}} "{{ratchet_plugin}}/scripts/plugin_pin.py"
+    @{{ratchet_cli}} plugin-pin
 
 tier0: plugin-pin
     {{parallel}} {{serial0}} -- {{tier0_gates}}
@@ -186,7 +123,7 @@ pre-commit:
 
 [no-exit-message]
 commit-msg file:
-    @if [ -n "${RATCHET_HOOK_PROBE:-}" ]; then echo commit-msg > "$RATCHET_HOOK_PROBE"; else just _plugin; {{plugin_py}} "{{ratchet_plugin}}/scripts/commits.py" --message-file "{{file}}"; fi
+    @if [ -n "${RATCHET_HOOK_PROBE:-}" ]; then echo commit-msg > "$RATCHET_HOOK_PROBE"; else just _plugin; {{ratchet_cli}} gate commits --message-file "{{file}}"; fi
 
 tier1: plugin-pin
     {{parallel}} {{serial1}} -- {{tier1_gates}}
@@ -195,7 +132,7 @@ tier2: plugin-pin
     {{parallel}} {{serial2}} -- {{tier2_gates}}
 
 ci-job name: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/ci_jobs.py" --run {{name}} --jobs {{jobs}} --report .ratchet/timing.jsonl
+    {{ratchet_cli}} ci jobs --run {{name}} --jobs {{jobs}} --report .ratchet/timing.jsonl
 
 check: plugin-pin
     {{parallel}} --budget loop --first {{tier0_gates}} {{serial0}} {{serial1}} -- {{tier0_gates}} {{tier1_gates}}
@@ -210,70 +147,70 @@ check-deep: plugin-pin
     {{parallel}} --first {{tier0_gates}} {{serial0}} {{serial1}} {{serial2}} -- {{tier0_gates}} {{tier1_gates}} {{tier2_gates}}
 
 ratchet-lowered: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/lowered.py"
+    {{ratchet_cli}} gate ratchet-lowered
 
 guard-diff: _plugin
-    {{plugin_py}} -P -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from ratchet_guards import diff; sys.exit(diff.main())' "{{ratchet_plugin}}/hooks" --root . || true
+    {{ratchet_cli}} gate guard-diff --root . || true
 
 settings-check: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/settings_rules.py" --check
+    {{ratchet_cli}} gate settings --check
 
 settings: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/settings_rules.py" --write
+    {{ratchet_cli}} gate settings --write
 
 conformance: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/conformance.py" .
+    {{ratchet_cli}} conformance --root .
 
 triggers *flags: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/triggers.py" {{flags}}
+    {{ratchet_cli}} triggers {{flags}}
 
 incidents: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/conformance.py" --incidents .
+    {{ratchet_cli}} conformance --incidents --root .
 
 budget key *flags: _plugin
-    cmd=({{plugin_py}} "{{ratchet_plugin}}/scripts/budget.py" {{key}} --report .ratchet/timing.jsonl {{flags}}); case " {{flags}} " in *" --set "*|*" --set="*|*" -- "*) ;; *) cmd+=(-- just {{key}}) ;; esac; "${cmd[@]}"
+    cmd=({{ratchet_cli}} ci budget {{key}} --report .ratchet/timing.jsonl {{flags}}); case " {{flags}} " in *" --set "*|*" --set="*|*" -- "*) ;; *) cmd+=(-- just {{key}}) ;; esac; "${cmd[@]}"
 
 merge-ready *flags: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/merge_ready.py" {{flags}}
+    {{ratchet_cli}} merge-ready {{flags}}
 
 merge branch: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/merge.py" "{{branch}}"
+    {{ratchet_cli}} merge "{{branch}}"
 
 ratchet: _plugin
     just hooks-installed
     @echo "bind: run the suites with a Cobertura or LCOV report, named in --report below, then the mutation run"; exit 1
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/coverage_groups.py" --report coverage.xml --write
+    {{ratchet_cli}} quality coverage-groups --report coverage.xml --write
     just snapshots
 
 hooks-installed: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/hooks_installed.py"
+    {{ratchet_cli}} gate hooks-installed
 
 hooks-install: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/hooks_install.py"
+    {{ratchet_cli}} gate hooks-install
 
 snapshots: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/snapshots.py" --write
+    {{ratchet_cli}} gate snapshots --write
 
 snapshots-check: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/snapshots.py" --check
+    {{ratchet_cli}} gate snapshots --check
 
 suppressions: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/suppressions.py"
+    {{ratchet_cli}} gate suppressions
 
 suppressions-staged: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/suppressions.py" --staged
+    {{ratchet_cli}} gate suppressions --staged
 
 comments *options: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/comments.py" --files | xargs -0 -r just comments-list | {{plugin_py}} "{{ratchet_plugin}}/scripts/comments.py" --changed {{options}}
+    {{ratchet_cli}} gate comments --files | xargs -0 -r just comments-list | {{ratchet_cli}} gate comments --changed {{options}}
 
 flags: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/flags.py"
+    {{ratchet_cli}} gate flags
 
 flags-expired: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/flags.py" --expired
+    {{ratchet_cli}} gate flags --expired
 
 commits: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/commits.py"
+    {{ratchet_cli}} gate commits
 
 fmt:
     @echo "bind: formatter in write mode (auto-format the tree)"; exit 1
@@ -300,42 +237,42 @@ secrets:
     @echo "bind: secret scanner over the tree"; exit 1
 
 pins: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/pins.py"
+    {{ratchet_cli}} gate pins
     @echo "bind: lockfile matches manifest, no floating range (the stack's lock --check)"; exit 1
 
 limits:
     @echo "bind: complexity, nesting, LCOM4 cohesion, efferent coupling, and parameter-count rules plus fitness test, numbers from the binding's Limits"; exit 1
 
 markers: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/markers.py"
+    {{ratchet_cli}} gate markers
 
 markers-staged: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/markers.py" --staged
+    {{ratchet_cli}} gate markers --staged
 
 prose: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/prose.py"
+    {{ratchet_cli}} gate prose
 
 suite-report:
     @echo "bind: the whole suite once, on every core, under the coverage tool: test_runner with the runner's shard flags, shard {{shard}} of {{shards}}, writing the paths the binding's Shared reports row names; red when none is collected"; exit 1
 
 test:
-    @echo "bind: through report.py --reader test; red when the suite run failed or collected none"; exit 1
+    @echo "bind: through ratchet ci report --reader test; red when the suite run failed or collected none"; exit 1
 
 coverage: _plugin
-    @echo "bind: judge the coverage report that report.py --reader coverage prints, passed as --report below"; exit 1
-    report="$({{plugin_py}} "{{ratchet_plugin}}/scripts/report.py" suite --reader coverage --path 'bind: the coverage report path, as the suite row of ## Shared reports lists it')" && {{plugin_py}} "{{ratchet_plugin}}/scripts/coverage_groups.py" --report "$report" --check-unrecorded
+    @echo "bind: judge the coverage report that ratchet ci report --reader coverage prints, passed as --report below"; exit 1
+    report="$({{ratchet_cli}} ci report suite --reader coverage --path 'bind: the coverage report path, as the suite row of ## Shared reports lists it')" && {{ratchet_cli}} quality coverage-groups --report "$report" --check-unrecorded
 
 diff-coverage:
-    @echo "bind: through changed, every line and branch changed since {base} ran, read from the coverage report that report.py --reader diff-coverage prints"; exit 1
+    @echo "bind: through changed, every line and branch changed since {base} ran, read from the coverage report that ratchet ci report --reader diff-coverage prints"; exit 1
 
 test-counts:
-    @echo "bind: through changed, collected test count at head, read from the test results that report.py --reader test-counts prints, >= at {base}"; exit 1
+    @echo "bind: through changed, collected test count at head, read from the test results that ratchet ci report --reader test-counts prints, >= at {base}"; exit 1
 
 test-hygiene:
-    @echo "bind: fail on unexpected skipped tests (e.g. scripts/junit_slice.py --report <report.xml> --check-skipped) and assertion-free tests; or later: code:source"; exit 1
+    @echo "bind: fail on unexpected skipped tests (e.g. ratchet quality junit-slice --report <report.xml> --check-skipped) and assertion-free tests; or later: code:source"; exit 1
 
 mutation-changed:
-    @echo "bind: through changed, mutate the lines changed since {base} using mutation_survivors.py --changed --ranges (or --changed by file where the tool cannot take line ranges), with the `mutation_incremental` option added to the tool's command, shard {{shard}} of {{shards}}; convert its outcomes to the JSON lines mutation_survivors.py --tool <name> --mutants <file> --only ... reads, and judge them with it: zero unregistered survivors"; exit 1
+    @echo "bind: through changed, mutate the lines changed since {base} using ratchet quality mutation-survivors --changed --ranges (or --changed by file where the tool cannot take line ranges), with the `mutation_incremental` option added to the tool's command, shard {{shard}} of {{shards}}; convert its outcomes to the JSON lines ratchet quality mutation-survivors --tool <name> --mutants <file> --only ... reads, and judge them with it: zero unregistered survivors"; exit 1
 
 contracts-check:
     @echo "bind: regenerate contract artefacts and diff"; exit 1
@@ -362,22 +299,22 @@ telemetry:
     @echo "bind: the telemetry tests against an in-memory exporter; red when there are none"; exit 1
 
 flag-states:
-    @echo "bind: for each key of flags.py --changed, the suite with the flag forced off, then on; no run when no flag changed"; exit 1
+    @echo "bind: for each key of ratchet gate flags --changed, the suite with the flag forced off, then on; no run when no flag changed"; exit 1
 
 load-smoke: _plugin
-    {{probed}} -- {{plugin_py}} "{{ratchet_plugin}}/scripts/load_smoke.py" --url "bind: METHOD URL STATUS BODY of a route worth overlapping, on port {port}"
+    {{probed}} -- {{ratchet_cli}} quality load-smoke --url "bind: METHOD URL STATUS BODY of a route worth overlapping, on port {port}"
 
 amplification-bounds:
     @echo "bind: assert list and batch paths stay within bounded storage and outbound call counts; red when no path is checked; or later: code:entry-point and code:stored-format"; exit 1
 
 bite: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/project_bite.py" --changed --shard "${SHARD:-1}/${SHARDS:-1}"
+    {{ratchet_cli}} bite --changed --shard "${SHARD:-1}/${SHARDS:-1}"
 
 tests-changed *suites: _plugin
-    {{changed}} -- {{plugin_py}} "{{ratchet_plugin}}/scripts/changed_tests.py" --base {base} {{suites}}
+    {{changed}} -- {{ratchet_cli}} quality changed-tests --base {base} {{suites}}
 
 test-stability-changed:
-    @echo "bind: run changed test files shuffled through scripts/test_stability.py --changed -- <runner with {seed}> (no retries), printing replay: on red; green when no test file changed"; exit 1
+    @echo "bind: run changed test files shuffled through ratchet quality test-stability --changed -- <runner with {seed}> (no retries), printing replay: on red; green when no test file changed"; exit 1
 
 rollback:
     @echo "bind: build the merge base ({base}) and run it against the data head's migrations leave; or later: life:deployed and code:stored-format"; exit 1
@@ -395,10 +332,10 @@ config-doc-parity:
     @echo "bind: compare documented CLI flags, environment variables, and defaults against code; or later: code:config-read"; exit 1
 
 graceful-stop: _plugin
-    {{booted}} --graceful 10 -- {{plugin_py}} "{{ratchet_plugin}}/scripts/load_smoke.py" --until-stopped --url "bind: METHOD URL STATUS BODY of a route that takes a body and reads all of it before it answers, on port {port}"
+    {{booted}} --graceful 10 -- {{ratchet_cli}} quality load-smoke --until-stopped --url "bind: METHOD URL STATUS BODY of a route that takes a body and reads all of it before it answers, on port {port}"
 
 bundle-budget:
-    @echo "bind: check built client bundle sizes against byte ceilings (e.g. scripts/high_assurance_checks.py check-bundle-budget); or later: code:user-interface"; exit 1
+    @echo "bind: check built client bundle sizes against byte ceilings (e.g. ratchet quality high-assurance check-bundle-budget); or later: code:user-interface"; exit 1
 
 ui-faults:
     @echo "bind: assert zero console, page, hydration, or 4xx/5xx errors, keyboard-only focus-trap reachability, and Unicode/DST boundary checks; red when no surface is checked; or later: code:user-interface"; exit 1
@@ -407,7 +344,7 @@ api-check:
     @echo "bind: snapshot the public surface and diff; a change needs a version bump or changelog line"; exit 1
 
 wire-compat:
-    @echo "bind: classify SemVer breaking changes and verify N-1 readers ignore additive unknown fields (e.g. scripts/high_assurance_checks.py check-wire-compat); or later: code:public-interface"; exit 1
+    @echo "bind: classify SemVer breaking changes and verify N-1 readers ignore additive unknown fields (e.g. ratchet quality high-assurance check-wire-compat); or later: code:public-interface"; exit 1
 
 data-compat:
     @echo "bind: load golden fixtures from earlier versions; apply and reverse migrations"; exit 1
@@ -425,10 +362,10 @@ log-redaction:
     @echo "bind: runtime log, error and telemetry redaction tests; red when no check runs"; exit 1
 
 ssrf-refusal:
-    @echo "bind: refuse outbound targets resolving to private, loopback, link-local, or cloud-metadata addresses (e.g. scripts/high_assurance_checks.py check-ssrf-target); red when no target or test runs; or later: code:outbound-call and code:untrusted-input"; exit 1
+    @echo "bind: refuse outbound targets resolving to private, loopback, link-local, or cloud-metadata addresses (e.g. ratchet quality high-assurance check-ssrf-target); red when no target or test runs; or later: code:outbound-call and code:untrusted-input"; exit 1
 
 error-envelopes:
-    @echo "bind: verify sanitized error envelopes and cryptographic hygiene with zero leaked stack traces, internal paths, or secrets (e.g. scripts/high_assurance_checks.py check-error-envelope); red when no sample or test runs; or later: code:entry-point"; exit 1
+    @echo "bind: verify sanitized error envelopes and cryptographic hygiene with zero leaked stack traces, internal paths, or secrets (e.g. ratchet quality high-assurance check-error-envelope); red when no sample or test runs; or later: code:entry-point"; exit 1
 
 determinism:
     @echo "bind: ambient non-determinism bans and deterministic replay tests; or none: standard stakes"; exit 1
@@ -461,7 +398,7 @@ doc-coverage:
     @echo "bind: documentation coverage of the public surface >= quality/thresholds.toml"; exit 1
 
 change-size: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/change_size.py"
+    {{ratchet_cli}} gate change-size
 
 mutation:
     @echo "bind: full mutation run over the absolute paths, shard {{shard}} of {{shards}}"; exit 1
@@ -470,16 +407,16 @@ api-deep:
     @echo "bind: deep and stateful interface conformance, the deliverable booted through probed"; exit 1
 
 symbolic each="30" cap="600":
-    @echo "bind: symbolic or concolic search of each parser target, alone or as the fuzzer's hybrid mode, for {{each}} seconds, capped through scripts/timed.py {{cap}} -- ...; red when there is no target"; exit 1
+    @echo "bind: symbolic or concolic search of each parser target, alone or as the fuzzer's hybrid mode, for {{each}} seconds, capped through ratchet timed {{cap}} -- ...; red when there is no target"; exit 1
 
 fuzz each="30" cap="600":
-    @echo "bind: coverage-guided fuzzing of each target with a kept corpus for {{each}} seconds, capped through scripts/timed.py {{cap}} -- ...; red when there is no fuzz target"; exit 1
+    @echo "bind: coverage-guided fuzzing of each target with a kept corpus for {{each}} seconds, capped through ratchet timed {{cap}} -- ...; red when there is no fuzz target"; exit 1
 
 e2e *files:
     @echo "bind: end-to-end suite, shard {{shard}} of {{shards}}, building what it needs first; with files given, only those files; red when it holds no test"; exit 1
 
 test-stability:
-    @echo "bind: run the suite shuffled and repeated through scripts/test_stability.py -- <runner with {seed}> (no retries), printing a replay: command with the failing seed"; exit 1
+    @echo "bind: run the suite shuffled and repeated through ratchet quality test-stability -- <runner with {seed}> (no retries), printing a replay: command with the failing seed"; exit 1
 
 reproducible:
     @echo "bind: build twice and compare hashes"; exit 1
@@ -500,14 +437,13 @@ load:
     @echo "bind: load test of the deliverable booted through probed, thresholds from the binding's Limits; red when there is no scenario"; exit 1
 
 telemetry-e2e: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/telemetry_sink.py" --service "{{service}}" -- {{booted}} -- \
-        {{plugin_py}} -P -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1]).close()' "{{ready}}"
+    {{ratchet_cli}} telemetry-sink --service "{{service}}" -- {{booted}} -- curl -fsS "{{ready}}" >/dev/null
 
 a11y:
     @echo "bind: accessibility checks inside the end-to-end suite; red when no surface is checked"; exit 1
 
 storage-faults:
-    @echo "bind: storage fault injection (e.g. scripts/tcp_fault_proxy.py) and mid-flight client-abort tests; red when no fault scenario runs"; exit 1
+    @echo "bind: storage fault injection (e.g. ratchet fault-proxy) and mid-flight client-abort tests; red when no fault scenario runs"; exit 1
 
 crash-persistence:
     @echo "bind: ENOSPC, torn-write, and truncated-prefix crash recovery tests for local persistence; red when no recovery scenario runs; or later: code:stored-format"; exit 1
@@ -519,17 +455,17 @@ query-plans:
     @echo "bind: EXPLAIN query-plan assertions on realistically seeded storage; red when no query is checked"; exit 1
 
 bite-all: _plugin
-    @if [ "${SHARD:-1}" = "1" ]; then {{plugin_py}} "{{ratchet_plugin}}/scripts/bite.py"; fi
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/project_bite.py" --shard "${SHARD:-1}/${SHARDS:-1}" --timing .ratchet/bite-timing.jsonl
+    @if [ "${SHARD:-1}" = "1" ]; then {{ratchet_cli}} bite --self; fi
+    {{ratchet_cli}} bite --shard "${SHARD:-1}/${SHARDS:-1}" --timing .ratchet/bite-timing.jsonl
 
 bite-one +gates: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/project_bite.py" --gate {{gates}}
+    {{ratchet_cli}} bite --gate {{gates}}
 
 formal:
     @echo "bind: run the project-local formal verification skill's command"; exit 1
 
 dst:
-    @echo "bind: run deterministic simulation tests with seeded virtual clock and fault schedule (e.g. scripts/dst.py); red when no scenario runs; or later: code:scheduled-work or (code:concurrency and code:outbound-call)"; exit 1
+    @echo "bind: run deterministic simulation tests with seeded virtual clock and fault schedule (e.g. ratchet formal dst); red when no scenario runs; or later: code:scheduled-work or (code:concurrency and code:outbound-call)"; exit 1
 
 weekly_gates := "audit-all licenses drift load-soak restore-drill prod-probe"
 
@@ -552,8 +488,8 @@ restore-drill:
     @echo "bind: restore the latest backup into scratch and boot the deliverable on it; or later: life:irreplaceable-data"; exit 1
 
 prod-probe: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/load_smoke.py" --ready "bind: the live deployment's readiness URL" --url "bind: METHOD URL STATUS BODY of a live route safe to repeat"
+    {{ratchet_cli}} quality load-smoke --ready "bind: the live deployment's readiness URL" --url "bind: METHOD URL STATUS BODY of a live route safe to repeat"
 
 reports: _plugin
-    {{plugin_py}} "{{ratchet_plugin}}/scripts/documents.py" prunable
+    {{ratchet_cli}} documents prunable
     @echo "bind: hotspots, coupling, complexity; advisory only"; exit 1

@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import zlib
 from collections.abc import Callable
@@ -203,11 +204,24 @@ def criteria_digest_via_command(body: str, heading: str) -> str:
     with tempfile.TemporaryDirectory(prefix="ratchet-criteria-") as scratch:
         path = Path(scratch) / "body.md"
         path.write_text(body, encoding="utf-8")
+        shim_dir = Path(scratch) / "bin"
+        shim_dir.mkdir()
+        shim = shim_dir / "ratchet"
+        shim.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -E -s -B"
+            f' {shlex.quote(str(plugin_pin.PLUGIN / "scripts/ratchet_run.py"))} --no-timing "$@"\n',
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
         command = digest_command().replace("<file>", shlex.quote(str(path)))
         ran = subprocess.run(  # noqa: S603 # -- the conjecture skill's own command
             ["sh", "-c", command.replace("<heading>", heading)],  # noqa: S607 # -- as the skill runs it
             cwd=scratch,
-            env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(plugin_pin.PLUGIN)},
+            env={
+                **os.environ,
+                "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "CLAUDE_PLUGIN_ROOT": str(plugin_pin.PLUGIN),
+            },
             capture_output=True,
             text=True,
             check=True,

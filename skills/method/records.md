@@ -24,7 +24,7 @@ The format is domain-modeling's `GLOSSARY-FORMAT.md`: one concept, one name, the
 The format is domain-modeling's `ADR-FORMAT.md`, and its three-part test for when to write one holds: hard to reverse, surprising without context, a real trade-off. The method adds:
 
 - **A `## Refutation criterion` section:** the observation or measurement that would show the decision wrong, and when to look. The conformance gate requires it and rejects an empty or placeholder body.
-- **Numbering** without gaps. If a branch's new ADR collides with a number taken on the default branch, `scripts/adr_renumber.py <from> <to>` renames the file and rewrites every citation the branch added.
+- **Numbering** without gaps. If a branch's new ADR collides with a number taken on the default branch, `ratchet adr-renumber <from> <to>` renames the file and rewrites every citation the branch added.
 - **The title** states the decision as a sentence.
 - **Superseding first.** A change that contradicts an ADR needs the superseding ADR first: `status: superseded` with `superseded-by: NNNN`, or domain-modeling's `superseded by ADR-NNNN`.
 - **Citations.** Every machine-enforced rule cites its ADR: a policy constant in a fitness test carries an `ADR NNNN` comment, and a fitness test checks the number exists.
@@ -115,7 +115,7 @@ A conjecture carries the same account for each thing the owner said, in its *You
 
 ### The answer log
 
-The pipeline's open questions are product questions of two sorts: `direction`, where the options are different products, and `irreversible`, where a wrong guess cannot be taken back. The feature skill logs each answer as one line of `.ratchet/questions.tsv`, written by `scripts/questions.py record`. A question about one ticket carries its slug (`feature.<slug>.1`). `conjecture.flag` is not logged, and nothing offers to stop asking it.
+The pipeline's open questions are product questions of two sorts: `direction`, where the options are different products, and `irreversible`, where a wrong guess cannot be taken back. The feature skill logs each answer as one line of `.ratchet/questions.tsv`, written by `ratchet questions record`. A question about one ticket carries its slug (`feature.<slug>.1`). `conjecture.flag` is not logged, and nothing offers to stop asking it.
 
 ### Standing answers
 

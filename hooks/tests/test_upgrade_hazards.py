@@ -70,7 +70,9 @@ def test_tiers_under_other_names_are_pinned_or_left_to_an_agent_never_claimed(
     upgrade.apply(root, result.changes)
     justfile = conformance.read_justfile(root) or ""
     for tier in ("gate0", "gate1", "gate2", "all", "all-deep"):
-        assert justfile_text.runs(justfile, tier, PIN_SCRIPT), tier
+        assert justfile_text.runs(justfile, tier, conformance.PIN_RECIPE) or justfile_text.runs(
+            justfile, tier, PIN_SCRIPT
+        ), tier
     assert heads(justfile)["gate1"][:1] == ("plugin-pin",)
     assert not [f for f in conformance.findings(root) if PIN_SCRIPT in f.problem]
 

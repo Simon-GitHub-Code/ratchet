@@ -13,7 +13,7 @@ disable-model-invocation: true
 1. **Collect the dashboard.** Run this in one Bash call (add `--offline` if there is no network access, or `--json` when structured output is requested):
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/status.py" --root .
+   ratchet status --root .
    ```
 
    Done when you hold the dashboard output.

@@ -11,6 +11,7 @@ import comments
 import lowered
 import owed
 import plugin_pin
+from tests.ratchet_shim import write_shim
 from tests.repos import branch, commit, git, installed_copy, repository, write
 from tests.support import PLUGIN_ROOT
 
@@ -572,11 +573,11 @@ done
 """
 
 
-def just_comments(root: Path, plugin: Path, *words: str) -> tuple[int, str]:
+def just_comments(root: Path, plugin: Path, shim: Path, *words: str) -> tuple[int, str]:
     done = subprocess.run(  # noqa: S603 # -- a fixed argv; the justfile is the template's own
         [str(shutil.which("just")), "comments", *words],
         cwd=root,
-        env={**os.environ, "RATCHET_PLUGIN": str(plugin)},
+        env={**os.environ, "RATCHET_PLUGIN": str(plugin), "RATCHET_BIN": str(shim)},
         capture_output=True,
         text=True,
         check=False,
@@ -608,11 +609,12 @@ def test_the_templates_recipe_runs_the_projects_lister_from_adoption_to_the_next
     write(root, BINDING_PATH, binding)
     write(root, "justfile", lister)
     write(root, "list.sh", LISTER)
-    code, out = just_comments(root, plugin)
+    shim = write_shim(tmp_path / "shim", plugin)
+    code, out = just_comments(root, plugin, shim)
     assert code == 1, out
     assert "src/old.txt:1: a comment no tool reads: 'old reason'" in out
     assert "gen/g.txt" not in out
-    code, out = just_comments(root, plugin, "--record")
+    code, out = just_comments(root, plugin, shim, "--record")
     assert code == 0, out
     assert f"comments: recorded 1 owed since {version}" in out
     commit(root, "chore(method): adopt")
@@ -620,12 +622,12 @@ def test_the_templates_recipe_runs_the_projects_lister_from_adoption_to_the_next
     git(root, "merge", "-q", "--ff-only", "adopt")
     branch(root, "change")
     write(root, "src/old.txt", "x // old reason\n/// Returns x.\n")
-    code, out = just_comments(root, plugin)
+    code, out = just_comments(root, plugin, shim)
     assert code == 1, out
     assert "src/old.txt:2: a doc comment outside the published interface of a library" in out
     assert "'old reason'" not in out
     write(root, "list.sh", "exit 3\n")
-    code, out = just_comments(root, plugin)
+    code, out = just_comments(root, plugin, shim)
     assert code != 0, "a lister that fails turns the gate red"
 
 

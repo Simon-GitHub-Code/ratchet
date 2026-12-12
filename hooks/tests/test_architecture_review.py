@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 Out = pytest.CaptureFixture[str]
 BINDING = "docs/process/binding.md"
 REVIEW_ROW = (
-    "| architecture reviewed when its shape changes | `ratchet` plugin `scripts/triggers.py` | 1"
+    "| architecture reviewed when its shape changes | `ratchet` plugin `ratchet triggers` | 1"
     " | | `just triggers` |"
 )
 LATER_STORE = "| old data still loads | later: code:stored-format | 1 | | `just data-compat` |"
@@ -299,7 +299,7 @@ def test_the_review_row_is_the_template_s_and_the_plugin_s_own_gate() -> None:
     template = conformance.template_binding()
     assert REVIEW_ROW.split(" | 1 |", maxsplit=1)[0] in template
     assert triggers.reviews_bound(template)
-    unbound = binding(REVIEW_ROW.replace("`ratchet` plugin `scripts/triggers.py`", "none: no"))
+    unbound = binding(REVIEW_ROW.replace("`ratchet` plugin `ratchet triggers`", "none: no"))
     assert not triggers.reviews_bound(unbound)
 
 
@@ -378,7 +378,7 @@ def test_conformance_asks_for_a_row_of_each_kind_that_reopens_the_architecture(
 def test_the_reviews_start_where_the_row_was_bound_not_where_it_was_first_written(
     tmp_path: Path, capsys: Out
 ) -> None:
-    unbound = REVIEW_ROW.replace("`ratchet` plugin `scripts/triggers.py`", "a manual check")
+    unbound = REVIEW_ROW.replace("`ratchet` plugin `ratchet triggers`", "a manual check")
     root = repository(tmp_path, {BINDING: binding(unbound), "README.md": "# A\n"})
     write(root, BINDING, binding(REVIEW_ROW))
     commit(root, "chore(method): bind the review")

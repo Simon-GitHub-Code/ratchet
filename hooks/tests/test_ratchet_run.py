@@ -223,6 +223,20 @@ def test_simplify_justfile_rewrites_boilerplate_and_stays_conformant(
     shutil.copytree(pristine(), repo, symlinks=True, dirs_exist_ok=True)
     justfile = repo / "justfile"
     after, template_count = ratchet_run.simplify_justfile(justfile.read_text(encoding="utf-8"))
-    assert template_count >= 15
+    assert template_count == 0
     justfile.write_text(after, encoding="utf-8")
     assert conformance.findings(repo) == []
+
+    legacy_block = (
+        'plugin_py := "python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode"\n'
+        'ratchet_plugin := "$RATCHET_PLUGIN_DIR"\n'
+        + "\n".join(
+            f'{name}:\n    {{{{plugin_py}}}} "{{{{ratchet_plugin}}}}/scripts/{entry[0]}"'
+            for name, entry in sorted(ratchet_run.COMMANDS.items())
+            if isinstance(entry, tuple) and entry[0].endswith(".py") and entry[1] == ()
+        )
+        + "\n"
+    )
+    simplified, legacy_count = ratchet_run.simplify_justfile(legacy_block)
+    assert legacy_count >= 10
+    assert "{{ratchet_run}}" in simplified

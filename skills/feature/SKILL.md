@@ -14,7 +14,7 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 ## Shared rules
 
 - **The input.** A ticket the owner's `/mattpocock-skills:to-spec`, `to-tickets` or `triage` wrote, with the method's `## Intent & Invariants` (or legacy `## Conjecture`) and `## Operability` sections. It carries the agent-ready label the owner applies (`ready-for-agent` in mattpocock-skills, spelled as `docs/agents/triage-labels.md` maps it). The label is the owner's agreement: nothing here infers it or applies it.
-- **Competing-hypotheses loop-breaker.** When the same gate fails twice on a branch (check with `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/adr_tripwires.py" --check-loop-breaker --root .`), stop patching and write at least two explicit competing hypotheses plus one discriminating check that separates them before attempting a third patch.
+- **Competing-hypotheses loop-breaker.** When the same gate fails twice on a branch (check with `ratchet quality adr-tripwires --check-loop-breaker --root .`), stop patching and write at least two explicit competing hypotheses plus one discriminating check that separates them before attempting a third patch.
 - **The Workflow call.** Call the Workflow tool by the workflow's name, `ratchet:pipeline`, in every Workflow call on this page. A harness that lists no plugin workflow by name takes `scriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.js"` instead (or `ScriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.py"` with `Args` on a harness whose workflow tool runs Python scripts, which delegates to the same `workflows/pipeline.js` definition), once you have read that file: a fresh install refuses a script path the session has not read.
 - **The turn.** Stay in the turn until every workflow you start has returned. In a headless session (`claude -p`) the session ends with your turn and takes a running workflow with it.
 - **Companion hooks & worker preambles.** Optional user-level `~/.ratchet/config.toml` (overridable via `RATCHET_USER_CONFIG`) supports `worker_preamble_files` (each existing file prepended on line 1 of every spawned pipeline subagent as `Read <path> before anything else.`), optional inline `worker_preamble_lines`, and `[companions.roles]` mapping pipeline stages (`spec`, `holdout`, `write`, `critic`, `review`, `fix`, `ui`) or legacy role names to installed skill identifiers. Optional repository-level `ratchet.toml` `[companions]` declares advisory stage skills, preambles, and playbooks. User config overrides and extends repo config, missing files and uninstalled advisory skills skip gracefully, subagents keep full harness inheritance, and standalone runs require zero external plugins.
@@ -22,7 +22,7 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 ## One ticket
 
 1. **Preflight, before any agent exists.**
-   - Run, in one Bash call: `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/feature_preflight.py" "<ticket>" --root .`.
+   - Run, in one Bash call: `ratchet feature-preflight "<ticket>" --root .`.
    - It prints JSON (`ok`, `failures`, `number`, `title`, `slug`, `branch`, `base`, `label`, `critic`, `critic_reason`, `parent`, `deployed`, `flag`, `named_gates`) and exits 1 when red.
    - **Red on `size` alone** (the ticket's own `## Size` passes a product ceiling): split it as [Too large](#too-large-the-agent-splits-it) says, then build the first part that is free.
    - **A `hooks` failure whose `produce` does not start `the owner:`** is yours to repair. Run the command it names in one Bash call, then the preflight again.
@@ -42,12 +42,12 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 
    ```
    name: "ratchet:pipeline"
-   args: { "ref": "<ticket>", "branch": "<branch>", "base": "<base>", "preflight": "${CLAUDE_PLUGIN_ROOT}/scripts/feature_preflight.py", "holdout": true, "namedGates": <the preflight's named_gates> }
+   args: { "ref": "<ticket>", "branch": "<branch>", "base": "<base>", "holdout": true, "namedGates": <the preflight's named_gates> }
    ```
 
-   The run is the one [pipeline.md](../method/pipeline.md) describes. Before `implement` runs, the always-on Blind Spec-Test Author stage (`holdout`) receives only the ticket, `GLOSSARY.md`, `docs/adr/`, and declared public interfaces (zero implementation code or drafts), writes black-box tests into `tests/acceptance/` or `tests/spec/`, proves them red, locks them via `scripts/holdout.py lock` (enforced by `[ratchet:holdout-lock]`), and verifies SHA-256 holdout integrity after `implement` finishes. For interactive sessions outside `/ratchet:feature`, use [`/ratchet:holdout`](../holdout/SKILL.md). The critic runs whenever `- Life events:` declares `depended-on` or `- Stakes:` declares `high-consequence`, and both `critic` and `review` apply the 5-class [Cross-Boundary Interaction Rubric](../method/pipeline.md#cross-boundary-interaction-rubric) (combined fault modes in one payload, temporal/bitemporal monotonicity and omitted predicates, multi-transaction atomicity, object-level/sub-tenant scope on writes and nested references, and live execution of every touched acceptance/qualification spec; ADR 0121).
+   The run is the one [pipeline.md](../method/pipeline.md) describes. Before `implement` runs, the always-on Blind Spec-Test Author stage (`holdout`) receives only the ticket, `GLOSSARY.md`, `docs/adr/`, and declared public interfaces (zero implementation code or drafts), writes black-box tests into `tests/acceptance/` or `tests/spec/`, proves them red, locks them via `ratchet quality holdout lock` (enforced by `[ratchet:holdout-lock]`), and verifies SHA-256 holdout integrity after `implement` finishes. For interactive sessions outside `/ratchet:feature`, use [`/ratchet:holdout`](../holdout/SKILL.md). The critic runs whenever `- Life events:` declares `depended-on` or `- Stakes:` declares `high-consequence`, and both `critic` and `review` apply the 5-class [Cross-Boundary Interaction Rubric](../method/pipeline.md#cross-boundary-interaction-rubric) (combined fault modes in one payload, temporal/bitemporal monotonicity and omitted predicates, multi-transaction atomicity, object-level/sub-tenant scope on writes and nested references, and live execution of every touched acceptance/qualification spec; ADR 0121).
 
-   **The publish check, each time the run returns or errors,** before anything is committed and before a resume: write the run's result, as JSON, to `<the report file of step 2>.result.json`, then run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/publish_check.py" <the report file of step 2> --root .` in one Bash call. A run that errored has no result: write none and add `--before-resume`.
+   **The publish check, each time the run returns or errors,** before anything is committed and before a resume: write the run's result, as JSON, to `<the report file of step 2>.result.json`, then run `ratchet publish-check <the report file of step 2> --root .` in one Bash call. A run that errored has no result: write none and add `--before-resume`.
    - **Exit 0:** nothing moved. Go on.
    - **Exit 1:** a role committed, pushed or opened a pull request, or you committed before this check, or a finding the run treated as owed quotes what its record does not hold. Run `git stash push -u -m "<branch>: blocked run"`, then `git switch <base>`. Tell the owner what the check printed, and stop. Never commit on that branch.
    - **Exit 2 or 3:** the start, the result or the present state cannot be read, and none of them is a pass. Report what it printed and stop.
@@ -56,7 +56,7 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 
    **The run errors instead of returning** (an agent died): resume it once (with `"resume": true`). If it errors again, tell the owner which stage died and stop.
 
-   **The run's time, when it returns and before step 4 clears the work:** run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/run_time.py" end --root .`, then the same command with `line` in place of `end`. State the line it prints with the result.
+   **The run's time, when it returns and before step 4 clears the work:** run `ratchet run-time end --root .`, then the same command with `line` in place of `end`. State the line it prints with the result.
 
    Done when the workflow has returned a result and the publish check is green, or you have stopped as the check or a second error says.
 
@@ -91,7 +91,7 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
    - Say what the merge judge says (`just merge-ready`: `merge: agent`, `merge: wait` with its reasons, or `merge: owner` with its reasons). The judge decides the merge: never merge by hand.
    - When the merge is the owner's, name the passes the change warrants before they merge, from [route.md](../method/route.md) stage 8.
    - When the change built a surface and the repository has `PRODUCT.md` but no `DESIGN.md`, say that an agent runs `impeccable document` on a branch once this merges, and that the owner merges that change, since `DESIGN.md` is a guard path.
-   - The last lines are the route: run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and print its lines.
+   - The last lines are the route: run `ratchet route --root .` in one Bash call and print its lines.
 
    Done when the hand-over holds each line above that applies and ends with the route's lines.
 
@@ -108,7 +108,7 @@ Both modes make these commits in this order ([pipeline.md](../method/pipeline.md
    - **The drain:** run `ratchet` when it is bound, and commit the raised `quality/` files.
 2. Write the ADR the result suggests under the next free number.
 3. **With no forge:** write the change description at `.scratch/changes/<branch>.md` (the branch's `/` written as `-`) and set the local ticket's `Status:` line to `resolved` in the same commit.
-4. Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/documents.py" expire --root .` and commit what it deletes, in a commit of its own.
+4. Run `ratchet documents expire --root .` and commit what it deletes, in a commit of its own.
 5. Last and alone, the verdict record: the result's `verdictRecord` on stdin of `just merge-ready record`, its file committed.
 
 ## The pull request
@@ -135,15 +135,15 @@ A ticket that passes the hard product ceilings (`product_lines_hard` / `product_
 
    Done when every `- [ ]` line of the ticket is in exactly one part, word for word.
 
-2. **Check the plan.** In the repository's own checkout, run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/split.py" check <ticket> --plan <file> --root .`. It judges the plan as `split` will and files nothing.
+2. **Check the plan.** In the repository's own checkout, run `ratchet split check <ticket> --plan <file> --root .`. It judges the plan as `split` will and files nothing.
    - **Exit 0:** go to step 3.
    - **Exit 1 or 2:** it prints `split: refused: <line>` for each line it refuses, or `split: the plan does not read: <why>`. Fix the plan once and check it again.
-   - **Refused a second time:** do not run the plan. Park the ticket as too large, which is the owner's. Write the pipeline's result to a file made with `mktemp`, or `{"tooLarge": true}` when the preflight's `size` failure sent you here, and run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/drain.py" close <ticket> --outcome parked --result <file> --root .` with one `--reason "too large, and the split was refused: <line>"` per line the second check refused.
+   - **Refused a second time:** do not run the plan. Park the ticket as too large, which is the owner's. Write the pipeline's result to a file made with `mktemp`, or `{"tooLarge": true}` when the preflight's `size` failure sent you here, and run `ratchet drain close <ticket> --outcome parked --result <file> --root .` with one `--reason "too large, and the split was refused: <line>"` per line the second check refused.
    - **The refusal says the ticket is itself a part:** a part is not split again, and the check refuses every plan for it. Park it as too large at once, as the bullet above says, with that line as the reason. The report names it, which is the owner's.
 
    Done when the check has passed the plan, or the ticket is parked as too large: after a second refusal, or at once for a part.
 
-3. **File it.** In the repository's own checkout, on the default branch, run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/drain.py" split <ticket> --plan <file> --root .`, only with a plan the check passed. With local tickets and no forge it also lands the parts on the default branch, as records alone. Relay to the owner in the hand-over each `split:` line it prints that a part does not carry its ticket's answers and `Parent:` line.
+3. **File it.** In the repository's own checkout, on the default branch, run `ratchet drain split <ticket> --plan <file> --root .`, only with a plan the check passed. With local tickets and no forge it also lands the parts on the default branch, as records alone. Relay to the owner in the hand-over each `split:` line it prints that a part does not carry its ticket's answers and `Parent:` line.
    - **Exit 0 with a `next:` line:** local tickets and a forge. Do what it says: commit the parts it names on a branch of their own, push it, open the pull request, and switch back to the default branch.
    - **Exit 1:** it refused the plan and has already parked the ticket as too large: it prints `closed: <ref>: parked`, and the report gives the reason. The ticket is the owner's. Do not run it again.
    - **Exit 2:** the checkout is in the middle of a merge or a rebase, or its index holds a conflict, and nothing was filed. Relay its `split:` line to the owner in the hand-over.
@@ -165,6 +165,6 @@ A question reaches the owner only when it is a product question: its answer shap
    - **A local ticket:** write them at the end of the file and land it from the default branch. With no forge, `just merge --records` (the `merge` entry point) commits it on a branch of its own. With a forge it goes on a branch of its own and through a pull request. Never commit on the default branch itself.
      - **A ticket that already carries the agent-ready label, or the spec such a ticket inherits from,** changes only by the owner's merge, with a forge or without (only a ticket's link paths may change alone). With no forge, the run prints `merge: owner` and the owner's command: relay both as they are. With a forge, the merge job leaves the pull request to the owner and comments why: relay that comment as it is.
    - **A tracker ticket:** `gh issue edit <n> --body-file <file>` with the full body, no label flag.
-3. **Record how the owner answered,** one Bash call per answer: `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/questions.py" record --skill feature --key "feature.<slug>.<n>" --kind <direction|irreversible> --recommended <yes|no> --root .`, where `<n>` is the question's place in the result.
+3. **Record how the owner answered,** one Bash call per answer: `ratchet questions record --skill feature --key "feature.<slug>.<n>" --kind <direction|irreversible> --recommended <yes|no> --root .`, where `<n>` is the question's place in the result.
 
    Done when every answer is on its ticket and has its line in the log.

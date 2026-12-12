@@ -20,8 +20,8 @@ SKILLS = PLUGIN / "skills"
 def test_audit_skill_is_read_only_runs_audit_script_and_ends_with_route() -> None:
     text = (SKILLS / "audit/SKILL.md").read_text(encoding="utf-8")
     assert "disable-model-invocation: true" in text
-    assert 'scripts/audit.py" --root .' in text
-    assert 'scripts/route.py" --root .' in text
+    assert "ratchet audit --root ." in text
+    assert "ratchet route --root ." in text
     assert "read-only" in text.lower()
     assert "binding-review" in text
 

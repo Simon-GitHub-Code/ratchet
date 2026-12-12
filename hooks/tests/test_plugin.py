@@ -704,3 +704,95 @@ def test_ratchet_hook_sh_is_zero_python_and_fails_closed_offline(tmp_path: Path)
         check=True,
     )
     assert ok.stdout.strip() == f"hook|pre-tool|{PLUGIN_ROOT}"
+
+
+def test_ratchet_hook_sh_resolve_prints_binary_and_fails_closed(tmp_path: Path) -> None:
+    hook_sh = PLUGIN_ROOT / "hooks/ratchet-hook.sh"
+    empty_home = tmp_path / "home"
+    empty_home.mkdir()
+    offline_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(empty_home),
+        "RATCHET_OFFLINE": "1",
+        "CLAUDE_PLUGIN_ROOT": str(PLUGIN_ROOT),
+    }
+
+    missing = subprocess.run(  # noqa: S603 # -- fixed argv invoking plugin hook shell shim
+        [str(hook_sh), "--resolve"],
+        capture_output=True,
+        text=True,
+        env=offline_env,
+        check=False,
+    )
+    assert missing.returncode == 2
+    assert missing.stdout == ""
+    assert "ratchet-hook:" in missing.stderr
+
+    dir_reject = subprocess.run(  # noqa: S603 # -- fixed argv invoking plugin hook shell shim
+        [str(hook_sh), "--resolve"],
+        capture_output=True,
+        text=True,
+        env={**offline_env, "RATCHET_BIN": str(empty_home)},
+        check=False,
+    )
+    assert dir_reject.returncode == 2
+    assert dir_reject.stdout == ""
+
+    explicit = tmp_path / "explicit-ratchet"
+    explicit.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    explicit.chmod(0o755)
+    by_env = subprocess.run(  # noqa: S603 # -- fixed argv invoking plugin hook shell shim
+        [str(hook_sh), "--resolve"],
+        capture_output=True,
+        text=True,
+        env={**offline_env, "RATCHET_BIN": str(explicit)},
+        check=False,
+    )
+    assert by_env.returncode == 0
+    assert by_env.stdout.strip() == str(explicit)
+
+    version = json.loads((PLUGIN_ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))[
+        "version"
+    ]
+    uname_s = os.uname().sysname
+    uname_m = os.uname().machine
+    target_map = {
+        ("Linux", "x86_64"): "linux-x86_64",
+        ("Linux", "amd64"): "linux-x86_64",
+        ("Linux", "aarch64"): "linux-aarch64",
+        ("Linux", "arm64"): "linux-aarch64",
+        ("Darwin", "arm64"): "macos-aarch64",
+        ("Darwin", "aarch64"): "macos-aarch64",
+        ("Darwin", "x86_64"): "macos-x86_64",
+        ("Darwin", "amd64"): "macos-x86_64",
+    }
+    target = target_map[(uname_s, uname_m)]
+    cache_root = tmp_path / "cache"
+    cached = cache_root / version / target / "ratchet"
+    cached.parent.mkdir(parents=True)
+    cached.write_text("#!/bin/sh\necho cached\n", encoding="utf-8")
+    cached.chmod(0o755)
+    by_cache = subprocess.run(  # noqa: S603 # -- fixed argv invoking plugin hook shell shim
+        [str(hook_sh), "--resolve"],
+        capture_output=True,
+        text=True,
+        env={**offline_env, "RATCHET_BIN_CACHE_DIR": str(cache_root)},
+        check=False,
+    )
+    assert by_cache.returncode == 0
+    assert by_cache.stdout.strip() == str(cached)
+
+    path_dir = tmp_path / "path-bin"
+    path_dir.mkdir()
+    on_path = path_dir / "ratchet"
+    on_path.write_text("#!/bin/sh\necho path\n", encoding="utf-8")
+    on_path.chmod(0o755)
+    by_path = subprocess.run(  # noqa: S603 # -- fixed argv invoking plugin hook shell shim
+        [str(hook_sh), "--resolve"],
+        capture_output=True,
+        text=True,
+        env={**offline_env, "PATH": f"{path_dir}:/usr/bin:/bin"},
+        check=False,
+    )
+    assert by_path.returncode == 0
+    assert by_path.stdout.strip() == str(on_path)

@@ -223,7 +223,8 @@ def test_a_finding_whose_line_moves_stays_owed(
     edit(repo / WEEKLY, MARKER, "      # a comment the project added\n" + MARKER)
     code, out = checked(repo, capsys)
     assert code == 0, out
-    assert f"owed: {WEEKLY}: line 37 in job `weekly` still says" in out
+    moved_line = (repo / WEEKLY).read_text(encoding="utf-8").splitlines().index(MARKER.rstrip()) + 1
+    assert f"owed: {WEEKLY}: line {moved_line} in job `weekly` still says" in out
 
 
 def placeholder(name: str) -> str:
