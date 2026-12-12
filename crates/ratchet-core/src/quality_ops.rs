@@ -3877,19 +3877,13 @@ pub struct TautologyFinding {
 }
 
 impl TautologyFinding {
-    fn new(
-        path: &str,
-        line: usize,
-        kind: &str,
-        test_name: &str,
-        detail: impl Into<String>,
-    ) -> Self {
+    fn new(path: &str, line: usize, kind: &str, test_name: &str, detail: &str) -> Self {
         Self {
             path: path.to_owned(),
             line,
             kind: kind.to_owned(),
             test_name: test_name.to_owned(),
-            detail: detail.into(),
+            detail: detail.to_owned(),
         }
     }
 
@@ -4568,7 +4562,7 @@ pub fn check_anti_tautology_paths(
                     0,
                     KIND_GROUND_TRUTH_MUTATED,
                     "<ground-truth>",
-                    format!(
+                    &format!(
                         "ground-truth fixture is immutable once committed (git status {})",
                         pair[0]
                     ),
@@ -5023,14 +5017,13 @@ pub struct HoldoutResult {
 }
 
 impl HoldoutResult {
-    fn err(msg: impl Into<String>) -> Self {
-        let m = msg.into();
+    fn err(msg: &str) -> Self {
         Self {
             exit_code: 1,
-            text: format!("holdout: {m}\n"),
+            text: format!("holdout: {msg}\n"),
             json: JsonValue::Object(vec![
                 (String::from("ok"), JsonValue::Bool(false)),
-                (String::from("error"), JsonValue::Str(m)),
+                (String::from("error"), JsonValue::Str(msg.to_owned())),
             ])
             .to_json(),
         }
@@ -5096,10 +5089,10 @@ pub fn holdout_lock(root: &Path, options: &HoldoutLockOptions) -> HoldoutResult 
     let mut ordered = BTreeSet::new();
     for raw in &options.paths {
         let Some(rel) = normalize_rel_within_root(raw, root) else {
-            return HoldoutResult::err(format!("holdout path escapes repository root: {raw}"));
+            return HoldoutResult::err(&format!("holdout path escapes repository root: {raw}"));
         };
         if !root.join(&rel).is_file() {
-            return HoldoutResult::err(format!("holdout path does not exist: {rel}"));
+            return HoldoutResult::err(&format!("holdout path does not exist: {rel}"));
         }
         ordered.insert(rel);
     }
@@ -5124,7 +5117,7 @@ pub fn holdout_lock(root: &Path, options: &HoldoutLockOptions) -> HoldoutResult 
             cmd.clone()
         };
         match run_process_with_timeout(&argv, root, None, Duration::from_secs(120), &[]) {
-            Err(e) => return HoldoutResult::err(format!("red-proof command could not run: {e}")),
+            Err(e) => return HoldoutResult::err(&format!("red-proof command could not run: {e}")),
             Ok(out) if out.exit_code == Some(0) && !out.timed_out => {
                 return HoldoutResult::err(
                     "holdout tests passed green before implementation; refusing to lock",
@@ -5139,7 +5132,7 @@ pub fn holdout_lock(root: &Path, options: &HoldoutLockOptions) -> HoldoutResult 
                 if let Some(ref expect) = options.expect
                     && !combined.contains(expect.as_str())
                 {
-                    return HoldoutResult::err(format!(
+                    return HoldoutResult::err(&format!(
                         "red-proof output did not match expected pattern {expect:?}"
                     ));
                 }
@@ -5228,7 +5221,9 @@ pub fn holdout_verify(root: &Path, slug: Option<&str>) -> HoldoutResult {
     if let Some(exp) = slug
         && lock_slug != exp
     {
-        return HoldoutResult::err(format!("active holdout slug is '{lock_slug}', not '{exp}'"));
+        return HoldoutResult::err(&format!(
+            "active holdout slug is '{lock_slug}', not '{exp}'"
+        ));
     }
     let (verified, mismatches) = check_holdout_digests(root, &lock);
     let ok = mismatches.is_empty();
@@ -5320,14 +5315,14 @@ pub fn holdout_unlock(root: &Path, slug: &str, dispute: Option<&str>) -> Holdout
         .unwrap_or("")
         .to_owned();
     if lock_slug != slug {
-        return HoldoutResult::err(format!(
+        return HoldoutResult::err(&format!(
             "active holdout slug is '{lock_slug}', not '{slug}'"
         ));
     }
     let dispute_rel = if let Some(d) = dispute {
         let Some(rel) = normalize_rel_within_root(d, root).filter(|r| root.join(r).is_file())
         else {
-            return HoldoutResult::err(format!("dispute file does not exist: {d}"));
+            return HoldoutResult::err(&format!("dispute file does not exist: {d}"));
         };
         Some(rel)
     } else {
@@ -5369,18 +5364,18 @@ pub fn holdout_context(
     interfaces: &[String],
 ) -> HoldoutResult {
     let Some(trel) = normalize_rel_within_root(ticket, root) else {
-        return HoldoutResult::err(format!("ticket does not exist: {ticket}"));
+        return HoldoutResult::err(&format!("ticket does not exist: {ticket}"));
     };
     let Ok(tcontent) = fs::read_to_string(root.join(&trel)) else {
-        return HoldoutResult::err(format!("ticket does not exist: {ticket}"));
+        return HoldoutResult::err(&format!("ticket does not exist: {ticket}"));
     };
     let glossary_doc = match glossary {
         Some(g) => {
             let Some(rel) = normalize_rel_within_root(g, root) else {
-                return HoldoutResult::err(format!("file does not exist: {g}"));
+                return HoldoutResult::err(&format!("file does not exist: {g}"));
             };
             let Ok(c) = fs::read_to_string(root.join(&rel)) else {
-                return HoldoutResult::err(format!("file does not exist: {g}"));
+                return HoldoutResult::err(&format!("file does not exist: {g}"));
             };
             Some((rel, c))
         }
@@ -5411,13 +5406,13 @@ pub fn holdout_context(
     let mut ifaces = Vec::new();
     for raw in interfaces {
         let Some(rel) = normalize_rel_within_root(raw, root) else {
-            return HoldoutResult::err(format!("interface file does not exist: {raw}"));
+            return HoldoutResult::err(&format!("interface file does not exist: {raw}"));
         };
         if rel.starts_with(".scratch/") {
-            return HoldoutResult::err(format!("draft path excluded from blind context: {rel}"));
+            return HoldoutResult::err(&format!("draft path excluded from blind context: {rel}"));
         }
         let Ok(c) = fs::read_to_string(root.join(&rel)) else {
-            return HoldoutResult::err(format!("interface file does not exist: {raw}"));
+            return HoldoutResult::err(&format!("interface file does not exist: {raw}"));
         };
         if INTERFACE_SUFFIXES.iter().any(|s| rel.ends_with(s)) {
             ifaces.push((rel, String::from("verbatim"), c));
@@ -9428,6 +9423,114 @@ def test_self_var():
             (0, String::from("b: 2")),
         ]);
         assert!(ym.contains_key("a"));
+
+        let doc_nottbl =
+            parse_toml("[core.coverage]\nscalar = 1\n[core.coverage.a]\npaths = [\"src/**\"]\n")
+                .unwrap_or_default();
+        assert_eq!(load_coverage_groups(&doc_nottbl).len(), 1);
+        assert_eq!(strip_c_comments("/* a\nb */"), "    \n    ");
+        let _ = evaluate_coverage_groups(
+            &root,
+            &CoverageOptions {
+                reports: vec![root.join("ok_cov.lcov")],
+                write_back: false,
+                check_unrecorded: true,
+                only: vec![String::from("src/**")],
+                ignore: vec![],
+            },
+        );
+        assert_eq!(
+            scan_error_envelope(concat!("AKIA", "1234567890ABCDEFx")),
+            Vec::<&str>::new()
+        );
+        for ip in [
+            "http://192.0.0.1/",
+            "http://192.0.2.1/",
+            "http://198.18.0.1/",
+            "http://198.19.0.1/",
+            "http://198.51.100.1/",
+            "http://203.0.113.1/",
+        ] {
+            assert!(ssrf_target_problem(ip, &schemes).is_some());
+        }
+        assert!(
+            VerifyOracleResult {
+                oracle: String::from("o.py"),
+                passed: false,
+                mutation: None,
+                detail: String::from("fail"),
+            }
+            .format_text()
+            .contains("red:")
+        );
+        assert!(is_allowed_skip_reason("#123", &[]));
+        assert_eq!(
+            check_python_tautologies("s.py", "@skip\ndef test_a():\n    assert 1 == 2\n", &[])
+                .len(),
+            1
+        );
+        assert_eq!(
+            check_brace_tautologies(
+                "pa.rs",
+                "pub async fn test_pa() { assert_eq!(a, b); }\n",
+                &[],
+            )
+            .len(),
+            0
+        );
+        assert_eq!(parse_yaml_scalar("'sq'").as_str(), Some("sq"));
+        let denied_recs = vec![
+            JsonValue::Object(vec![(
+                String::from("decision"),
+                JsonValue::Str(String::from("denied")),
+            )]),
+            JsonValue::Object(vec![
+                (String::from("key"), JsonValue::Str(String::from("g1"))),
+                (
+                    String::from("seconds"),
+                    JsonValue::Float(String::from("1.0")),
+                ),
+            ]),
+        ];
+        assert!(compute_telemetry_metric(&denied_recs, "guard_denial_rate", None, None).is_some());
+        let ok_tw = eval_tripwire_entry(
+            "a.md",
+            &YamlVal::Map(BTreeMap::from([
+                (
+                    String::from("kind"),
+                    YamlVal::Str(String::from("telemetry")),
+                ),
+                (
+                    String::from("metric"),
+                    YamlVal::Str(String::from("gate_duration_seconds")),
+                ),
+                (String::from("gate"), YamlVal::Str(String::from("g1"))),
+                (String::from("op"), YamlVal::Str(String::from(">"))),
+                (String::from("threshold"), YamlVal::Num(999.0)),
+            ])),
+            &denied_recs,
+            &root,
+            false,
+        );
+        assert_eq!(ok_tw.status, "ok");
+        assert!(
+            !run_parser_fuzz(
+                &root,
+                &ParserFuzzOptions {
+                    mode: ParserFuzzMode::Parser,
+                    timeout_secs: 2.0,
+                    extension: String::from(".txt"),
+                    command: vec![
+                        String::from("sh"),
+                        String::from("-c"),
+                        String::from("kill -9 $$"),
+                        String::from("_"),
+                        String::from("{file}"),
+                    ],
+                }
+            )
+            .ok
+        );
 
         assert!(render_tripwire_evaluations_text(&[]).contains("adr-tripwires: green"));
         let lt_any = parse_load_target("http://127.0.0.1:80/a");
