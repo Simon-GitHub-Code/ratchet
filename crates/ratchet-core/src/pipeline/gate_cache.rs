@@ -53,9 +53,9 @@ fn parse_truthy_env(val: Option<&str>) -> bool {
 
 #[must_use]
 pub fn gate_cache_bypassed() -> bool {
-    let ci = parse_truthy_env(std::env::var("CI").ok().as_deref());
-    let no_cache = parse_truthy_env(std::env::var("RATCHET_NO_GATE_CACHE").ok().as_deref());
-    ci || no_cache
+    ["CI", "RATCHET_NO_GATE_CACHE"]
+        .iter()
+        .any(|name| parse_truthy_env(std::env::var(name).ok().as_deref()))
 }
 
 #[must_use]
@@ -373,14 +373,6 @@ fn compute_fingerprint(
     sha256_hex(format_sorted_json_pretty(&body).as_bytes())
 }
 
-fn read_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Some(mut r) = pipe {
-        let _ = r.read_to_end(&mut buf);
-    }
-    buf
-}
-
 fn run_streaming_capture(
     command: &[String],
     cwd: &Path,
@@ -404,10 +396,18 @@ fn run_streaming_capture(
             return (127, Vec::new(), msg.into_bytes());
         }
     };
-    let out_pipe = child.stdout.take();
-    let err_pipe = child.stderr.take();
-    let t_out = thread::spawn(move || read_pipe(out_pipe));
-    let t_err = thread::spawn(move || read_pipe(err_pipe));
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let t_out = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.as_mut().map(|r| r.read_to_end(&mut buf));
+        buf
+    });
+    let t_err = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.as_mut().map(|r| r.read_to_end(&mut buf));
+        buf
+    });
     let out_all = t_out.join().unwrap_or_default();
     let err_all = t_err.join().unwrap_or_default();
     let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
@@ -576,7 +576,6 @@ mod tests {
         assert_eq!(safe_cache_filename("lint/fast"), "lint_fast.json");
         assert_eq!(safe_cache_filename("a//b"), "a_b.json");
         assert_eq!(safe_cache_filename("..."), "gate.json");
-        assert_eq!(read_pipe::<&[u8]>(None), Vec::<u8>::new());
         write_cache_atomic(Path::new("/"), &JsonValue::Null);
         assert!(!parse_truthy_env(None));
         assert!(!parse_truthy_env(Some("0")));

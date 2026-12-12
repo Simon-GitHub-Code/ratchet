@@ -282,12 +282,6 @@ fn read_chunked_body(reader: &mut dyn BufRead) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-fn write_stdin<W: Write>(stdin: Option<W>, data: &[u8]) {
-    if let Some(mut w) = stdin {
-        let _ = w.write_all(data);
-    }
-}
-
 fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     let out = Command::new("gzip")
         .arg("-dc")
@@ -296,7 +290,7 @@ fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .and_then(|mut child| {
-            write_stdin(child.stdin.take(), data);
+            let _ = child.stdin.take().map(|mut stdin| stdin.write_all(data));
             child.wait_with_output()
         });
     match out {
@@ -916,7 +910,7 @@ fn run_criteria_digest_with_git(
             );
         }
     };
-    write_stdin(child.stdin.take(), &text);
+    let _ = child.stdin.take().map(|mut stdin| stdin.write_all(&text));
     let (ok, stdout, code) = child
         .wait_with_output()
         .map_or((false, Vec::new(), 1), |o| {
@@ -1314,12 +1308,14 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .and_then(|mut c| {
-                    write_stdin(c.stdin.take(), br#"{"resourceLogs":[]}"#);
+                    let _ = c
+                        .stdin
+                        .take()
+                        .map(|mut stdin| stdin.write_all(br#"{"resourceLogs":[]}"#));
                     c.wait_with_output()
                 })
                 .map(|o| o.stdout)
                 .unwrap_or_default();
-            write_stdin::<Vec<u8>>(None, b"");
             let mut req_gz = format!(
                 "POST /v1/logs HTTP/1.1\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
                 gz_bytes.len()
