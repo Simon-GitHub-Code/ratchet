@@ -1433,16 +1433,21 @@ pub fn run_local_merge(
             );
         }
         let _ = git_run(&top, &["add", "-A"]);
-        let _ = git_run(
-            &top,
-            &[
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args([
                 "commit",
                 "-q",
                 "--no-gpg-sign",
                 "-m",
                 "docs(records): land what the owner's conversation wrote",
-            ],
-        );
+            ])
+            .env("GIT_AUTHOR_NAME", "ratchet")
+            .env("GIT_AUTHOR_EMAIL", "ratchet@example.invalid")
+            .env("GIT_COMMITTER_NAME", "ratchet")
+            .env("GIT_COMMITTER_EMAIL", "ratchet@example.invalid")
+            .output();
         let tip = git_trimmed(&top, &["rev-parse", "HEAD"]).unwrap_or_default();
         let short: String = tip.chars().take(12).collect();
         return (

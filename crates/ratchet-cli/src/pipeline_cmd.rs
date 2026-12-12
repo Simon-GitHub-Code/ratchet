@@ -1195,6 +1195,18 @@ mod tests {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
         assert!(stdout.is_some());
+        if args.first() == Some(&"init") {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["config", "user.name", "T"])
+                .output();
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["config", "user.email", "t@t"])
+                .output();
+        }
         stdout.unwrap_or_default()
     }
 
