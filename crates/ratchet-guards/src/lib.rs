@@ -291,6 +291,7 @@ fn plugin_root_from_opt(raw: Option<String>) -> Option<PathBuf> {
 
 fn plugin_root_from_env() -> Option<PathBuf> {
     plugin_root_from_opt(env::var("RATCHET_PLUGIN_ROOT").ok())
+        .or_else(|| plugin_root_from_opt(env::var("CLAUDE_PLUGIN_ROOT").ok()))
 }
 
 fn hit_verdict(hit: &Hit, extra: &str, override_rule: Option<&str>) -> Verdict {

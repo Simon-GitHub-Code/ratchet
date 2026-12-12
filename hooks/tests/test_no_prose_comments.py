@@ -40,7 +40,7 @@ DIRECTIVES = {
     "coverage pragma": r"#[[:space:]]*pragma:[[:space:]]*no[[:space:]]+(cover|branch)\b",
     "mutation pragma": r"#[[:space:]]*pragma:[[:space:]]*no[[:space:]]+mutate\b",
     "pinned version note": (
-        r"uses:[[:space:]]*[^[:space:]#]+@[0-9a-f]{40}[[:space:]]+#[[:space:]]*v?[0-9]"
+        r"uses:[[:space:]]*[^[:space:]#]+@([0-9a-f]{40}|<ratchet-sha>)[[:space:]]+#[[:space:]]*v?[0-9]"
     ),
 }
 SCRIPT_METADATA = re.compile(

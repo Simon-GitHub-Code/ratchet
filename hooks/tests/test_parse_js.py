@@ -100,8 +100,7 @@ def test_a_wrong_command_line_is_a_usage_error(arguments: tuple[str, ...]) -> No
 def test_opencode_and_pi_adapters_forward_edit_and_write_content(tmp_path: Path) -> None:
     node = shutil.which("node")
     assert node
-    from tests.repos import commit, repository, write  # noqa: PLC0415 # -- test-only helper
-    from tests.support import LABELS_RECORD  # noqa: PLC0415 # -- test-only fixture
+    from tests.repos import repository  # noqa: PLC0415 # -- test-only helper
 
     glossary = "# Glossary\n\n## Core\n\n**Client**:\nA buyer.\n_Avoid_: customer\n"
     manifest = (ROOT / "skills/adopt/templates/guards/manifest.toml").read_text(encoding="utf-8")
@@ -110,11 +109,8 @@ def test_opencode_and_pi_adapters_forward_edit_and_write_content(tmp_path: Path)
         {
             "guards/manifest.toml": manifest,
             "GLOSSARY.md": glossary,
-            ".scratch/f/issues/01-a.md": "# 01\n\nStatus: needs-triage\n",
         },
     )
-    write(repo, "docs/agents/triage-labels.md", LABELS_RECORD)
-    commit(repo, "docs: triage labels")
 
     opencode_copy = tmp_path / "opencode-guard.ts"
     opencode_copy.write_text(
@@ -142,14 +138,15 @@ await oc["tool.execute.before"](
     }},
   }},
 );
-let ocTicketBlocked = false;
+let ocWriteBlocked = false;
+const rewritten = "# Glossary\\n\\n## Core\\n\\n**Client**:\\nA shopper.\\n";
 try {{
   await oc["tool.execute.before"](
     {{ tool: "write" }},
-    {{ args: {{ filePath: ".scratch/f/issues/01-a.md", content: "Status: agent:ready\\n" }} }},
+    {{ args: {{ filePath: "GLOSSARY.md", content: rewritten }} }},
   );
 }} catch (err) {{
-  ocTicketBlocked = String(err).includes("agent:ready");
+  ocWriteBlocked = String(err).includes("GLOSSARY.md");
 }}
 
 const handlers = {{}};
@@ -165,18 +162,22 @@ const piAllow = await handlers.tool_call(
   }},
   {{ cwd: repo, hasUI: false }},
 );
-const piAsk = await handlers.tool_call(
+const piDeny = await handlers.tool_call(
   {{
     toolName: "edit",
     input: {{
-      path: ".scratch/f/issues/01-a.md",
-      oldText: "needs-triage",
-      newText: "agent:ready",
+      path: "GLOSSARY.md",
+      oldText: "A buyer.",
+      newText: "A shopper.",
     }},
   }},
   {{ cwd: repo, hasUI: false }},
 );
-console.log(JSON.stringify({{ ocTicketBlocked, piAllow: piAllow ?? null, piAsk }}));
+console.log(JSON.stringify({{
+  ocWriteBlocked,
+  piAllow: piAllow ?? null,
+  piDenied: Boolean(piDeny && piDeny.block && String(piDeny.reason).includes("GLOSSARY.md")),
+}}));
 """
     done = subprocess.run(  # noqa: S603 # -- a fixed argv, no shell
         [node, "--no-warnings", "--input-type=module", "-e", driver],
@@ -184,10 +185,4 @@ console.log(JSON.stringify({{ ocTicketBlocked, piAllow: piAllow ?? null, piAsk }
         text=True,
         check=True,
     )
-    assert done.stdout.strip() == (
-        '{"ocTicketBlocked":true,"piAllow":null,'
-        '"piAsk":{"block":true,"reason":"[ratchet:agent-ready-label] This marks a ticket ready '
-        "for agents to build without you, which is yours to decide (01-a.md gets the status "
-        "`agent:ready`). Next: Allow it? "
-        'No one can approve this in a session without a UI."}}'
-    )
+    assert done.stdout.strip() == '{"ocWriteBlocked":true,"piAllow":null,"piDenied":true}'

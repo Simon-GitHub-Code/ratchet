@@ -9,11 +9,12 @@ permissions:
   pull-requests: write
   issues: write
   actions: write
+  id-token: write
 concurrency:
   group: merge
   cancel-in-progress: false
 jobs:
   merge:
-    uses: Simon-GitHub-Code/ratchet/.github/workflows/reusable-merge.yml@<ratchet-sha>
+    uses: Simon-GitHub-Code/ratchet/.github/workflows/reusable-merge.yml@<ratchet-sha> # v0.29.0
     with:
       ratchet_ref: "<ratchet-sha>"

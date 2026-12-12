@@ -6,6 +6,7 @@ use crate::config::{
     ArchitectureConfig, ArchitecturePart, CURRENT_SCHEMA_VERSION, CeilingsConfig, ConfigError,
     FormalConfig, GateConfig, GuardConfig, ProjectConfig, RatchetConfig, SuiteConfig,
 };
+use crate::git::git_output;
 use crate::toml::{TomlValue, parse_toml};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,14 +145,107 @@ fn parse_justfile_recipes(text: &str) -> (BTreeMap<String, String>, BTreeMap<Str
     (recipes, vars)
 }
 
+fn repo_name_from_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let tail = trimmed
+        .rsplit_once(['/', ':'])
+        .map_or(trimmed, |(_, name)| name);
+    let cleaned = tail.strip_suffix(".git").unwrap_or(tail).trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+}
+
+fn derive_project_name(root: &Path) -> String {
+    if let Some(remote) = git_output(root, &["config", "--get", "remote.origin.url"])
+        && let Some(name) = repo_name_from_remote_url(&remote)
+    {
+        return name;
+    }
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("project")
+        .to_owned()
+}
+
+fn parse_application_types_line(rest: &str) -> Vec<String> {
+    if rest.contains('<') {
+        return Vec::new();
+    }
+    let backticked = extract_backticks(rest);
+    if !backticked.is_empty() {
+        return backticked;
+    }
+    rest.split(',')
+        .map(|part| part.trim().trim_matches('`').to_ascii_lowercase())
+        .filter(|part| !part.is_empty() && !part.starts_with("none"))
+        .collect()
+}
+
+fn file_contains_any(path: &Path, needles: &[&str]) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| needles.iter().any(|n| text.contains(n)))
+}
+
+fn infer_application_types_from_repo(root: &Path) -> Vec<String> {
+    let mut types = Vec::new();
+    let has_web = [
+        "index.html",
+        "vite.config.ts",
+        "vite.config.js",
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.ts",
+        "web/package.json",
+        "frontend/package.json",
+    ]
+    .iter()
+    .any(|rel| root.join(rel).is_file())
+        || file_contains_any(
+            &root.join("package.json"),
+            &["\"react\"", "\"vue\"", "\"svelte\"", "\"next\"", "\"vite\""],
+        );
+    let has_service = [
+        "Dockerfile",
+        "docker-compose.yml",
+        "compose.yml",
+        "openapi.yaml",
+        "openapi.json",
+    ]
+    .iter()
+    .any(|rel| root.join(rel).is_file())
+        || file_contains_any(
+            &root.join("Cargo.toml"),
+            &["axum", "actix-web", "rocket", "warp", "tonic"],
+        )
+        || file_contains_any(
+            &root.join("pyproject.toml"),
+            &["fastapi", "flask", "django", "uvicorn"],
+        );
+    let has_cli = root.join("src/main.rs").is_file()
+        || root.join("cmd").is_dir()
+        || root.join("bin").is_dir()
+        || file_contains_any(&root.join("pyproject.toml"), &["[project.scripts]"])
+        || file_contains_any(&root.join("package.json"), &["\"bin\""]);
+    let has_lib = root.join("src/lib.rs").is_file()
+        || file_contains_any(&root.join("Cargo.toml"), &["[lib]"]);
+
+    if has_service {
+        types.push(String::from("service"));
+    }
+    if has_web {
+        types.push(String::from("web-ui"));
+    }
+    if has_cli {
+        types.push(String::from("cli"));
+    }
+    if has_lib || (types.is_empty() && root.join("pyproject.toml").is_file()) {
+        types.push(String::from("library"));
+    }
+    types
+}
+
 fn parse_binding_project(root: &Path, binding: &str) -> ProjectConfig {
     let mut project = ProjectConfig {
-        name: root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("project")
-            .to_owned(),
+        name: derive_project_name(root),
         ..ProjectConfig::default()
     };
     for raw in binding.lines() {
@@ -166,9 +260,7 @@ fn parse_binding_project(root: &Path, binding: &str) -> ProjectConfig {
                 project.default_branch = branch;
             }
         } else if let Some(rest) = line.strip_prefix("- Application types:") {
-            if !rest.contains('<') {
-                project.application_types = extract_backticks(rest);
-            }
+            project.application_types = parse_application_types_line(rest);
         } else if let Some(rest) = line.strip_prefix("- Life events:")
             && rest.contains("deployed")
         {
@@ -178,6 +270,9 @@ fn parse_binding_project(root: &Path, binding: &str) -> ProjectConfig {
         {
             project.merge = String::from("owner");
         }
+    }
+    if project.application_types.is_empty() {
+        project.application_types = infer_application_types_from_repo(root);
     }
     project.schema_version = CURRENT_SCHEMA_VERSION;
     project
@@ -925,5 +1020,94 @@ write = { path = "src/bad.txt", content = "bad" }
         assert!(migrate_directory(&dir, false, None).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derives_project_name_from_origin_remote_and_infers_application_types() {
+        assert_eq!(
+            super::repo_name_from_remote_url("https://github.com/org/my-service.git\n"),
+            Some(String::from("my-service"))
+        );
+        assert_eq!(
+            super::repo_name_from_remote_url("git@github.com:org/cool-cli.git"),
+            Some(String::from("cool-cli"))
+        );
+        assert_eq!(
+            super::repo_name_from_remote_url("https://github.com/org/plain-repo/"),
+            Some(String::from("plain-repo"))
+        );
+        assert_eq!(super::repo_name_from_remote_url("   "), None);
+
+        let dir = temp_fixture("origin-infer");
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q", "-b", "main"])
+            .status();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:org/derived-name.git",
+            ])
+            .status();
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "# Binding\n\n## Gates\n\n- Application types: service, cli\n\n| Question | Tool | Tier | Threshold source | Entry point |\n| --- | --- | --- | --- | --- |\n| ok | tool | 0 | | `echo ok` |\n",
+        );
+        let rep = migrate_directory(&dir, false, None).ok();
+        assert_eq!(
+            rep.as_ref().map(|r| r.config.project.name.as_str()),
+            Some("derived-name")
+        );
+        assert_eq!(
+            rep.as_ref()
+                .map(|r| r.config.project.application_types.clone()),
+            Some(vec![String::from("service"), String::from("cli")])
+        );
+
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "# Binding\n\n## Gates\n\n| Question | Tool | Tier | Threshold source | Entry point |\n| --- | --- | --- | --- | --- |\n| ok | tool | 0 | | `echo ok` |\n",
+        );
+        let _ = fs::write(dir.join("Dockerfile"), "FROM scratch\n");
+        let _ = fs::write(dir.join("vite.config.ts"), "export default {};\n");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(dir.join("src/main.rs"), "fn main() {}\n");
+        let _ = fs::write(dir.join("src/lib.rs"), "pub fn lib() {}\n");
+        let inferred = migrate_directory(&dir, false, None).ok();
+        assert_eq!(
+            inferred
+                .as_ref()
+                .map(|r| r.config.project.application_types.clone()),
+            Some(vec![
+                String::from("service"),
+                String::from("web-ui"),
+                String::from("cli"),
+                String::from("library"),
+            ])
+        );
+
+        let py_dir = temp_fixture("py-lib");
+        let _ = fs::create_dir_all(py_dir.join("docs/process"));
+        let _ = fs::write(
+            py_dir.join("docs/process/binding.md"),
+            "# Binding\n\n## Gates\n\n| Question | Tool | Tier | Threshold source | Entry point |\n| --- | --- | --- | --- | --- |\n| ok | tool | 0 | | `echo ok` |\n",
+        );
+        let _ = fs::write(py_dir.join("pyproject.toml"), "[project]\nname = \"lib\"\n");
+        let py_rep = migrate_directory(&py_dir, false, None).ok();
+        assert_eq!(
+            py_rep
+                .as_ref()
+                .map(|r| r.config.project.application_types.clone()),
+            Some(vec![String::from("library")])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&py_dir);
     }
 }

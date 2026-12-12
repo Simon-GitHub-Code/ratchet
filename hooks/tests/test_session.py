@@ -505,6 +505,19 @@ def test_cache_release_and_record_plugin_preserve_pinned_version_across_in_place
     assert session.cache_release(dev_copy) is None
     assert not (versions_dir / "9.9.9").exists()
 
+    installed_agy = tmp_path / ".gemini/config/plugins/ratchet"
+    (installed_agy / ".git").mkdir(parents=True)
+    (installed_agy / ".claude-plugin").mkdir(parents=True)
+    (installed_agy / ".claude-plugin/plugin.json").write_text(
+        '{"name": "ratchet", "version": "0.29.0"}\n', encoding="utf-8"
+    )
+    (installed_agy / "marker.txt").write_text("installed\n", encoding="utf-8")
+    cached_agy = session.cache_release(installed_agy, versions_dir=versions_dir)
+    assert cached_agy == versions_dir / "0.29.0"
+    assert cached_agy is not None
+    assert (cached_agy / "marker.txt").read_text(encoding="utf-8") == "installed\n"
+    assert not (cached_agy / ".git").exists()
+
 
 def test_cache_release_and_find_cached_pin_edge_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
