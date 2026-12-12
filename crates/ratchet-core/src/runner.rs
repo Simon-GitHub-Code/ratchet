@@ -582,7 +582,7 @@ fn partition_bite_indices(
             (idx, w)
         })
         .collect();
-    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    order.sort_by_key(|&(idx, w)| (std::cmp::Reverse(w), idx));
     let mut loads = vec![0u64; total];
     let mut assigned = vec![0usize; bites.len()];
     for (idx, w) in order {
@@ -2870,7 +2870,7 @@ remove = ["src/never-existed.txt"]
         let _ = fs::create_dir_all(&nested_in);
         let _ = fs::write(
             nested_in.join("s1.jsonl"),
-            "{\"gate\":\"lint\",\"seconds\":1.0}\n",
+            "{\"gate\":\"lint\",\"seconds\":1.0}\n\n{\"gate\":\"lint\",\"seconds\":1.0}\n",
         );
         let _ = fs::write(nested_in.join("ignore.txt"), "skip\n");
         let merged = merge_bite_timings(&dir.join("timings"), &dir.join("nested_out/m.jsonl"));
@@ -2961,6 +2961,10 @@ remove = ["src/never-existed.txt"]
         let _ = fs::create_dir_all(empty_mdir.join("guards"));
         let _ = fs::write(empty_mdir.join("guards/manifest.toml"), "# empty\n");
         assert!(load_config_or_manifest(&empty_mdir).is_some_and(|c| c.guards.is_empty()));
+        let bad_mdir = dir.join("manifest_bad");
+        let _ = fs::create_dir_all(bad_mdir.join("guards"));
+        let _ = fs::write(bad_mdir.join("guards/manifest.toml"), "[[group\n");
+        assert!(load_config_or_manifest(&bad_mdir).is_none());
         let cfg_dir = dir.join("with_ratchet_toml");
         let _ = fs::create_dir_all(&cfg_dir);
         let _ = fs::write(
@@ -3000,10 +3004,25 @@ remove = ["src/never-existed.txt"]
             &dir,
             &BiteOptions {
                 shard: Some((1, 2)),
-                timing: Some(timing_file),
+                timing: Some(timing_file.clone()),
                 ..BiteOptions::default()
             },
             &run_exec,
+        );
+        let _ = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                shard: Some((1, 2)),
+                timing: Some(timing_file),
+                ..BiteOptions::default()
+            },
+            &MockExecutor::new(vec![CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::from("bit!"),
+                duration_ms: 1,
+            }]),
         );
         let _ = run_bites_with_options(
             &cfg,
@@ -3101,13 +3120,15 @@ remove = ["src/never-existed.txt"]
             "origin/main",
             "HEAD",
             &MergeReadyOptions {
+                target: Some(String::from("main")),
+                current: true,
                 tier2: Some(String::from("red")),
                 pr_tier2: Some(String::from("green")),
                 fixes_tier2: true,
                 deep: Some(String::from("red")),
                 ..MergeReadyOptions::default()
             },
-            &run_exec,
+            &MockExecutor::new(vec![]),
         );
         assert!(fix_rep.format_workflow_text().starts_with("merge: agent\n"));
         assert!(
