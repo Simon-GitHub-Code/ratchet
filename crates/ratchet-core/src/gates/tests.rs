@@ -1600,5 +1600,27 @@ fn final_edge_cases_for_flags_guard_diff_and_suppressions() {
         "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| `dup` | `FOO_X` | `rises` |\n| `dup` | `FOO_Y` | `rises` |\n",
     );
     assert!(run_suppressions(&dir, &DiffGateOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Image pins\n\nNo table here.\n",
+    );
+    let sha = "d".repeat(40);
+    write_file(
+        &dir,
+        ".github/workflows/edge.yml",
+        &format!(
+            "permissions:\n  contents: read\nsteps:\n  - uses: actions/checkout@{sha}_ # v1\n  - uses: docker://img@sha-256:abcd\n"
+        ),
+    );
+    assert!(!run_pins(&dir).passed);
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| `Dockerfile` | `FROM (\\S+)` |\n",
+    );
+    write_file(&dir, "Dockerfile", "\nFROM alpine@sha256:abcd\n");
+    assert!(!run_pins(&dir).passed);
     let _ = fs::remove_dir_all(&dir);
 }
