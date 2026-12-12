@@ -5257,21 +5257,19 @@ pub fn pick_free_port() -> Result<u16, String> {
     bind_ephemeral_port("127.0.0.1:0")
 }
 
-fn first_resolved_addr<I: Iterator<Item = SocketAddr>>(
-    mut addrs: I,
+fn first_resolved_addr(
+    addr: Option<SocketAddr>,
     host: &str,
     port: u16,
 ) -> Result<SocketAddr, String> {
-    addrs
-        .next()
-        .ok_or_else(|| format!("no address resolved for {host}:{port}"))
+    addr.ok_or_else(|| format!("no address resolved for {host}:{port}"))
 }
 
 fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
-    let addrs = (host, port)
+    let mut addrs = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {host}:{port}: {e}"))?;
-    first_resolved_addr(addrs, host, port)
+    first_resolved_addr(addrs.next(), host, port)
 }
 
 fn format_http_host_header(parsed: &ParsedServiceUrl) -> String {
@@ -9089,7 +9087,7 @@ jobs:
         );
 
         assert!(parse_service_url("http://[::1]:bad/x").is_err());
-        assert!(first_resolved_addr(std::iter::empty(), "h", 80).is_err());
+        assert!(first_resolved_addr(None, "h", 80).is_err());
         assert!(TcpListener::bind("127.0.0.1:0").is_ok_and(|srv| {
             let port = srv.local_addr().map_or(0, |a| a.port());
             let h = thread::spawn(move || {
