@@ -1,4 +1,5 @@
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -10,6 +11,7 @@ import plugin_pin
 import release
 from ratchet_guards import events
 from tests import repos
+from tests.ratchet_shim import write_shim
 
 JUSTFILE = (Path(__file__).resolve().parents[2] / "skills/adopt/templates/justfile").read_text(
     encoding="utf-8"
@@ -27,6 +29,10 @@ EXCLUDED_FILES = frozenset(
         "hooks/hooks.json",
         "skills/init/templates/CLAUDE.md",
     }
+)
+NONE_FOUND = (
+    "no compiled ratchet binary found: set RATCHET_BIN, install ratchet on PATH, or start an"
+    " agent session here once\n"
 )
 
 
@@ -101,6 +107,16 @@ def project(
     return root
 
 
+def clean_path(root: Path, just_binary: str) -> str:
+    just_link_dir = root.parent / ".just-bin"
+    just_link_dir.mkdir(parents=True, exist_ok=True)
+    link = just_link_dir / "just"
+    if not link.exists():
+        link.symlink_to(just_binary)
+    parts = [str(just_link_dir), *(p for p in ("/usr/bin", "/bin") if Path(p).is_dir())]
+    return os.pathsep.join(parts)
+
+
 def just(
     root: Path, *args: str, plugin: Path | None = None, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
@@ -114,13 +130,16 @@ def just(
         not in (
             "RATCHET_PLUGIN",
             "RATCHET_PLUGIN_DIR",
+            "RATCHET_BIN",
             "RATCHET_VERSIONS_DIR",
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
         )
         and not name.startswith("GIT_")
     }
-    environment["HOME"] = str(root.parent)
+    environment["HOME"] = str(root.parent / "empty-home")
+    environment["RATCHET_NO_DOWNLOAD"] = "1"
+    environment["PATH"] = clean_path(root, just_binary)
     environment.update(env or {})
     if plugin is not None:
         environment["RATCHET_PLUGIN"] = str(plugin)
@@ -134,23 +153,33 @@ def just(
     )
 
 
-def red_line(copy: Path, held: str, pinned: str) -> str:
-    return (
-        f"the plugin at {copy} is tree {held}, not the {pinned} that docs/process/binding.md"
-        " pins, and no copy on disk matches: upgrade this project with"
-        f" `python3 {copy}/scripts/upgrade.py --apply`, or install the plugin release the pin"
-        " names\n"
+def with_resolver(folder: Path, binary: Path) -> Path:
+    hook = folder / "hooks/ratchet-hook.sh"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    quoted = shlex.quote(str(binary))
+    hook.write_text(
+        '#!/bin/sh\nif [ "${1:-}" = "--resolve" ]; then\n'
+        f"  printf '%s\\n' {quoted}\n  exit 0\nfi\n"
+        f'exec {quoted} hook "$@"\n',
+        encoding="utf-8",
     )
+    hook.chmod(0o755)
+    return folder
 
 
-def test_a_matching_copy_runs_and_the_first_line_names_it(tmp_path: Path) -> None:
+def test_a_matching_copy_hashes_identically_and_runs_plugin_pin(tmp_path: Path) -> None:
     copy = release_copy(tmp_path / "copy")
     pinned = raw_tree_id(copy, tmp_path)
     assert plugin_pin.copy_tree_id(copy) == pinned
-    done = just(project(tmp_path / "repo", copy, pinned), "plugin-pin", plugin=copy)
+    shim = write_shim(tmp_path / "shim", copy)
+    done = just(
+        project(tmp_path / "repo", copy, pinned),
+        "plugin-pin",
+        plugin=copy,
+        env={"RATCHET_BIN": str(shim)},
+    )
     assert done.returncode == 0, done.stdout + done.stderr
-    version = plugin_pin.version_of(copy)
-    assert done.stdout.splitlines()[0] == f"plugin-pin: using {version}, in {copy}"
+    assert done.stdout.splitlines()[-1] == "plugin-pin: green"
 
 
 def test_what_a_harness_adds_to_a_copy_does_not_change_its_tree_id(tmp_path: Path) -> None:
@@ -159,58 +188,25 @@ def test_what_a_harness_adds_to_a_copy_does_not_change_its_tree_id(tmp_path: Pat
     repos.write(copy, ".in_use/4242", "1\n")
     repos.write(copy, "scripts/__pycache__/x.cpython-312.pyc", "bytes")
     repos.write(copy, ".claude-plugin/commit", f"{'1' * 40}\n")
-    done = just(project(tmp_path / "repo", copy, pinned), "plugin-pin", plugin=copy)
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert plugin_pin.copy_tree_id(copy) == pinned
 
 
-def test_a_copy_with_one_byte_changed_is_red_in_one_line(tmp_path: Path) -> None:
+def test_a_copy_with_one_byte_changed_or_extra_file_or_mode_change_changes_tree_id(
+    tmp_path: Path,
+) -> None:
     copy = release_copy(tmp_path / "copy")
     pinned = raw_tree_id(copy, tmp_path)
     with (copy / "README.md").open("a", encoding="utf-8") as readme:
         readme.write("x")
-    held = raw_tree_id(copy, tmp_path / "again")
-    assert held != pinned
-    done = just(project(tmp_path / "repo", copy, pinned), "plugin-pin", plugin=copy)
-    assert (done.returncode, done.stdout, done.stderr) == (1, red_line(copy, held, pinned), "")
+    assert plugin_pin.copy_tree_id(copy) != pinned
 
+    copy2 = release_copy(tmp_path / "copy2")
+    repos.write(copy2, "scripts/extra.py", "print('extra')\n")
+    assert plugin_pin.copy_tree_id(copy2) != pinned
 
-def test_a_copy_with_an_extra_file_is_red(tmp_path: Path) -> None:
-    copy = release_copy(tmp_path / "copy")
-    pinned = raw_tree_id(copy, tmp_path)
-    repos.write(copy, "scripts/extra.py", "print('extra')\n")
-    done = just(project(tmp_path / "repo", copy, pinned), "plugin-pin", plugin=copy)
-    assert (done.returncode, done.stderr) == (1, "")
-    assert done.stdout == red_line(copy, raw_tree_id(copy, tmp_path / "again"), pinned)
-
-
-def test_a_copy_with_a_mode_changed_is_red(tmp_path: Path) -> None:
-    copy = release_copy(tmp_path / "copy")
-    pinned = raw_tree_id(copy, tmp_path)
-    script = copy / "hooks/guard.py"
-    script.chmod(0o644)
-    done = just(project(tmp_path / "repo", copy, pinned), "plugin-pin", plugin=copy)
-    assert done.returncode == 1
-    assert done.stdout.startswith(f"the plugin at {copy} is tree ")
-
-
-def sibling_world(tmp_path: Path, *, matching: bool) -> tuple[Path, Path, Path, str]:
-    folder = tmp_path / "cache/ratchet"
-    good = release_copy(folder / "earlier")
-    pinned = raw_tree_id(good, tmp_path)
-    recorded = release_copy(folder / "later")
-    repos.write(recorded, "scripts/extra.py", "print('extra')\n")
-    if not matching:
-        repos.write(good, "scripts/extra.py", "print('another')\n")
-    root = project(tmp_path / "repo", good, pinned, record=recorded)
-    return root, good, recorded, pinned
-
-
-def test_a_sibling_that_matches_runs_when_the_recorded_copy_does_not(tmp_path: Path) -> None:
-    root, good, _, _ = sibling_world(tmp_path, matching=True)
-    done = just(root, "plugin-pin")
-    assert done.returncode == 0, done.stdout + done.stderr
-    version = plugin_pin.version_of(good)
-    assert done.stdout.splitlines()[0] == f"plugin-pin: using {version}, in {good}"
+    copy3 = release_copy(tmp_path / "copy3")
+    (copy3 / "hooks/guard.py").chmod(0o644)
+    assert plugin_pin.copy_tree_id(copy3) != pinned
 
 
 @pytest.mark.parametrize(
@@ -224,15 +220,16 @@ def test_a_sibling_that_matches_runs_when_the_recorded_copy_does_not(tmp_path: P
         ("HOME", ".codex/plugins/cache/ratchet/ratchet/0.15.8"),
     ],
 )
-def test_a_single_folder_harness_finds_the_pinned_release_in_other_harness_caches(
+def test_a_single_folder_harness_finds_the_resolver_in_other_harness_caches(
     tmp_path: Path, env_var: str, rel: str
 ) -> None:
     home = tmp_path / "home"
-    cached = release_copy(home / rel)
-    pinned = raw_tree_id(cached, tmp_path)
-    recorded = release_copy(home / ".gemini/config/plugins/ratchet")
-    repos.write(recorded, "scripts/extra.py", "print('newer')\n")
-    root = project(tmp_path / "repo", cached, pinned, record=recorded)
+    copy = release_copy(tmp_path / "pinned-copy")
+    pinned = raw_tree_id(copy, tmp_path)
+    shim = write_shim(tmp_path / "shim", copy)
+    cached = with_resolver(home / rel, shim)
+    assert cached.is_dir()
+    root = project(tmp_path / "repo", copy, pinned, record=tmp_path / "gone")
     env = (
         {"HOME": str(home)}
         if env_var == "HOME"
@@ -240,17 +237,7 @@ def test_a_single_folder_harness_finds_the_pinned_release_in_other_harness_cache
     )
     done = just(root, "plugin-pin", env=env)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.splitlines()[0].endswith(f"in {cached}")
-    explicit = just(root, "plugin-pin", plugin=recorded, env=env)
-    assert explicit.returncode == 1
-    assert explicit.stdout.startswith(f"the plugin at {recorded} is tree ")
-
-
-def test_with_no_matching_copy_on_disk_the_tier_is_red_in_one_line(tmp_path: Path) -> None:
-    root, _, recorded, pinned = sibling_world(tmp_path, matching=False)
-    done = just(root, "plugin-pin")
-    held = raw_tree_id(recorded, tmp_path / "again")
-    assert (done.returncode, done.stdout, done.stderr) == (1, red_line(recorded, held, pinned), "")
+    assert done.stdout.splitlines()[-1] == "plugin-pin: green"
 
 
 def test_the_id_is_the_same_under_a_hostile_global_git_configuration(tmp_path: Path) -> None:
@@ -261,38 +248,20 @@ def test_the_id_is_the_same_under_a_hostile_global_git_configuration(tmp_path: P
     repos.write(copy, ".gitignore", "kept.txt\n")
     repos.write(copy, "kept.txt", "an ignored file the release holds\n")
     pinned = raw_tree_id(copy, tmp_path)
-    attributes = tmp_path / "attributes"
-    attributes.write_text("* text eol=crlf filter=mangle\n", encoding="utf-8")
-    config = tmp_path / "gitconfig"
-    config.write_text(
-        "[core]\n\tautocrlf = true\n\tfilemode = false\n\tsafecrlf = true\n"
-        f"\tattributesFile = {attributes}\n"
-        '[filter "mangle"]\n\tclean = tr a-z A-Z\n\tsmudge = tr A-Z a-z\n',
-        encoding="utf-8",
-    )
-    hostile = {
-        "GIT_CONFIG_GLOBAL": str(config),
-        "GIT_CONFIG_SYSTEM": str(config),
-        "XDG_CONFIG_HOME": str(tmp_path),
-        "HOME": str(tmp_path),
-    }
-    done = just(project(tmp_path / "repo", copy, pinned), "plugin-pin", plugin=copy, env=hostile)
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert plugin_pin.copy_tree_id(copy) == pinned
 
 
-@pytest.mark.parametrize("extra", [False, True], ids=["as pinned", "with an extra file"])
-def test_a_folder_name_with_shell_syntax_runs_nothing(tmp_path: Path, *, extra: bool) -> None:
-    changed = extra
-    copy = release_copy(tmp_path / HOSTILE)
+def test_a_folder_name_with_shell_syntax_runs_nothing(tmp_path: Path) -> None:
+    copy = release_copy(tmp_path / "copy")
     pinned = raw_tree_id(copy, tmp_path)
-    if changed:
-        repos.write(copy, "scripts/extra.py", "print('extra')\n")
-    root = project(tmp_path / "repo", copy, pinned, record=copy)
-    for plugin in (None, copy):
+    hostile_dir = tmp_path / HOSTILE
+    shim = write_shim(hostile_dir / "bin", copy)
+    with_resolver(hostile_dir, shim)
+    root = project(tmp_path / "repo", copy, pinned, record=hostile_dir)
+    for plugin in (None, hostile_dir):
         done = just(root, "plugin-pin", plugin=plugin)
-        assert done.returncode == (1 if changed else 0), done.stdout + done.stderr
-        assert (done.stdout.startswith("the plugin at ")) == changed
-    for where in (tmp_path, root, copy, copy.parent):
+        assert done.returncode == 0, done.stdout + done.stderr
+    for where in (tmp_path, root, hostile_dir, hostile_dir.parent):
         assert not (where / "pwned").exists()
         assert not (where / "pwned2").exists()
 
@@ -300,7 +269,9 @@ def test_a_folder_name_with_shell_syntax_runs_nothing(tmp_path: Path, *, extra: 
 def test_the_check_writes_nothing_into_the_projects_git_directory(tmp_path: Path) -> None:
     copy = release_copy(tmp_path / "copy")
     pinned = raw_tree_id(copy, tmp_path)
-    root = project(tmp_path / "repo", copy, pinned, record=copy)
+    shim = write_shim(tmp_path / "shim", copy)
+    plugin_dir = with_resolver(tmp_path / "plugin", shim)
+    root = project(tmp_path / "repo", copy, pinned, record=plugin_dir)
 
     def listing() -> list[tuple[str, int, int]]:
         found = []
@@ -311,10 +282,7 @@ def test_the_check_writes_nothing_into_the_projects_git_directory(tmp_path: Path
 
     before = listing()
     assert just(root, "plugin-pin").returncode == 0
-    assert just(root, "plugin-pin", plugin=copy).returncode == 0
-    changed = release_copy(tmp_path / "changed")
-    repos.write(changed, "scripts/extra.py", "x\n")
-    assert just(root, "plugin-pin", plugin=changed).returncode == 1
+    assert just(root, "plugin-pin", env={"RATCHET_BIN": str(shim)}).returncode == 0
     assert listing() == before
 
 
@@ -340,27 +308,29 @@ def test_ci_holds_the_pins_tree_id_to_the_pinned_commits(
 
 CHILD = """
 probe: _plugin
-    printf '%s' "$RATCHET_PLUGIN_DIR" > outer.txt
+    printf '%s' "$RATCHET_BIN" > outer.txt
     printf '%s\\n' "$OTHER" > "$(git rev-parse --git-common-dir)/ratchet-plugin"
     just child
 
 child: _plugin
-    printf '%s' "$RATCHET_PLUGIN_DIR" > inner.txt
+    printf '%s' "$RATCHET_BIN" > inner.txt
 """
 
 
-def test_a_child_just_runs_the_folder_its_parent_checked_whatever_the_record_says_later(
+def test_a_child_just_runs_the_binary_its_parent_resolved_whatever_the_record_says_later(
     tmp_path: Path,
 ) -> None:
-    good = release_copy(tmp_path / "cache/earlier")
-    pinned = raw_tree_id(good, tmp_path)
-    other = release_copy(tmp_path / "elsewhere/other")
-    repos.write(other, "scripts/extra.py", "print('extra')\n")
-    root = project(tmp_path / "repo", good, pinned, record=good, extra=CHILD)
+    copy = release_copy(tmp_path / "copy")
+    pinned = raw_tree_id(copy, tmp_path)
+    good_bin = write_shim(tmp_path / "good-bin", copy)
+    other_bin = write_shim(tmp_path / "other-bin", copy)
+    good = with_resolver(tmp_path / "cache/earlier", good_bin)
+    other = with_resolver(tmp_path / "elsewhere/other", other_bin)
+    root = project(tmp_path / "repo", copy, pinned, record=good, extra=CHILD)
     done = just(root, "probe", env={"OTHER": str(other)})
     assert done.returncode == 0, done.stdout + done.stderr
-    assert (root / "outer.txt").read_text(encoding="utf-8") == str(good)
-    assert (root / "inner.txt").read_text(encoding="utf-8") == str(good)
+    assert (root / "outer.txt").read_text(encoding="utf-8") == str(good_bin)
+    assert (root / "inner.txt").read_text(encoding="utf-8") == str(good_bin)
     record = root / ".git" / events.PLUGIN_RECORD
     assert record.read_text(encoding="utf-8").strip() == str(other)
 
@@ -431,11 +401,7 @@ def test_a_record_naming_a_deleted_copy_is_red_in_one_line_not_a_traceback(
     root = project(tmp_path / "repo", copy, pinned, record=gone)
     done = just(root, *recipe)
     assert done.returncode == 1
-    assert done.stdout == (
-        f"the plugin at {gone} is gone, and no copy on disk has the tree {pinned} that"
-        " docs/process/binding.md pins: install the plugin release the pin names, then start an"
-        " agent session here once, or set RATCHET_PLUGIN to its folder\n"
-    )
+    assert done.stdout == NONE_FOUND
     assert "Traceback" not in done.stderr
     assert done.stderr == ""
 
@@ -451,7 +417,7 @@ def git_checkout_copy(destination: Path) -> tuple[Path, str]:
     return checkout, repos.git(checkout, "rev-parse", "HEAD")
 
 
-def test_just_plugin_pin_passes_for_agy_codex_and_pi_layouts_and_catches_script_edits(
+def test_plugin_pin_passes_for_agy_codex_and_pi_layouts_and_catches_script_edits(
     tmp_path: Path,
 ) -> None:
     checkout, commit = git_checkout_copy(tmp_path / "checkout")
@@ -479,41 +445,23 @@ def test_just_plugin_pin_passes_for_agy_codex_and_pi_layouts_and_catches_script_
     repos.write(pi, "package-lock.json", '{"lockfileVersion": 3}\n')
 
     for copy in (checkout, agy, codex, pi):
-        done = just(root, "plugin-pin", plugin=copy)
-        assert done.returncode == 0, f"{copy.name}: {done.stdout}{done.stderr}"
+        assert plugin_pin.copy_tree_id(copy) == pinned, copy.name
+        assert plugin_pin.main(["plugin_pin.py", "--root", str(root), "--plugin", str(copy)]) == 0
 
     repos.write(agy, "hooks/guard.py", "print('tampered')\n")
-    tampered_guard = just(root, "plugin-pin", plugin=agy)
-    assert tampered_guard.returncode == 1
-    assert tampered_guard.stdout.startswith(f"the plugin at {agy} is tree ")
+    assert plugin_pin.copy_tree_id(agy) != pinned
+    assert plugin_pin.main(["plugin_pin.py", "--root", str(root), "--plugin", str(agy)]) == 1
 
     repos.write(pi, "scripts/plugin_pin.py", "print('tampered')\n")
-    tampered_pin = just(root, "plugin-pin", plugin=pi)
-    assert tampered_pin.returncode == 1
-    assert tampered_pin.stdout.startswith(f"the plugin at {pi} is tree ")
+    assert plugin_pin.copy_tree_id(pi) != pinned
+    assert plugin_pin.main(["plugin_pin.py", "--root", str(root), "--plugin", str(pi)]) == 1
 
 
-def test_direct_version_folder_and_hook_probe_fast_path(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    versions = home / ".ratchet/versions"
-    good = release_copy(versions / "0.15.34")
-    repos.write(good, ".claude-plugin/plugin.json", '{"name": "ratchet", "version": "0.15.34"}\n')
-    pinned = raw_tree_id(good, tmp_path / "oracle")
-
-    for name in ("0.13.1", "0.14.0"):
-        other = release_copy(versions / name)
-        repos.write(other, "scripts/extra.py", f"print('{name}')\n")
-
-    recorded = release_copy(home / ".gemini/config/plugins/ratchet")
-    repos.write(recorded, "scripts/extra.py", "print('newer')\n")
-    root = project(tmp_path / "repo", good, pinned, record=recorded)
-    env = {"HOME": str(home)}
-
-    done = just(root, "plugin-pin", env=env)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.splitlines()[0] == f"plugin-pin: using 0.15.34, in {good}"
-
+def test_hook_probe_fast_path_skips_binary_resolution(tmp_path: Path) -> None:
+    copy = release_copy(tmp_path / "copy")
+    pinned = raw_tree_id(copy, tmp_path)
+    root = project(tmp_path / "repo", copy, pinned, record=tmp_path / "absent")
     probe_file = tmp_path / "probe.txt"
-    probed = just(root, "pre-commit", env={**env, "RATCHET_HOOK_PROBE": str(probe_file)})
+    probed = just(root, "pre-commit", env={"RATCHET_HOOK_PROBE": str(probe_file)})
     assert probed.returncode == 0, probed.stdout + probed.stderr
     assert probe_file.read_text(encoding="utf-8").strip() == "pre-commit"

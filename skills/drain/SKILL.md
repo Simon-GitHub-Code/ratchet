@@ -1,6 +1,6 @@
 ---
 name: drain
-description: Drain multiple queued agent-ready tickets autonomously in parallel work trees using scripts/drain.py, quarantining blocked tickets while continuing independent siblings and ending in one report.
+description: Drain multiple queued agent-ready tickets autonomously in parallel work trees using ratchet drain, quarantining blocked tickets while continuing independent siblings and ending in one report.
 disable-model-invocation: true
 ---
 
@@ -13,14 +13,14 @@ Load the `ratchet:method` skill first. [pipeline.md](../method/pipeline.md) says
 The owner types `/ratchet:drain` once and steps away, so nothing asks the owner anything until the report is printed.
 
 - **The input.** Agent-ready tickets carrying the method's `## Intent & Invariants` (or legacy `## Conjecture`) and `## Operability` sections and the owner's agent-ready label (`ready-for-agent`, mapped in `docs/agents/triage-labels.md`).
-- **Competing-hypotheses loop-breaker.** When the same gate fails twice on a ticket's branch (check with `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/adr_tripwires.py" --check-loop-breaker --root <worktree>`), require at least two explicit competing hypotheses and one discriminating check before attempting a third patch.
+- **Competing-hypotheses loop-breaker.** When the same gate fails twice on a ticket's branch (check with `ratchet quality adr-tripwires --check-loop-breaker --root <worktree>`), require at least two explicit competing hypotheses and one discriminating check before attempting a third patch.
 - **The Workflow call.** Call the Workflow tool by the workflow's name, `ratchet:pipeline`, in every Workflow call on this page. A harness that lists no plugin workflow by name takes `scriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.js"` instead (or `ScriptPath: "${CLAUDE_PLUGIN_ROOT}/workflows/pipeline.py"` with `Args` on a harness whose workflow tool runs workflow scripts, which delegates to the same `workflows/pipeline.js` definition), once you have read that file.
 - **The turn.** Stay in the turn until every workflow you start has returned.
-- **Companion hooks & worker preambles.** Every parallel worktree pipeline run automatically inherits optional user `~/.ratchet/config.toml` (`worker_preamble_files`, `worker_preamble_lines`, `[companions.roles]`) and repository advisory `ratchet.toml` `[companions]` via `scripts/companions.py`, preserving full harness inheritance while staying silent and self-contained standalone.
-- `scripts/drain.py` decides the order, the cap, each ticket's state, quarantine isolation, and the report.
+- **Companion hooks & worker preambles.** Every parallel worktree pipeline run automatically inherits optional user `~/.ratchet/config.toml` (`worker_preamble_files`, `worker_preamble_lines`, `[companions.roles]`) and repository advisory `ratchet.toml` `[companions]` via `ratchet companions`, preserving full harness inheritance while staying silent and self-contained standalone.
+- `ratchet drain` decides the order, the cap, each ticket's state, quarantine isolation, and the report.
 - The merge judge merges and `D update` rebases: never merge by hand and never rebase by hand. Open questions go to the owner at step 7: never answer a question for the owner.
 
-Run every command below from the repository's own checkout, on the default branch. `D` stands for `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/drain.py"`.
+Run every command below from the repository's own checkout, on the default branch. `D` stands for `ratchet drain`.
 
 ## Steps
 
@@ -45,7 +45,7 @@ Run every command below from the repository's own checkout, on the default branc
 
    ```
    name: "ratchet:pipeline"
-   args: { "ref": "<ticket>", "branch": "<branch>", "base": "<base>", "root": "<worktree>", "preflight": "${CLAUDE_PLUGIN_ROOT}/scripts/feature_preflight.py", "holdout": true, "namedGates": <the open's named_gates> }
+   args: { "ref": "<ticket>", "branch": "<branch>", "base": "<base>", "root": "<worktree>", "holdout": true, "namedGates": <the open's named_gates> }
    ```
 
    Each drained ticket runs the always-on Blind Spec-Test Author (`holdout`) stage before `implement`, write-locking its red-proved holdout tests in `.ratchet/holdout-lock.json` (`[ratchet:holdout-lock]`) and verifying their SHA-256 digests after `implement` finishes.
@@ -91,7 +91,7 @@ Run every command below from the repository's own checkout, on the default branc
    6. **Land it.**
       - **With no forge:** `D land <ticket> --root .` runs the binding's `merge` entry point, prints the judge's lines, removes the work tree and records merged or waiting with every reason. Exit 2 means it could not ask: report what it printed and leave the ticket.
         - **It printed `merge: wait` with a reason that names `merge --deep`:** run `just merge --deep` in the background and wait on its exit, never on a timer, then run `D land <ticket> --root .` once more.
-      - **With a forge:** push, and open the pull request as [The pull request](../feature/SKILL.md#the-pull-request) says. Watch `ci` for `HEAD` to completion (`python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/watch_ci.py"` or `gh run list` + `gh run watch`, never `gh pr checks`), then wait for the `merge` run that follows it (`gh run list --workflow merge.yml --limit 1` + `gh run watch <id>`).
+      - **With a forge:** push, and open the pull request as [The pull request](../feature/SKILL.md#the-pull-request) says. Watch `ci` for `HEAD` to completion (`ratchet watch-ci` or `gh run list` + `gh run watch`, never `gh pr checks`), then wait for the `merge` run that follows it (`gh run list --workflow merge.yml --limit 1` + `gh run watch <id>`).
         - When `gh pr view <n> --json state` says `MERGED`, run `git pull --ff-only` on the default branch and `D close <ticket> --outcome merged --root .`.
         - When the judge's comment on the pull request says `merge: wait` and an `unproven` reason names a deep run, wait for that deep run (polling its status once a minute in a background command) and the `merge` run that follows it, then read the pull request's state again.
         - Otherwise (including `merge: wait` naming no run, or `merge: owner`) run `D close <ticket> --outcome waits --root .`, with one `--reason` per line of the judge's comment on the pull request (`unproven` is mechanical, so a later drain retries it up to `RETRIES`).
@@ -122,7 +122,7 @@ Run every command below from the repository's own checkout, on the default branc
 7. **The questions, then the route.**
    - After the report, ask every parked ticket's open questions as `feature.open-question`, all in one message, as [Questions for the owner](../feature/SKILL.md#questions-for-the-owner) says. Present any `design` hold (`designApprovalRequired`) in the same hand-over. An answer written to a ticket releases it.
    - **An answer released a ticket:** say so and run `/ratchet:drain` again from step 1 in the same turn.
-   - **Otherwise:** the last lines are the route. Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and print its lines as they are.
+   - **Otherwise:** the last lines are the route. Run `ratchet route --root .` in one Bash call and print its lines as they are.
 
    Done when the drain runs again for what was released, or the route's lines are the last lines you print.
 

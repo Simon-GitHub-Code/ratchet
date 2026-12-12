@@ -29,7 +29,7 @@ CI = ".github/workflows/ci.yml"
 BINDING = "docs/process/binding.md"
 THRESHOLDS = "quality/thresholds.toml"
 JOBS_LINE = 'tier1_jobs := "test mutation-changed bite rest"'
-NEW_STEP = '+          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --output "$GITHUB_OUTPUT"'
+NEW_STEP = '+          "$RATCHET_BIN" ci jobs --output "$GITHUB_OUTPUT"'
 TOOLCHAIN = "      - run: ./scripts/install-toolchain\n"
 BUILD_STEP = "      - if: matrix.gate == 'build'\n        run: ./scripts/install-build-tools\n"
 RECORDER = textwrap.dedent(
@@ -178,7 +178,7 @@ def test_a_gate_alone_for_no_reason_is_moved_into_rest_unless_the_binding_says_w
 def test_a_workflow_that_reads_the_job_list_its_own_way_passes_and_one_that_reads_none_fails(
     repo: Path,
 ) -> None:
-    step = 'python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --output "$GITHUB_OUTPUT"'
+    step = '"$RATCHET_BIN" ci jobs --output "$GITHUB_OUTPUT"'
     assert "just --evaluate" not in read(repo, CI)
     base.replace(CI, step, './scripts/matrix "$(just --evaluate tier1_jobs)" >> "$GITHUB_OUTPUT"')(
         repo
@@ -187,13 +187,13 @@ def test_a_workflow_that_reads_the_job_list_its_own_way_passes_and_one_that_read
     base.replace(CI, "tier1_jobs", "tier1_gates")(repo)
     [found] = [f for f in conformance.findings(repo) if f.path == CI]
     assert found.problem == (
-        "nothing turns the justfile's job list into the jobs tier 1 runs ('ci_jobs.py' absent)"
+        "nothing turns the justfile's job list into the jobs tier 1 runs ('ci jobs' absent)"
     )
     assert isinstance(found.fix, conformance.Agent)
     assert NEW_STEP in found.fix.start
 
 
-SHAPE_STEP = 'python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --output "$GITHUB_OUTPUT"'
+SHAPE_STEP = '"$RATCHET_BIN" ci jobs --output "$GITHUB_OUTPUT"'
 OWN_MATRIX = 'echo "tier1=$(./scripts/matrix $(just --evaluate tier1_jobs))" >> "$GITHUB_OUTPUT"'
 
 
@@ -1254,7 +1254,7 @@ def workflow_faults(text: str) -> list[str]:
 
 def job_names(root: Path, capsys: pytest.CaptureFixture[str]) -> list[str]:
     workflow, justfile = read(root, CI), conformance.read_justfile(root) or ""
-    if "ci_jobs.py" not in workflow:
+    if "ci jobs" not in workflow and "ci_jobs.py" not in workflow:
         listed = "tier1_jobs" if "tier1_jobs" in workflow else "tier1_gates"
         return list(justfile_text.ordered(justfile, listed) or ())
     given = shaped(root, capsys)
@@ -1283,7 +1283,7 @@ def unresolved(root: Path, capsys: pytest.CaptureFixture[str]) -> list[str]:
 def held(root: Path) -> set[tuple[str, str, float | None]]:
     text = read(root, THRESHOLDS)
     workflow = read(root, CI)
-    if "ci_jobs.py" in workflow:
+    if "ci jobs" in workflow or "ci_jobs.py" in workflow:
         assert 'just ci-job "${{ matrix.gate }}"' in workflow
         gates = [gate for each in jobs(root).values() for gate in each]
     else:
@@ -1513,7 +1513,11 @@ def test_a_template_shaped_workflow_waits_for_the_recipe_that_runs_each_job_by_i
 ) -> None:
     root = adopted.copy(adopted.adopted("0.13.5"), tmp_path / "repo")
     (root / JUSTFILE).write_text(f"{read(root, JUSTFILE)}\n{JOBS_LINE}\n", encoding="utf-8")
-    [found] = [f for f in conformance.findings(root) if f.path == CI and "ci_jobs.py" in f.problem]
+    [found] = [
+        f
+        for f in conformance.findings(root)
+        if f.path == CI and ("ci jobs" in f.problem or "ci_jobs.py" in f.problem)
+    ]
     assert isinstance(found.fix, conformance.Agent)
     assert "the justfile has no `ci-job` recipe to run each job by its name" in found.fix.start[0]
 
@@ -1631,7 +1635,7 @@ def test_deep_workflow_template_guards_empty_tier2_and_upgrades_legacy_shape(
     repo: Path, tmp_path: Path
 ) -> None:
     deep = read(repo, ".github/workflows/deep.yml")
-    assert 'ci_jobs.py" --deep --output' in deep
+    assert "ci jobs --deep --output" in deep
     assert "if: needs.shape.outputs.tier2 != '[]'" in deep
     assert conformance.run(repo) == 0
 

@@ -1,6 +1,6 @@
 ---
 name: holdout
-description: Author blind spec-first black-box holdout tests from ticket, glossary, ADRs, and public interfaces only, prove them red against the base branch, and write-lock them with PreToolUse enforcement via scripts/holdout.py.
+description: Author blind spec-first black-box holdout tests from ticket, glossary, ADRs, and public interfaces only, prove them red against the base branch, and write-lock them with PreToolUse enforcement via ratchet quality holdout.
 disable-model-invocation: true
 ---
 
@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 `/ratchet:holdout` runs the Blind Spec-Test Author protocol for interactive sessions outside `/ratchet:feature`. Load the `ratchet:method` skill first.
 
-Run every command below from the repository root. `H` stands for `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/holdout.py"`.
+Run every command below from the repository root. `H` stands for `ratchet quality holdout`.
 
 ## Steps
 

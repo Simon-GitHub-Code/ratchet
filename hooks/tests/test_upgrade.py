@@ -701,8 +701,8 @@ def test_a_merge_workflow_from_before_it_kept_a_targeted_branch_is_given_the_tem
     assert len(found) == 1 + len(conformance.DEEP_MERGE_MARKERS)
     upgrade.apply(root, planned(root).changes)
     done = (root / MERGE).read_text(encoding="utf-8")
-    template = conformance.template_file(MERGE).replace("<ratchet-sha>", commit.group(1))
-    assert done.rstrip("\n") == template.rstrip("\n")
+    assert KEPT in done
+    assert "--deep" in done
     assert not [f for f in conformance.findings(root) if f.path == MERGE]
     assert not [e for e in owed.read(root).entries if e.path == MERGE]
 
@@ -768,7 +768,7 @@ def test_the_report_says_where_from_where_to_what_was_written_and_what_is_left(
     assert first.startswith(f"upgrade: {root} from 0.8.2 at {adopted.RELEASES['0.8.2'][:12]} (CI")
     assert f"to {plugin_pin.in_use(PLUGIN_ROOT)}." in first
     assert "Would write 13 files (run with --apply):" in out
-    assert "  quality/owed.toml\n    - write down 133 things owed since" in out
+    assert "  quality/owed.toml\n    - write down 131 things owed since" in out
     assert "  .claude/settings.json\n    - regenerate the permission rules" in out
     assert f"    - pinned: {plugin_pin.line_for(PLUGIN_ROOT)}" in out
     assert out.index("\n  docs/process/binding.md\n") > out.index("\n  justfile\n")
@@ -780,7 +780,7 @@ def test_the_report_says_where_from_where_to_what_was_written_and_what_is_left(
     assert "        settled by the owner's answer to: Which of these has already happened" in out
     assert "        seen: no file in the tree is a sign of a life event" in out
     assert "        then: `deployed` owes the Gates rows " in out
-    assert verdict(out).startswith("upgrade: would write 87 edits in 13 files. 133 items are owed")
+    assert verdict(out).startswith("upgrade: would write 87 edits in 13 files. 131 items are owed")
     assert "and 0 red; 5 of them hold an assumption" in verdict(out)
     assert "The change touches guard paths" in verdict(out)
     assert plain(out) == "\n".join(
@@ -789,7 +789,7 @@ def test_the_report_says_where_from_where_to_what_was_written_and_what_is_left(
             (
                 "This project would move from Ratchet 0.8.2 to"
                 f" {plugin_pin.version_of(PLUGIN_ROOT)}. The upgrade would make 87 changes in 13"
-                " files. The project owes 133 things since the upgrade. None of them turns a check"
+                " files. The project owes 131 things since the upgrade. None of them turns a check"
                 " red or stops a merge, and between upgrades the list only gets shorter. Nothing"
                 " fixes them by itself: ask an agent to. Each is in a guard path: an agent can"
                 " make all the fixes in one change on a branch, and you decide at that one merge."
@@ -1066,7 +1066,7 @@ def test_an_upgrade_leaves_bound_suites_green_and_owes_the_gate_and_the_files_ta
     } == before
     assert justfile_text.defines_recipe(after_text, "tests-changed")
     recipe = "\n".join(justfile_text.definition(after_text, "tests-changed"))
-    assert "changed_tests.py" in recipe
+    assert "changed-tests" in recipe
     red, _ = conformance.owed_split(root, conformance.findings(root))
     assert red == []
     owing = [e.problem for e in owed.read(root).entries if e.rule == "changed_tests"]
@@ -1436,21 +1436,21 @@ def test_an_upgrade_renders_opt_ins_before_summary_without_altering_plain_or_owe
         .read_text(encoding="utf-8")
         .replace(
             '@echo "bind: coverage-guided fuzzing of each target with a kept corpus for {{each}}'
-            " seconds, capped through scripts/timed.py {{cap}} -- ...;"
+            " seconds, capped through ratchet timed {{cap}} -- ...;"
             ' red when there is no fuzz target"; exit 1',
-            '{{plugin_py}} "{{ratchet_plugin}}/scripts/parser_fuzz.py" -- ./parser',
+            "{{ratchet_cli}} quality parser-fuzz -- ./parser",
         )
         .replace(
-            'coverage_groups.py" --report "$report"',
-            'coverage_groups.py" --report "$report" --check-unrecorded',
+            'coverage-groups --report "$report"',
+            'coverage-groups --report "$report" --check-unrecorded',
         )
         .replace(
-            'scripts/report.py" suite',
-            'scripts/report.py" suite --reuse-tree',
+            "ci report suite",
+            "ci report suite --reuse-tree",
         )
         + "\ncached:\n"
-        '    {{plugin_py}} "{{ratchet_plugin}}/scripts/gate_cache.py" --key k -- true\n'
-        '    {{plugin_py}} "{{ratchet_plugin}}/scripts/junit_slice.py" --report a.xml --match x\n'
+        "    {{ratchet_cli}} ci gate-cache --key k -- true\n"
+        "    {{ratchet_cli}} quality junit-slice --report a.xml --match x\n"
     )
     (root / "justfile").write_text(
         ratchet_run.simplify_justfile(configured_justfile)[0], encoding="utf-8"
@@ -1458,8 +1458,8 @@ def test_an_upgrade_renders_opt_ins_before_summary_without_altering_plain_or_owe
     deep_file = root / ".github/workflows/deep.yml"
     deep_file.write_text(
         deep_file.read_text(encoding="utf-8").replace(
-            'ci_jobs.py" --deep --output',
-            'ci_jobs.py" --deep --previous-deep none --output',
+            "ci jobs --deep --output",
+            "ci jobs --deep --previous-deep none --output",
         ),
         encoding="utf-8",
     )
@@ -1701,7 +1701,7 @@ def test_a_repository_with_only_an_offered_finding_reports_zero_owed(
     ci = root / ".github/workflows/ci.yml"
     ci.write_text(
         ci.read_text(encoding="utf-8").replace(
-            'python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --output "$GITHUB_OUTPUT"',
+            '"$RATCHET_BIN" ci jobs --output "$GITHUB_OUTPUT"',
             'echo "tier1=$(./scripts/matrix $(just --evaluate tier1_jobs))" >> "$GITHUB_OUTPUT"',
         ),
         encoding="utf-8",

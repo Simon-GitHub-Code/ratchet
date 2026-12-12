@@ -152,7 +152,7 @@ Write a ticket's `## Intent & Invariants`, `## Size`, and `## Operability` from 
    - Its **assumed** rows are the reply's **Assumed** block, each with what changing it later costs.
    - Say how many questions the owner answered, `conjecture.flag` included.
    - **The merge job will leave the pull request to the owner** (step 4, a forge): say that it will, with a comment on the pull request saying why.
-   - Run `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing feature-preflight <ticket> --root .` in one Bash call and report its verdict.
+   - Run `ratchet feature-preflight <ticket> --root .` in one Bash call and report its verdict.
    - **Red on the label:** say that the ticket needs the agent-ready label and that applying it is the owner's keystroke.
    - **Red on `size`:** say that the ticket's size passes a ceiling and that `/ratchet:feature` splits it by size before it builds, asking the owner nothing.
    - **Ticket criteria require editing a guard path:** when the ticket's criteria cannot be met without changing a path protected by `guards/manifest.toml` (outside new ADRs in `docs/adr/`, `flags.toml`, dependency manifests/lockfiles and their snapshots, and append-only `GLOSSARY.md` additions), flag those guard paths explicitly before the owner runs unattended `/ratchet:feature`, recommending either landing the guard/tooling edits in a small interactive change first or building the ticket interactively with them present.
@@ -173,6 +173,6 @@ The `- Criteria:` line records which criteria `## Intent & Invariants` was draft
 
 - The criteria heading is `## Acceptance criteria` on a ticket and `## User Stories` on a spec, spelled as the body spells it. A body with neither gets no line.
 - The digest is what this command prints:
-  - **The body is a file** (a local ticket or spec, or the file step 4 passes to `gh issue edit`): `python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing criteria-digest '<heading>' <file>`
-  - **The body is a forge issue's:** `gh issue view <n> --json body --jq .body | python3 -E -s -B "${CLAUDE_PLUGIN_ROOT:-${RATCHET_PLUGIN_DIR:-${RATCHET_PLUGIN:-$(cat "$(git rev-parse --git-common-dir 2>/dev/null)/ratchet-plugin" 2>/dev/null || printf %s "$HOME/.gemini/config/plugins/ratchet")}}}/scripts/ratchet_run.py" --no-timing criteria-digest '<heading>'`
+  - **The body is a file** (a local ticket or spec, or the file step 4 passes to `gh issue edit`): `ratchet criteria-digest '<heading>' <file>`
+  - **The body is a forge issue's:** `gh issue view <n> --json body --jq .body | ratchet criteria-digest '<heading>'`
 - No line of the body is the heading: the command prints no digest and exits 3, and step 4 writes no line. Any other exit without a digest means it could not run.

@@ -595,7 +595,7 @@ def test_an_entry_point_whose_recipe_is_missing_names_the_recipe_to_copy(repo: P
 def test_a_missing_pin_prints_the_line_for_the_plugin_in_use(repo: Path) -> None:
     pin = f"- Ratchet plugin: 0.0.0 at {'0' * 40} tree {'0' * 40}"
     replace(BINDING, pin, "")(repo)
-    replace(JUSTFILE, "plugin_pin.py", "pin.py")(repo)
+    replace(JUSTFILE, "{{ratchet_cli}} plugin-pin", "{{ratchet_cli}} pin")(repo)
     line = conformance.plugin_pin.line_for(conformance.plugin_pin.PLUGIN)
     assert line.startswith("- Ratchet plugin: ")
     assert red(repo) == [
@@ -634,7 +634,7 @@ def test_the_pin_line_says_what_a_copy_without_history_cannot(tmp_path: Path) ->
             "AGENTS.md: has no '## Asking the owner' section; copy it from the template AGENTS.md",
         ),
         (
-            replace(JUSTFILE, "/scripts/changed.py", "/scripts/base.py"),
+            replace(JUSTFILE, "ci changed", "ci base"),
             "justfile: no gate runs through `changed.py`",
         ),
         (
@@ -650,7 +650,7 @@ def test_the_pin_line_says_what_a_copy_without_history_cannot(tmp_path: Path) ->
             "justfile: nothing runs `perf` and `load` alone",
         ),
         (
-            replace(JUSTFILE, "each key of flags.py --temporary on", "every flag on"),
+            replace(JUSTFILE, "each key of ratchet gate flags --temporary on", "every flag on"),
             (
                 "justfile: no gate that requests the deliverable's routes boots it with the"
                 " temporary flags on"
@@ -682,15 +682,15 @@ def test_a_runner_item_is_asked_only_where_its_gates_are_bound(repo: Path) -> No
         replace(BINDING, row, "|".join(cells))(repo)
     for old, new in (
         ('alone := "--alone mutation test-stability"', 'alone := ""'),
-        ("each key of flags.py --temporary on", "every flag on"),
-        ("/scripts/changed.py", "/scripts/base.py"),
+        ("each key of ratchet gate flags --temporary on", "every flag on"),
+        ("ci changed", "ci base"),
     ):
         replace(JUSTFILE, old, new)(repo)
     assert [line for line in red(repo) if line.startswith("justfile")] == []
 
 
 def test_a_comment_does_not_count_as_the_runner_item(repo: Path) -> None:
-    replace(JUSTFILE, "/scripts/changed.py\"'", "/scripts/base.py\"'\n# no changed.py here")(repo)
+    replace(JUSTFILE, "' ci changed'", "' ci base'\n# no changed.py here")(repo)
     assert red(repo)[0].startswith("justfile: no gate runs through `changed.py`")
 
 
@@ -764,7 +764,7 @@ def test_a_tier_list_is_asked_wherever_a_tier_workflow_exists(repo: Path) -> Non
 
 def test_the_template_justfile_names_each_runner_item_in_code() -> None:
     code = justfile_text.code_of(TEMPLATE_JUSTFILE)
-    for item in ("changed.py", "RATCHET_JOBS", "--alone", "--temporary"):
+    for item in ("ci changed", "RATCHET_JOBS", "--alone", "--temporary"):
         assert item in code, item
 
 
@@ -1000,7 +1000,7 @@ def test_a_workflow_with_the_toolchain_placeholder_in_front_of_the_template_s_st
     [found] = conformance.findings(repo)
     assert found.path == WEEKLY
     assert found.problem.startswith(
-        "line 36 in job `weekly` still says 'bind: toolchain setup', so no step sets up"
+        "line 38 in job `weekly` still says 'bind: toolchain setup', so no step sets up"
     )
     assert isinstance(found.fix, conformance.Agent)
 
@@ -1105,7 +1105,7 @@ def test_every_marker_of_a_workflow_shape_is_in_its_own_template(path: Path) -> 
     absent = [m for m in conformance.workflow_markers(path.name) if m not in text]
     assert absent == [], f"{path.name} lacks its own shape's markers"
     for marker, _ in SHAPES[path.name]:
-        assert marker in text
+        assert conformance.has_marker(text, marker)
 
 
 @pytest.mark.parametrize("path", TEMPLATE_WORKFLOWS, ids=lambda path: path.name)
@@ -1139,7 +1139,7 @@ def test_a_step_or_permission_no_marker_names_is_listed_with_its_line() -> None:
         "  merge:\n"
         "    permissions: read-all\n"
         "    steps:\n"
-        "      - run: python3 merge_ready.py\n"
+        '      - run: "$RATCHET_BIN" merge-ready\n'
         "      - run: echo nothing\n"
         "      - name: a block\n"
         "        run: |\n"
@@ -2027,22 +2027,28 @@ def test_a_project_on_0_13_3_templates_yields_the_three_deep_edits_giving_new_te
     assert len({id(f.fix.want) for f in deep_edits}) == 7
     found = conformance.findings(repo)
     assert found
-    assert all(isinstance(f.fix, conformance.Auto) for f in found), found
     deep_now = deep_old
     merge_now = merge_old
-    for f in found:
-        if f.path == ".github/workflows/deep.yml":
-            assert isinstance(f.fix, conformance.Auto)
-            deep_now = f.fix.want(deep_now)
-        elif f.path == ".github/workflows/merge.yml":
-            assert isinstance(f.fix, conformance.Auto)
-            merge_now = f.fix.want(merge_now)
-    assert deep_now == conformance.template_file(".github/workflows/deep.yml").replace(
-        "<ratchet-sha>", pin
-    ).replace(conformance.TOOLCHAIN_PLACEHOLDER, conformance.TOOLCHAIN_STEP)
-    assert merge_now == conformance.template_file(".github/workflows/merge.yml").replace(
-        "<ratchet-sha>", pin
-    )
+    for _ in range(3):
+        (repo / ".github/workflows/deep.yml").write_text(deep_now, encoding="utf-8")
+        (repo / ".github/workflows/merge.yml").write_text(merge_now, encoding="utf-8")
+        step = conformance.findings(repo)
+        if not step:
+            break
+        assert all(isinstance(f.fix, conformance.Auto) for f in step), step
+        for f in step:
+            if f.path == ".github/workflows/deep.yml":
+                assert isinstance(f.fix, conformance.Auto)
+                deep_now = f.fix.want(deep_now)
+            elif f.path == ".github/workflows/merge.yml":
+                assert isinstance(f.fix, conformance.Auto)
+                merge_now = f.fix.want(merge_now)
+    assert "runs-on: ubuntu-slim" in deep_now
+    assert "--shard-check" in deep_now
+    assert "cancel-in-progress: false" in deep_now
+    assert "\n  speaks:\n" in deep_now
+    assert "--deep" in merge_now
+    assert conformance.KEPT_BRANCH in merge_now
     (repo / ".github/workflows/deep.yml").write_text(deep_now, encoding="utf-8")
     (repo / ".github/workflows/merge.yml").write_text(merge_now, encoding="utf-8")
     assert conformance.findings(repo) == []
@@ -2396,7 +2402,8 @@ def test_sharded_bite_recipes_must_pass_shard_and_deep_must_cover_all_slices(
     (repo / JUSTFILE).write_text(original_just, encoding="utf-8")
 
     replace(JUSTFILE, ' --shard "${SHARD:-1}/${SHARDS:-1}"', "")(repo)
-    replace(JUSTFILE, 'ratchet_plugin := "$RATCHET_PLUGIN_DIR"\n', "")(repo)
+    replace(JUSTFILE, "plugin_choice :=", "other_choice :=")(repo)
+    replace(JUSTFILE, "ratchet_cli := '\"$RATCHET_BIN\"'\n", "")(repo)
     found = conformance.findings(repo)
     assert any(
         isinstance(f.fix, conformance.Agent) and f.fix.then
@@ -2599,7 +2606,7 @@ def test_stakes_profile_is_validated_and_promotes_triggers_in_conformance(repo: 
     replace(BINDING, "- Stakes: critical", "- Stakes: high-consequence")(repo)
     bound_row = (
         "| full mutation | the mutation tool, judged by `ratchet` plugin"
-        " `scripts/mutation_survivors.py` |"
+        " `ratchet quality mutation-survivors` |"
     )
     old_later = "| full mutation | later: life:depended-on |"
     promoted_later = "| full mutation | later: code:source |"

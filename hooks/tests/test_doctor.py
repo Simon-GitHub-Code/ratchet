@@ -26,8 +26,8 @@ def _make_fake_plugin(folder: Path, version: str = "1.2.3", extra: str = "") -> 
 def test_doctor_skill_runs_doctor_and_ends_with_route() -> None:
     text = (SKILLS / "doctor/SKILL.md").read_text(encoding="utf-8")
     assert "disable-model-invocation: true" in text
-    assert 'scripts/doctor.py" --root .' in text
-    assert 'scripts/route.py" --root .' in text
+    assert "ratchet doctor --root ." in text
+    assert "ratchet route --root ." in text
     assert "--repair-pins" in text
     assert "--prune-pins" in text
 

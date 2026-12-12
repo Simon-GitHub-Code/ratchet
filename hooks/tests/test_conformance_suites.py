@@ -20,9 +20,7 @@ UNIT = "| unit | `just test` | `tests/unit/**` | `just test-files` |"
 WIDE = "| wide | `just test` | `tests/**` | `just test-files` |"
 E2E = "| e2e | `just e2e` | `tests/e2e/**` | `just e2e` |"
 CI = ".github/workflows/ci.yml"
-BUDGET = (
-    '      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}" --tier tier1'
-)
+BUDGET = '      - run: \'"$RATCHET_BIN" ci budget "${{ matrix.gate }}" --tier tier1'
 HEADER = "| Suite | Gate | Files | Run files |"
 
 
@@ -209,7 +207,7 @@ def test_a_changed_tests_row_that_waits_on_its_trigger_is_not_carried(repo: Path
     replace(
         BINDING,
         "| changed tests run | the suites' own runners, through `ratchet` plugin"
-        " `scripts/changed_tests.py` |",
+        " `ratchet quality changed-tests` |",
         "| changed tests run | later: code:source |",
     )(repo)
     assert not any("tests-changed" in line for line in red(repo))
@@ -260,9 +258,7 @@ def test_the_ci_template_s_later_tier_marker_is_red_until_the_project_answers_it
     )
     assert marker in template
     text = path.read_text(encoding="utf-8")
-    anchor = (
-        '      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}" --tier tier1'
-    )
+    anchor = '      - run: \'"$RATCHET_BIN" ci budget "${{ matrix.gate }}" --tier tier1'
     path.write_text(text.replace(anchor, marker + anchor, 1), encoding="utf-8")
     found = [line for line in red(scratch) if "toolchain" in line]
     assert len(found) == 1
@@ -331,15 +327,11 @@ def test_check_push_tier1_coverage_bites_without_env_or_flag(repo: Path) -> None
     findings = [f for f in conformance.findings(repo) if f.rule == "changed_tests"]
     assert any("silently drops Tier-1 suites" in f.problem for f in findings)
 
-    replace("justfile", 'changed_tests.py" --base', 'changed_tests.py" --include-tier1 --base')(
-        repo
-    )
+    replace("justfile", "changed-tests --base", "changed-tests --include-tier1 --base")(repo)
     findings = [f for f in conformance.findings(repo) if f.rule == "changed_tests"]
     assert not any("silently drops Tier-1 suites" in f.problem for f in findings)
 
-    replace("justfile", 'changed_tests.py" --include-tier1 --base', 'changed_tests.py" --base')(
-        repo
-    )
+    replace("justfile", "changed-tests --include-tier1 --base", "changed-tests --base")(repo)
     replace("justfile", 'push_gates := "tests-changed ', 'push_gates := "')(repo)
     findings = [f for f in conformance.findings(repo) if f.rule == "changed_tests"]
     assert not any("silently drops Tier-1 suites" in f.problem for f in findings)

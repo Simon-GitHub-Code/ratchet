@@ -2713,19 +2713,21 @@ def test_the_guard_judges_each_marked_line_as_it_judges_the_line_without_its_mar
 def test_no_skill_runs_a_plugin_script_with_a_bare_python3() -> None:
     pages = sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
     assert pages
-    runs = 0
+    cli_calls = 0
     for page in pages:
         for number, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
-            assert not re.search(r"python3 (?!-E -s )\S*scripts/", line), (page.name, number)
+            assert not re.search(r"python3\b.*scripts/", line), (page.name, number)
             assert "PYTHONPATH=" not in line, (page.name, number)
             assert not re.search(r"python3 (?:\S+ )*-m ", line), (page.name, number)
-            runs += line.count(f'{PLUGIN_PY} "${{CLAUDE_PLUGIN_ROOT}}/scripts/')
-    assert runs
+            cli_calls += line.count("ratchet ")
+    assert cli_calls
 
 
 def test_the_plugin_interpreter_the_prompts_use_is_the_one_the_templates_fall_back_to() -> None:
     justfile = (PLUGIN_ROOT / "skills/adopt/templates/justfile").read_text(encoding="utf-8")
-    assert f'plugin_py := if plugin_pyc_ok == "" {{ "{PLUGIN_PY}" }}' in justfile
+    assert "ratchet_cli := '\"$RATCHET_BIN\"'" in justfile
+    assert "ratchet-hook.sh" in justfile
+    assert "python3" not in justfile
     assert PLUGIN_PY.startswith(adapter.INTERPRETER)
 
 

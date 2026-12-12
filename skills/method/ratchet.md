@@ -24,7 +24,7 @@ First check whether anything needs the behaviour the mutant changed: a criterion
 
 - **Something needs it:** write the test that kills it.
 - **Nothing needs it:** delete the code the mutant changed, or simplify it until the mutant can no longer be made. A test written for behaviour nothing needs pins a choice the product never made. The deletion is a change like any other: every gate and the review judge it.
-- **It is equivalent:** the plugin's `scripts/mutation_survivors.py` prints the entry to paste for every unregistered survivor. Paste this one's into `quality/mutation-register.toml`, with a reason of twenty characters or more.
+- **It is equivalent:** `ratchet quality mutation-survivors` prints the entry to paste for every unregistered survivor. Paste this one's into `quality/mutation-register.toml`, with a reason of twenty characters or more.
 - **It timed out and the register holds an entry for it:** rerun it with less load. If it times out again on its own, it is killed: remove the entry.
 
 Done when every surviving mutant is killed by a test, gone with the code it changed, or has an entry of its own with its reason, and the mutation gate reports no registered mutant as timed out.
@@ -92,7 +92,7 @@ reason = "Equivalent: the branch rounds a value that is already integral here."
 date = 2026-11-06
 ```
 
-- **The identity is stable.** Tools number mutants per run, so it is the file, the mutator, the replacement and the mutant's place in its unit, `@<line>:<column>-<line>:<column>` counted from the unit's first line, plus a hash of the unit. An edit elsewhere in the file leaves the entry valid; an edit inside the unit changes the hash. The plugin's `scripts/mutation_survivors.py` computes both.
+- **The identity is stable.** Tools number mutants per run, so it is the file, the mutator, the replacement and the mutant's place in its unit, `@<line>:<column>-<line>:<column>` counted from the unit's first line, plus a hash of the unit. An edit elsewhere in the file leaves the entry valid; an edit inside the unit changes the hash. `ratchet quality mutation-survivors` computes both.
 - **Any mutation tool feeds the gate.** Its report is converted to one JSON line per mutant: the file, the mutator, the replacement, the status, the start and end of the mutated text, and the lines of the enclosing unit when the tool gives them. The converter is a few lines the repository keeps as a gate tool, and `mutation_survivors.py --help` prints the format and a worked one.
 - **An entry excuses one mutant.** Entries and live survivors match one to one: a register with fewer entries than live survivors is red and names the unmatched ones. So a second survivor added to a function with a registered one needs an entry of its own.
 - **The reason has twenty characters or more.** Its honesty is for the owner's review: the register is a guard path.

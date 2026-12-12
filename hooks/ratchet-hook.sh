@@ -18,22 +18,25 @@ case "$os_name:$arch_name" in
   Darwin:x86_64|Darwin:amd64) target="macos-x86_64" ;;
 esac
 
-cache_root="${RATCHET_BIN_CACHE_DIR:-${HOME}/.ratchet/bin}"
+cache_root="${RATCHET_BIN_CACHE_DIR:-${HOME:+${HOME}/.ratchet/bin}}"
 cache_bin=""
-if [ -n "$ver" ] && [ -n "$target" ]; then
+if [ -n "$cache_root" ] && [ -n "$ver" ] && [ -n "$target" ]; then
   cache_bin="${cache_root}/${ver}/${target}/ratchet"
 fi
 
 bin=""
-if [ -n "${RATCHET_BIN:-}" ] && [ -x "$RATCHET_BIN" ]; then
+if [ -n "${RATCHET_BIN:-}" ] && [ -f "$RATCHET_BIN" ] && [ -x "$RATCHET_BIN" ]; then
   bin="$RATCHET_BIN"
-elif [ -n "$cache_bin" ] && [ -x "$cache_bin" ]; then
+elif [ -n "$cache_bin" ] && [ -f "$cache_bin" ] && [ -x "$cache_bin" ]; then
   bin="$cache_bin"
 else
-  bin="$(command -v ratchet 2>/dev/null || true)"
+  found="$(command -v ratchet 2>/dev/null || true)"
+  if [ -n "$found" ] && [ -f "$found" ] && [ -x "$found" ]; then
+    bin="$found"
+  fi
 fi
 
-if [ -z "$bin" ] && [ "${RATCHET_OFFLINE:-0}" != "1" ] && [ "${RATCHET_NO_DOWNLOAD:-0}" != "1" ] && [ -n "$ver" ] && [ -n "$target" ] && command -v curl >/dev/null 2>&1; then
+if [ -z "$bin" ] && [ "${RATCHET_OFFLINE:-0}" != "1" ] && [ "${RATCHET_NO_DOWNLOAD:-0}" != "1" ] && [ -n "$cache_bin" ] && [ -n "$ver" ] && [ -n "$target" ] && command -v curl >/dev/null 2>&1; then
   base_url="${RATCHET_RELEASE_BASE_URL:-https://github.com/Simon-GitHub-Code/ratchet/releases/download}"
   base_url="${base_url%/}"
   tmp_dir="$(mktemp -d 2>/dev/null || true)"
@@ -86,7 +89,16 @@ if [ -z "$bin" ] && [ "${RATCHET_OFFLINE:-0}" != "1" ] && [ "${RATCHET_NO_DOWNLO
   fi
 fi
 
-if [ -n "$bin" ] && [ -x "$bin" ]; then
+if [ "$event" = "--resolve" ]; then
+  if [ -n "$bin" ] && [ -f "$bin" ] && [ -x "$bin" ]; then
+    printf '%s\n' "$bin"
+    exit 0
+  fi
+  printf 'ratchet-hook: compiled ratchet binary not found (set RATCHET_BIN or install ratchet v%s for %s)\n' "${ver:-unknown}" "${target:-unknown}" >&2
+  exit 2
+fi
+
+if [ -n "$bin" ] && [ -f "$bin" ] && [ -x "$bin" ]; then
   exec "$bin" hook "$@"
 fi
 

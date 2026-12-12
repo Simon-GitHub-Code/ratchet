@@ -36,13 +36,15 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'echo "skip=$skip" >> "$GITHUB_OUTPUT"; [ -n "${tmp:-}" ] && rm -rf "$tmp"' EXIT
           [ -n "$tmp" ] || exit 0
+          RATCHET_BIN="$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" || exit 0
+          [ -n "$RATCHET_BIN" ] || exit 0
           head="$(git rev-parse --verify -q HEAD^2 2>/dev/null || true)"
           if [ -z "$head" ]; then
             head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '.[0].head.sha // empty' 2>/dev/null)" || head=""
           fi
           [ -n "$head" ] || exit 0
           gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${head}&event=pull_request&status=completed&per_page=100" > "$tmp/runs.json" || exit 0
-          python3 "$RATCHET_PLUGIN/scripts/already_proven.py" select \
+          "$RATCHET_BIN" ci already-proven select \
             --root . \
             --repository "$GITHUB_REPOSITORY" \
             --base-branch "$GITHUB_REF_NAME" \
@@ -56,7 +58,7 @@ jobs:
           mkdir -p "$tmp/proven" "$tmp/timings" || exit 0
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name proven --dir "$tmp/proven" || exit 0
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --pattern "timing-*" --dir "$tmp/timings" || exit 0
-          python3 "$RATCHET_PLUGIN/scripts/already_proven.py" judge \
+          "$RATCHET_BIN" ci already-proven judge \
             --root . \
             --repository "$GITHUB_REPOSITORY" \
             --attempt "$GITHUB_RUN_ATTEMPT" \
@@ -78,6 +80,8 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: cache
@@ -88,14 +92,14 @@ jobs:
           key: tier0-${{ runner.os }}-${{ hashFiles('**/*.lock') }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
           restore-keys: |
             tier0-${{ runner.os }}-
-      - run: python3 "$RATCHET_PLUGIN/scripts/cache_restore.py" --report .ratchet/timing.jsonl --hit "${{ steps.cache.outputs.cache-hit }}" -- .cache
+      - run: '"$RATCHET_BIN" ci cache-restore --report .ratchet/timing.jsonl --hit "${{ steps.cache.outputs.cache-hit }}" -- .cache'
       - { name: "bind: toolchain setup, pinned, with the setup action's own cache on", run: exit 1 }
-      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" tier0 --over report --report .ratchet/timing.jsonl -- just tier0
+      - run: '"$RATCHET_BIN" ci budget tier0 --over report --report .ratchet/timing.jsonl -- just tier0'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with: { name: timing-tier0, path: .ratchet/timing.jsonl }
       - if: github.event_name == 'pull_request'
-        run: python3 "$RATCHET_PLUGIN/scripts/already_proven.py" record --out .ratchet/proven.json
+        run: '"$RATCHET_BIN" ci already-proven record --out .ratchet/proven.json'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'pull_request'
         with: { name: proven, path: .ratchet/proven.json }
@@ -115,9 +119,11 @@ jobs:
         with: { fetch-depth: 0, sparse-checkout: "justfile\ndocs/process/binding.md\nquality/bites.toml\nquality/bites\nguards/manifest.toml", sparse-checkout-cone-mode: false }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - id: shards
         run: |
-          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --output "$GITHUB_OUTPUT"
+          "$RATCHET_BIN" ci jobs --output "$GITHUB_OUTPUT"
   tier1:
     if: ${{ !cancelled() && needs.shape.result == 'success' && needs.shape.outputs.tier1 != '[]' }}
     runs-on: ubuntu-latest
@@ -132,6 +138,8 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: cache
@@ -142,10 +150,10 @@ jobs:
           key: tier1-${{ runner.os }}-${{ matrix.gate }}-${{ hashFiles('**/*.lock') }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
           restore-keys: |
             tier1-${{ runner.os }}-${{ matrix.gate }}-
-      - run: python3 "$RATCHET_PLUGIN/scripts/cache_restore.py" --report .ratchet/timing.jsonl --hit "${{ steps.cache.outputs.cache-hit }}" -- .cache
+      - run: '"$RATCHET_BIN" ci cache-restore --report .ratchet/timing.jsonl --hit "${{ steps.cache.outputs.cache-hit }}" -- .cache'
       - { name: "bind: toolchain setup, pinned, with the setup action's own cache on", run: exit 1 }
       - { name: "bind: the setup each later-tier suite needs, pinned, in steps under if: matrix.gate == 'tests-changed', as deep.yml sets up the whole suite", run: exit 1 }
-      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}" --tier tier1 --over report --report .ratchet/timing.jsonl -- just ci-job "${{ matrix.gate }}"
+      - run: '"$RATCHET_BIN" ci budget "${{ matrix.gate }}" --tier tier1 --over report --report .ratchet/timing.jsonl -- just ci-job "${{ matrix.gate }}"'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with: { name: "timing-${{ matrix.gate }}", path: .ratchet/timing.jsonl }
@@ -163,6 +171,8 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: cache
@@ -173,9 +183,9 @@ jobs:
           key: tier1-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-${{ hashFiles('**/*.lock') }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
           restore-keys: |
             tier1-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-
-      - run: python3 "$RATCHET_PLUGIN/scripts/cache_restore.py" --report .ratchet/timing.jsonl --hit "${{ steps.cache.outputs.cache-hit }}" -- .cache
+      - run: '"$RATCHET_BIN" ci cache-restore --report .ratchet/timing.jsonl --hit "${{ steps.cache.outputs.cache-hit }}" -- .cache'
       - { name: "bind: toolchain setup, pinned, with the setup action's own cache on", run: exit 1 }
-      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}" --tier tier1 --over report --report .ratchet/timing.jsonl -- just ci-job "${{ matrix.gate }}"
+      - run: '"$RATCHET_BIN" ci budget "${{ matrix.gate }}" --tier tier1 --over report --report .ratchet/timing.jsonl -- just ci-job "${{ matrix.gate }}"'
         env:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ matrix.shards }}
@@ -195,6 +205,8 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .ratchet/timing.jsonl
@@ -216,7 +228,7 @@ jobs:
           set -e
           place=default-branch
           if [ "$EVENT_NAME" = pull_request ]; then place=pull-request; fi
-          python3 "$RATCHET_PLUGIN/scripts/forge_runs.py" loop \
+          "$RATCHET_BIN" ci forge-runs loop \
             --workflow .github/workflows/ci.yml \
             --jobs "$RUNNER_TEMP/jobs.json" \
             --jobs-status "$jobs_status" \

@@ -26,7 +26,7 @@ Pass any of these flags to `audit.py` when requested by the owner:
 1. **Run the deterministic scorecard.** Run this in one Bash call (adding any requested flags):
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/audit.py" --root .
+   ratchet audit --root .
    ```
 
    The full scorecard covers nineteen deterministic areas: `conformance`, `plugin-pin`, `pin-cache`, `hooks`, `hook-latency`, `settings`, `incidents`, `triggers`, `life-events`, `formal-model`, `owed`, `opt-ins`, `budgets`, `gate-efficiency`, `runtime-health`, `records`, `adr-tripwires`, `worktrees`, and `binding-review`.
@@ -45,4 +45,4 @@ Pass any of these flags to `audit.py` when requested by the owner:
    - **Verdict and deterministic scorecard:** relay the `ratchet-audit:` summary line and every `red` and `warn` section from step 1 verbatim or in a compact table (note which sections are `green`, plus any `snapshot-diff` lines when `--diff` ran).
    - **Semantic compliance findings:** list concrete gaps found in step 2 with exact file paths and line numbers, or state explicitly that none were found.
    - **Remediation plan:** order concrete next actions from blocking (`red`) to debt (`warn`) to hardening (semantic gaps) — or relay the `--fix-plan` one-branch handoff directly — naming the exact Ratchet command for each (`/ratchet:upgrade`, `/ratchet:doctor --repair-pins`, `/ratchet:fill`, `/ratchet:safeguard`, `/ratchet:architecture`, `/ratchet:dispute`, `/ratchet:prune`, `just budget <gate> --set`, or a targeted branch). Note clearly that this audit ran static and recorded checks (and did not run `just bite-all` or `just check-deep`).
-   - **The route:** end by running `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and printing its lines as they are.
+   - **The route:** end by running `ratchet route --root .` in one Bash call and printing its lines as they are.

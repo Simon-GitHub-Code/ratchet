@@ -13,7 +13,7 @@ disable-model-invocation: true
 1. **List open disputes** (default when invoked with no arguments):
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/dispute.py" --root . list
+   ratchet dispute --root . list
    ```
 
    Add `--all` to include already-resolved disputes, or `--json` for structured output.
@@ -23,7 +23,7 @@ disable-model-invocation: true
 2. **Inspect a specific dispute** (`/ratchet:dispute show <id>`):
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/dispute.py" --root . show <id>
+   ratchet dispute --root . show <id>
    ```
 
    Present the gate named, the exact failure, the argument, the options, and the recommendation concisely.
@@ -33,7 +33,7 @@ disable-model-invocation: true
 3. **Resolve a dispute** (`/ratchet:dispute resolve <id> ...`, only when the owner states the outcome and reason):
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/dispute.py" --root . resolve <id> --outcome <upheld|rejected> --resolution "<reason>" --link "<adr-or-pr>"
+   ratchet dispute --root . resolve <id> --outcome <upheld|rejected> --resolution "<reason>" --link "<adr-or-pr>"
    ```
 
    - **Upheld:** record the outcome and link. When upholding relaxes a rule or contradicts an existing decision, write an ADR under `docs/adr/` on a branch of its own. Any guard-path change lands on a branch merged by the owner.
@@ -41,4 +41,4 @@ disable-model-invocation: true
 
    Done when the dispute record is updated cleanly.
 
-4. **End with the route.** Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and print its lines as they are.
+4. **End with the route.** Run `ratchet route --root .` in one Bash call and print its lines as they are.

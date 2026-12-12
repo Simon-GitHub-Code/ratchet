@@ -15,7 +15,7 @@ This command is read-only.
 1. **Run the help guide.** Run this in one Bash call (add `--command <name>` when the owner asked about a specific command such as `/ratchet:help doctor`):
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/help_cmd.py" --root .
+   ratchet help --root .
    ```
 
    Done when you hold the command guide output.
