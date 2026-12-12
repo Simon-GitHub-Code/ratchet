@@ -1,6 +1,7 @@
 pub mod adopt;
 pub mod attest;
 pub mod config;
+pub mod conformance;
 pub mod crypto;
 pub mod daemon;
 pub mod dst;
@@ -11,13 +12,16 @@ pub mod gates;
 pub mod git;
 pub mod json;
 pub mod migrate;
+pub mod owed;
 pub mod packs;
 pub mod quality_ops;
 pub mod runner;
 pub mod shadow;
 pub mod telemetry;
 pub mod toml;
+pub mod triggers;
 pub mod tui;
+pub mod upgrade;
 pub mod workspace;
 
 pub use config::{CONFIG_FILENAME, CURRENT_SCHEMA_VERSION, ConfigError, RatchetConfig};
