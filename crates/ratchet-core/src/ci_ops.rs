@@ -9172,7 +9172,7 @@ jobs:
         );
         assert_eq!(
             waiting_gates(
-                "## Gates\n| Gate | Tool |\n| --- | --- |\n| `a` | plain |\n",
+                "## Gates\n| Gate | Tool |\n| --- | --- |\n|  | plain |\n| `a` | plain |\n",
                 "",
             )
             .len(),
@@ -9217,6 +9217,7 @@ jobs:
         let weird_yaml = "\
 jobs:
   - not_a_job
+    orphan_indented: 1
   a:
     needs:
       - \"\"
@@ -9265,7 +9266,7 @@ on:
         repo_ord.write("t_mixed/ignore.txt", "hi");
         repo_ord.write(
             "t_mixed/a.jsonl",
-            "{\"key\":\"tier0\",\"seconds\":0.5,\"status\":\"green\",\"exit\":0,\"run\":\"20\",\"gates\":[123,\"lint\"]}\n",
+            "{\"key\":\"tier0\",\"seconds\":0.5,\"status\":\"green\",\"exit\":0,\"run\":\"20\"}\n{\"kind\":\"tier\",\"gates\":[123,\"lint\"]}\n",
         );
         assert!(
             validate_timings_for_proven(
