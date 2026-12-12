@@ -1,0 +1,108 @@
+mod commits;
+mod common;
+mod flags;
+mod guard_diff;
+mod lowered;
+mod markers;
+mod ops;
+mod pins;
+mod prose;
+#[cfg(test)]
+mod tests;
+
+pub use commits::{
+    COMMIT_TYPES, CommitsOptions, MAX_SUBJECT_LEN, extract_subject, run_commits, subject_faults,
+};
+pub use common::{
+    BINDING_PATH, GateOutcome, MANIFEST_PATH, SimpleDate, THRESHOLDS_PATH, base_commit, glob_match,
+};
+pub use flags::{FLAGS_FILE, FlagsOptions, run_flags};
+pub use guard_diff::{ChangeSizeOptions, GuardDiffOptions, run_change_size, run_guard_diff};
+pub use lowered::{LoweredOptions, run_ratchet_lowered};
+pub use markers::{DiffGateOptions, MARKERS, run_markers, run_suppressions};
+pub use ops::{
+    DEFAULT_SNAPSHOT_GROUP, SETTINGS_PATH, SNAPSHOTS_DIR, SettingsMode, SnapshotMode,
+    SnapshotsOptions, run_hooks_install, run_hooks_installed, run_settings, run_snapshots,
+};
+pub use pins::{check_workflow, run_pins};
+pub use prose::{GLOSSARY_FILE, run_comments, run_prose};
+
+#[derive(Clone, Copy)]
+pub struct BuiltinGateInfo {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub summary: &'static str,
+}
+
+pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
+    BuiltinGateInfo {
+        name: "commits",
+        usage: "commits [--root <dir>] [--base <ref>] [--message-file <path>] [--json]",
+        summary: "Validate Conventional Commits subjects (<=72 chars, no trailing period)",
+    },
+    BuiltinGateInfo {
+        name: "flags",
+        usage: "flags [--root <dir>] [--base <ref>] [--used-in <dir>...] [--expired] [--changed] [--temporary] [--today YYYY-MM-DD] [--json]",
+        summary: "Validate flags.toml shape, default-off birth, expiry, and usage",
+    },
+    BuiltinGateInfo {
+        name: "pins",
+        usage: "pins [--root <dir>] [--json]",
+        summary: "Verify workflow permissions, 40-hex SHA action pins, and image digests",
+    },
+    BuiltinGateInfo {
+        name: "markers",
+        usage: "markers [--root <dir>] [--base <ref>] [--staged] [--json]",
+        summary: "Fail if TODO/FIXME/HACK/XXX/NOTE count rose against merge base",
+    },
+    BuiltinGateInfo {
+        name: "suppressions",
+        usage: "suppressions [--root <dir>] [--base <ref>] [--staged] [--json]",
+        summary: "Fail if lint/type suppression directives rose or hit a never-rule",
+    },
+    BuiltinGateInfo {
+        name: "prose",
+        usage: "prose [--root <dir>] [--base <ref>] [--json]",
+        summary: "Check tracked prose and comments against GLOSSARY.md Avoid lists",
+    },
+    BuiltinGateInfo {
+        name: "ratchet-lowered",
+        usage: "ratchet-lowered [--root <dir>] [--base <ref>] [--file <path>] [--json]",
+        summary: "Fail if quality/thresholds.toml floors fell or ceilings rose without an ADR",
+    },
+    BuiltinGateInfo {
+        name: "guard-diff",
+        usage: "guard-diff [--root <dir>] [--base <ref>] [--fail-if-present] [--annotate] [--summary <path>] [--json]",
+        summary: "List changed files matching guards/manifest.toml or ratchet.toml guards",
+    },
+    BuiltinGateInfo {
+        name: "change-size",
+        usage: "change-size [--root <dir>] [--base <ref>] [--enforce-pre-deployed] [--strict] [--json]",
+        summary: "Measure changed product/test files, lines, decision points, and parts against ceilings",
+    },
+    BuiltinGateInfo {
+        name: "snapshots",
+        usage: "snapshots [--root <dir>] [--group <name>] (--write | --check) [--json]",
+        summary: "Capture or verify effective tool-config snapshots under quality/snapshots/",
+    },
+    BuiltinGateInfo {
+        name: "settings",
+        usage: "settings [--root <dir>] [--write | --check] [--json]",
+        summary: "Generate or verify .claude/settings.json deny rules from guard manifest",
+    },
+    BuiltinGateInfo {
+        name: "hooks-installed",
+        usage: "hooks-installed [--root <dir>] [--json]",
+        summary: "Verify .git/hooks/{pre-commit,commit-msg} enforce Tier 0",
+    },
+    BuiltinGateInfo {
+        name: "hooks-install",
+        usage: "hooks-install [--root <dir>] [--force] [--json]",
+        summary: "Install executable .git/hooks/{pre-commit,commit-msg} invoking just",
+    },
+    BuiltinGateInfo {
+        name: "comments",
+        usage: "comments [--root <dir>] [--base <ref>] [--staged] [--json]",
+        summary: "Fail on newly added prose comments while honoring tool directives and pins",
+    },
+];
