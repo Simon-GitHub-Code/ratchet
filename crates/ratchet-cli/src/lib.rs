@@ -1,6 +1,7 @@
 mod attest_cmd;
 mod daemon_cli;
 mod formal_deep_cli;
+mod gate_cmd;
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -50,6 +51,7 @@ Commands:
   check [--tier <0|1|2>] [--gate <n>] [--daemon|--no-daemon] [--socket <p>] [--json]  Run gates
   check-push [--json]                      Run Tier 0 and Tier 1 pre-push gates
   check-deep [--json]                      Run Tier 2 deep gates
+  gate <name> [args...]                    Run a built-in zero-dependency Ratchet gate (--list, --help)
   daemon <start|stop|status|workspace|invalidate>  Manage local ratchetd gate daemon
   tui [--once] [--json] [--no-ansi]        Render live gate, ceiling, cache, owed, guard TUI
   bite [--gate <name>] [--list]            Run or list quality/bites.toml proofs
@@ -2061,6 +2063,7 @@ pub fn run_in_dir(
             run_check_command(rest, &["0", "1"], cwd, executor, stdout, stderr)
         }
         ["check-deep", rest @ ..] => run_check_command(rest, &["2"], cwd, executor, stdout, stderr),
+        ["gate", rest @ ..] => gate_cmd::run_gate_command(rest, cwd, stdout, stderr),
         ["bite", rest @ ..] => run_bite_command(rest, cwd, executor, stdout, stderr),
         ["merge-ready", rest @ ..] => run_merge_ready_command(rest, cwd, executor, stdout, stderr),
         ["watch-ci", rest @ ..] => run_watch_ci_command(rest, cwd, executor, stdout, stderr),
@@ -4895,5 +4898,17 @@ paths = ["crates/b/**"]
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_subcommand_dispatches_via_run_in_dir() {
+        let (code, out, _) = invoke(&["gate", "--list"]);
+        assert_eq!(code, ExitCode::Ok);
+        assert!(out.contains("commits"));
+        assert!(out.contains("comments"));
+
+        let (help_code, help_out, _) = invoke(&["--help"]);
+        assert_eq!(help_code, ExitCode::Ok);
+        assert!(help_out.contains("gate <name> [args...]"));
     }
 }

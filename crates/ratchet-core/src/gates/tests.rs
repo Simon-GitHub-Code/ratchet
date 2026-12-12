@@ -1,0 +1,1580 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::common::{
+    GateOutcome, SimpleDate, default_branches, format_json_pretty, glob_match, read_text_file,
+};
+use super::{
+    BUILTIN_GATES, ChangeSizeOptions, CommitsOptions, DiffGateOptions, FlagsOptions,
+    GuardDiffOptions, LoweredOptions, SettingsMode, SnapshotMode, SnapshotsOptions,
+    extract_subject, run_change_size, run_comments, run_commits, run_flags, run_guard_diff,
+    run_hooks_install, run_hooks_installed, run_markers, run_pins, run_prose, run_ratchet_lowered,
+    run_settings, run_snapshots, run_suppressions, subject_faults,
+};
+use crate::JsonValue;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_repo(label: &str) -> PathBuf {
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("ratchet-gates-{label}-{}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output();
+    assert!(
+        out.as_ref().is_ok_and(|o| o.status.success()),
+        "git {args:?} failed: {:?}",
+        out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+    );
+}
+
+fn init_repo(dir: &Path) {
+    git(dir, &["init", "-q", "-b", "main"]);
+    let _ = fs::write(dir.join("README.md"), "# Demo\n");
+    git(dir, &["add", "README.md"]);
+    git(dir, &["commit", "-q", "-m", "chore(init): initial commit"]);
+}
+
+fn write_file(root: &Path, rel: &str, body: &str) {
+    let dest = root.join(rel);
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(dest, body);
+}
+
+fn commit_all(dir: &Path, msg: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", msg]);
+}
+
+#[test]
+fn common_helpers_cover_dates_globs_json_and_branches() {
+    assert_eq!(BUILTIN_GATES.len(), 14);
+    let d = SimpleDate::parse_iso("2024-02-29");
+    assert_eq!(
+        d,
+        Some(SimpleDate {
+            year: 2024,
+            month: 2,
+            day: 29
+        })
+    );
+    assert_eq!(d.map(|x| x.to_string()).as_deref(), Some("2024-02-29"));
+    assert_eq!(SimpleDate::parse_iso("2023-02-29"), None);
+    assert_eq!(SimpleDate::parse_iso("2024-13-01"), None);
+    assert_eq!(SimpleDate::parse_iso("2024-00-01"), None);
+    assert_eq!(SimpleDate::parse_iso("2024-04-31"), None);
+    assert_eq!(SimpleDate::parse_iso("2024-01-32"), None);
+    assert_eq!(SimpleDate::parse_iso("2024/01/01"), None);
+    assert_eq!(SimpleDate::parse_iso("abcd-01-01"), None);
+    assert_eq!(SimpleDate::parse_iso("2024-01-0"), None);
+    assert_eq!(
+        SimpleDate::from_epoch_days(0),
+        SimpleDate {
+            year: 1970,
+            month: 1,
+            day: 1
+        }
+    );
+    assert_eq!(
+        SimpleDate::from_epoch_days(19782),
+        SimpleDate {
+            year: 2024,
+            month: 2,
+            day: 29
+        }
+    );
+    assert!(SimpleDate::today_utc().year >= 2024);
+
+    assert!(glob_match("", ""));
+    assert!(!glob_match("a", ""));
+    assert!(glob_match("a/b/c.rs", "**/*.rs"));
+    assert!(glob_match("a/b/c.rs", "a/**"));
+    assert!(!glob_match("a/b", "a/b/c"));
+    assert!(glob_match("f1.txt", "f?.txt"));
+    assert!(glob_match("f3.txt", "f[0-9].txt"));
+    assert!(!glob_match("fa.txt", "f[0-9].txt"));
+    assert!(glob_match("fa.txt", "f[!0-9].txt"));
+    assert!(glob_match("ab1c", "*[0-9]c"));
+    assert!(!glob_match("abxc", "*[0-9]c"));
+    assert!(glob_match("abc", "a*c"));
+    assert!(!glob_match("abd", "a*c"));
+    assert!(glob_match("x", "x*"));
+    assert!(glob_match("a[b", "a[b"));
+    assert!(glob_match("a1", "a[12]"));
+    assert!(!glob_match("a3", "a[12]"));
+
+    let val = JsonValue::Object(vec![
+        (String::from("null"), JsonValue::Null),
+        (String::from("b_true"), JsonValue::Bool(true)),
+        (String::from("b_false"), JsonValue::Bool(false)),
+        (String::from("u"), JsonValue::U64(7)),
+        (String::from("i"), JsonValue::I64(-3)),
+        (String::from("f"), JsonValue::Float(String::from("1.5"))),
+        (String::from("s"), JsonValue::Str(String::from("hi"))),
+        (String::from("empty_arr"), JsonValue::Array(Vec::new())),
+        (String::from("empty_obj"), JsonValue::Object(Vec::new())),
+        (
+            String::from("arr"),
+            JsonValue::Array(vec![JsonValue::U64(1), JsonValue::U64(2)]),
+        ),
+    ]);
+    let pretty = format_json_pretty(&val, 0);
+    assert!(pretty.contains("\"empty_arr\": []"));
+    assert!(pretty.contains("\"empty_obj\": {}"));
+    assert!(pretty.contains("\"b_false\": false"));
+
+    let outcome = GateOutcome::report("demo", vec![String::from("bad")], Some("abcdef1234567890"));
+    assert!(!outcome.passed);
+    assert!(
+        outcome
+            .format_text()
+            .contains("demo: red against abcdef123456")
+    );
+    assert!(outcome.to_json().contains("\"gate\":\"demo\""));
+
+    let dir = temp_repo("common-branches");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "# Binding\n- Default branch: `trunk`\n",
+    );
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[project]\ndefault_branch = \"release\"\n",
+    );
+    let _ = fs::write(dir.join("bin.dat"), [0_u8, 1, 2, 3]);
+    assert_eq!(read_text_file(&dir.join("bin.dat")), None);
+    let branches = default_branches(&dir);
+    assert!(branches.contains(&String::from("trunk")));
+    assert!(branches.contains(&String::from("release")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commits_gate_validates_messages_ranges_and_merge_head() {
+    let empty: Vec<String> = Vec::new();
+    assert_eq!(subject_faults("feat(core): add native gate"), empty);
+    assert_eq!(subject_faults("fix!: break cleanly (#42)"), empty);
+    assert_eq!(
+        subject_faults(&format!("feat(x): {} (#9999)", "a".repeat(60))),
+        empty
+    );
+    assert_ne!(subject_faults("bad message"), empty);
+    assert_ne!(subject_faults("feat(Bad): uppercase scope"), empty);
+    assert_ne!(subject_faults("feat(): empty scope"), empty);
+    assert_ne!(subject_faults("feat(a: unclosed scope"), empty);
+    assert_ne!(subject_faults("feat:  leading space"), empty);
+    assert_ne!(subject_faults("feat: trailing period."), empty);
+    assert_ne!(
+        subject_faults(&format!("feat(core): {}", "x".repeat(70))),
+        empty
+    );
+    assert_ne!(
+        subject_faults(&format!("feat(core): {} (#12)", "x".repeat(70))),
+        empty
+    );
+    assert_eq!(
+        extract_subject("# comment\n\nfeat(a): ok  \nbody\n"),
+        Some(String::from("feat(a): ok"))
+    );
+    assert_eq!(extract_subject("# only comments\n\n"), None);
+
+    let dir = temp_repo("commits");
+    init_repo(&dir);
+    let single = run_commits(&dir, &CommitsOptions::default());
+    assert!(single.passed);
+
+    let msg_ok = dir.join("ok.msg");
+    let _ = fs::write(&msg_ok, "# comment\nfeat(cli): add gate command\n");
+    assert!(
+        run_commits(
+            &dir,
+            &CommitsOptions {
+                base: None,
+                message_file: Some(msg_ok),
+            }
+        )
+        .passed
+    );
+
+    let msg_bad = dir.join("bad.msg");
+    let _ = fs::write(&msg_bad, "WIP stuff.\n");
+    let bad_res = run_commits(
+        &dir,
+        &CommitsOptions {
+            base: None,
+            message_file: Some(msg_bad.clone()),
+        },
+    );
+    assert!(!bad_res.passed);
+    assert_eq!(bad_res.lines.len(), 2);
+
+    let missing_res = run_commits(
+        &dir,
+        &CommitsOptions {
+            base: None,
+            message_file: Some(dir.join("missing.msg")),
+        },
+    );
+    assert!(!missing_res.passed);
+
+    let head_oid = Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_or_else(
+            |_| String::new(),
+            |o| String::from_utf8_lossy(&o.stdout).into_owned(),
+        );
+    let _ = fs::write(dir.join(".git/MERGE_HEAD"), head_oid);
+    assert!(
+        run_commits(
+            &dir,
+            &CommitsOptions {
+                base: None,
+                message_file: Some(msg_bad),
+            }
+        )
+        .passed
+    );
+    let _ = fs::remove_file(dir.join(".git/MERGE_HEAD"));
+
+    git(&dir, &["checkout", "-q", "-b", "feat/demo"]);
+    write_file(&dir, "a.txt", "1\n");
+    commit_all(&dir, "feat(demo): valid branch commit");
+    assert!(run_commits(&dir, &CommitsOptions::default()).passed);
+
+    write_file(&dir, "b.txt", "2\n");
+    commit_all(&dir, "not conventional.");
+    let range_bad = run_commits(&dir, &CommitsOptions::default());
+    assert!(!range_bad.passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flags_gate_checks_shape_born_on_expired_unused_and_listings() {
+    let dir = temp_repo("flags");
+    init_repo(&dir);
+    assert!(!run_flags(&dir, &FlagsOptions::default()).passed);
+
+    write_file(&dir, "flags.toml", "not = [valid\n");
+    assert!(!run_flags(&dir, &FlagsOptions::default()).passed);
+
+    write_file(&dir, "flags.toml", "flag = 42\n");
+    assert!(!run_flags(&dir, &FlagsOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "flags.toml",
+        r#"
+[[flag]]
+key = "alpha_mode"
+owner = "simon"
+default = false
+reason = "Roll out alpha mode safely behind a flag"
+remove-by = 2026-06-01 # inline note
+
+[[flag]]
+key = "keep-a.b"
+owner = "simon"
+default = false
+reason = """
+Permanent operational kill switch for service
+"""
+permanent = true
+"#,
+    );
+    write_file(
+        &dir,
+        "src/app.rs",
+        "let _ = \"alpha_mode\"; let _ = \"keep-a.b\";\n",
+    );
+    commit_all(&dir, "chore(flags): add initial flags");
+    git(&dir, &["checkout", "-q", "-b", "feat/flags"]);
+
+    assert!(
+        run_flags(
+            &dir,
+            &FlagsOptions {
+                used_in: vec![String::from("src")],
+                ..FlagsOptions::default()
+            }
+        )
+        .passed
+    );
+
+    let temp_list = run_flags(
+        &dir,
+        &FlagsOptions {
+            temporary: true,
+            ..FlagsOptions::default()
+        },
+    );
+    assert!(temp_list.passed);
+    assert_eq!(temp_list.lines, vec![String::from("alpha_mode")]);
+
+    let not_expired = run_flags(
+        &dir,
+        &FlagsOptions {
+            expired: true,
+            today: SimpleDate::parse_iso("2026-06-01"),
+            ..FlagsOptions::default()
+        },
+    );
+    assert!(not_expired.passed);
+
+    let expired = run_flags(
+        &dir,
+        &FlagsOptions {
+            expired: true,
+            today: SimpleDate::parse_iso("2026-06-02"),
+            ..FlagsOptions::default()
+        },
+    );
+    assert!(!expired.passed);
+    assert!(expired.format_text().contains("flags-expired: red"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flags_gate_detects_born_on_unused_and_changed() {
+    let dir = temp_repo("flags-born-on");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "flags.toml",
+        "[[flag]]\nkey = \"alpha_mode\"\nowner = \"simon\"\ndefault = false\nreason = \"Roll out alpha mode safely behind a flag\"\nremove-by = 2026-06-01\n",
+    );
+    write_file(&dir, "src/app.rs", "let _ = \"alpha_mode\";\n");
+    commit_all(&dir, "chore(flags): seed flag");
+    git(&dir, &["checkout", "-q", "-b", "feat/flags2"]);
+
+    write_file(
+        &dir,
+        "flags.toml",
+        r#"
+[[flag]]
+key = "alpha_mode"
+owner = "simon"
+default = true
+reason = "Roll out alpha mode safely behind a flag"
+remove-by = 2026-06-01
+
+[[flag]]
+key = "new_born_on"
+owner = "simon"
+default = true
+reason = "Brand new flag wrongly born enabled by default"
+remove-by = 2027-01-01
+"#,
+    );
+    let changed_list = run_flags(
+        &dir,
+        &FlagsOptions {
+            changed: true,
+            ..FlagsOptions::default()
+        },
+    );
+    assert!(changed_list.passed);
+    assert_eq!(
+        changed_list.lines,
+        vec![String::from("alpha_mode"), String::from("new_born_on")]
+    );
+
+    let born_on_res = run_flags(
+        &dir,
+        &FlagsOptions {
+            used_in: vec![String::from("src")],
+            ..FlagsOptions::default()
+        },
+    );
+    assert!(!born_on_res.passed);
+    assert!(
+        born_on_res
+            .format_text()
+            .contains("a new flag defaults to false")
+    );
+    assert!(
+        born_on_res
+            .format_text()
+            .contains("no file under src names it")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flags_gate_rejects_bad_shapes_and_duplicates() {
+    let dir = temp_repo("flags-shapes");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "flags.toml",
+        r#"
+[[flag]]
+key = "Bad--Key"
+owner = "  "
+default = "yes"
+reason = "too short"
+remove-by = 2026-06-01
+permanent = true
+
+[[flag]]
+key = "dup_key"
+owner = "a"
+default = false
+reason = "Valid long enough reason here for testing"
+permanent = true
+
+[[flag]]
+key = "dup_key"
+owner = "a"
+default = false
+reason = '''
+Single quote multiline reason long enough
+'''
+permanent = true
+
+[[flag]]
+owner = "a"
+default = false
+reason = "Missing key with neither remove-by nor permanent"
+"#,
+    );
+    let shape_bad = run_flags(&dir, &FlagsOptions::default());
+    assert!(!shape_bad.passed);
+    let text = shape_bad.format_text();
+    assert!(text.contains("key is missing"));
+    assert!(text.contains("owner is missing"));
+    assert!(text.contains("default is missing"));
+    assert!(text.contains("reason is missing"));
+    assert!(text.contains("needs exactly one"));
+    assert!(text.contains("declared 2 times"));
+    assert!(text.contains("<no key>"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pins_gate_checks_workflows_and_container_images() {
+    let dir = temp_repo("pins");
+    init_repo(&dir);
+    let sha = "a".repeat(40);
+    write_file(
+        &dir,
+        ".github/workflows/ci.yml",
+        &format!(
+            "permissions:\n  contents: read\njobs:\n  test:\n    container:\n      image: alpine@sha256:deadbeef\n    steps:\n      - uses: ./local/action\n      - uses: actions/checkout@{sha} # v5\n      - uses: docker://alpine@sha256:1234abcd\n"
+        ),
+    );
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| `Dockerfile` | `^FROM\\s+(?:--\\S+\\s+)*(\\S+)(?:\\s+AS\\s+(\\S+))?` |\n| `compose.yml` | `image:\\s*(\\S+)` |\n| `custom.cfg` | `base_image=(\\S+)` |\n| `none: no helm charts in repo` | — |\n",
+    );
+    write_file(
+        &dir,
+        "Dockerfile",
+        "FROM --platform=linux/amd64 rust@sha256:abcd1234 AS builder\nFROM builder\nFROM $BASE_IMG\nFROM scratch\n",
+    );
+    write_file(
+        &dir,
+        "compose.yml",
+        "services:\n  db:\n    image: postgres@sha256:01234567\n",
+    );
+    write_file(&dir, "custom.cfg", "base_image=ubuntu@sha256:abcdef01\n");
+    commit_all(&dir, "chore(ci): add pinned workflow and images");
+    assert!(run_pins(&dir).passed);
+
+    write_file(
+        &dir,
+        ".github/workflows/bad.yaml",
+        &format!(
+            "jobs:\n  test:\n    container:\n      image: alpine:latest\n    steps:\n      - uses: actions/checkout@v5\n      - uses: actions/setup-node@{sha}\n      - uses: docker://alpine:3.19\n"
+        ),
+    );
+    write_file(&dir, "Dockerfile", "FROM rust:1.85\n");
+    write_file(
+        &dir,
+        "compose.yml",
+        "services:\n  db:\n    image: postgres:16\n",
+    );
+    write_file(&dir, "custom.cfg", "base_image=ubuntu:24.04\n");
+    let bad = run_pins(&dir);
+    assert!(!bad.passed);
+    let out = bad.format_text();
+    assert!(out.contains("no top-level permissions block"));
+    assert!(out.contains("not pinned to a commit"));
+    assert!(out.contains("lacks a version comment"));
+    assert!(out.contains("docker://alpine:3.19 is not pinned by digest"));
+    assert!(out.contains("alpine:latest is not pinned by digest"));
+    assert!(out.contains("rust:1.85 is not pinned by digest"));
+    assert!(out.contains("postgres:16 is not pinned by digest"));
+    assert!(out.contains("ubuntu:24.04 is not pinned by digest"));
+
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Container images\n\n| Files | Reference |\n| --- | --- |\n| `<placeholder>` | `<regex>` |\n",
+    );
+    let _ = run_pins(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
+    let dir = temp_repo("markers-supp");
+    init_repo(&dir);
+    assert!(run_markers(&dir, &DiffGateOptions::default()).passed);
+    assert!(
+        run_markers(
+            &dir,
+            &DiffGateOptions {
+                base: None,
+                staged: true
+            }
+        )
+        .passed
+    );
+    assert!(run_suppressions(&dir, &DiffGateOptions::default()).passed);
+    assert!(
+        run_suppressions(
+            &dir,
+            &DiffGateOptions {
+                base: None,
+                staged: true
+            }
+        )
+        .passed
+    );
+
+    write_file(&dir, "src/lib.rs", "pub fn ok() { let noted = 1; }\n");
+    commit_all(&dir, "feat(core): add clean lib");
+    git(&dir, &["checkout", "-q", "-b", "feat/work"]);
+
+    assert!(run_markers(&dir, &DiffGateOptions::default()).passed);
+    assert!(run_suppressions(&dir, &DiffGateOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "src/lib.rs",
+        "#[allow(dead_code)]\npub fn ok() { /* TODO: fix NOTE */ }\n",
+    );
+    let m_bad = run_markers(&dir, &DiffGateOptions::default());
+    assert!(!m_bad.passed);
+    assert!(m_bad.format_text().contains("TODO: rose from 0 to 1"));
+    assert!(m_bad.format_text().contains("NOTE: rose from 0 to 1"));
+
+    let s_bad = run_suppressions(&dir, &DiffGateOptions::default());
+    assert!(!s_bad.passed);
+    assert!(s_bad.format_text().contains("rust-allow: rose from 0 to 1"));
+
+    assert!(
+        run_markers(
+            &dir,
+            &DiffGateOptions {
+                base: None,
+                staged: true
+            }
+        )
+        .passed
+    );
+    assert!(
+        run_suppressions(
+            &dir,
+            &DiffGateOptions {
+                base: None,
+                staged: true
+            }
+        )
+        .passed
+    );
+
+    git(&dir, &["add", "src/lib.rs"]);
+    assert!(
+        !run_markers(
+            &dir,
+            &DiffGateOptions {
+                base: None,
+                staged: true
+            }
+        )
+        .passed
+    );
+    assert!(
+        !run_suppressions(
+            &dir,
+            &DiffGateOptions {
+                base: None,
+                staged: true
+            }
+        )
+        .passed
+    );
+
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n\n- Exclude: `tests/**`\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| `skip-test` | `SKIP_ME` | `never` |\n| `allow-lint` | `#\\[allow\\(` | `rises` |\n| `kept-ok` | `KEPT_OK` | `kept` |\n",
+    );
+    write_file(&dir, "tests/ignored.rs", "SKIP_ME\n");
+    write_file(&dir, "src/bad.rs", "SKIP_ME\n");
+    let custom_bad = run_suppressions(&dir, &DiffGateOptions::default());
+    assert!(!custom_bad.passed);
+    assert!(custom_bad.format_text().contains("skip-test at src/bad.rs"));
+    assert!(!custom_bad.format_text().contains("tests/ignored.rs"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prose_and_comments_gates_cover_pass_fail_exemptions_and_renames() {
+    let dir = temp_repo("prose-comments");
+    init_repo(&dir);
+    assert!(!run_prose(&dir, None).passed);
+
+    write_file(&dir, "GLOSSARY.md", "# Glossary\n");
+    assert!(run_prose(&dir, None).passed);
+
+    write_file(
+        &dir,
+        "GLOSSARY.md",
+        "# Glossary\n\n**Gate**:\n_Avoid_: `check-thing`, legacy-word, <placeholder>\n",
+    );
+    write_file(&dir, "docs/old.md", "Existing legacy-word stays allowed.\n");
+    commit_all(&dir, "docs(glossary): add glossary");
+    git(&dir, &["checkout", "-q", "-b", "feat/prose"]);
+
+    write_file(
+        &dir,
+        "docs/guide.md",
+        "# Guide\n\n```\nlegacy-word inside backtick fence\n```\n\n~~~\nlegacy-word inside tilde fence\n~~~\n\nInline `legacy-word` is fine.\nAllow line legacy-word <!-- glossary: allow -->\nClean prose here.\n",
+    );
+    write_file(
+        &dir,
+        "src/clean.py",
+        "#!/usr/bin/env python3\nx = 'legacy-word'\n# noqa: E501\n# pragma: no cover\n# type: ignore\n# glossary: allow legacy-word\n",
+    );
+    write_file(
+        &dir,
+        "src/clean.rs",
+        "#[allow(unused)]\npub fn f() -> &'static str {\n    // eslint-disable\n    \"https://example.com/#not-comment\"\n}\n",
+    );
+    let sha = "b".repeat(40);
+    write_file(
+        &dir,
+        ".github/workflows/ci.yml",
+        &format!("permissions:\n  contents: read\nsteps:\n  - uses: actions/checkout@{sha} # v5\n"),
+    );
+    git(&dir, &["mv", "docs/old.md", "docs/renamed.md"]);
+    assert!(run_prose(&dir, None).passed);
+    assert!(run_comments(&dir, &DiffGateOptions::default()).passed);
+
+    write_file(&dir, "docs/bad.md", "Do not use Legacy-Word in docs.\n");
+    write_file(
+        &dir,
+        "src/bad.py",
+        "x = 1 # this is a check-thing comment\n",
+    );
+    write_file(&dir, "src/bad.rs", "fn a() {} // prose comment in rust\n");
+    let prose_bad = run_prose(&dir, None);
+    assert!(!prose_bad.passed);
+    assert!(prose_bad.format_text().contains("docs/bad.md:1"));
+    assert!(prose_bad.format_text().contains("src/bad.py:1"));
+
+    let comments_bad = run_comments(&dir, &DiffGateOptions::default());
+    assert!(!comments_bad.passed);
+    assert!(comments_bad.format_text().contains("src/bad.py:1"));
+    assert!(comments_bad.format_text().contains("src/bad.rs:1"));
+
+    git(&dir, &["add", "src/bad.py", "src/bad.rs"]);
+    assert!(
+        !run_comments(
+            &dir,
+            &DiffGateOptions {
+                base: None,
+                staged: true
+            }
+        )
+        .passed
+    );
+
+    let solo = temp_repo("comments-no-base");
+    git(&solo, &["init", "-q", "-b", "main"]);
+    write_file(&solo, "a.py", "x = 1 # bad comment\n");
+    git(&solo, &["add", "a.py"]);
+    assert!(!run_comments(&solo, &DiffGateOptions::default()).passed);
+    assert!(
+        !run_comments(
+            &solo,
+            &DiffGateOptions {
+                base: None,
+                staged: true
+            }
+        )
+        .passed
+    );
+    let _ = fs::remove_dir_all(&solo);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ratchet_lowered_gate_checks_floors_ceilings_history_and_adr_relaxation() {
+    let dir = temp_repo("lowered");
+    init_repo(&dir);
+    assert!(!run_ratchet_lowered(&dir, &LoweredOptions::default()).passed);
+
+    write_file(&dir, "quality/thresholds.toml", "coverage = 80.0\n");
+    assert!(run_ratchet_lowered(&dir, &LoweredOptions::default()).passed);
+
+    commit_all(&dir, "chore(quality): add thresholds");
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "coverage = 80.5\nstrict = true\nhistorical = 50\n[ceilings.change]\nfiles = 10\n",
+    );
+    commit_all(&dir, "chore(quality): set baseline metrics");
+
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "coverage = 80.5\nstrict = true\n[ceilings.change]\nfiles = 10\n",
+    );
+    commit_all(&dir, "chore(quality): drop historical key on main");
+
+    git(&dir, &["checkout", "-q", "-b", "feat/tighten"]);
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "coverage = 85.0\nstrict = true\n[ceilings.change]\nproduct_files = 8\n",
+    );
+    assert!(run_ratchet_lowered(&dir, &LoweredOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "coverage = 75.0\nstrict = false\nhistorical = 40\n[ceilings.change]\nproduct_files = 15\n",
+    );
+    let lowered = run_ratchet_lowered(&dir, &LoweredOptions::default());
+    assert!(!lowered.passed);
+    let text = lowered.format_text();
+    assert!(text.contains("coverage: lowered from 80.5 to 75.0"));
+    assert!(text.contains("strict: turned off"));
+    assert!(text.contains("historical: lowered from 50.0 to 40.0"));
+    assert!(text.contains("ceilings.change.product_files: ceiling raised from 10.0 to 15.0"));
+
+    write_file(
+        &dir,
+        "docs/adr/0001-relax.md",
+        "# Relax\n- Relaxes: coverage from 80.5 to 75.0\n- Relaxes: strict from true to false\n- Relaxes: historical from 50 to 40\n- Relaxes: ceilings.change.product_files from 10 to 15\n",
+    );
+    let relaxed = run_ratchet_lowered(&dir, &LoweredOptions::default());
+    assert!(relaxed.passed);
+    assert!(
+        relaxed
+            .format_text()
+            .contains("relaxed by docs/adr/0001-relax.md")
+    );
+
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "coverage = true\nstrict = 1\n",
+    );
+    let swapped = run_ratchet_lowered(&dir, &LoweredOptions::default());
+    assert!(!swapped.passed);
+    assert!(
+        swapped
+            .format_text()
+            .contains("changed from a number to a boolean")
+    );
+    assert!(
+        swapped
+            .format_text()
+            .contains("changed from a boolean to a number")
+    );
+    assert!(swapped.format_text().contains("removed (was 10.0)"));
+
+    write_file(&dir, "quality/thresholds.toml", "invalid = [[\n");
+    assert!(!run_ratchet_lowered(&dir, &LoweredOptions::default()).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn guard_diff_and_change_size_gates_cover_manifest_config_and_ceilings() {
+    let dir = temp_repo("guard-size");
+    init_repo(&dir);
+    assert!(run_change_size(&dir, &ChangeSizeOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "guards/manifest.toml",
+        "[[group]]\nname = \"quality\"\npaths = [\"quality/**\"]\nexclude = [\"quality/allowed.txt\"]\n\n[[door]]\nname = \"schema\"\npaths = [\"migrations/**\"]\n",
+    );
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[project]\nname = \"demo\"\nlifecycle = \"deployed\"\n\n[[guard]]\nname = \"ci\"\npaths = [\".github/**\"]\n\n[[architecture.part]]\nname = \"core\"\npaths = [\"src/**\"]\n\n[ceilings]\ndecision_points = 2\narchitecture_parts = 1\n",
+    );
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Application\n- Life: `deployed`\n\n## Test paths\n- Tests: `tests/**`\n- Generated: `gen/**`\n\n## Architecture\n\n| Part | Paths |\n| --- | --- |\n| core | `src/**` |\n",
+    );
+    write_file(
+        &dir,
+        "src/main.rs",
+        "fn main() {\n    if true { if false { let x = 1; } }\n}\n",
+    );
+    commit_all(&dir, "chore(setup): add manifest and config");
+
+    git(&dir, &["checkout", "-q", "-b", "feat/guarded"]);
+    let clean_gd = run_guard_diff(&dir, &GuardDiffOptions::default());
+    assert!(clean_gd.passed);
+    assert!(clean_gd.format_text().contains("no guard path changed"));
+
+    write_file(&dir, "quality/allowed.txt", "ok\n");
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\nproduct_files = 1\nproduct_files_hard = 2\nproduct_lines = 3\nproduct_lines_hard = 5\ntest_lines = 4\ndecision_points = 2\narchitecture_parts = 1\n",
+    );
+    write_file(&dir, "migrations/001.sql", "CREATE TABLE x (id INT);\n");
+    write_file(&dir, ".github/ci.yml", "name: ci\n");
+    let summary_path = dir.join("summary.md");
+    let gd = run_guard_diff(
+        &dir,
+        &GuardDiffOptions {
+            base: None,
+            annotate: true,
+            fail_if_present: true,
+            summary: Some(summary_path.clone()),
+        },
+    );
+    assert!(!gd.passed);
+    let gd_out = gd.format_text();
+    assert!(gd_out.contains("quality\tquality/thresholds.toml"));
+    assert!(!gd_out.contains("quality/allowed.txt"));
+    assert!(gd_out.contains("schema\tmigrations/001.sql"));
+    assert!(gd_out.contains("ci\t.github/ci.yml"));
+    assert!(gd_out.contains("::error title=Guard path changed"));
+    assert!(fs::read_to_string(&summary_path).is_ok_and(|s| s.contains("guard path(s) changed")));
+
+    write_file(&dir, "gen/auto.rs", "if a && b || c ? d : e\n");
+    write_file(&dir, "tests/t.rs", "1\n2\n3\n4\n5\n");
+    write_file(
+        &dir,
+        "src/extra.rs",
+        "fn f() {\n if a && b || c { for i in 0..1 { while x { let y = z?; } } }\n /* ignored if */ // ignored if\n let s = \"if else\";\n}\n",
+    );
+    let cs_hard = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(!cs_hard.passed);
+    assert!(
+        cs_hard
+            .format_text()
+            .contains("test lines: 5 added, over ceiling 4")
+    );
+    assert!(cs_hard.format_text().contains("product files:"));
+    assert!(cs_hard.format_text().contains("over autonomous ceiling"));
+
+    let cs_strict = run_change_size(
+        &dir,
+        &ChangeSizeOptions {
+            strict: true,
+            ..ChangeSizeOptions::default()
+        },
+    );
+    assert!(!cs_strict.passed);
+
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\nproduct_files = 5\nproduct_files_hard = 2\nproduct_lines = -1\n",
+    );
+    let cs_malformed = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(!cs_malformed.passed);
+    assert!(cs_malformed.format_text().contains("is below"));
+    assert!(
+        cs_malformed
+            .format_text()
+            .contains("not a non-negative integer")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+
+    let refactor_dir = temp_repo("change-size-refactor");
+    init_repo(&refactor_dir);
+    write_file(
+        &refactor_dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\nproduct_files = 1\n",
+    );
+    write_file(
+        &refactor_dir,
+        "src/a.rs",
+        "if a {\n if b {\n let x = 1;\n }\n}\n",
+    );
+    commit_all(&refactor_dir, "chore(init): baseline");
+    git(&refactor_dir, &["checkout", "-q", "-b", "refactor/shrink"]);
+    write_file(&refactor_dir, "src/a.rs", "let x = 1;\n");
+    let ref_res = run_change_size(&refactor_dir, &ChangeSizeOptions::default());
+    assert!(ref_res.passed);
+    assert!(ref_res.format_text().contains("net-negative refactor"));
+    let _ = fs::remove_dir_all(&refactor_dir);
+}
+
+#[test]
+fn snapshots_settings_and_hooks_gates_cover_write_check_and_failures() {
+    let dir = temp_repo("ops");
+    assert!(!run_hooks_installed(&dir).passed);
+    assert!(!run_hooks_install(&dir, false).passed);
+
+    init_repo(&dir);
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Check,
+            }
+        )
+        .passed
+    );
+    assert!(!run_settings(&dir, SettingsMode::Check).passed);
+
+    write_file(
+        &dir,
+        "guards/manifest.toml",
+        "[[group]]\nname = \"tool-config\"\npaths = [\"pyproject.toml\", \"~/.ignored\"]\n",
+    );
+    write_file(&dir, "pyproject.toml", "[project]\nname = \"demo\"\n");
+    commit_all(&dir, "chore(config): add manifest and pyproject");
+
+    assert!(
+        run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Write,
+            }
+        )
+        .passed
+    );
+    assert!(
+        run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Check,
+            }
+        )
+        .passed
+    );
+
+    write_file(&dir, "quality/snapshots/stale.toml", "old\n");
+    write_file(&dir, "pyproject.toml", "[project]\nname = \"changed\"\n");
+    let snap_bad = run_snapshots(
+        &dir,
+        &SnapshotsOptions {
+            group: String::from("tool-config"),
+            mode: SnapshotMode::Check,
+        },
+    );
+    assert!(!snap_bad.passed);
+    assert!(snap_bad.format_text().contains("differs from its config"));
+    assert!(snap_bad.format_text().contains("stale; its config is gone"));
+
+    assert!(
+        run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Write,
+            }
+        )
+        .passed
+    );
+    assert!(!dir.join("quality/snapshots/stale.toml").exists());
+
+    write_file(
+        &dir,
+        ".claude/settings.json",
+        "{\n  \"custom\": true,\n  \"permissions\": {\n    \"allow\": [\"Read(*)\"],\n    \"deny\": [\"Edit(/pyproject.toml)\", \"Bash(custom:*)\"],\n    \"ask\": [\"Bash(gh pr merge:*)\", \"Bash(own-ask:*)\"]\n  }\n}\n",
+    );
+    assert!(!run_settings(&dir, SettingsMode::Check).passed);
+    assert!(run_settings(&dir, SettingsMode::Write).passed);
+    let written = fs::read_to_string(dir.join(".claude/settings.json")).unwrap_or_default();
+    assert!(written.contains("Edit(/pyproject.toml)"));
+    assert!(written.contains("Bash(custom:*)"));
+    assert!(written.contains("Bash(own-ask:*)"));
+    assert!(!written.contains("Bash(gh pr merge:*)"));
+
+    write_file(&dir, ".claude/settings.json", "not json");
+    assert!(!run_settings(&dir, SettingsMode::Write).passed);
+
+    let _ = fs::remove_file(dir.join(".claude/settings.json"));
+    assert!(run_settings(&dir, SettingsMode::Write).passed);
+    assert!(run_settings(&dir, SettingsMode::Check).passed);
+
+    assert!(!run_hooks_installed(&dir).passed);
+    write_file(&dir, ".git/hooks/pre-commit", "#!/bin/sh\necho custom\n");
+    assert!(!run_hooks_install(&dir, false).passed);
+    assert!(run_hooks_install(&dir, true).passed);
+    assert!(run_hooks_installed(&dir).passed);
+
+    write_file(
+        &dir,
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\n# File generated by ratchet hooks-install\nexit 2\n",
+    );
+    write_file(
+        &dir,
+        "justfile",
+        "pre-commit:\n    @echo RATCHET_HOOK_PROBE\n",
+    );
+    assert!(!run_hooks_installed(&dir).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_cases_for_commits_common_flags_and_markers() {
+    use super::commits::{pr_title_from_values, run_commits_with_pr_title};
+    use super::common::{extract_backticks, markdown_tables, strip_heading_comment};
+
+    assert!(!glob_match("", "a/b"));
+    assert_eq!(strip_heading_comment("## Title <!-- note -->"), "## Title");
+    assert_eq!(
+        extract_backticks("`a` and `unclosed"),
+        vec![String::from("a")]
+    );
+    let tables = markdown_tables("| A | B |\n| --- | --- |\n| x\\|y | z |\n\ntrailing\n");
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].rows[0][0], "x\\|y");
+
+    let dir = temp_repo("edges-1");
+    init_repo(&dir);
+    let _ = fs::create_dir_all(dir.join(".git/refs/remotes/origin"));
+    let _ = fs::write(
+        dir.join(".git/refs/remotes/origin/HEAD"),
+        "ref: refs/remotes/origin/main\n",
+    );
+    assert!(default_branches(&dir).contains(&String::from("origin/main")));
+
+    let ev_path = dir.join("event.json");
+    let _ = fs::write(&ev_path, r#"{"pull_request":{"title":"bad pr title."}}"#);
+    let ev_str = ev_path.to_string_lossy().into_owned();
+    let dir_str = dir.to_string_lossy().into_owned();
+    assert_eq!(
+        pr_title_from_values(&dir, Some("push"), None, Some(&ev_str)),
+        None
+    );
+    assert_eq!(
+        pr_title_from_values(&dir, Some("pull_request"), Some("/other/ws"), Some(&ev_str)),
+        None
+    );
+    assert_eq!(
+        pr_title_from_values(&dir, Some("pull_request"), Some(&dir_str), Some("")),
+        None
+    );
+    let title = pr_title_from_values(&dir, Some("pull_request"), Some(&dir_str), Some(&ev_str));
+    assert_eq!(title.as_deref(), Some("bad pr title."));
+    let bad_pr = run_commits_with_pr_title(&dir, &CommitsOptions::default(), title.as_deref());
+    assert!(!bad_pr.passed);
+    assert!(bad_pr.format_text().contains("PR title:"));
+
+    write_file(
+        &dir,
+        "flags.toml",
+        "[[flag]]\nkey = 123\nowner = \"a\"\ndefault = false\nreason = \"long enough reason text\"\npermanent = true\n[[flag]]\nkey = \"bad$char\"\nowner = \"a\"\ndefault = false\nreason = \"long enough reason text\"\npermanent = true\n[[flag]]\nkey = \"bad--sep\"\nowner = \"a\"\ndefault = false\nreason = \"long enough reason text\"\npermanent = true\n",
+    );
+    assert!(!run_flags(&dir, &FlagsOptions::default()).passed);
+
+    write_file(&dir, "src/m.rs", "x\nNOTED NOTE\n");
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| `<placeholder>` | `<pat>` | `rises` |\n| `noback` | raw | `rises` |\n| `badrule` | `x` | `weird` |\n| `zero` | `NEVER_SEEN_TOKEN` | `rises` |\n",
+    );
+    commit_all(&dir, "chore(test): seed markers and suppressions");
+    git(&dir, &["checkout", "-q", "-b", "feat/m"]);
+    write_file(&dir, "src/m.rs", "x\nNOTED NOTE\nTODO\n");
+    assert!(!run_markers(&dir, &DiffGateOptions::default()).passed);
+    assert!(run_suppressions(&dir, &DiffGateOptions::default()).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_cases_for_pins_prose_comments_and_lowered() {
+    let dir = temp_repo("edges-2");
+    init_repo(&dir);
+    let sha = "c".repeat(40);
+    write_file(
+        &dir,
+        ".github/workflows/ci.yml",
+        &format!(
+            "permissions:\n  contents: read\nsteps:\n  - uses: actions/checkout@{sha}x # not-v # v5\n  - uses: actions/setup-node@{sha} # note # v4\n  - uses: docker://alpine@nodigest\n"
+        ),
+    );
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| `Dockerfile` | `FROM (\\S+)` |\n| `empty.cfg` | `(\\S+)` |\n",
+    );
+    write_file(&dir, "Dockerfile", "FROM --platform=linux/amd64\n");
+    write_file(&dir, "empty.cfg", "x\n");
+    let _ = fs::write(dir.join("bin.bin"), [0_u8, 1, 2]);
+    write_file(&dir, "GLOSSARY.md", "**T**:\n_Avoid_: bar, foo bar\n");
+    write_file(
+        &dir,
+        "docs/f.md",
+        "```\n~~~\n```\n``unclosed\nfoo bar and bar\n",
+    );
+    write_file(&dir, "notes.sql", "SELECT 1; -- bar\n");
+    write_file(&dir, "del.py", "x = 1\n");
+    write_file(&dir, "quality/thresholds.toml", "bad = [[\n");
+    write_file(
+        &dir,
+        "docs/adr/0001-a.md",
+        "- Relaxes: cov from 90 to 80\n- Relaxes: bad line\n",
+    );
+    commit_all(&dir, "chore(seed): add base fixtures");
+
+    git(&dir, &["checkout", "-q", "-b", "feat/edges"]);
+    assert!(!run_pins(&dir).passed);
+    for bad_binding in [
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| `none: short` | — |\n",
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| no-ticks | no-ticks |\n",
+    ] {
+        write_file(&dir, "docs/process/binding.md", bad_binding);
+        let _ = run_pins(&dir);
+    }
+
+    let _ = fs::remove_file(dir.join("del.py"));
+    write_file(&dir, "src/s.py", "s = \"escaped \\\" # ok\"\n");
+    write_file(&dir, "notes.sql", "SELECT 1; # bad comment\n");
+    write_file(
+        &dir,
+        "docs/f.md",
+        "```\n~~~\n```\n``unclosed\nfoo bar and bar and bar\n",
+    );
+    let _ = fs::write(dir.join("bin2.bin"), [0_u8, 1]);
+    assert!(!run_prose(&dir, None).passed);
+    assert!(!run_comments(&dir, &DiffGateOptions::default()).passed);
+
+    assert!(!run_ratchet_lowered(&dir, &LoweredOptions::default()).passed);
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "cov = 90\nnote = \"str\"\narr = [1]\n",
+    );
+    commit_all(&dir, "chore(q): valid thresholds");
+    git(&dir, &["checkout", "-q", "main"]);
+    write_file(&dir, "quality/thresholds.toml", "cov = 90\n");
+    commit_all(&dir, "chore(q): fix main thresholds");
+    git(&dir, &["checkout", "-q", "-b", "feat/new-file"]);
+    write_file(&dir, "quality/new.toml", "cov = 90\n");
+    assert!(
+        run_ratchet_lowered(
+            &dir,
+            &LoweredOptions {
+                base: None,
+                file: String::from("quality/new.toml"),
+            }
+        )
+        .passed
+    );
+    write_file(&dir, "quality/thresholds.toml", "cov = 80\n");
+    assert!(!run_ratchet_lowered(&dir, &LoweredOptions::default()).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_cases_for_guard_diff_and_change_size() {
+    let empty_git = temp_repo("no-commits");
+    git(&empty_git, &["init", "-q", "-b", "main"]);
+    assert!(run_guard_diff(&empty_git, &GuardDiffOptions::default()).passed);
+    let _ = fs::remove_dir_all(&empty_git);
+
+    let dir = temp_repo("edges-3a");
+    init_repo(&dir);
+    write_file(&dir, "guards/manifest.toml", "not valid = [[\n");
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[project]\nname = \"x\"\nlifecycle = \"deployed\"\n\n[[guard]]\nname = \"tool-config\"\npaths = [\"Cargo.toml\"]\n\n[[architecture.part]]\nname = \"core\"\npaths = [\"src/**\"]\n\n[ceilings.change]\nproduct_lines = 2\nproduct_lines_hard = 1\n",
+    );
+    write_file(&dir, "Cargo.toml", "[package]\nname = \"x\"\n");
+    write_file(&dir, "src/old.rs", "let a = 1;\n");
+    write_file(&dir, "tests/t1.rs", "fn t() {}\n");
+    commit_all(&dir, "chore(init): seed ratchet.toml");
+
+    git(&dir, &["checkout", "-q", "-b", "feat/fallback"]);
+    assert!(run_guard_diff(&dir, &GuardDiffOptions::default()).passed);
+    let bad_cs = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(!bad_cs.passed);
+    assert!(bad_cs.format_text().contains("product_lines_hard"));
+
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[project]\nname = \"x\"\nlifecycle = \"draft\"\n\n[[guard]]\nname = \"tool-config\"\npaths = [\"Cargo.toml\"]\n\n[[architecture.part]]\nname = \"core\"\npaths = [\"src/**\"]\n\n[ceilings]\ndecision_points = 10\narchitecture_parts = 2\n",
+    );
+    git(&dir, &["mv", "src/old.rs", "src/new.rs"]);
+    write_file(&dir, "src/new.rs", "let s = \"a\\\"b\"; let x = a ?? b;\n");
+    write_file(&dir, "tests/t1.rs", "fn t() { let z = 1; }\n");
+    write_file(&dir, "README.md", "doc change skipped\n");
+    let pre = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(pre.passed);
+    assert!(pre.format_text().contains("pre-deployed"));
+
+    write_file(&dir, "ratchet.toml", "[project]\nname = \"x\"\n");
+    let no_cap = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(no_cap.passed);
+    assert!(no_cap.format_text().contains("no ceiling recorded"));
+
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\nproduct_files = 1\n",
+    );
+    commit_all(&dir, "chore(method): adopt ratchet");
+    let adopt = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(adopt.passed);
+    assert!(adopt.format_text().contains("adoption commit is exempt"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_cases_for_snapshots_settings_and_hooks() {
+    let dir = temp_repo("edges-3b");
+    init_repo(&dir);
+    write_file(&dir, "Cargo.toml", "[package]\nname = \"x\"\n");
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[[guard]]\nname = \"tool-config\"\npaths = [\"Cargo.toml\"]\n",
+    );
+    commit_all(&dir, "chore(init): seed ratchet.toml");
+
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("missing"),
+                mode: SnapshotMode::Write,
+            }
+        )
+        .passed
+    );
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Check,
+            }
+        )
+        .passed
+    );
+    assert!(
+        run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Write,
+            }
+        )
+        .passed
+    );
+    assert!(run_settings(&dir, SettingsMode::Write).passed);
+    assert!(run_settings(&dir, SettingsMode::Check).passed);
+
+    let _ = fs::remove_dir_all(dir.join("quality/snapshots"));
+    write_file(&dir, "quality/snapshots", "blocking file");
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Write,
+            }
+        )
+        .passed
+    );
+    let _ = fs::remove_file(dir.join("quality/snapshots"));
+    let _ = fs::create_dir_all(dir.join("quality/snapshots/Cargo.toml"));
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Write,
+            }
+        )
+        .passed
+    );
+    let _ = fs::remove_dir_all(dir.join(".claude"));
+    write_file(&dir, ".claude", "blocking file");
+    assert!(!run_settings(&dir, SettingsMode::Write).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_cases_for_hooks_install_and_paths() {
+    let dir = temp_repo("edges-3c");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "custom_hooks/pre-commit",
+        "#!/bin/sh\njust pre-commit\n",
+    );
+    write_file(
+        &dir,
+        "custom_hooks/commit-msg",
+        "#!/bin/sh\njust commit-msg \"$1\"\n",
+    );
+    git(&dir, &["config", "core.hooksPath", "custom_hooks"]);
+    assert!(!run_hooks_installed(&dir).passed);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(
+            dir.join("custom_hooks/pre-commit"),
+            fs::Permissions::from_mode(0o755),
+        );
+        let _ = fs::set_permissions(
+            dir.join("custom_hooks/commit-msg"),
+            fs::Permissions::from_mode(0o755),
+        );
+    }
+    assert!(run_hooks_installed(&dir).passed);
+
+    let _ = fs::write(dir.join("custom_hooks/pre-commit"), [0_u8, 1, 2]);
+    assert!(!run_hooks_installed(&dir).passed);
+
+    write_file(
+        &dir,
+        "justfile",
+        "pre-commit:\n    @echo RATCHET_HOOK_PROBE\n",
+    );
+    write_file(&dir, "custom_hooks/pre-commit", "#!/bin/sh\nexit 0\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(
+            dir.join("custom_hooks/pre-commit"),
+            fs::Permissions::from_mode(0o755),
+        );
+    }
+    assert!(!run_hooks_installed(&dir).passed);
+
+    let _ = fs::remove_dir_all(dir.join(".git/hooks"));
+    let _ = fs::create_dir_all(dir.join(".git/hooks/pre-commit"));
+    assert!(!run_hooks_install(&dir, true).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remaining_branch_coverage_for_all_gates() {
+    use super::commits::pr_title_from_values;
+    use super::ops::active_hooks_dir;
+
+    let dir = temp_repo("final-cov");
+    init_repo(&dir);
+    assert_eq!(
+        active_hooks_dir(&dir, Path::new("/default/hooks"), &[]),
+        PathBuf::from("/default/hooks")
+    );
+    let ev = dir.join("ev.json");
+    let _ = fs::write(&ev, r#"{"pull_request":{"title":"feat(a): ok"}}"#);
+    assert_eq!(
+        pr_title_from_values(&dir, Some("pull_request"), None, ev.to_str()),
+        Some(String::from("feat(a): ok"))
+    );
+
+    write_file(&dir, "src/keep.py", "x = 1 # noqa: E501\n");
+    write_file(&dir, "docs/del.md", "bar\n");
+    write_file(
+        &dir,
+        "src/move_me.rs",
+        "fn a() {\n  let x = 1;\n  let y = 2;\n  let z = x + y;\n}\n",
+    );
+    write_file(&dir, "tests/unit.rs", "fn t() {}\n");
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Architecture\n\n| Part | Paths |\n| --- | --- |\n| empty | none |\n",
+    );
+    write_file(&dir, "quality/thresholds.toml", "cov = 90\nold_k = 50\n");
+    commit_all(&dir, "chore(s): seed1");
+
+    write_file(&dir, "quality/thresholds.toml", "broken = [[\n");
+    commit_all(&dir, "chore(s): broken history");
+
+    let _ = fs::remove_file(dir.join("quality/thresholds.toml"));
+    commit_all(&dir, "chore(s): removed history");
+
+    write_file(&dir, "quality/thresholds.toml", "cov = 90\n");
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Test paths\n- Tests: `tests/**`\n",
+    );
+    commit_all(&dir, "chore(s): restore base");
+
+    git(&dir, &["checkout", "-q", "-b", "feat/cov"]);
+    write_file(&dir, "src/keep.py", "x = 2 # noqa: E501\n");
+    assert!(run_suppressions(&dir, &DiffGateOptions::default()).passed);
+
+    write_file(&dir, "GLOSSARY.md", "**T**:\n_Avoid_: bar\n");
+    write_file(&dir, "docs/p.md", "``a`b``\n```x`y\nbar\n");
+    let _ = fs::remove_file(dir.join("docs/del.md"));
+    assert!(!run_prose(&dir, None).passed);
+
+    write_file(&dir, "notes.cfg", "url = http://example.com\n#[attr]\n");
+    assert!(run_comments(&dir, &DiffGateOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "cov = 90\nold_k = 40\nstr_v = \"hi\"\narr_v = [1]\n",
+    );
+    write_file(
+        &dir,
+        "docs/adr/0001-bad.md",
+        "- Relaxes: cov from bad to 80\n- Relaxes: too short\n",
+    );
+    assert!(!run_ratchet_lowered(&dir, &LoweredOptions::default()).passed);
+
+    git(&dir, &["mv", "src/move_me.rs", "src/moved.rs"]);
+    git(&dir, &["mv", "README.md", "GUIDE.md"]);
+    write_file(&dir, "tests/unit.rs", "fn t() { let a = 1; }\n");
+    assert!(run_change_size(&dir, &ChangeSizeOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "flags.toml",
+        "[[flag]]\nkey = \"quoted_date\"\nowner = \"a\"\ndefault = false\nreason = \"long enough reason text here\"\nremove-by = \"2026-06-01\"\n[[flag]]\nkey = \"num_date\"\nowner = \"a\"\ndefault = false\nreason = \"long enough reason text here\"\nremove-by = 123\n",
+    );
+    assert!(!run_flags(&dir, &FlagsOptions::default()).passed);
+
+    assert!(run_guard_diff(&dir, &GuardDiffOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| `ban` | `FORBIDDEN_X` | `never` |\n",
+    );
+    write_file(&dir, "src/ban.rs", "FORBIDDEN_X\n");
+    git(&dir, &["add", "docs/process/binding.md", "src/ban.rs"]);
+    assert!(
+        !run_suppressions(
+            &dir,
+            &DiffGateOptions {
+                base: None,
+                staged: true,
+            }
+        )
+        .passed
+    );
+
+    write_file(
+        &dir,
+        "guards/manifest.toml",
+        "[[group]]\nname = \"g\"\npaths = [\"x\"]\n",
+    );
+    write_file(&dir, ".claude/settings.json", "not-json");
+    assert!(!run_settings(&dir, SettingsMode::Check).passed);
+
+    let pins_dir = temp_repo("pins-nobase");
+    init_repo(&pins_dir);
+    write_file(&pins_dir, "GLOSSARY.md", "**T**:\n_Avoid_: bar\n");
+    write_file(&pins_dir, "src/x.py", "x = 1 # foo // bar\n");
+    assert!(!run_prose(&pins_dir, None).passed);
+    for doc in [
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| <p> | <r> |\n",
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| `none: short` | — |\n",
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| no-ticks | no-ticks |\n",
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| `Dockerfile` | `FROM (\\S+)` |\n",
+    ] {
+        write_file(&pins_dir, "docs/process/binding.md", doc);
+        write_file(&pins_dir, "Dockerfile", "RUN echo hi\n");
+        let _ = run_pins(&pins_dir);
+    }
+    write_file(
+        &pins_dir,
+        "docs/process/binding.md",
+        "## Architecture\n\n| Part | Paths |\n| --- | --- |\n| empty | none |\n",
+    );
+    write_file(&pins_dir, "src/a.rs", "fn a() {}\n");
+    commit_all(&pins_dir, "chore(p): add binding without test paths");
+    git(&pins_dir, &["checkout", "-q", "-b", "feat/cs"]);
+    write_file(&pins_dir, "src/a.rs", "fn a() { let x = 1; }\n");
+    assert!(run_change_size(&pins_dir, &ChangeSizeOptions::default()).passed);
+
+    assert!(run_hooks_install(&dir, false).passed);
+    let _ = fs::remove_dir_all(&pins_dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn final_edge_cases_for_flags_guard_diff_and_suppressions() {
+    let dir = temp_repo("final-5");
+    init_repo(&dir);
+    write_file(&dir, "flags.toml", "");
+    assert!(run_flags(&dir, &FlagsOptions::default()).passed);
+
+    write_file(
+        &dir,
+        "guards/manifest.toml",
+        "[[group]]\npaths = [\"x\"]\n[[group]]\nname = \"no-paths\"\n[[group]]\nname = \"only-group\"\npaths = [\"secret/**\"]\n",
+    );
+    commit_all(&dir, "chore(g): group without door");
+    git(&dir, &["checkout", "-q", "-b", "feat/g"]);
+    let empty_summary = dir.join("empty-summary.md");
+    assert!(
+        run_guard_diff(
+            &dir,
+            &GuardDiffOptions {
+                base: Some(String::from("main")),
+                annotate: false,
+                fail_if_present: false,
+                summary: Some(empty_summary),
+            }
+        )
+        .passed
+    );
+
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n\nNo table here.\n",
+    );
+    assert!(run_suppressions(&dir, &DiffGateOptions::default()).passed);
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| `dup` | `FOO_X` | `rises` |\n| `dup` | `FOO_Y` | `rises` |\n",
+    );
+    assert!(run_suppressions(&dir, &DiffGateOptions::default()).passed);
+    let _ = fs::remove_dir_all(&dir);
+}

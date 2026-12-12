@@ -7,6 +7,7 @@ pub mod dst;
 pub mod fleet;
 pub mod formal;
 pub mod formal_deep;
+pub mod gates;
 pub mod git;
 pub mod json;
 pub mod migrate;

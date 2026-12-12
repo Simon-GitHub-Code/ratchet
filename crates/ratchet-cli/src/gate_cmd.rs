@@ -1,0 +1,1095 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use ratchet_core::gates::{
+    BUILTIN_GATES, ChangeSizeOptions, CommitsOptions, DEFAULT_SNAPSHOT_GROUP, DiffGateOptions,
+    FlagsOptions, GateOutcome, GuardDiffOptions, LoweredOptions, SettingsMode, SimpleDate,
+    SnapshotMode, SnapshotsOptions, run_change_size, run_comments, run_commits, run_flags,
+    run_guard_diff, run_hooks_install, run_hooks_installed, run_markers, run_pins, run_prose,
+    run_ratchet_lowered, run_settings, run_snapshots, run_suppressions,
+};
+use ratchet_core::{ExitCode, JsonValue};
+
+fn take_val<'a>(
+    args: &[&'a str],
+    idx: usize,
+    flag: &str,
+    gate: &str,
+    stderr: &mut dyn Write,
+) -> Option<&'a str> {
+    if let Some(val) = args.get(idx + 1) {
+        Some(*val)
+    } else {
+        let _ = writeln!(stderr, "ratchet gate {gate}: {flag} requires a value");
+        None
+    }
+}
+
+fn emit_outcome(outcome: &GateOutcome, json_mode: bool, stdout: &mut dyn Write) -> ExitCode {
+    let written = if json_mode {
+        writeln!(stdout, "{}", outcome.to_json())
+    } else {
+        write!(stdout, "{}", outcome.format_text())
+    };
+    if written.is_err() || !outcome.passed {
+        ExitCode::Error
+    } else {
+        ExitCode::Ok
+    }
+}
+
+fn render_help() -> String {
+    let mut out = String::from(
+        "Usage: ratchet gate <name> [args...]\n       ratchet gate --list [--json]\n       ratchet gate --help\n\nBuilt-in zero-dependency gates:\n",
+    );
+    for gate in BUILTIN_GATES {
+        out.push_str("  ");
+        out.push_str(gate.name);
+        let pad = 18_usize.saturating_sub(gate.name.len());
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out.push_str(gate.summary);
+        out.push('\n');
+    }
+    out
+}
+
+fn render_list(json_mode: bool) -> String {
+    if json_mode {
+        let items: Vec<JsonValue> = BUILTIN_GATES
+            .iter()
+            .map(|g| {
+                JsonValue::Object(vec![
+                    (String::from("name"), JsonValue::Str(String::from(g.name))),
+                    (String::from("usage"), JsonValue::Str(String::from(g.usage))),
+                    (
+                        String::from("summary"),
+                        JsonValue::Str(String::from(g.summary)),
+                    ),
+                ])
+            })
+            .collect();
+        let mut rendered = JsonValue::Array(items).to_json();
+        rendered.push('\n');
+        rendered
+    } else {
+        let mut out = String::new();
+        for gate in BUILTIN_GATES {
+            out.push_str(gate.name);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn maybe_gate_help(gate: &str, args: &[&str], stdout: &mut dyn Write) -> bool {
+    if args.iter().any(|&a| a == "-h" || a == "--help") {
+        if let Some(info) = BUILTIN_GATES.iter().find(|g| g.name == gate) {
+            let _ = writeln!(
+                stdout,
+                "Usage: ratchet gate {}\n\n{}",
+                info.usage, info.summary
+            );
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn run_commits_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("commits", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut opts = CommitsOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "commits", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = take_val(args, i, "--base", "commits", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.base = Some(val.to_owned());
+                i += 2;
+            }
+            "--message-file" => {
+                let Some(val) = take_val(args, i, "--message-file", "commits", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.message_file = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet gate commits: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&run_commits(&root, &opts), json_mode, stdout)
+}
+
+fn run_flags_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("flags", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut opts = FlagsOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "flags", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = take_val(args, i, "--base", "flags", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.base = Some(val.to_owned());
+                i += 2;
+            }
+            "--used-in" => {
+                let Some(val) = take_val(args, i, "--used-in", "flags", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.used_in.push(val.to_owned());
+                i += 2;
+            }
+            "--today" => {
+                let Some(val) = take_val(args, i, "--today", "flags", stderr) else {
+                    return ExitCode::Usage;
+                };
+                let Some(date) = SimpleDate::parse_iso(val) else {
+                    let _ = writeln!(stderr, "ratchet gate flags: invalid --today date '{val}'");
+                    return ExitCode::Usage;
+                };
+                opts.today = Some(date);
+                i += 2;
+            }
+            "--expired" => {
+                opts.expired = true;
+                i += 1;
+            }
+            "--changed" => {
+                opts.changed = true;
+                i += 1;
+            }
+            "--temporary" => {
+                opts.temporary = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet gate flags: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&run_flags(&root, &opts), json_mode, stdout)
+}
+
+fn run_root_only_cmd(
+    gate: &str,
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    runner: fn(&Path) -> GateOutcome,
+) -> ExitCode {
+    if maybe_gate_help(gate, args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", gate, stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet gate {gate}: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&runner(&root), json_mode, stdout)
+}
+
+fn run_diff_gate_cmd(
+    gate: &str,
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    runner: fn(&Path, &DiffGateOptions) -> GateOutcome,
+) -> ExitCode {
+    if maybe_gate_help(gate, args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut opts = DiffGateOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", gate, stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = take_val(args, i, "--base", gate, stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.base = Some(val.to_owned());
+                i += 2;
+            }
+            "--staged" => {
+                opts.staged = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet gate {gate}: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&runner(&root, &opts), json_mode, stdout)
+}
+
+fn run_prose_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("prose", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut base: Option<String> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "prose", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = take_val(args, i, "--base", "prose", stderr) else {
+                    return ExitCode::Usage;
+                };
+                base = Some(val.to_owned());
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet gate prose: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&run_prose(&root, base.as_deref()), json_mode, stdout)
+}
+
+fn run_lowered_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("ratchet-lowered", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut opts = LoweredOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "ratchet-lowered", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = take_val(args, i, "--base", "ratchet-lowered", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.base = Some(val.to_owned());
+                i += 2;
+            }
+            "--file" => {
+                let Some(val) = take_val(args, i, "--file", "ratchet-lowered", stderr) else {
+                    return ExitCode::Usage;
+                };
+                val.clone_into(&mut opts.file);
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet gate ratchet-lowered: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&run_ratchet_lowered(&root, &opts), json_mode, stdout)
+}
+
+fn run_guard_diff_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("guard-diff", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut opts = GuardDiffOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "guard-diff", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = take_val(args, i, "--base", "guard-diff", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.base = Some(val.to_owned());
+                i += 2;
+            }
+            "--summary" => {
+                let Some(val) = take_val(args, i, "--summary", "guard-diff", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.summary = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--annotate" => {
+                opts.annotate = true;
+                i += 1;
+            }
+            "--fail-if-present" => {
+                opts.fail_if_present = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet gate guard-diff: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&run_guard_diff(&root, &opts), json_mode, stdout)
+}
+
+fn run_change_size_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("change-size", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut opts = ChangeSizeOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "change-size", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = take_val(args, i, "--base", "change-size", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.base = Some(val.to_owned());
+                i += 2;
+            }
+            "--enforce-pre-deployed" => {
+                opts.enforce_pre_deployed = true;
+                i += 1;
+            }
+            "--strict" => {
+                opts.strict = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet gate change-size: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&run_change_size(&root, &opts), json_mode, stdout)
+}
+
+fn run_snapshots_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("snapshots", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut group = String::from(DEFAULT_SNAPSHOT_GROUP);
+    let mut write_flag = false;
+    let mut check_flag = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "snapshots", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--group" => {
+                let Some(val) = take_val(args, i, "--group", "snapshots", stderr) else {
+                    return ExitCode::Usage;
+                };
+                val.clone_into(&mut group);
+                i += 2;
+            }
+            "--write" => {
+                write_flag = true;
+                i += 1;
+            }
+            "--check" => {
+                check_flag = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet gate snapshots: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    if write_flag == check_flag {
+        let _ = writeln!(
+            stderr,
+            "ratchet gate snapshots: specify exactly one of --write or --check"
+        );
+        return ExitCode::Usage;
+    }
+    let mode = if write_flag {
+        SnapshotMode::Write
+    } else {
+        SnapshotMode::Check
+    };
+    emit_outcome(
+        &run_snapshots(&root, &SnapshotsOptions { group, mode }),
+        json_mode,
+        stdout,
+    )
+}
+
+fn run_settings_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("settings", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut write_flag = false;
+    let mut check_flag = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "settings", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--write" => {
+                write_flag = true;
+                i += 1;
+            }
+            "--check" => {
+                check_flag = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet gate settings: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    if write_flag && check_flag {
+        let _ = writeln!(
+            stderr,
+            "ratchet gate settings: --write and --check cannot be combined"
+        );
+        return ExitCode::Usage;
+    }
+    let mode = if write_flag {
+        SettingsMode::Write
+    } else {
+        SettingsMode::Check
+    };
+    emit_outcome(&run_settings(&root, mode), json_mode, stdout)
+}
+
+fn run_hooks_install_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("hooks-install", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut force = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "hooks-install", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet gate hooks-install: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    emit_outcome(&run_hooks_install(&root, force), json_mode, stdout)
+}
+
+#[must_use]
+pub fn run_gate_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    match args {
+        [] | ["-h" | "--help" | "help"] => {
+            if write!(stdout, "{}", render_help()).is_ok() {
+                ExitCode::Ok
+            } else {
+                ExitCode::Error
+            }
+        }
+        ["--list"] => {
+            if write!(stdout, "{}", render_list(false)).is_ok() {
+                ExitCode::Ok
+            } else {
+                ExitCode::Error
+            }
+        }
+        ["--list", "--json"] | ["--json", "--list"] => {
+            if write!(stdout, "{}", render_list(true)).is_ok() {
+                ExitCode::Ok
+            } else {
+                ExitCode::Error
+            }
+        }
+        ["commits", rest @ ..] => run_commits_cmd(rest, cwd, stdout, stderr),
+        ["flags", rest @ ..] => run_flags_cmd(rest, cwd, stdout, stderr),
+        ["pins", rest @ ..] => run_root_only_cmd("pins", rest, cwd, stdout, stderr, run_pins),
+        ["markers", rest @ ..] => {
+            run_diff_gate_cmd("markers", rest, cwd, stdout, stderr, run_markers)
+        }
+        ["suppressions", rest @ ..] => {
+            run_diff_gate_cmd("suppressions", rest, cwd, stdout, stderr, run_suppressions)
+        }
+        ["prose", rest @ ..] => run_prose_cmd(rest, cwd, stdout, stderr),
+        ["ratchet-lowered", rest @ ..] => run_lowered_cmd(rest, cwd, stdout, stderr),
+        ["guard-diff", rest @ ..] => run_guard_diff_cmd(rest, cwd, stdout, stderr),
+        ["change-size", rest @ ..] => run_change_size_cmd(rest, cwd, stdout, stderr),
+        ["snapshots", rest @ ..] => run_snapshots_cmd(rest, cwd, stdout, stderr),
+        ["settings", rest @ ..] => run_settings_cmd(rest, cwd, stdout, stderr),
+        ["hooks-installed", rest @ ..] => run_root_only_cmd(
+            "hooks-installed",
+            rest,
+            cwd,
+            stdout,
+            stderr,
+            run_hooks_installed,
+        ),
+        ["hooks-install", rest @ ..] => run_hooks_install_cmd(rest, cwd, stdout, stderr),
+        ["comments", rest @ ..] => {
+            run_diff_gate_cmd("comments", rest, cwd, stdout, stderr, run_comments)
+        }
+        [other, ..] => {
+            let _ = writeln!(
+                stderr,
+                "ratchet gate: unknown gate '{other}' (try `ratchet gate --list`)"
+            );
+            ExitCode::Usage
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ratchet_core::ExitCode;
+    use ratchet_core::gates::BUILTIN_GATES;
+
+    use super::run_gate_command;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct BrokenWriter;
+
+    impl Write for BrokenWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("broken"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn temp_repo(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ratchet-cli-gate-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "git {args:?} failed");
+    }
+
+    fn invoke(args: &[&str], cwd: &Path) -> (ExitCode, String, String) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_gate_command(args, cwd, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap_or_default(),
+            String::from_utf8(err).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn gate_help_list_and_unknown_subcommands() {
+        let dir = temp_repo("help");
+        let (code, out, _) = invoke(&[], &dir);
+        assert_eq!(code, ExitCode::Ok);
+        assert!(out.contains("Usage: ratchet gate"));
+
+        let (code, out, _) = invoke(&["--help"], &dir);
+        assert_eq!(code, ExitCode::Ok);
+        assert!(out.contains("commits"));
+
+        let (code, out, _) = invoke(&["--list"], &dir);
+        assert_eq!(code, ExitCode::Ok);
+        assert!(out.contains("hooks-installed"));
+        assert!(out.contains("comments"));
+
+        let (code, out, _) = invoke(&["--list", "--json"], &dir);
+        assert_eq!(code, ExitCode::Ok);
+        assert!(out.starts_with('['));
+
+        let (code, _, err) = invoke(&["nope"], &dir);
+        assert_eq!(code, ExitCode::Usage);
+        assert!(err.contains("unknown gate 'nope'"));
+
+        for info in BUILTIN_GATES {
+            let (code, out, _) = invoke(&[info.name, "--help"], &dir);
+            assert_eq!(code, ExitCode::Ok);
+            assert!(out.contains(info.name));
+        }
+
+        let mut broken = BrokenWriter;
+        let _ = broken.flush();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_gate_command(&["--help"], &dir, &mut broken, &mut err),
+            ExitCode::Error
+        );
+        assert_eq!(
+            run_gate_command(&["--list"], &dir, &mut broken, &mut err),
+            ExitCode::Error
+        );
+        assert_eq!(
+            run_gate_command(&["--list", "--json"], &dir, &mut broken, &mut err),
+            ExitCode::Error
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seed_cli_repo(label: &str) -> PathBuf {
+        let dir = temp_repo(label);
+        git(&dir, &["init", "-q", "-b", "main"]);
+        let _ = fs::create_dir_all(dir.join("guards"));
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::write(dir.join("README.md"), "# Demo\n");
+        let _ = fs::write(dir.join("GLOSSARY.md"), "# Glossary\n");
+        let _ = fs::write(dir.join("flags.toml"), "");
+        let _ = fs::write(dir.join("quality/thresholds.toml"), "coverage = 80\n");
+        let _ = fs::write(
+            dir.join("guards/manifest.toml"),
+            "[[group]]\nname = \"tool-config\"\npaths = [\"flags.toml\"]\n",
+        );
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "chore(init): seed repo"]);
+        dir
+    }
+
+    #[test]
+    fn gate_cli_dispatches_first_half_of_gates() {
+        let dir = seed_cli_repo("dispatch-a");
+        let root_str = dir.to_string_lossy().into_owned();
+        let msg_file = dir.join("msg.txt");
+        let _ = fs::write(&msg_file, "feat(core): add thing\n");
+        let msg_str = msg_file.to_string_lossy().into_owned();
+
+        assert_eq!(
+            invoke(
+                &[
+                    "commits",
+                    "--root",
+                    &root_str,
+                    "--base",
+                    "main",
+                    "--message-file",
+                    &msg_str,
+                    "--json"
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &[
+                    "flags",
+                    "--root",
+                    &root_str,
+                    "--base",
+                    "main",
+                    "--used-in",
+                    "src",
+                    "--today",
+                    "2026-01-01",
+                    "--expired",
+                    "--json",
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&["flags", "--changed", "--temporary"], &dir).0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&["pins", "--root", &root_str, "--json"], &dir).0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &[
+                    "markers", "--root", &root_str, "--base", "main", "--staged", "--json"
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &[
+                    "suppressions",
+                    "--root",
+                    &root_str,
+                    "--base",
+                    "main",
+                    "--staged",
+                    "--json"
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &["prose", "--root", &root_str, "--base", "main", "--json"],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_cli_dispatches_second_half_of_gates() {
+        let dir = seed_cli_repo("dispatch-b");
+        let root_str = dir.to_string_lossy().into_owned();
+        let summary_file = dir.join("summary.md");
+        let summary_str = summary_file.to_string_lossy().into_owned();
+        let commands: [&[&str]; 10] = [
+            &[
+                "ratchet-lowered",
+                "--root",
+                &root_str,
+                "--base",
+                "main",
+                "--file",
+                "quality/thresholds.toml",
+                "--json",
+            ],
+            &[
+                "guard-diff",
+                "--root",
+                &root_str,
+                "--base",
+                "main",
+                "--summary",
+                &summary_str,
+                "--annotate",
+                "--fail-if-present",
+                "--json",
+            ],
+            &[
+                "change-size",
+                "--root",
+                &root_str,
+                "--base",
+                "main",
+                "--enforce-pre-deployed",
+                "--strict",
+                "--json",
+            ],
+            &[
+                "snapshots",
+                "--root",
+                &root_str,
+                "--group",
+                "tool-config",
+                "--write",
+                "--json",
+            ],
+            &["snapshots", "--root", &root_str, "--check"],
+            &["settings", "--root", &root_str, "--write", "--json"],
+            &["settings", "--root", &root_str, "--check"],
+            &["hooks-install", "--root", &root_str, "--force", "--json"],
+            &["hooks-installed", "--root", &root_str, "--json"],
+            &[
+                "comments", "--root", &root_str, "--base", "main", "--staged", "--json",
+            ],
+        ];
+        for cmd in commands {
+            assert_eq!(invoke(cmd, &dir).0, ExitCode::Ok, "cmd {cmd:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_cli_reports_usage_and_write_errors() {
+        let dir = temp_repo("usage");
+        let usage_cases: [&[&str]; 39] = [
+            &["commits", "--root"],
+            &["commits", "--base"],
+            &["commits", "--message-file"],
+            &["commits", "--bad"],
+            &["flags", "--root"],
+            &["flags", "--base"],
+            &["flags", "--used-in"],
+            &["flags", "--today"],
+            &["flags", "--today", "not-a-date"],
+            &["flags", "--bad"],
+            &["pins", "--root"],
+            &["pins", "--bad"],
+            &["markers", "--root"],
+            &["markers", "--base"],
+            &["markers", "--bad"],
+            &["prose", "--root"],
+            &["prose", "--base"],
+            &["prose", "--bad"],
+            &["ratchet-lowered", "--root"],
+            &["ratchet-lowered", "--base"],
+            &["ratchet-lowered", "--file"],
+            &["ratchet-lowered", "--bad"],
+            &["guard-diff", "--root"],
+            &["guard-diff", "--base"],
+            &["guard-diff", "--summary"],
+            &["guard-diff", "--bad"],
+            &["change-size", "--root"],
+            &["change-size", "--base"],
+            &["change-size", "--bad"],
+            &["snapshots", "--write", "--check"],
+            &["settings", "--write", "--check"],
+            &["snapshots"],
+            &["snapshots", "--root"],
+            &["snapshots", "--group"],
+            &["snapshots", "--bad"],
+            &["settings", "--root"],
+            &["settings", "--bad"],
+            &["hooks-install", "--root"],
+            &["hooks-install", "--bad"],
+        ];
+        for case in usage_cases {
+            assert_eq!(invoke(case, &dir).0, ExitCode::Usage, "case {case:?}");
+        }
+
+        let mut broken = BrokenWriter;
+        let _ = broken.flush();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_gate_command(&["pins"], &dir, &mut broken, &mut err),
+            ExitCode::Error
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
