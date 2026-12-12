@@ -4280,11 +4280,12 @@ fn validate_timings_for_proven(
                 && rec.get("kind").and_then(JsonValue::as_str) == Some("tier")
                 && let Some(gates) = rec.get("gates").and_then(JsonValue::as_array)
             {
-                for g in gates {
-                    if let Some(gs) = g.as_str() {
-                        unshared.insert(gs.to_owned());
-                    }
-                }
+                unshared.extend(
+                    gates
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_owned),
+                );
             }
         }
         for rec in &selected {
@@ -9266,7 +9267,7 @@ on:
         repo_ord.write("t_mixed/ignore.txt", "hi");
         repo_ord.write(
             "t_mixed/a.jsonl",
-            "{\"key\":\"tier0\",\"seconds\":0.5,\"status\":\"green\",\"exit\":0,\"run\":\"20\"}\n{\"kind\":\"tier\",\"gates\":[123,\"lint\"]}\n",
+            "{\"key\":\"tier0\",\"seconds\":0.5,\"status\":\"green\",\"exit\":0,\"run\":\"20\"}\n{\"kind\":\"tier\",\"gates\":[123,\"lint\"],\"run\":\"20\"}\n",
         );
         assert!(
             validate_timings_for_proven(
