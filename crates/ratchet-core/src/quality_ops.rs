@@ -6821,8 +6821,8 @@ pub fn run_parser_fuzz(root: &Path, options: &ParserFuzzOptions) -> ParserFuzzRe
             Ok(o) => Ok(o),
             Err(e) => Err(format!("{name}: {e}")),
         };
-        match (run(), run()) {
-            (Ok(first), Ok(second)) => {
+        match run().and_then(|first| run().map(|second| (first, second))) {
+            Ok((first, second)) => {
                 if first.exit_code != second.exit_code || first.stdout != second.stdout {
                     problems.push(format!(
                         "{name}: non-deterministic result across repeated runs"
@@ -6831,7 +6831,7 @@ pub fn run_parser_fuzz(root: &Path, options: &ParserFuzzOptions) -> ParserFuzzRe
                     problems.extend(validate_lister_output(name, data, &first.stdout));
                 }
             }
-            (Err(e), _) | (_, Err(e)) => problems.push(e),
+            Err(e) => problems.push(e),
         }
     }
     let _ = fs::remove_dir_all(&temp_dir);
@@ -9429,6 +9429,11 @@ def test_self_var():
                 .unwrap_or_default();
         assert_eq!(load_coverage_groups(&doc_nottbl).len(), 1);
         assert_eq!(strip_c_comments("/* a\nb */"), "    \n    ");
+        write_rel(
+            &root,
+            THRESHOLDS_REL,
+            "[core.coverage.all]\npaths = [\"src/**\"]\nline = 10.0\nbranch = 10.0\n",
+        );
         let _ = evaluate_coverage_groups(
             &root,
             &CoverageOptions {
@@ -9439,9 +9444,27 @@ def test_self_var():
                 ignore: vec![],
             },
         );
+        write_rel(&root, "clean_env.json", r#"{"error":"not found"}"#);
         assert_eq!(
-            scan_error_envelope(concat!("AKIA", "1234567890ABCDEFx")),
+            check_error_envelopes(&[root.join("clean_env.json")])
+                .1
+                .len(),
+            0
+        );
+        assert_eq!(
+            scan_error_envelope(concat!(
+                "AKIA",
+                "1234567890ABCDEFx ",
+                "AKIA",
+                "1234567890ABCDEF_"
+            )),
             Vec::<&str>::new()
+        );
+        let _ = check_anti_tautology_paths(
+            &[root.join("tests/test_x.py")],
+            Some(&root),
+            &[],
+            Some("HEAD"),
         );
         for ip in [
             "http://192.0.0.1/",
@@ -9524,6 +9547,25 @@ def test_self_var():
                         String::from("sh"),
                         String::from("-c"),
                         String::from("kill -9 $$"),
+                        String::from("_"),
+                        String::from("{file}"),
+                    ],
+                }
+            )
+            .ok
+        );
+
+        assert!(
+            run_parser_fuzz(
+                &root,
+                &ParserFuzzOptions {
+                    mode: ParserFuzzMode::Parser,
+                    timeout_secs: 2.0,
+                    extension: String::from(".txt"),
+                    command: vec![
+                        String::from("sh"),
+                        String::from("-c"),
+                        String::from("exit 0"),
                         String::from("_"),
                         String::from("{file}"),
                     ],
