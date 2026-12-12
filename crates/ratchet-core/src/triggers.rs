@@ -467,14 +467,20 @@ impl CharMatcher {
 }
 
 #[derive(Debug, Clone)]
-enum Instr {
-    Char(CharMatcher, usize),
-    Split(usize, usize),
-    Jump(usize),
-    StartAnchor(usize),
-    EndAnchor(usize),
-    WordBoundary(usize),
+enum Op {
+    Char(CharMatcher),
+    Split(usize),
+    Jump,
+    StartAnchor,
+    EndAnchor,
+    WordBoundary,
     Match,
+}
+
+#[derive(Debug, Clone)]
+struct Instr {
+    op: Op,
+    out: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -504,7 +510,7 @@ impl Regex {
                 chars[parser.pos], parser.pos
             ));
         }
-        let accept = parser.emit(Instr::Match);
+        let accept = parser.emit(Op::Match, PLACEHOLDER);
         parser.patch(end, accept);
         Ok(Self {
             instrs: parser.instrs,
@@ -524,7 +530,7 @@ impl Regex {
         self.add_state(self.start, &chars, 0, &mut current, &mut seen, epoch);
         if current
             .iter()
-            .any(|&pc| matches!(self.instrs[pc], Instr::Match))
+            .any(|&pc| matches!(self.instrs[pc].op, Op::Match))
         {
             return true;
         }
@@ -532,16 +538,17 @@ impl Regex {
             next.clear();
             epoch += 1;
             for &pc in &current {
-                if let Instr::Char(ref matcher, target) = self.instrs[pc]
+                let instr = &self.instrs[pc];
+                if let Op::Char(ref matcher) = instr.op
                     && matcher.matches(ch)
                 {
-                    self.add_state(target, &chars, offset + 1, &mut next, &mut seen, epoch);
+                    self.add_state(instr.out, &chars, offset + 1, &mut next, &mut seen, epoch);
                 }
             }
             self.add_state(self.start, &chars, offset + 1, &mut next, &mut seen, epoch);
             if next
                 .iter()
-                .any(|&pc| matches!(self.instrs[pc], Instr::Match))
+                .any(|&pc| matches!(self.instrs[pc].op, Op::Match))
             {
                 return true;
             }
@@ -563,32 +570,33 @@ impl Regex {
             return;
         }
         seen[pc] = epoch;
-        match self.instrs[pc] {
-            Instr::Split(a, b) => {
+        let instr = &self.instrs[pc];
+        match instr.op {
+            Op::Split(a) => {
                 self.add_state(a, chars, idx, out, seen, epoch);
-                self.add_state(b, chars, idx, out, seen, epoch);
+                self.add_state(instr.out, chars, idx, out, seen, epoch);
             }
-            Instr::Jump(target) => {
-                self.add_state(target, chars, idx, out, seen, epoch);
+            Op::Jump => {
+                self.add_state(instr.out, chars, idx, out, seen, epoch);
             }
-            Instr::StartAnchor(target) => {
+            Op::StartAnchor => {
                 if idx == 0 {
-                    self.add_state(target, chars, idx, out, seen, epoch);
+                    self.add_state(instr.out, chars, idx, out, seen, epoch);
                 }
             }
-            Instr::EndAnchor(target) => {
+            Op::EndAnchor => {
                 if idx == chars.len() {
-                    self.add_state(target, chars, idx, out, seen, epoch);
+                    self.add_state(instr.out, chars, idx, out, seen, epoch);
                 }
             }
-            Instr::WordBoundary(target) => {
+            Op::WordBoundary => {
                 let left = idx > 0 && is_word_char(chars[idx - 1]);
                 let right = idx < chars.len() && is_word_char(chars[idx]);
                 if left != right {
-                    self.add_state(target, chars, idx, out, seen, epoch);
+                    self.add_state(instr.out, chars, idx, out, seen, epoch);
                 }
             }
-            Instr::Char(_, _) | Instr::Match => out.push(pc),
+            Op::Char(_) | Op::Match => out.push(pc),
         }
     }
 }
@@ -606,23 +614,15 @@ struct RegexParser<'a> {
 const PLACEHOLDER: usize = usize::MAX;
 
 impl RegexParser<'_> {
-    fn emit(&mut self, instr: Instr) -> usize {
+    fn emit(&mut self, op: Op, out: usize) -> usize {
         let id = self.instrs.len();
-        self.instrs.push(instr);
+        self.instrs.push(Instr { op, out });
         id
     }
 
     fn patch(&mut self, mut list: Vec<usize>, target: usize) {
         for pc in list.drain(..) {
-            if let Instr::Split(_, b)
-            | Instr::Char(_, b)
-            | Instr::Jump(b)
-            | Instr::StartAnchor(b)
-            | Instr::EndAnchor(b)
-            | Instr::WordBoundary(b) = &mut self.instrs[pc]
-            {
-                *b = target;
-            }
+            self.instrs[pc].out = target;
         }
     }
 
@@ -631,7 +631,7 @@ impl RegexParser<'_> {
         while self.peek() == Some('|') {
             self.pos += 1;
             let (rhs_start, rhs_ends) = self.parse_concat()?;
-            let split = self.emit(Instr::Split(start, rhs_start));
+            let split = self.emit(Op::Split(start), rhs_start);
             start = split;
             ends.extend(rhs_ends);
         }
@@ -656,7 +656,7 @@ impl RegexParser<'_> {
         Ok(if let Some(frag) = head {
             frag
         } else {
-            let noop = self.emit(Instr::Jump(PLACEHOLDER));
+            let noop = self.emit(Op::Jump, PLACEHOLDER);
             (noop, vec![noop])
         })
     }
@@ -673,7 +673,7 @@ impl RegexParser<'_> {
                 if self.peek() == Some('?') {
                     self.pos += 1;
                 }
-                let split = self.emit(Instr::Split(frag.0, PLACEHOLDER));
+                let split = self.emit(Op::Split(frag.0), PLACEHOLDER);
                 self.patch(frag.1, split);
                 Ok((split, vec![split]))
             }
@@ -682,7 +682,7 @@ impl RegexParser<'_> {
                 if self.peek() == Some('?') {
                     self.pos += 1;
                 }
-                let split = self.emit(Instr::Split(frag.0, PLACEHOLDER));
+                let split = self.emit(Op::Split(frag.0), PLACEHOLDER);
                 self.patch(frag.1, split);
                 Ok((frag.0, vec![split]))
             }
@@ -691,7 +691,7 @@ impl RegexParser<'_> {
                 if self.peek() == Some('?') {
                     self.pos += 1;
                 }
-                let split = self.emit(Instr::Split(frag.0, PLACEHOLDER));
+                let split = self.emit(Op::Split(frag.0), PLACEHOLDER);
                 let mut ends = frag.1;
                 ends.push(split);
                 Ok((split, ends))
@@ -739,7 +739,7 @@ impl RegexParser<'_> {
                 } else {
                     self.reparse_atom(atom_start, atom_end)?
                 };
-                let split = self.emit(Instr::Split(next_frag.0, PLACEHOLDER));
+                let split = self.emit(Op::Split(next_frag.0), PLACEHOLDER);
                 let mut ends = next_frag.1;
                 ends.push(split);
                 head = Some(match head {
@@ -756,7 +756,7 @@ impl RegexParser<'_> {
             } else {
                 self.reparse_atom(atom_start, atom_end)?
             };
-            let split = self.emit(Instr::Split(next_frag.0, PLACEHOLDER));
+            let split = self.emit(Op::Split(next_frag.0), PLACEHOLDER);
             self.patch(next_frag.1, split);
             head = Some(match head {
                 None => (split, vec![split]),
@@ -770,7 +770,7 @@ impl RegexParser<'_> {
         Ok(if let Some(h) = head {
             h
         } else {
-            let noop = self.emit(Instr::Jump(PLACEHOLDER));
+            let noop = self.emit(Op::Jump, PLACEHOLDER);
             (noop, vec![noop])
         })
     }
@@ -853,24 +853,24 @@ impl RegexParser<'_> {
             '[' => self.parse_class(),
             '^' => {
                 self.pos += 1;
-                let pc = self.emit(Instr::StartAnchor(PLACEHOLDER));
+                let pc = self.emit(Op::StartAnchor, PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             '$' => {
                 self.pos += 1;
-                let pc = self.emit(Instr::EndAnchor(PLACEHOLDER));
+                let pc = self.emit(Op::EndAnchor, PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             '.' => {
                 self.pos += 1;
-                let pc = self.emit(Instr::Char(CharMatcher::Any, PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Any), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             '\\' => self.parse_escape(),
             '*' | '+' | '?' => Err(format!("nothing to repeat before '{ch}'")),
             lit => {
                 self.pos += 1;
-                let pc = self.emit(Instr::Char(CharMatcher::Literal(lit), PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Literal(lit)), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
         }
@@ -884,36 +884,36 @@ impl RegexParser<'_> {
         self.pos += 1;
         match esc {
             'b' => {
-                let pc = self.emit(Instr::WordBoundary(PLACEHOLDER));
+                let pc = self.emit(Op::WordBoundary, PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             'd' => {
-                let pc = self.emit(Instr::Char(CharMatcher::Digit, PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Digit), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             'w' => {
-                let pc = self.emit(Instr::Char(CharMatcher::Word, PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Word), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             's' => {
-                let pc = self.emit(Instr::Char(CharMatcher::Space, PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Space), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             'x' => {
                 let ch = self.parse_hex_escape()?;
-                let pc = self.emit(Instr::Char(CharMatcher::Literal(ch), PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Literal(ch)), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             't' => {
-                let pc = self.emit(Instr::Char(CharMatcher::Literal('\t'), PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Literal('\t')), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             'n' => {
-                let pc = self.emit(Instr::Char(CharMatcher::Literal('\n'), PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Literal('\n')), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
             other => {
-                let pc = self.emit(Instr::Char(CharMatcher::Literal(other), PLACEHOLDER));
+                let pc = self.emit(Op::Char(CharMatcher::Literal(other)), PLACEHOLDER);
                 Ok((pc, vec![pc]))
             }
         }
@@ -949,16 +949,16 @@ impl RegexParser<'_> {
         while let Some(ch) = self.peek() {
             if ch == ']' && !first {
                 self.pos += 1;
-                let pc = self.emit(Instr::Char(
-                    CharMatcher::Class {
+                let pc = self.emit(
+                    Op::Char(CharMatcher::Class {
                         negated,
                         ranges,
                         digits,
                         words,
                         spaces,
-                    },
+                    }),
                     PLACEHOLDER,
-                ));
+                );
                 return Ok((pc, vec![pc]));
             }
             first = false;
@@ -1408,9 +1408,8 @@ fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
             if !IGNORED_WALK_DIRS.contains(&name) {
                 walk_files(root, &path, out);
             }
-        } else if path.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
+        } else if path.is_file() {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
@@ -1783,6 +1782,8 @@ ignored
         let _ = fs::create_dir_all(dir.join("src/auth"));
         let _ = fs::write(dir.join("src/auth/login.rs"), "fn main() {}\n");
         let _ = fs::write(dir.join("Dockerfile"), "FROM scratch\n");
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("dangling"));
         let report = scan_repo_triggers(&dir);
         assert_eq!(report.source, "built-in");
         assert_eq!(report.kinds.len(), KNOWN_CODE_KINDS.len());
@@ -1832,7 +1833,7 @@ ignored
             },
             BindingGateRow {
                 question: String::from("q4"),
-                tool: String::from("later: code:scheduled-work or code:source"),
+                tool: String::from("later: code:scheduled-work or (code:source and code:source)"),
                 tier: String::from("1"),
                 threshold_source: String::new(),
                 command: String::from("just q4"),
@@ -1844,6 +1845,12 @@ ignored
         assert_eq!(owed[0].name, "deployed");
         assert_eq!(owed[1].name, "source");
         assert_eq!(owed[2].name, "source");
+        assert_eq!(
+            trigger_code_kinds(
+                &parse_trigger_expr("code:source and code:source").unwrap_or(TriggerExpr::Always)
+            ),
+            vec!["source"]
+        );
 
         let (empty_k, empty_p) = parse_triggers_table("# No triggers here\n");
         assert!(empty_k.is_empty() && empty_p.is_empty());

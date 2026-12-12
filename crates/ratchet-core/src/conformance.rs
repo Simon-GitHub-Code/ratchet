@@ -2565,9 +2565,7 @@ fn read_justfile_with_imports(root: &Path) -> Option<String> {
                 let quote = rest.as_bytes()[start] as char;
                 if let Some(end) = rest[start + 1..].find(quote) {
                     let rel = &rest[start + 1..start + 1 + end];
-                    if let Some(parent) = path.parent() {
-                        queue.push(parent.join(rel));
-                    }
+                    queue.push(path.parent().unwrap_or(root).join(rel));
                 }
             }
         }
@@ -2737,9 +2735,7 @@ mod tests {
 
     fn write(root: &Path, rel: &str, content: &str) {
         let target = root.join(rel);
-        if let Some(parent) = target.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let _ = fs::create_dir_all(target.parent().unwrap_or(root));
         let _ = fs::write(target, content);
     }
 
@@ -3616,5 +3612,121 @@ reason = \"short\"
 
         let _ = fs::remove_dir_all(&d2);
         let _ = fs::remove_dir_all(&d4);
+    }
+
+    #[test]
+    fn covers_remaining_branch_edges() {
+        let dir = temp_dir("branch-edges");
+        write(&dir, "AGENTS.md", "load `ratchet:method`\n");
+        write(&dir, "docs/adr/0001-accepted-gap.md", "# ADR 0001\n");
+        write(&dir, "docs/adr/README.md", "# ADR index\n");
+        write(&dir, "docs/incidents/README.txt", "ignored\n");
+        write(
+            &dir,
+            "docs/incidents/0001-empty-bite.md",
+            "# Incident\n\nbite:   \n",
+        );
+        write(
+            &dir,
+            "justfile",
+            "test:\n    echo ok\ncheck:\n    echo ok\ntier0:\n    echo ok\n",
+        );
+        write(
+            &dir,
+            "docs/process/binding.md",
+            "\
+## Entry points
+| Name | Command |
+| --- | --- |
+| onlyone |
+| `check` | `just check` |
+
+## Gates
+- Application types:   
+
+| Question | Tool | Tier | Threshold source | Entry point |
+| --- | --- | --- | --- | --- |
+| gap check | none (accepted gap per ADR 0001) | 2 | none | none |
+| test check | cargo test | 1 | `Cargo.toml` | `just test` |
+
+## Shared reports
+| Report | Producer |
+| --- | --- |
+| timing | `just test` |
+
+## Off-CI suites
+| Name | Reason |
+| --- | --- |
+| none: no nightly bench needed yet | all suites run in CI |
+",
+        );
+        write(
+            &dir,
+            "quality/bites.toml",
+            "\
+[[bite]]
+gate = \"test\"
+name = \"partial replace\"
+expect = \"fail\"
+replace = [{ path = \"src/lib.rs\" }]
+",
+        );
+        write(
+            &dir,
+            ".github/workflows/deep.yml",
+            "\
+name: deep
+concurrency:
+  cancel-in-progress: false
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    steps:
+      - run: python3 scripts/ci_jobs.py
+",
+        );
+        let report = run_conformance(&dir);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.problem.contains("names nothing"))
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == "shared_reports" && f.problem.contains("no recipe"))
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == "off_ci_suites" && f.problem.contains("no reason"))
+        );
+        assert!(!check_incidents(&dir).is_green());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn covers_parser_helper_edges() {
+        assert_eq!(
+            super::extract_ratchet_workflow_refs(
+                "uses: Simon-GitHub-Code/ratchet/.github/workflows/reusable-ci.yml@\n\
+                 ratchet_ref:\n\
+                 repository: Simon-GitHub-Code/ratchet ref:\n"
+            )
+            .len(),
+            0
+        );
+        assert_eq!(super::analyze_drift_log("").commits, 0);
+        assert_eq!(super::extract_ticked("`` `x`"), vec!["x"]);
+        assert_eq!(
+            super::parse_justfile_recipes("bad!name: dep\n: empty\nok:\n"),
+            std::collections::BTreeSet::from([String::from("ok")])
+        );
+        let vars = super::parse_justfile_vars(":= empty\nfoo := bar\n");
+        assert_eq!(vars.get("foo").map(String::as_str), Some("bar"));
+        assert_eq!(vars.len(), 1);
     }
 }
