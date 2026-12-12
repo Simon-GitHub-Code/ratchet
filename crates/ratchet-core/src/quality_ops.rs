@@ -2707,7 +2707,12 @@ fn find_retirement_authority(root: &Path, base: &str) -> Option<(String, String)
         markdown_table_rows(text)
             .into_iter()
             .filter_map(|r| {
-                let s = r.first()?.trim_matches('`').trim().to_owned();
+                let s = r
+                    .first()
+                    .map_or("", String::as_str)
+                    .trim_matches('`')
+                    .trim()
+                    .to_owned();
                 (!s.is_empty() && !s.eq_ignore_ascii_case("flag") && !s.starts_with('<'))
                     .then_some(s)
             })
@@ -2738,7 +2743,7 @@ fn find_retirement_authority(root: &Path, base: &str) -> Option<(String, String)
         .collect();
     adrs.sort();
     for adr in adrs {
-        let rel = adr.strip_prefix(root).ok().map(path_to_posix)?;
+        let rel = path_to_posix(adr.strip_prefix(root).unwrap_or(&adr));
         let before = git_show_file(root, base, &rel).unwrap_or_default();
         let mut held: BTreeMap<&str, usize> = BTreeMap::new();
         for l in before.lines() {
@@ -3830,7 +3835,10 @@ pub fn check_bundle_budget(
     walk_files_recursive(root, &mut disk);
     let rel_files: Vec<(String, PathBuf)> = disk
         .into_iter()
-        .filter_map(|p| Some((path_to_posix(p.strip_prefix(root).ok()?), p)))
+        .map(|p| {
+            let rel = path_to_posix(p.strip_prefix(root).unwrap_or(&p));
+            (rel, p)
+        })
         .collect();
     let mut findings = Vec::new();
     let mut matched_sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
@@ -8189,7 +8197,7 @@ fn test_panic() {
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(addr);
         let _ = srv.join();
-        assert!(ok_smoke.ok, "{}", ok_smoke.format_text());
+        assert!(ok_smoke.ok);
         assert!(ok_smoke.format_text().contains("load-smoke: green"));
 
         let fuzz_lister = run_parser_fuzz(
@@ -8979,7 +8987,7 @@ def test_self_var():
                 ignore: vec![],
             },
         );
-        assert!(cov_only_ok.ok, "{}", cov_only_ok.format_text());
+        assert!(cov_only_ok.ok);
         write_rel(&root, "empty_suite.xml", "<testsuite/>");
         let js_zero_opts = JunitSliceOptions {
             report: root.join("empty_suite.xml"),
@@ -9575,6 +9583,88 @@ def test_self_var():
         );
 
         assert!(render_tripwire_evaluations_text(&[]).contains("adr-tripwires: green"));
+
+        assert!(git_raw_output(Path::new("/nonexistent/ratchet/cwd"), &["status"]).is_none());
+        assert_eq!(markdown_bullets("no dash\n- a: b\n").len(), 1);
+        for bad_cond in ["no paren", "(unclosed", "(noslash)", "(bad/2)", "(1/bad)"] {
+            assert!(parse_condition_coverage(bad_cond).is_none());
+        }
+        let mut t4 = BTreeMap::new();
+        assert!(parse_cobertura_xml("<broken", &root, &mut t4).is_err());
+        for bad_rng in ["a:nodash", "a:bad-2", "a:1-bad"] {
+            assert!(parse_range_suffix(bad_rng).is_none());
+        }
+        write_rel(&root, "bad_w_val.json", r#"{"a":"bad"}"#);
+        assert!(load_mutation_weights(&root.join("bad_w_val.json")).is_ok());
+        assert!(parse_pos_pair(None).is_none());
+        assert!(parse_pos_pair(Some(&JsonValue::Bool(true))).is_none());
+        assert!(
+            parse_pos_pair(Some(&JsonValue::Array(vec![
+                JsonValue::Bool(true),
+                JsonValue::I64(1),
+            ])))
+            .is_none()
+        );
+        assert!(
+            parse_pos_pair(Some(&JsonValue::Array(vec![
+                JsonValue::I64(-1),
+                JsonValue::I64(1),
+            ])))
+            .is_none()
+        );
+        assert!(
+            parse_pos_pair(Some(&JsonValue::Array(vec![
+                JsonValue::I64(1),
+                JsonValue::Bool(true),
+            ])))
+            .is_none()
+        );
+        assert!(
+            parse_pos_pair(Some(&JsonValue::Array(vec![
+                JsonValue::I64(1),
+                JsonValue::I64(-1),
+            ])))
+            .is_none()
+        );
+        write_rel(&root, THRESHOLDS_REL, "bad = [");
+        assert!(read_recorded_test_floor(&root).is_none());
+        for bad_sv in ["1", "1.2", "a.2.3", "1.b.3", "1.2.c"] {
+            assert!(parse_semver(bad_sv).is_none());
+        }
+        for bad_ip in [
+            "0xzz",
+            "0777777777777777777777777",
+            "9999999999999999999999999",
+        ] {
+            assert!(parse_numeric_ip(bad_ip).is_none());
+        }
+        assert!(parse_budget_spec("a=notnum").is_none());
+        let _ = check_brace_tautologies("nb.ts", "test('nobrace')", &[]);
+        let _ = check_brace_tautologies(
+            "edge.ts",
+            "test(123)\ntest('unclosed\n#[test]\nfn t() { assert_eq!(a, b }\n",
+            &[],
+        );
+        let non_str_lock = JsonValue::Object(vec![
+            (String::from("paths"), JsonValue::Array(vec![])),
+            (
+                String::from("digests"),
+                JsonValue::Object(vec![(String::from("a"), JsonValue::I64(1))]),
+            ),
+        ]);
+        assert_eq!(check_holdout_digests(&root, &non_str_lock).0.len(), 0);
+        assert!(
+            send_http_probe(
+                &LoadTarget {
+                    method: String::from("GET"),
+                    url: String::from("http://127.0.0.1:bad/"),
+                    expected_status: None,
+                    body: None,
+                },
+                Duration::from_millis(50)
+            )
+            .is_err()
+        );
         let lt_any = parse_load_target("http://127.0.0.1:80/a");
         assert!(lt_any.is_ok_and(|t| t.accepts(200)));
         assert!(
