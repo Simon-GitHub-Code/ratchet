@@ -85,7 +85,7 @@ fn render_list(json_mode: bool) -> String {
 
 fn maybe_gate_help(gate: &str, args: &[&str], stdout: &mut dyn Write) -> bool {
     if args.iter().any(|&a| a == "-h" || a == "--help") {
-        if let Some(info) = BUILTIN_GATES.iter().find(|g| g.name == gate) {
+        for info in BUILTIN_GATES.iter().filter(|g| g.name == gate) {
             let _ = writeln!(
                 stdout,
                 "Usage: ratchet gate {}\n\n{}",

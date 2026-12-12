@@ -721,6 +721,7 @@ fn prose_and_comments_gates_cover_pass_fail_exemptions_and_renames() {
     let solo = temp_repo("comments-no-base");
     git(&solo, &["init", "-q", "-b", "main"]);
     write_file(&solo, "a.py", "x = 1 # bad comment\n");
+    let _ = fs::write(solo.join("bin.dat"), [0_u8, 1, 2]);
     git(&solo, &["add", "a.py"]);
     assert!(!run_comments(&solo, &DiffGateOptions::default()).passed);
     assert!(
@@ -1532,6 +1533,29 @@ fn remaining_branch_coverage_for_all_gates() {
     assert!(run_change_size(&pins_dir, &ChangeSizeOptions::default()).passed);
 
     assert!(run_hooks_install(&dir, false).passed);
+    assert!(run_hooks_install(&dir, false).passed);
+    let no_summary = GateOutcome {
+        gate: String::from("demo"),
+        passed: true,
+        lines: Vec::new(),
+        summary: None,
+    };
+    assert!(!no_summary.to_json().contains("summary"));
+    assert_eq!(
+        super::common::extract_backticks("`` `x`"),
+        vec![String::from("x")]
+    );
+    write_file(&pins_dir, "src/y.py", "x = 1 // foo # bar\n");
+    let _ = fs::write(pins_dir.join("bin.dat"), [0_u8, 1, 2]);
+    assert!(!run_prose(&pins_dir, None).passed);
+    assert!(!run_comments(&pins_dir, &DiffGateOptions::default()).passed);
+    write_file(
+        &pins_dir,
+        "docs/process/binding.md",
+        "## Image pins\n\n| Files | Reference |\n| --- | --- |\n| `custom.cfg` | `base_image=(\\S+)` |\n",
+    );
+    write_file(&pins_dir, "custom.cfg", "base_image=   \n");
+    assert!(run_pins(&pins_dir).passed);
     let _ = fs::remove_dir_all(&pins_dir);
     let _ = fs::remove_dir_all(&dir);
 }

@@ -536,9 +536,8 @@ pub fn run_comments(root: &Path, options: &DiffGateOptions) -> GateOutcome {
             args.push("--cached");
         }
         args.push(rev);
-        if let Some(diff) = git_raw(root, &args) {
-            problems.extend(scan_added_comments_in_diff(&diff));
-        }
+        let diff = git_raw(root, &args).unwrap_or_default();
+        problems.extend(scan_added_comments_in_diff(&diff));
         if !options.staged {
             let untracked = git_raw(
                 root,
@@ -561,9 +560,8 @@ pub fn run_comments(root: &Path, options: &DiffGateOptions) -> GateOutcome {
     } else if options.staged {
         let staged = git_raw(root, &["ls-files", "--cached", "-z"]).unwrap_or_default();
         for path in split_nul(&staged) {
-            if let Some(text) = git_show(root, "", &path) {
-                problems.extend(scan_file_comments(&path, &text));
-            }
+            let text = git_show(root, "", &path).unwrap_or_default();
+            problems.extend(scan_file_comments(&path, &text));
         }
     } else {
         for path in tracked_paths(root) {

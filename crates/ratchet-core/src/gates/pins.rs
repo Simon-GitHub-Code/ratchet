@@ -76,7 +76,8 @@ pub(crate) fn extract_yaml_key_value<'a>(line: &'a str, key: &str) -> Option<&'a
         .unwrap_or(val_start);
     let token = unquoted
         .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '#'))
-        .next()?;
+        .next()
+        .unwrap_or("");
     (!token.is_empty()).then_some(token)
 }
 
@@ -241,7 +242,7 @@ fn check_image_rule(path: &str, text: &str, rule: &ImageRule) -> Vec<String> {
                             .trim_matches(|c| matches!(c, '"' | '\''))
                             .split_whitespace()
                             .next()?;
-                        (!tok.is_empty()).then(|| (tok.to_owned(), None))
+                        Some((tok.to_owned(), None))
                     })
                 }
             }

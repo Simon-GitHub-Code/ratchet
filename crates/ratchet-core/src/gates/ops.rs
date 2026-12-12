@@ -134,16 +134,18 @@ pub fn run_snapshots(root: &Path, options: &SnapshotsOptions) -> GateOutcome {
             GateOutcome::report("snapshots", Vec::new(), None)
         }
         SnapshotMode::Check => {
-            let mut present = BTreeMap::new();
-            if let Ok(entries) = fs::read_dir(&target) {
-                for path in entries.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                        && let Ok(content) = fs::read_to_string(&path)
-                    {
-                        present.insert(name.to_owned(), content);
-                    }
-                }
-            }
+            let present: BTreeMap<String, String> = fs::read_dir(&target)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .filter_map(|path| {
+                    let name = path.file_name()?.to_str()?.to_owned();
+                    let content = fs::read_to_string(&path).ok()?;
+                    Some((name, content))
+                })
+                .collect();
             let mut problems = Vec::new();
             for (name, expected) in &wanted {
                 match present.get(name) {
