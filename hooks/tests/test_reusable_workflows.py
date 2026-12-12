@@ -65,6 +65,11 @@ def test_caller_templates_are_compact_lint_clean_and_pass_conformance(tmp_path: 
             '"<ratchet-sha>"', f'"{SHA_A}"'
         )
         assert pins.check_workflow(f".github/workflows/{name}", pinned) == []
+    merge_template = (CALLER_TEMPLATES / "merge.yml").read_text(encoding="utf-8")
+    assert "id-token: write" in merge_template
+    assert "# v" in merge_template
+    merge_pinned = merge_template.replace("<ratchet-sha>", SHA_A)
+    assert pins.check_workflow(".github/workflows/merge.yml", merge_pinned) == []
     root = make_reusable_repo(tmp_path)
     assert red(root) == []
     actionlint = shutil.which("actionlint")
@@ -244,3 +249,26 @@ def test_upgrade_bumps_reusable_callers_atomically_in_one_pass(tmp_path: Path) -
         assert f'ratchet_ref: "{target}"' in text
         assert plugin_pin.refs(text) == {target}
     assert red(root) == []
+
+
+def test_conformance_accepts_ratchet_toml_in_comments_and_ratchet_check_in_justfile(
+    tmp_path: Path,
+) -> None:
+    root = make_reusable_repo(tmp_path)
+    (root / "ratchet.toml").write_text(
+        '[project]\nname = "demo"\nschema_version = 1\n', encoding="utf-8"
+    )
+    shutil.copytree(repos.skeleton(), root / ".git", symlinks=True)
+    repos.git(root, "add", "-A")
+    repos.git(root, "commit", "-m", "chore: add ratchet.toml")
+    assert list(conformance.check_comments_section(root)) == []
+
+    binding = (root / "docs/process/binding.md").read_text(encoding="utf-8")
+    cli_justfile = (
+        "plugin-pin:\n    @true\n\n"
+        "tier0: plugin-pin\n    ratchet check --tier 0\n\n"
+        "tier1: plugin-pin\n    ratchet check --tier 1\n"
+    )
+    assert list(conformance.unrun_gates(binding, cli_justfile)) == []
+    assert conformance.recipe_runs_ratchet_cli(cli_justfile, "tier0")
+    assert not conformance.recipe_runs_ratchet_cli("tier0:\n    echo ok\n", "tier0")

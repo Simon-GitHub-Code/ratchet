@@ -2,6 +2,7 @@ mod attest_cmd;
 mod conformance_cmd;
 mod daemon_cli;
 mod formal_deep_cli;
+mod gate_cmd;
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -48,9 +49,10 @@ Usage: ratchet <command>
 
 Commands:
   hook <event> [--format <fmt>]            Run guard hook reading JSON from stdin
-  check [--tier <0|1|2>] [--gate <n>] [--daemon|--no-daemon] [--socket <p>] [--json]  Run gates
+  check [--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--fail-fast] [--daemon|--no-daemon] [--socket <p>] [--json]  Run gates
   check-push [--json]                      Run Tier 0 and Tier 1 pre-push gates
   check-deep [--json]                      Run Tier 2 deep gates
+  gate <name> [args...]                    Run a built-in zero-dependency Ratchet gate (--list, --help)
   daemon <start|stop|status|workspace|invalidate>  Manage local ratchetd gate daemon
   tui [--once] [--json] [--no-ansi]        Render live gate, ceiling, cache, owed, guard TUI
   bite [--gate <name>] [--list]            Run or list quality/bites.toml proofs
@@ -203,19 +205,42 @@ fn run_hook_command(
     }
 }
 
-fn run_check_command(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonMode {
+    Direct,
+    Attach,
+    AutoStart,
+}
+
+const fn default_daemon_mode(auto: bool) -> DaemonMode {
+    if auto {
+        DaemonMode::AutoStart
+    } else {
+        DaemonMode::Attach
+    }
+}
+
+struct CheckCliArgs {
+    tiers: Vec<String>,
+    gate: Option<String>,
+    gates: Vec<String>,
+    fail_fast: bool,
+    json_mode: bool,
+    daemon_mode: DaemonMode,
+    socket_override: Option<PathBuf>,
+}
+
+fn parse_check_args(
     args: &[&str],
     default_tiers: &[&str],
-    cwd: &Path,
-    executor: &dyn CommandExecutor,
-    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) -> ExitCode {
+) -> Option<CheckCliArgs> {
     let mut tier_override: Option<String> = None;
     let mut gate: Option<String> = None;
+    let mut gates: Vec<String> = Vec::new();
+    let mut fail_fast = false;
     let mut json_mode = false;
-    let mut use_daemon = true;
-    let mut auto_start = daemon_cli::daemon_auto_enabled();
+    let mut daemon_mode = default_daemon_mode(daemon_cli::daemon_auto_enabled());
     let mut socket_override: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -223,11 +248,11 @@ fn run_check_command(
             "--tier" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet check: --tier requires a value");
-                    return ExitCode::Usage;
+                    return None;
                 };
                 if !matches!(*val, "0" | "1" | "2") {
                     let _ = writeln!(stderr, "ratchet check: invalid tier '{val}'");
-                    return ExitCode::Usage;
+                    return None;
                 }
                 tier_override = Some((*val).to_owned());
                 i += 2;
@@ -235,27 +260,47 @@ fn run_check_command(
             "--gate" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet check: --gate requires a value");
-                    return ExitCode::Usage;
+                    return None;
                 };
                 gate = Some((*val).to_owned());
                 i += 2;
             }
+            "--gates" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --gates requires a CSV list");
+                    return None;
+                };
+                let parsed: Vec<String> = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if parsed.is_empty() {
+                    let _ = writeln!(stderr, "ratchet check: --gates requires at least one gate");
+                    return None;
+                }
+                gates = parsed;
+                i += 2;
+            }
+            "--fail-fast" => {
+                fail_fast = true;
+                i += 1;
+            }
             "--socket" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet check: --socket requires a path");
-                    return ExitCode::Usage;
+                    return None;
                 };
                 socket_override = Some(PathBuf::from(val));
                 i += 2;
             }
             "--daemon" => {
-                use_daemon = true;
-                auto_start = true;
+                daemon_mode = DaemonMode::AutoStart;
                 i += 1;
             }
             "--no-daemon" => {
-                use_daemon = false;
-                auto_start = false;
+                daemon_mode = DaemonMode::Direct;
                 i += 1;
             }
             "--json" => {
@@ -264,7 +309,7 @@ fn run_check_command(
             }
             other => {
                 let _ = writeln!(stderr, "ratchet check: unexpected argument '{other}'");
-                return ExitCode::Usage;
+                return None;
             }
         }
     }
@@ -272,14 +317,38 @@ fn run_check_command(
         || default_tiers.iter().map(|s| (*s).to_owned()).collect(),
         |t| vec![t],
     );
-    if use_daemon
+    Some(CheckCliArgs {
+        tiers,
+        gate,
+        gates,
+        fail_fast,
+        json_mode,
+        daemon_mode,
+        socket_override,
+    })
+}
+
+fn run_check_command(
+    args: &[&str],
+    default_tiers: &[&str],
+    cwd: &Path,
+    executor: &dyn CommandExecutor,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let Some(cli) = parse_check_args(args, default_tiers, stderr) else {
+        return ExitCode::Usage;
+    };
+    if cli.daemon_mode != DaemonMode::Direct
         && let Some(code) = daemon_cli::try_check_via_daemon(
             cwd,
-            &tiers,
-            gate.as_deref(),
-            json_mode,
-            socket_override.as_deref(),
-            auto_start,
+            &cli.tiers,
+            cli.gate.as_deref(),
+            &cli.gates,
+            cli.fail_fast,
+            cli.json_mode,
+            cli.socket_override.as_deref(),
+            cli.daemon_mode == DaemonMode::AutoStart,
             stdout,
         )
     {
@@ -288,8 +357,18 @@ fn run_check_command(
     let Some(cfg) = load_config_or_err(cwd, stderr) else {
         return ExitCode::Error;
     };
-    let report = run_gates(&cfg, cwd, &CheckFilter { tiers, gate }, executor);
-    let out_status = if json_mode {
+    let report = run_gates(
+        &cfg,
+        cwd,
+        &CheckFilter {
+            tiers: cli.tiers,
+            gate: cli.gate,
+            gates: cli.gates,
+            fail_fast: cli.fail_fast,
+        },
+        executor,
+    );
+    let out_status = if cli.json_mode {
         write_line(stdout, &report.to_json())
     } else {
         write_text(stdout, &report.format_text())
@@ -2066,6 +2145,7 @@ pub fn run_in_dir(
             run_check_command(rest, &["0", "1"], cwd, executor, stdout, stderr)
         }
         ["check-deep", rest @ ..] => run_check_command(rest, &["2"], cwd, executor, stdout, stderr),
+        ["gate", rest @ ..] => gate_cmd::run_gate_command(rest, cwd, stdout, stderr),
         ["bite", rest @ ..] => run_bite_command(rest, cwd, executor, stdout, stderr),
         ["merge-ready", rest @ ..] => run_merge_ready_command(rest, cwd, executor, stdout, stderr),
         ["watch-ci", rest @ ..] => run_watch_ci_command(rest, cwd, executor, stdout, stderr),
@@ -4904,6 +4984,106 @@ paths = ["crates/b/**"]
             assert_eq!(code, ExitCode::Usage, "expected Usage for {bad_usage:?}");
             assert_ne!(err, "");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_subcommand_dispatches_via_run_in_dir() {
+        let (code, out, _) = invoke(&["gate", "--list"]);
+        assert_eq!(code, ExitCode::Ok);
+        assert!(out.contains("commits"));
+        assert!(out.contains("comments"));
+
+        let (help_code, help_out, _) = invoke(&["--help"]);
+        assert_eq!(help_code, ExitCode::Ok);
+        assert!(help_out.contains("gate <name> [args...]"));
+    }
+
+    #[test]
+    fn check_cli_supports_gates_csv_fail_fast_and_daemon_fallback() {
+        let dir = temp_workspace("check-flags");
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            r#"
+[project]
+name = "check-flags"
+schema_version = 1
+
+[[gate]]
+name = "g1"
+tier = "0"
+command = "echo g1 && exit 1"
+
+[[gate]]
+name = "g2"
+tier = "0"
+command = "echo g2"
+
+[[gate]]
+name = "g3"
+tier = "1"
+command = "echo g3"
+"#,
+        );
+        let sys = SystemExecutor;
+
+        let (c_usage1, _, _) = invoke_dir(&["check", "--gates"], &dir, &sys);
+        assert_eq!(c_usage1, ExitCode::Usage);
+        let (c_usage2, _, _) = invoke_dir(&["check", "--gates", " , "], &dir, &sys);
+        assert_eq!(c_usage2, ExitCode::Usage);
+
+        let (c_subset, out_subset, _) = invoke_dir(
+            &["check", "--gates", "g2,g3", "--no-daemon", "--json"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_subset, ExitCode::Ok);
+        assert!(out_subset.contains("\"name\":\"g2\""));
+        assert!(out_subset.contains("\"name\":\"g3\""));
+        assert!(!out_subset.contains("\"name\":\"g1\""));
+
+        let (c_ff, out_ff, _) = invoke_dir(
+            &[
+                "check",
+                "--tier",
+                "0",
+                "--fail-fast",
+                "--no-daemon",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_ff, ExitCode::Error);
+        assert!(out_ff.contains("\"name\":\"g1\""));
+        assert!(!out_ff.contains("\"name\":\"g2\""));
+
+        let blocker = dir.join("not-a-dir");
+        let _ = fs::write(&blocker, "x");
+        let bad_sock = blocker.join("ratchetd.sock");
+        let bad_sock_s = bad_sock.to_string_lossy().into_owned();
+        let (c_fallback, out_fallback, _) = invoke_dir(
+            &[
+                "check",
+                "--gates",
+                "g2",
+                "--daemon",
+                "--socket",
+                &bad_sock_s,
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_fallback, ExitCode::Ok);
+        assert!(out_fallback.contains("\"name\":\"g2\""));
+
+        assert_eq!(
+            super::default_daemon_mode(true),
+            super::DaemonMode::AutoStart
+        );
+        assert_eq!(super::default_daemon_mode(false), super::DaemonMode::Attach);
 
         let _ = fs::remove_dir_all(&dir);
     }
