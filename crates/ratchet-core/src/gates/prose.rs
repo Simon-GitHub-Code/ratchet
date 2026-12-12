@@ -450,10 +450,7 @@ fn is_allowed_comment(
             return true;
         }
         let after_hash = comment.strip_prefix('#').unwrap_or("");
-        if after_hash.starts_with('[') || after_hash.starts_with("![") {
-            return true;
-        }
-        false
+        after_hash.starts_with('[') || after_hash.starts_with("![")
     } else {
         let body = comment.trim_start_matches('/').trim_start();
         let lower = body.to_ascii_lowercase();
