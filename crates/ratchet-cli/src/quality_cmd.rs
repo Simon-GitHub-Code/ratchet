@@ -21,26 +21,6 @@ use ratchet_core::quality_ops::{
     run_parser_fuzz, run_test_stability, verify_oracle,
 };
 
-const QUALITY_HELP: &str = "\
-Usage: ratchet quality <subcommand> [args...]
-
-Subcommands:
-  coverage-groups --report <path> [--write] [--check-unrecorded] [--only <g>] [--ignore <g>] [--root <d>] [--json]
-  mutation-plan [--shard <k/n>] [--input <p>] [--glob <g>] [--exclude <g>] [--weights <p>] [--weight <t=c>] [--balance] [--format <lines|csv|diff>] [items...]
-  mutation-survivors [--register <p>] [--tool <n>] [--mutants <p>] [--only <t>] [--changed] [--ranges] [--base <r>] [--black-box-prefix <p>] [--min-black-box-kill-rate <f>] [--root <d>] [--json]
-  changed-tests [all] [--base <r>] [--include-tier1] [--root <d>] [--json]
-  test-counts [--head <n>] [--base-count <n>] [--report <p>] [--base <r>] [--write] [--root <d>] [--json]
-  test-stability [--runs <n>] [--seed <n>] [--changed] [--base <r>] [--root <d>] -- <command...>
-  junit-slice --report <p> [--match <pat>] [--allow-skipped|--no-skipped] [--check-skipped] [--allow-skipped-prefix <p>] [--allow-skipped-reason <r>] [--json]
-  high-assurance <check-error-envelope|check-wire-compat|check-ssrf|check-ssrf-target|check-bundle-budget> [args...]
-  anti-tautology <check|oracle-independence|verify-oracle> [args...]
-  test-tamper [--base <r>] [--head <r>] [--fail] [--root <d>] [--json]
-  holdout <lock|verify|status|unlock|context> [args...]
-  universe [--root <d>] [--json]
-  adr-tripwires [--run-commands] [--check-loop-breaker] [--gate <n>] [--root <d>] [--json]
-  load-smoke --url <spec> [--concurrency <n>] [--requests <n>] [--seconds <f>] [--min-requests <n>] [--timeout <f>] [--json]
-  parser-fuzz [--mode <parser|lister>] [--timeout <f>] [--extension <ext>] [--list-corpus] [--json] -- <command...>";
-
 struct ArgCursor<'a> {
     args: &'a [&'a str],
     idx: usize,
@@ -1495,8 +1475,8 @@ pub fn run_quality_command(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     match args {
-        [] | ["-h" | "--help" | "help"] => {
-            let _ = writeln!(stdout, "{QUALITY_HELP}");
+        [] => {
+            let _ = writeln!(stdout, "{}", crate::help::usage("quality"));
             ExitCode::Ok
         }
         ["coverage-groups", rest @ ..] => run_coverage_groups_cmd(rest, cwd, stdout, stderr),
@@ -1587,10 +1567,11 @@ mod tests {
         assert_eq!(c0, ExitCode::Ok);
         assert!(out0.contains("quality <subcommand>"));
 
-        let (c1, out1, _) = invoke(&cwd, &["quality", "--help"], "");
+        let (c1, out1, _) = invoke(&cwd, &["quality"], "");
         assert_eq!(c1, ExitCode::Ok);
-        assert!(out1.contains("coverage-groups"));
-        assert!(out1.contains("parser-fuzz"));
+        assert!(out1.starts_with("Usage: ratchet quality <subcommand>"));
+        assert!(out1.contains("\n  coverage-groups --report <path>"));
+        assert!(out1.contains("\n  parser-fuzz [--mode <parser|lister>]"));
 
         let (c2, _, _) = invoke(&cwd, &["quality", "unknown-cmd"], "");
         assert_eq!(c2, ExitCode::Usage);

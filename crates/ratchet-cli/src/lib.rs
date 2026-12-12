@@ -4,6 +4,7 @@ mod conformance_cmd;
 mod daemon_cli;
 mod formal_deep_cli;
 mod gate_cmd;
+mod help;
 mod pipeline_cmd;
 mod quality_cmd;
 
@@ -2438,6 +2439,9 @@ pub fn run_in_dir(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(usage) = help::requested(&refs) {
+        return write_line(stdout, &usage);
+    }
     match refs.as_slice() {
         [] | ["-h" | "--help" | "help"] => write_line(stdout, HELP_TEXT),
         ["-V" | "--version" | "version"] => {

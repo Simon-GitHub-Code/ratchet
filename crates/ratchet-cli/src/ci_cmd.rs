@@ -14,32 +14,6 @@ use ratchet_core::ci_ops::{
     run_ci_job, run_shared_report, run_with_service, select_already_proven, shape_ci_jobs,
 };
 
-pub const CI_HELP_TEXT: &str = "\
-Usage: ratchet ci <subcommand> [args...]
-
-Subcommands:
-  jobs [--deep] [--previous-deep green|red|none] [--output <path>] [--run <job>] [--jobs <n>] [--report <jsonl>] [--runner <cmd>] [--root <dir>]
-      Emit GitHub Actions matrix outputs from justfile/ratchet.toml or execute a job group
-  budget <key> [--tier <tier>] [--over block|report|fail] [--report <jsonl>] [--file <toml>] [--work <count>...] [--set [headroom]] [--root <dir>] [-- <cmd...>]
-      Time a command against ceilings, record timing JSONL, or set ceiling from 5+ green runs
-  forge-runs <tier1|deep|ci|speaks|loop> [args...]
-      Evaluate GitHub Actions runs JSON (default-branch status, deep verdict/answer, PR ci, speaks, loop)
-  already-proven <record|select|judge> [args...]
-      Record, select, or judge already-proven PR runs for merge commits
-  cache-restore [--root <dir>] [--report <jsonl>] [--hit <true|false|>] [--] [paths...]
-      Measure restored cache bytes and record cache-restore timing JSONL
-  report <name> [--reader <recipe>] [--produce <cmd>] [--path <p>] [--reuse-tree] [--input <glob>...] [--root <dir>]
-      Coordinate single-run shared report production with file locking
-  red-gates <logfile> [--lines <n>]
-      Extract failing gates from a parallel runner log or timing JSONL
-  changed [--root <dir>] -- <cmd...>
-      Resolve merge base against default branch, substitute {base}, and execute command
-  with-service --boot <cmd> --ready <url> [--timeout <secs>] [--env <k=v>...] [--refuses <name[=val]>...] [--root <dir>] [-- <cmd...>]
-      Boot a service in its own process group, wait for readiness, run probe, and tear down cleanly
-
-Options:
-  -h, --help                               Show this help message";
-
 const fn map_exit(code: i32) -> ExitCode {
     match code {
         0 => ExitCode::Ok,
@@ -143,13 +117,6 @@ fn run_jobs_cmd(
     while i < args.len() {
         let (flag, inline) = split_opt(args[i]);
         let res: Result<(), ExitCode> = match flag {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    stdout,
-                    "Usage: ratchet ci jobs [--deep] [--output <path>] [--run <job>] [--jobs <n>] [--report <jsonl>] [--runner <cmd>] [--root <dir>]"
-                );
-                return ExitCode::Ok;
-            }
             "--deep" if inline.is_none() => {
                 deep = true;
                 i += 1;
@@ -252,9 +219,8 @@ fn parse_over_policy(val: &str, stderr: &mut dyn Write) -> Result<OverPolicy, Ex
 fn parse_budget_options(
     args: &[&str],
     cwd: &Path,
-    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) -> Result<Option<BudgetOptions>, ExitCode> {
+) -> Result<BudgetOptions, ExitCode> {
     let (flag_args, command) = split_dash_dash(args);
     let mut root = cwd.to_path_buf();
     let mut key: Option<String> = None;
@@ -269,13 +235,6 @@ fn parse_budget_options(
     while i < flag_args.len() {
         let (flag, inline) = split_opt(flag_args[i]);
         match flag {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    stdout,
-                    "Usage: ratchet ci budget <key> [--tier <tier>] [--over block|report|fail] [--report <jsonl>] [--file <toml>] [--work <count>...] [--set [headroom]] [--root <dir>] [-- <cmd...>]"
-                );
-                return Ok(None);
-            }
             "--root" => {
                 root = PathBuf::from(take_opt(flag_args, &mut i, inline, flag, "budget", stderr)?);
             }
@@ -339,7 +298,7 @@ fn parse_budget_options(
         );
         return Err(ExitCode::Usage);
     }
-    Ok(Some(BudgetOptions {
+    Ok(BudgetOptions {
         root,
         key,
         file,
@@ -349,7 +308,7 @@ fn parse_budget_options(
         work,
         set_headroom: resolved_headroom,
         command,
-    }))
+    })
 }
 
 fn run_budget_cmd(
@@ -358,9 +317,8 @@ fn run_budget_cmd(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let opts = match parse_budget_options(args, cwd, stdout, stderr) {
-        Ok(Some(o)) => o,
-        Ok(None) => return ExitCode::Ok,
+    let opts = match parse_budget_options(args, cwd, stderr) {
+        Ok(o) => o,
         Err(code) => return code,
     };
     match run_budget(&opts, stdout) {
@@ -385,11 +343,8 @@ fn run_forge_runs_cmd(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     match args {
-        [] | ["-h" | "--help"] => {
-            let _ = writeln!(
-                stdout,
-                "Usage: ratchet ci forge-runs <tier1|deep|ci|speaks|loop> [args...]"
-            );
+        [] => {
+            let _ = writeln!(stdout, "{}", crate::help::usage("ci forge-runs"));
             ExitCode::Ok
         }
         ["tier1", rest @ ..] => run_forge_tip(rest, false, cwd, stdin, stdout, stderr),
@@ -776,11 +731,8 @@ fn run_already_proven_cmd(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     match args {
-        [] | ["-h" | "--help"] => {
-            let _ = writeln!(
-                stdout,
-                "Usage: ratchet ci already-proven <record|select|judge> [args...]"
-            );
+        [] => {
+            let _ = writeln!(stdout, "{}", crate::help::usage("ci already-proven"));
             ExitCode::Ok
         }
         ["record", rest @ ..] => run_proven_record(rest, cwd, stderr),
@@ -1000,13 +952,6 @@ fn run_cache_restore_cmd(
     while i < flag_args.len() {
         let (flag, inline) = split_opt(flag_args[i]);
         let res: Result<(), ExitCode> = match flag {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    stdout,
-                    "Usage: ratchet ci cache-restore [--root <dir>] [--report <jsonl>] [--hit <true|false|>] [--] [paths...]"
-                );
-                return ExitCode::Ok;
-            }
             "--root" => take_opt(flag_args, &mut i, inline, flag, "cache-restore", stderr)
                 .map(|v| root = PathBuf::from(v)),
             "--report" => take_opt(flag_args, &mut i, inline, flag, "cache-restore", stderr)
@@ -1059,13 +1004,6 @@ fn run_report_cmd(
     while i < args.len() {
         let (flag, inline) = split_opt(args[i]);
         let res: Result<(), ExitCode> = match flag {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    stdout,
-                    "Usage: ratchet ci report <name> [--reader <recipe>] [--produce <cmd>] [--path <p>] [--reuse-tree] [--root <dir>]"
-                );
-                return ExitCode::Ok;
-            }
             "--root" => take_opt(args, &mut i, inline, flag, "report", stderr)
                 .map(|v| root = PathBuf::from(v)),
             "--reader" => take_opt(args, &mut i, inline, flag, "report", stderr)
@@ -1118,13 +1056,6 @@ fn run_red_gates_cmd(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Wri
     while i < args.len() {
         let (flag, inline) = split_opt(args[i]);
         let res: Result<(), ExitCode> = match flag {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    stdout,
-                    "Usage: ratchet ci red-gates <logfile> [--lines <n>]"
-                );
-                return ExitCode::Ok;
-            }
             "--lines" => take_opt(args, &mut i, inline, flag, "red-gates", stderr)
                 .and_then(|v| parse_val::<usize>(v, flag, "red-gates", stderr))
                 .and_then(|n| {
@@ -1179,13 +1110,6 @@ fn run_changed_cmd(
     while i < flag_args.len() {
         let (flag, inline) = split_opt(flag_args[i]);
         match flag {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    stdout,
-                    "Usage: ratchet ci changed [--root <dir>] -- <cmd...>"
-                );
-                return ExitCode::Ok;
-            }
             "--root" => {
                 let Ok(val) = take_opt(flag_args, &mut i, inline, flag, "changed", stderr) else {
                     return ExitCode::Usage;
@@ -1213,9 +1137,8 @@ fn run_changed_cmd(
 fn parse_with_service_opts(
     args: &[&str],
     cwd: &Path,
-    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) -> Result<Option<WithServiceOptions>, ExitCode> {
+) -> Result<WithServiceOptions, ExitCode> {
     let (flag_args, command) = split_dash_dash(args);
     let command = command.unwrap_or_default();
     let mut root = cwd.to_path_buf();
@@ -1228,13 +1151,6 @@ fn parse_with_service_opts(
     while i < flag_args.len() {
         let (flag, inline) = split_opt(flag_args[i]);
         match flag {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    stdout,
-                    "Usage: ratchet ci with-service --boot <cmd> --ready <url> [--timeout <secs>] [--env <k=v>...] [--refuses <name[=val]>...] [--root <dir>] [-- <cmd...>]"
-                );
-                return Ok(None);
-            }
             "--root" => {
                 root = PathBuf::from(take_opt(
                     flag_args,
@@ -1292,7 +1208,7 @@ fn parse_with_service_opts(
         }
     }
     let (boot, ready) = validate_service_flags(boot, ready, &refuses, &command, stderr)?;
-    Ok(Some(WithServiceOptions {
+    Ok(WithServiceOptions {
         root,
         boot,
         ready,
@@ -1300,7 +1216,7 @@ fn parse_with_service_opts(
         env_pairs,
         refuses,
         command,
-    }))
+    })
 }
 
 fn validate_service_flags(
@@ -1338,15 +1254,9 @@ fn validate_service_flags(
     Ok((boot, ready))
 }
 
-fn run_with_service_cmd(
-    args: &[&str],
-    cwd: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> ExitCode {
-    let opts = match parse_with_service_opts(args, cwd, stdout, stderr) {
-        Ok(Some(o)) => o,
-        Ok(None) => return ExitCode::Ok,
+fn run_with_service_cmd(args: &[&str], cwd: &Path, stderr: &mut dyn Write) -> ExitCode {
+    let opts = match parse_with_service_opts(args, cwd, stderr) {
+        Ok(o) => o,
         Err(code) => return code,
     };
     let outcome = run_with_service(&opts);
@@ -1364,8 +1274,8 @@ pub fn run_ci_command(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     match args {
-        [] | ["-h" | "--help" | "help"] => {
-            let _ = writeln!(stdout, "{CI_HELP_TEXT}");
+        [] => {
+            let _ = writeln!(stdout, "{}", crate::help::usage("ci"));
             ExitCode::Ok
         }
         ["jobs", rest @ ..] => run_jobs_cmd(rest, cwd, stdout, stderr),
@@ -1376,7 +1286,7 @@ pub fn run_ci_command(
         ["report", rest @ ..] => run_report_cmd(rest, cwd, stdout, stderr),
         ["red-gates", rest @ ..] => run_red_gates_cmd(rest, stdout, stderr),
         ["changed", rest @ ..] => run_changed_cmd(rest, cwd, stdout, stderr),
-        ["with-service", rest @ ..] => run_with_service_cmd(rest, cwd, stdout, stderr),
+        ["with-service", rest @ ..] => run_with_service_cmd(rest, cwd, stderr),
         [other, ..] => {
             let _ = writeln!(
                 stderr,
@@ -1446,24 +1356,18 @@ mod tests {
     #[test]
     fn ci_help_and_dispatch_errors() {
         let cwd = Path::new(".");
-        let (code, out, err) = run_ci(&["--help"], cwd, "");
+        let (code, out, err) = run_ci(&[], cwd, "");
         assert_eq!(code, ExitCode::Ok);
-        assert!(out.contains("with-service"));
+        assert!(out.contains("Usage: ratchet ci <subcommand>"));
+        assert!(out.contains("\n  with-service --boot <cmd>"));
         assert_eq!(err, "");
         assert_eq!(run_ci(&["nope"], cwd, "").0, ExitCode::Usage);
-        for sub in [
-            "jobs",
-            "budget",
-            "forge-runs",
-            "already-proven",
-            "cache-restore",
-            "report",
-            "red-gates",
-            "changed",
-            "with-service",
-        ] {
-            assert_eq!(run_ci(&[sub, "--help"], cwd, "").0, ExitCode::Ok);
-        }
+        let (fcode, fout, _) = run_ci(&["forge-runs"], cwd, "");
+        assert_eq!(fcode, ExitCode::Ok);
+        assert!(fout.contains("\n  speaks [--repository <owner/name>]"));
+        let (pcode, pout, _) = run_ci(&["already-proven"], cwd, "");
+        assert_eq!(pcode, ExitCode::Ok);
+        assert!(pout.contains("\n  judge [--repository <owner/name>]"));
         assert_eq!(run_ci(&["forge-runs", "bad"], cwd, "").0, ExitCode::Usage);
         assert_eq!(
             run_ci(&["already-proven", "bad"], cwd, "").0,
