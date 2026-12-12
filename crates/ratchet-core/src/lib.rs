@@ -1,5 +1,6 @@
 pub mod adopt;
 pub mod attest;
+pub mod ci_ops;
 pub mod config;
 pub mod conformance;
 pub mod crypto;
