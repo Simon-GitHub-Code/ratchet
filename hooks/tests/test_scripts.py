@@ -2,7 +2,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tomllib
@@ -654,9 +653,11 @@ def test_codex_hooks_replaces_an_older_ratchet_path_and_strips_ratchet_cleanly(
 
 
 @pytest.mark.parametrize("name", ["pi", "opencode"])
-def test_the_typescript_adapters_start_the_guard_without_the_environment(name: str) -> None:
+def test_the_typescript_adapters_invoke_ratchet_without_python(name: str) -> None:
     source = (adapter.PLUGIN_ROOT / f"adapters/{name}/ratchet-guard.ts").read_text(encoding="utf-8")
-    assert re.search(r'spawnSync\("python3", \["-E", "-s", ', source)
+    assert "python3" not in source
+    assert "ratchet-hook.sh" in source
+    assert "process.env.RATCHET_BIN" in source
 
 
 def test_adapter_main_without_apply_only_prints_the_steps(

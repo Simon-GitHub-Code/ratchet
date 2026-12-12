@@ -1251,7 +1251,7 @@ fn evaluate_tree_against_baseline(
         repo_dir,
         &CheckFilter {
             tiers: vec![String::from("0"), String::from("1")],
-            gate: None,
+            ..CheckFilter::default()
         },
         executor,
     );

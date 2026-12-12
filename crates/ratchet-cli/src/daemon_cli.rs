@@ -1,5 +1,7 @@
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -84,6 +86,8 @@ pub fn build_spawn_command(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd
 }
 
@@ -119,10 +123,13 @@ fn spawn_detached_daemon(
 }
 
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn try_check_via_daemon(
     cwd: &Path,
     tiers: &[String],
     gate: Option<&str>,
+    gates: &[String],
+    fail_fast: bool,
     json_mode: bool,
     socket_override: Option<&Path>,
     auto_start: bool,
@@ -132,6 +139,8 @@ pub fn try_check_via_daemon(
         cwd,
         tiers,
         gate,
+        gates,
+        fail_fast,
         json_mode,
         socket_override,
         auto_start,
@@ -147,6 +156,8 @@ fn try_check_via_daemon_with(
     cwd: &Path,
     tiers: &[String],
     gate: Option<&str>,
+    gates: &[String],
+    fail_fast: bool,
     json_mode: bool,
     socket_override: Option<&Path>,
     auto_start: bool,
@@ -154,7 +165,7 @@ fn try_check_via_daemon_with(
     spawner: DaemonSpawner<'_>,
 ) -> Option<ExitCode> {
     let sock = socket_override.map_or_else(|| default_socket_path(cwd), Path::to_path_buf);
-    if !sock.exists() {
+    if ping(&sock).is_err() {
         if !auto_start {
             return None;
         }
@@ -165,8 +176,10 @@ fn try_check_via_daemon_with(
     let req = DaemonCheckRequest {
         tiers: tiers.to_vec(),
         gate: gate.map(str::to_owned),
+        gates: gates.to_vec(),
         changed: Vec::new(),
         stream: !json_mode,
+        fail_fast,
     };
     let Ok(report) = check_via_daemon(&sock, &req, &mut |gate_name, kind, line| {
         let _ = writeln!(stdout, "[{gate_name}:{kind}] {line}");
@@ -684,7 +697,10 @@ mod tests {
     use ratchet_core::ExitCode;
     use ratchet_core::daemon::{DaemonConfig, DaemonError, start_daemon_background};
 
-    use super::{run_daemon_start_with, try_check_via_daemon_with, wait_for_daemon_ready};
+    use super::{
+        build_spawn_command, run_daemon_start_with, try_check_via_daemon_with,
+        wait_for_daemon_ready,
+    };
 
     #[test]
     fn daemon_spawner_and_wait_helpers_cover_success_paths()
@@ -750,6 +766,8 @@ mod tests {
             &dir,
             &[String::from("0")],
             None,
+            &[],
+            false,
             true,
             Some(&sock),
             true,
@@ -759,6 +777,85 @@ mod tests {
         assert_eq!(auto_code, Some(ExitCode::Ok));
         for h in handles.borrow_mut().drain(..) {
             h.stop();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn build_spawn_command_detaches_pgid_and_auto_start_falls_back_on_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("ratchet-dcli-pgid-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let sock = dir.join(".ratchet/ratchetd.sock");
+
+        let failing_spawner =
+            |_repo: &Path, _sock_p: &Path, _poll: u64, _watch: bool| -> Result<(), DaemonError> {
+                Err(DaemonError::Io(String::from("spawn failed")))
+            };
+        let mut fallback_out = Vec::new();
+        let fallback_code = try_check_via_daemon_with(
+            &dir,
+            &[String::from("0")],
+            None,
+            &[String::from("g")],
+            true,
+            true,
+            Some(&sock),
+            true,
+            &mut fallback_out,
+            &failing_spawner,
+        );
+        assert_eq!(fallback_code, None);
+
+        let no_cfg_handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        let err_code = try_check_via_daemon_with(
+            &dir,
+            &[String::from("0")],
+            None,
+            &[],
+            false,
+            true,
+            Some(&sock),
+            false,
+            &mut fallback_out,
+            &failing_spawner,
+        );
+        assert_eq!(err_code, None);
+        no_cfg_handle.stop();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = dir.join("fake-bin");
+            fs::create_dir_all(&bin_dir)?;
+            let probe_out = dir.join("pgid-probe.txt");
+            let fake_ratchetd = bin_dir.join("ratchetd");
+            let script = format!(
+                "#!/bin/sh\necho \"$$:$(ps -o pgid= -p $$ | tr -d ' '):$PATH\" > '{}'\n",
+                probe_out.display()
+            );
+            fs::write(&fake_ratchetd, script)?;
+            fs::set_permissions(&fake_ratchetd, fs::Permissions::from_mode(0o755))?;
+            let fake_exe = bin_dir.join("ratchet");
+            let mut cmd = build_spawn_command(&fake_exe, &dir, &sock, 500, true);
+            let mut child = cmd.spawn()?;
+            let _ = child.wait()?;
+            let recorded = fs::read_to_string(&probe_out)?;
+            let parts: Vec<&str> = recorded.trim().splitn(3, ':').collect();
+            assert_eq!(parts.len(), 3);
+            assert_eq!(parts[0], parts[1]);
+            assert_ne!(parts[2], "");
         }
 
         let _ = fs::remove_dir_all(&dir);

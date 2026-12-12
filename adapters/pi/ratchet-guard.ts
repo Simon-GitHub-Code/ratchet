@@ -3,8 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const GUARD = path.join(PLUGIN_ROOT, "hooks", "guard.py");
-const SESSION = path.join(PLUGIN_ROOT, "hooks", "session.py");
+const HOOK = path.join(PLUGIN_ROOT, "hooks", "ratchet-hook.sh");
 const TIMEOUT_MS = 10_000;
 const TOOLS: Record<string, string> = { bash: "Bash", edit: "Edit", write: "Write" };
 
@@ -14,12 +13,12 @@ export function piCommands(text: string): string {
   return text.replace(/(^|[\s(`'"])\/(?:ratchet|mattpocock-skills|pstack|impeccable):([a-z0-9][a-z0-9-]*)/g, "$1/skill:$2");
 }
 
-function run(script: string, event: string, payload: object): { ok: boolean; stdout: string; stderr: string } {
+function run(event: string, payload: object): { ok: boolean; stdout: string; stderr: string } {
   const ratchetBin = process.env.RATCHET_BIN;
   const options = { input: JSON.stringify(payload), encoding: "utf8" as const, timeout: TIMEOUT_MS };
   const result = ratchetBin
     ? spawnSync(ratchetBin, ["hook", event, "--format", "pi"], options)
-    : spawnSync("python3", ["-E", "-s", script], options);
+    : spawnSync(HOOK, [event, "--format", "pi"], options);
   const errCode = (result.error as { code?: string } | undefined)?.code;
   if (errCode === "ETIMEDOUT" || result.signal === "SIGTERM") {
     return { ok: false, stdout: "", stderr: `timed out after ${TIMEOUT_MS}ms` };
@@ -44,7 +43,7 @@ function decide(toolName: string, input: Record<string, unknown>, cwd: string): 
   if (!tool) return null;
   const toolInput = tool === "Bash" ? { command: input.command } : editInput(input);
   const payload = { hook_event_name: "PreToolUse", tool_name: tool, tool_input: toolInput, cwd };
-  const result = run(GUARD, "pre-tool", payload);
+  const result = run("pre-tool", payload);
   if (!result.ok && !result.stdout.trim()) {
     return { permissionDecision: "deny", permissionDecisionReason: `Ratchet guard could not run: ${result.stderr.trim()}` };
   }
@@ -73,7 +72,7 @@ export default function (pi: any) {
   });
 
   pi.on("before_agent_start", async (event: any, ctx: any) => {
-    const result = run(SESSION, "session-start", { hook_event_name: "SessionStart", cwd: ctx.cwd ?? process.cwd() });
+    const result = run("session-start", { hook_event_name: "SessionStart", cwd: ctx.cwd ?? process.cwd() });
     const context = piCommands(result.stdout.trim());
     if (!result.ok || !context) return;
     const current = typeof event.systemPrompt === "string" ? event.systemPrompt : "";

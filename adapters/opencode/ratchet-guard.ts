@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 
 const PLUGIN_ROOT = "__RATCHET_PLUGIN_ROOT__";
-const GUARD = `${PLUGIN_ROOT}/hooks/guard.py`;
+const HOOK = `${PLUGIN_ROOT}/hooks/ratchet-hook.sh`;
 const TIMEOUT_MS = 10_000;
 const TOOLS: Record<string, string> = { bash: "Bash", edit: "Edit", write: "Write" };
 
@@ -29,7 +29,7 @@ export const RatchetGuard = async ({ directory }: { directory: string }) => ({
     const options = { input: JSON.stringify(payload), encoding: "utf8" as const, timeout: TIMEOUT_MS };
     const result = ratchetBin
       ? spawnSync(ratchetBin, ["hook", "pre-tool", "--format", "opencode"], options)
-      : spawnSync("python3", ["-E", "-s", GUARD], options);
+      : spawnSync(HOOK, ["pre-tool", "--format", "opencode"], options);
     const errCode = (result.error as { code?: string } | undefined)?.code;
     if (errCode === "ETIMEDOUT" || result.signal === "SIGTERM") {
       throw new Error(`Ratchet guard timed out after ${TIMEOUT_MS}ms`);

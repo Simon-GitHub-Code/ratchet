@@ -306,6 +306,21 @@ def _safe_version(version: str | None) -> str | None:
 
 
 CACHE_SKIP = frozenset({".git", "__pycache__", ".in_use", ".orphaned_at"})
+INSTALLED_PLUGIN_MARKERS = (
+    (".gemini", "config", "plugins"),
+    (".claude", "plugins", "cache"),
+    (".codex", "plugins", "cache"),
+    (".grok", "installed-plugins"),
+)
+
+
+def _is_installed_plugin_path(plugin_root: Path) -> bool:
+    parts = plugin_root.parts
+    return any(
+        parts[index : index + len(marker)] == marker
+        for marker in INSTALLED_PLUGIN_MARKERS
+        for index in range(len(parts) - len(marker) + 1)
+    )
 
 
 def _copy_release_tree(source: Path, destination: Path) -> None:
@@ -341,7 +356,7 @@ def _stage_release(plugin_root: Path, base: Path, target: Path) -> Path | None:
 
 
 def cache_release(plugin_root: Path, versions_dir: Path | None = None) -> Path | None:
-    if (plugin_root / ".git").exists():
+    if (plugin_root / ".git").exists() and not _is_installed_plugin_path(plugin_root):
         return None
     version = _safe_version(_plugin_pin().version_of(plugin_root))
     if version is None:
