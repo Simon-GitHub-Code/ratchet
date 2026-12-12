@@ -658,11 +658,10 @@ pub fn merge_bite_timings(source_dir: &Path, out: &Path) -> Result<String, Strin
     if lines.is_empty() {
         return Ok(String::from("bite: no timing records to merge"));
     }
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(fs::create_dir_all);
     fs::write(out, format!("{}\n", lines.join("\n"))).map_err(io_err)?;
     Ok(format!(
         "bite: merged {} timing records into {}",
@@ -1173,29 +1172,27 @@ pub fn load_config_or_manifest(root: &Path) -> Option<RatchetConfig> {
     let parsed = parse_toml(&text).ok()?;
     let mut cfg = RatchetConfig::default();
     if let Some(groups) = parsed.get("group").and_then(TomlValue::as_array) {
-        for g in groups {
-            if let Some(tbl) = g.as_table() {
-                let name = tbl
-                    .get("name")
-                    .and_then(TomlValue::as_str)
-                    .unwrap_or("guard")
-                    .to_owned();
-                let paths = tbl
-                    .get("paths")
-                    .and_then(TomlValue::as_string_list)
-                    .unwrap_or_default();
-                let mode = tbl
-                    .get("edit")
-                    .and_then(TomlValue::as_str)
-                    .unwrap_or("deny")
-                    .to_owned();
-                cfg.guards.push(GuardConfig {
-                    name,
-                    reason: String::new(),
-                    paths,
-                    mode,
-                });
-            }
+        for tbl in groups.iter().filter_map(TomlValue::as_table) {
+            let name = tbl
+                .get("name")
+                .and_then(TomlValue::as_str)
+                .unwrap_or("guard")
+                .to_owned();
+            let paths = tbl
+                .get("paths")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default();
+            let mode = tbl
+                .get("edit")
+                .and_then(TomlValue::as_str)
+                .unwrap_or("deny")
+                .to_owned();
+            cfg.guards.push(GuardConfig {
+                name,
+                reason: String::new(),
+                paths,
+                mode,
+            });
         }
     }
     cfg.gates.push(GateConfig {
@@ -2875,6 +2872,7 @@ remove = ["src/never-existed.txt"]
             nested_in.join("s1.jsonl"),
             "{\"gate\":\"lint\",\"seconds\":1.0}\n",
         );
+        let _ = fs::write(nested_in.join("ignore.txt"), "skip\n");
         let merged = merge_bite_timings(&dir.join("timings"), &dir.join("nested_out/m.jsonl"));
         assert!(merged.is_ok());
 
@@ -2989,7 +2987,7 @@ remove = ["src/never-existed.txt"]
         let timing_file = dir.join("bite-timing.jsonl");
         let _ = fs::write(
             &timing_file,
-            "{\"gate\":\"lint\",\"bite\":\"b1\",\"seconds\":2.5}\n",
+            "{\"gate\":\"lint\",\"bite\":\"b1\",\"seconds\":2.5}\n{\"gate\":\"bad\"}\n",
         );
         let bites_loaded = load_bites(&dir).unwrap_or_default();
         assert!(super::check_bite_shards(&bites_loaded, 2, Some(&timing_file)).0);
@@ -3126,6 +3124,19 @@ remove = ["src/never-existed.txt"]
             "HEAD",
             &MergeReadyOptions {
                 deep: Some(abs_red.to_string_lossy().into_owned()),
+                ..MergeReadyOptions::default()
+            },
+            &run_exec,
+        );
+        let _ = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions {
+                deep: Some(abs_red.to_string_lossy().into_owned()),
+                fixes_tier2: true,
+                pr_tier2: Some(String::from("green")),
                 ..MergeReadyOptions::default()
             },
             &run_exec,

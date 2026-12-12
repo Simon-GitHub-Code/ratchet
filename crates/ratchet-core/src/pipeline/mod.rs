@@ -38,9 +38,10 @@ pub fn git_with_stdin(root: &Path, args: &[&str], stdin_data: &str) -> Option<St
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    if let Some(mut handle) = child.stdin.take() {
-        let _ = handle.write_all(stdin_data.as_bytes());
-    }
+    let _ = child
+        .stdin
+        .take()
+        .map(|mut handle| handle.write_all(stdin_data.as_bytes()));
     let out = child.wait_with_output().ok()?;
     out.status
         .success()

@@ -211,9 +211,7 @@ pub fn record_question(
         ));
     }
     let log = root.join(QUESTIONS_LOG);
-    if let Some(parent) = log.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = log.parent().map(fs::create_dir_all);
     if !log.is_file() {
         fs::write(&log, format!("{QUESTIONS_HEADER}\n")).map_err(q_io_err)?;
     }
@@ -236,15 +234,15 @@ fn standing_question_keys(root: &Path) -> BTreeSet<String> {
         return BTreeSet::new();
     };
     let section = markdown_section(&agents, "## Standing answers");
-    let mut keys = BTreeSet::new();
-    for line in section.lines() {
-        if let Some(rest) = line.trim().strip_prefix("- `")
-            && let Some((k, _)) = rest.split_once('`')
-        {
-            keys.insert(k.to_owned());
-        }
-    }
-    keys
+    section
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("- `")
+                .and_then(|rest| rest.split_once('`'))
+                .map(|(k, _)| k.to_owned())
+        })
+        .collect()
 }
 
 #[must_use]
@@ -1047,7 +1045,7 @@ mod tests {
         assert!(fs::create_dir_all(dir.join("docs/process")).is_ok());
         assert!(fs::write(
             dir.join("docs/process/binding.md"),
-            "## Recorded outputs\n| Paths | Pattern |\n| --- | --- |\n| `<placeholder>` | `-` |\n| `none: x` | `-` |\n| `snaps/*.snap` | `none` |\n| `tests/*.rs` | `expect_test!` |\n",
+            "## Recorded outputs\n| Paths | Pattern |\n| --- | --- |\n| `<placeholder>` | `-` |\n| , | `-` |\n| `none: x` | `-` |\n| `snaps/*.snap` | `none` |\n| `tests/*.rs` | `expect_test!` |\n",
         ).is_ok());
         assert!(fs::create_dir_all(dir.join("snaps")).is_ok());
         assert!(fs::create_dir_all(dir.join("tests")).is_ok());
@@ -1063,11 +1061,13 @@ mod tests {
         assert!(fs::write(dir.join("snaps/a.snap"), "new\n").is_ok());
         assert!(fs::write(dir.join("snaps/b.snap"), "brand-new\n").is_ok());
         assert!(fs::write(dir.join("tests/new_inline.rs"), "expect_test!(\"x\");\n").is_ok());
+        assert!(fs::write(dir.join("tests/plain_new.rs"), "fn f() {}\n").is_ok());
         assert!(fs::write(dir.join("tests/inline.rs"), "expect_test!(\"b\");\n").is_ok());
         assert!(fs::write(dir.join("other.txt"), "unrelated\n").is_ok());
         let rep = evaluate_expect_outputs(&dir, Some("HEAD"));
         assert!(rep.added.contains(&String::from("snaps/b.snap")));
         assert!(rep.added.contains(&String::from("tests/new_inline.rs")));
+        assert!(!rep.added.contains(&String::from("tests/plain_new.rs")));
         assert!(rep.altered.contains(&String::from("snaps/a.snap")));
         assert!(rep.altered.contains(&String::from("tests/inline.rs")));
         let txt = rep.format_text();
@@ -1083,6 +1083,16 @@ mod tests {
         );
         let rep2 = evaluate_expect_outputs(&dir, Some("HEAD"));
         assert!(rep2.added.contains(&String::from("tests/inline.rs")));
+
+        assert!(
+            fs::write(
+                dir.join("tests/inline.rs"),
+                "expect_test!(\"a\");\nfn helper() {}\n"
+            )
+            .is_ok()
+        );
+        let rep3 = evaluate_expect_outputs(&dir, Some("HEAD"));
+        assert!(!rep3.added.contains(&String::from("tests/inline.rs")));
 
         assert!(fs::write(dir.join("docs/process/binding.md"), "# No table\n").is_ok());
         assert_eq!(parse_expect_output_rules("# No table\n").len(), 0);
@@ -1138,9 +1148,8 @@ mod tests {
                     if let Ok((mut s, _)) = listener.accept() {
                         let _ = s.set_nonblocking(false);
                         let mut b = [0u8; 64];
-                        if let Ok(n) = s.read(&mut b) {
-                            let _ = s.write_all(&b[..n]);
-                        }
+                        let n = s.read(&mut b).unwrap_or(0);
+                        let _ = s.write_all(&b[..n]);
                     } else {
                         thread::sleep(Duration::from_millis(5));
                     }
@@ -1159,6 +1168,7 @@ with socket.create_connection((host, port), timeout=10) as s:
     assert s.recv(16) == b"hello"
 for payload in [
     {"mode": "delay", "delay_ms": 1},
+    {"mode": "close_after_bytes", "max_bytes": 0},
     {"mode": "close_after_bytes", "max_bytes": 10},
     {"mode": "close_after_bytes", "max_bytes": 2},
     {"mode": "reset"},

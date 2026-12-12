@@ -90,15 +90,15 @@ pub fn release_bump(repo: &Path, existing_only: bool) -> Result<String, String> 
     let here = parse_dotted(&version)
         .ok_or_else(|| format!("the version {version} is not dotted numbers"))?;
     let tags = git_run(repo, &["tag", "--list", "v*"]).unwrap_or_default();
-    let mut highest: Option<(Vec<u64>, String)> = None;
-    for tag_name in tags.lines() {
-        if let Some(stripped) = tag_name.strip_prefix('v')
-            && let Some(parsed) = parse_dotted(stripped)
-            && highest.as_ref().is_none_or(|(h, _)| parsed > *h)
-        {
-            highest = Some((parsed, tag_name.to_owned()));
-        }
-    }
+    let highest: Option<(Vec<u64>, String)> = tags
+        .lines()
+        .filter_map(|tag_name| {
+            tag_name
+                .strip_prefix('v')
+                .and_then(parse_dotted)
+                .map(|parsed| (parsed, tag_name.to_owned()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0));
     if let Some((ref high, ref name)) = highest
         && *high > here
     {
@@ -303,12 +303,13 @@ pub fn release_check(
         let head = git_run(repo, &["ls-remote", "--symref", remote, "HEAD"]);
         match (tags, head) {
             (Some(tags_out), Some(head_out)) => {
-                let mut map = BTreeMap::new();
-                for l in tags_out.lines() {
-                    if let Some((sha, name)) = l.split_once('\t') {
-                        map.insert(name.to_owned(), sha.to_owned());
-                    }
-                }
+                let map: BTreeMap<String, String> = tags_out
+                    .lines()
+                    .filter_map(|l| {
+                        l.split_once('\t')
+                            .map(|(s, n)| (n.to_owned(), s.to_owned()))
+                    })
+                    .collect();
                 let sha = map
                     .get(&format!("refs/tags/{tag}^{{}}"))
                     .or_else(|| map.get(&format!("refs/tags/{tag}")))
@@ -481,15 +482,15 @@ fn commits_ahead(root: &Path, base: &str, head: &str) -> Option<Vec<RebaseCommit
         ],
     )
     .unwrap_or_default();
-    let mut out = Vec::new();
-    for entry in log.split('\0').filter(|e| !e.is_empty()) {
-        if let Some((date, msg)) = entry.split_once('\n') {
-            out.push(RebaseCommit {
+    let out: Vec<RebaseCommit> = log
+        .split('\0')
+        .filter_map(|entry| {
+            entry.split_once('\n').map(|(date, msg)| RebaseCommit {
                 author_date: date.to_owned(),
                 message_sha256: sha256_hex(msg.as_bytes()),
-            });
-        }
-    }
+            })
+        })
+        .collect();
     Some(out)
 }
 

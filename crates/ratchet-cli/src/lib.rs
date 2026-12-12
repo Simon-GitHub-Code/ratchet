@@ -798,11 +798,10 @@ fn run_merge_ready_command(
     let report = evaluate_merge_ready_with_options(&cfg, &root, base, head, &opts, executor);
     if let Some(report_path) = opts.report_path.as_deref() {
         let md = report.format_markdown_report(head);
-        if let Some(parent) = report_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = fs::create_dir_all(parent);
-        }
+        let _ = report_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(fs::create_dir_all);
         if let Err(err) = fs::write(report_path, md) {
             let _ = writeln!(stderr, "ratchet merge-ready: {err}");
             return ExitCode::Error;

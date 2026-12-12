@@ -888,23 +888,26 @@ pub fn measure_drift(root: &Path, window: usize) -> DriftReport {
         .filter(|(k, v)| declined.get(k).is_none_or(|d| v > d))
         .collect();
     if !fresh.is_empty() {
-        let mut snippets = Vec::new();
-        for p in report.cochanges.iter().take(2) {
-            if fresh.contains_key(&format!("cochange:{}<->{}", p.first, p.second)) {
-                snippets.push(format!(
+        let mut snippets: Vec<String> = report
+            .cochanges
+            .iter()
+            .take(2)
+            .filter(|p| fresh.contains_key(&format!("cochange:{}<->{}", p.first, p.second)))
+            .map(|p| {
+                format!(
                     "co-change `{}` <-> `{}` ({}/{} PRs)",
                     p.first, p.second, p.count, p.total
-                ));
-            }
-        }
-        for h in report.hotspots.iter().take(2) {
-            if fresh.contains_key(&format!("hotspot:{}", h.path)) {
-                snippets.push(format!(
-                    "hotspot `{}` ({}/{} PRs)",
-                    h.path, h.count, h.total
-                ));
-            }
-        }
+                )
+            })
+            .collect();
+        snippets.extend(
+            report
+                .hotspots
+                .iter()
+                .take(2)
+                .filter(|h| fresh.contains_key(&format!("hotspot:{}", h.path)))
+                .map(|h| format!("hotspot `{}` ({}/{} PRs)", h.path, h.count, h.total)),
+        );
         if let Some(ref c) = report.crowding
             && fresh.contains_key("crowding")
         {
@@ -975,9 +978,7 @@ pub fn decline_drift(root: &Path) -> Result<String, (i32, String)> {
         ));
     }
     let log = root.join(".ratchet/events.tsv");
-    if let Some(parent) = log.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = log.parent().map(fs::create_dir_all);
     if !log.is_file() {
         let _ = fs::write(&log, "date\tevent\tsign\tstatus\n");
     }
@@ -1235,9 +1236,7 @@ pub fn documents_passed(root: &Path) -> Result<String, String> {
         ));
     };
     let dest = root.join(".ratchet/prune-pass");
-    if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = dest.parent().map(fs::create_dir_all);
     fs::write(&dest, format!("{commit}\n")).map_err(rec_io_err)?;
     let short: String = commit.chars().take(12).collect();
     Ok(format!("passed: merges are counted from {short}"))
@@ -1263,9 +1262,11 @@ pub fn documents_expire(root: &Path) -> (bool, Vec<String>) {
                     .unwrap_or(&spec)
                     .to_string_lossy()
                     .into_owned();
-                if fs::remove_file(&spec).is_ok() {
-                    deleted.push(format!("expire: deleted {rel}"));
-                }
+                deleted.extend(
+                    fs::remove_file(&spec)
+                        .ok()
+                        .map(|()| format!("expire: deleted {rel}")),
+                );
             }
         }
     }
@@ -1739,6 +1740,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn records_edge_branches_covered() {
         let dir = temp_dir("rec_edges");
         // Quote helpers: heading without space, list without space, numbered item, short para, dir/non-utf8
@@ -1748,7 +1750,7 @@ mod tests {
         assert_eq!(strip_list_item("2) paren item"), Some("paren item"));
         assert!(!document_holds_quote(
             &QuoteDocument {
-                text: String::from("Short."),
+                text: String::from("#\nShort."),
                 markdown: true,
             },
             "much longer quote than the paragraph holds"
@@ -1764,6 +1766,10 @@ mod tests {
         assert_eq!(
             resolve_quote_record_path("docs/features/x/spec.md"),
             Some("docs/features/x/spec.md")
+        );
+        assert_eq!(
+            resolve_quote_record_path("binding"),
+            Some("docs/process/binding.md")
         );
         assert_eq!(
             resolve_quote_record_path("docs/adr/0001-demo.md"),
@@ -1832,12 +1838,17 @@ mod tests {
         }
         let dr = measure_drift(&drift_repo, 15);
         assert!(dr.cochanges.len() >= 2);
-        // Trigger events.tsv write error in decline_drift
+        // Decline while events.tsv already exists (hits !log.is_file() == false)
+        assert!(decline_drift(&drift_repo).is_ok());
+        // Trigger events.tsv write error in decline_drift after adding a worsening commit
+        let _ = fs::write(drift_repo.join("src/f1.py"), "x = 999\n");
+        git_ok(&drift_repo, &["add", "."]);
+        git_ok(&drift_repo, &["commit", "-q", "-m", "c_worsen"]);
         let _ = fs::remove_file(drift_repo.join(".ratchet/events.tsv"));
         let _ = fs::create_dir_all(drift_repo.join(".ratchet/events.tsv"));
         assert!(decline_drift(&drift_repo).is_err());
 
-        // documents: placeholder row, never prune, no keeping, non-Kind table, plain path citation, stale uncommitted file, passed non-git & write error
+        // documents: placeholder row, empty-paths row, never prune, no keeping, non-Kind table, plain path citation, stale uncommitted file, passed non-git & write error
         let docs_repo = dir.join("docs_e");
         let _ = fs::create_dir_all(docs_repo.join("docs/process"));
         let _ = fs::create_dir_all(docs_repo.join("docs/concepts"));
@@ -1845,12 +1856,12 @@ mod tests {
         git_ok(&docs_repo, &["init", "-q", "-b", "main"]);
         let _ = fs::write(
             docs_repo.join("docs/process/binding.md"),
-            "## Documents\n\n| Kind | Paths | Prune |\n| --- | --- | --- |\n| <skip> | `x` | `pass` |\n| fixed | `docs/fixed.md` | `never` |\n| loose | `docs/concepts/*.md` | `pass` |\n\n| Other | A | B |\n| --- | --- | --- |\n| x | y | z |\n",
+            "## Documents\n\n| Kind | Paths | Prune |\n| --- | --- | --- |\n| <skip> | `x` | `pass` |\n| nopath | none | `pass` |\n| fixed | `docs/fixed.md` | `never` |\n| loose | `docs/concepts/*.md` | `pass` |\n\n| Other | A | B |\n| --- | --- | --- |\n| x | y | z |\n",
         );
         let _ = fs::write(docs_repo.join("src/ok.py"), "x = 1\n");
         let _ = fs::write(
             docs_repo.join("docs/concepts/uncommitted.md"),
-            "# New\nSee `src/ok.py`.\n",
+            "# New\nSee `src/ok.py` and `plainword`.\n",
         );
         git_ok(
             &docs_repo,

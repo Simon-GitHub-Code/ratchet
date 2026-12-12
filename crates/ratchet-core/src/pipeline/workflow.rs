@@ -2252,9 +2252,30 @@ mod tests {
             0
         );
         let no_comp_toml = dir.join("no_comp.toml");
-        let _ = fs::write(&no_comp_toml, "worker_preamble_lines = [\"hi\"]\n");
+        let _ = fs::write(
+            &no_comp_toml,
+            "worker_preamble_files = [\"missing_ignored.md\"]\nworker_preamble_lines = [\"hi\"]\n",
+        );
         assert_eq!(
             load_companion_layer(&no_comp_toml, &dir, false).lines.len(),
+            1
+        );
+        let dup_repo = dir.join("dup_repo");
+        let _ = fs::create_dir_all(&dup_repo);
+        let _ = fs::write(
+            dup_repo.join(CONFIG_FILENAME),
+            "worker_preamble_lines = [\"dup\"]\n",
+        );
+        let dup_home = dir.join("dup_home");
+        let _ = fs::create_dir_all(dup_home.join(".ratchet"));
+        let _ = fs::write(
+            dup_home.join(".ratchet/config.toml"),
+            "worker_preamble_lines = [\"dup\"]\n",
+        );
+        assert_eq!(
+            resolve_companion_config(Some(&dup_repo), Some(&dup_home), &BTreeMap::new())
+                .preamble_lines
+                .len(),
             1
         );
         let no_roles_toml = dir.join("no_roles.toml");
@@ -2302,6 +2323,7 @@ mod tests {
         let _ = fs::create_dir_all(repo.join(".scratch/no_issues_dir"));
         let _ = fs::create_dir_all(repo.join("docs/process"));
         let _ = fs::write(repo.join(".scratch/f/issues/98-bin.md"), [0xffu8, 0xfe]);
+        let _ = fs::write(repo.join(".scratch/f/issues/ignore.txt"), "not md\n");
         let bad_json_plan = dir.join("bad_json_plan.json");
         let _ = fs::write(&bad_json_plan, "{bad");
         assert!(run_split(&repo, "check", "#999", &bad_json_plan).is_err());
@@ -2633,6 +2655,18 @@ mod tests {
         let _ = fs::write(d_repo.join(".gitignore"), ".ratchet/\n");
         git_ok(&d_repo, &["add", "."]);
         git_ok(&d_repo, &["commit", "-q", "-m", "init"]);
+        // Non-fast route on clean repo with no drift proposal
+        assert_eq!(
+            run_route(
+                &d_repo,
+                &RouteOptions {
+                    fast: false,
+                    ..RouteOptions::default()
+                }
+            )
+            .0,
+            0
+        );
 
         // Missing refs on open/quarantine/close/split/update/unknown
         for act in ["open", "quarantine", "close", "split", "update", "bogus"] {
