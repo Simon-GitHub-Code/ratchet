@@ -53,8 +53,9 @@ fn parse_truthy_env(val: Option<&str>) -> bool {
 
 #[must_use]
 pub fn gate_cache_bypassed() -> bool {
-    parse_truthy_env(std::env::var("CI").ok().as_deref())
-        || parse_truthy_env(std::env::var("RATCHET_NO_GATE_CACHE").ok().as_deref())
+    let ci = parse_truthy_env(std::env::var("CI").ok().as_deref());
+    let no_cache = parse_truthy_env(std::env::var("RATCHET_NO_GATE_CACHE").ok().as_deref());
+    ci || no_cache
 }
 
 #[must_use]
@@ -260,6 +261,24 @@ fn digest_entry(
     Some(format!("F:{digest}"))
 }
 
+fn append_entries_digest(
+    entries: &[(String, PathBuf)],
+    prior_stat: &BTreeMap<String, FileStatEntry>,
+    next_stat: &mut BTreeMap<String, FileStatEntry>,
+    now_ns: i128,
+    racy_i128: i128,
+    buf: &mut Vec<u8>,
+) {
+    for (rel, full) in entries {
+        if let Some(token) = digest_entry(rel, full, prior_stat, next_stat, now_ns, racy_i128) {
+            buf.extend_from_slice(rel.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(token.as_bytes());
+            buf.push(0);
+        }
+    }
+}
+
 fn compute_inputs_digest_at(
     root: &Path,
     specs: &[String],
@@ -279,16 +298,14 @@ fn compute_inputs_digest_at(
             buf.extend_from_slice(b"M\0");
             continue;
         }
-        for (rel, full) in entries {
-            if let Some(token) =
-                digest_entry(&rel, &full, prior_stat, &mut next_stat, now_ns, racy_i128)
-            {
-                buf.extend_from_slice(rel.as_bytes());
-                buf.push(0);
-                buf.extend_from_slice(token.as_bytes());
-                buf.push(0);
-            }
-        }
+        append_entries_digest(
+            &entries,
+            prior_stat,
+            &mut next_stat,
+            now_ns,
+            racy_i128,
+            &mut buf,
+        );
     }
     (sha256_hex(&buf), next_stat)
 }
@@ -356,6 +373,14 @@ fn compute_fingerprint(
     sha256_hex(format_sorted_json_pretty(&body).as_bytes())
 }
 
+fn read_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut r) = pipe {
+        let _ = r.read_to_end(&mut buf);
+    }
+    buf
+}
+
 fn run_streaming_capture(
     command: &[String],
     cwd: &Path,
@@ -381,20 +406,8 @@ fn run_streaming_capture(
     };
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
-    let t_out = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = out_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let t_err = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = err_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let t_out = thread::spawn(move || read_pipe(out_pipe));
+    let t_err = thread::spawn(move || read_pipe(err_pipe));
     let out_all = t_out.join().unwrap_or_default();
     let err_all = t_err.join().unwrap_or_default();
     let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
@@ -561,7 +574,10 @@ mod tests {
             ("src", vec![String::from(".rs"), String::from(".toml")])
         );
         assert_eq!(safe_cache_filename("lint/fast"), "lint_fast.json");
+        assert_eq!(safe_cache_filename("a//b"), "a_b.json");
         assert_eq!(safe_cache_filename("..."), "gate.json");
+        assert_eq!(read_pipe::<&[u8]>(None), Vec::<u8>::new());
+        write_cache_atomic(Path::new("/"), &JsonValue::Null);
         assert!(!parse_truthy_env(None));
         assert!(!parse_truthy_env(Some("0")));
         assert!(parse_truthy_env(Some("1")));
@@ -623,17 +639,16 @@ mod tests {
         );
         assert!(dir.join(DEFAULT_CACHE_DIR).join("lint.json").is_file());
 
-        assert!(
-            digest_entry(
-                "missing",
-                &dir.join("missing"),
-                &BTreeMap::new(),
-                &mut BTreeMap::new(),
-                0,
-                0
-            )
-            .is_none()
+        let mut empty_buf = Vec::new();
+        append_entries_digest(
+            &[(String::from("missing"), dir.join("missing"))],
+            &BTreeMap::new(),
+            &mut BTreeMap::new(),
+            0,
+            0,
+            &mut empty_buf,
         );
+        assert_eq!(empty_buf, Vec::<u8>::new());
         // Seed a valid stat entry so load_prior_stat, serialize_stat_entries, and stat-hit path are covered
         assert!(
             fs::symlink_metadata(dir.join("src/a.rs")).is_ok_and(|meta| {
@@ -707,6 +722,20 @@ mod tests {
         );
         assert_eq!(String::from_utf8_lossy(&out).trim(), "ok-out");
         assert_eq!(String::from_utf8_lossy(&err).trim(), "ok-err");
+
+        // Hit with empty stdout & stderr and unwritable report path
+        let mut quiet_opts = opts.clone();
+        quiet_opts.key = String::from("quiet");
+        quiet_opts.command = vec![String::from("true")];
+        quiet_opts.report = Some(PathBuf::from("/"));
+        assert_eq!(
+            run_gate_cache_with_bypass(&quiet_opts, false, &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            run_gate_cache_with_bypass(&quiet_opts, false, &mut out, &mut err),
+            0
+        );
 
         // Failing command removes cache
         let mut bad_opts = opts.clone();

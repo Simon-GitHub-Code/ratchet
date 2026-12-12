@@ -282,6 +282,12 @@ fn read_chunked_body(reader: &mut dyn BufRead) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
+fn write_stdin<W: Write>(stdin: Option<W>, data: &[u8]) {
+    if let Some(mut w) = stdin {
+        let _ = w.write_all(data);
+    }
+}
+
 fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     let out = Command::new("gzip")
         .arg("-dc")
@@ -290,9 +296,7 @@ fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .and_then(|mut child| {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(data);
-            }
+            write_stdin(child.stdin.take(), data);
             child.wait_with_output()
         });
     match out {
@@ -301,7 +305,7 @@ fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+fn write_http_response(mut stream: &TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -311,16 +315,14 @@ fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str,
     let _ = stream.flush();
 }
 
-fn handle_sink_connection(mut stream: TcpStream, state: &Arc<Mutex<SinkState>>) {
+fn handle_sink_connection(stream: &TcpStream, state: &Arc<Mutex<SinkState>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    if let Ok(cloned) = stream.try_clone() {
-        handle_sink_stream(&mut stream, BufReader::new(cloned), state);
-    }
+    handle_sink_stream(stream, BufReader::new(stream), state);
 }
 
 fn handle_sink_stream(
-    stream: &mut TcpStream,
-    mut reader: BufReader<TcpStream>,
+    stream: &TcpStream,
+    mut reader: BufReader<&TcpStream>,
     state: &Arc<Mutex<SinkState>>,
 ) {
     let mut req_line = String::new();
@@ -469,7 +471,7 @@ pub fn run_telemetry_sink(opts: &TelemetrySinkOptions) -> TelemetrySinkOutcome {
                 Ok((stream, _)) => {
                     let st = Arc::clone(&state_bg);
                     let _ = stream.set_nonblocking(false);
-                    handle_sink_connection(stream, &st);
+                    handle_sink_connection(&stream, &st);
                 }
                 Err(_) => {
                     thread::sleep(Duration::from_millis(10));
@@ -647,11 +649,8 @@ fn read_stamps(root: &Path) -> Vec<(String, JsonValue)> {
 }
 
 fn write_stamps(root: &Path, pairs: Vec<(String, JsonValue)>) {
-    let path = root.join(RUN_TIME_FILE);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, JsonValue::Object(pairs).to_json());
+    let _ = fs::create_dir_all(root.join(".ratchet"));
+    let _ = fs::write(root.join(RUN_TIME_FILE), JsonValue::Object(pairs).to_json());
 }
 
 fn now_utc_iso() -> String {
@@ -917,9 +916,7 @@ fn run_criteria_digest_with_git(
             );
         }
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&text);
-    }
+    write_stdin(child.stdin.take(), &text);
     let (ok, stdout, code) = child
         .wait_with_output()
         .map_or((false, Vec::new(), 1), |o| {
@@ -1104,10 +1101,9 @@ pub fn record_merge_verdict(root: &Path, head: &str, raw_json: &str) -> (i32, St
     fields.retain(|(k, _)| k != "schema" && k != "tree");
     fields.push((String::from("schema"), JsonValue::U64(VERDICT_SCHEMA)));
     fields.push((String::from("tree"), JsonValue::Str(tree.clone())));
-    let target = root.join(&record_rel);
-    if let Some(parent) = target.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let dir = root.join("docs/features").join(&slug);
+    let _ = fs::create_dir_all(&dir);
+    let target = dir.join("verdict.json");
     let rendered = format!(
         "{}\n",
         format_sorted_json_pretty(&JsonValue::Object(fields))
@@ -1175,9 +1171,11 @@ mod tests {
     }
 
     fn sample_proto_export(service: &str, records: usize) -> Vec<u8> {
-        let any_val = pb_len_field(1, service.as_bytes());
+        let mut any_val = pb_len_field(1, service.as_bytes());
+        any_val.extend(pb_len_field(9, b"ign"));
         let mut kv = pb_len_field(1, b"service.name");
         kv.extend(pb_len_field(2, &any_val));
+        kv.extend(pb_len_field(9, b"ign"));
         let mut res = pb_len_field(9, b"ignored");
         res.extend(pb_len_field(1, &kv));
         let mut scope = Vec::new();
@@ -1212,6 +1210,10 @@ mod tests {
         );
         assert_eq!(proto_blocks(&no_svc), Ok(vec![(None, 0)]));
         assert!(proto_blocks(&[0x80]).is_err());
+        let long_varint = [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+        ];
+        assert_eq!(decode_varint(&long_varint, 0), Ok((0, 11)));
         assert!(proto_blocks(&[(1 << 3) | 2, 10, 1]).is_err());
         assert!(proto_blocks(&[(1 << 3) | 3]).is_err());
 
@@ -1259,22 +1261,24 @@ mod tests {
             let bg = Arc::clone(&shared);
             let srv = thread::spawn(move || {
                 for _ in 0..10 {
-                    if let Ok((stream, _)) = listener.accept() {
-                        handle_sink_connection(stream, &bg);
-                    }
+                    let _ = listener
+                        .accept()
+                        .map(|(stream, _)| handle_sink_connection(&stream, &bg));
                 }
             });
             let send_raw = |raw: &[u8]| -> String {
                 let mut resp = String::new();
-                if let Ok(mut s) = TcpStream::connect(addr) {
+                let _ = TcpStream::connect(addr).map(|mut s| {
                     let _ = s.write_all(raw);
                     let _ = s.shutdown(std::net::Shutdown::Write);
                     let _ = s.read_to_string(&mut resp);
-                }
+                });
                 resp
             };
             assert_eq!(send_raw(b""), "");
-            assert!(send_raw(b"GET /v1/traces HTTP/1.1\r\nHost: x").contains("405"));
+            assert!(
+                send_raw(b"GET /v1/traces HTTP/1.1\r\nBadHeaderNoColon\r\nHost: x").contains("405")
+            );
             assert!(send_raw(b"GET /v1/traces HTTP/1.1\r\n\r\n").contains("405"));
             assert!(
                 send_raw(b"POST /v1/nope HTTP/1.1\r\nContent-Length: 0\r\n\r\n").contains("404")
@@ -1310,13 +1314,12 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .and_then(|mut c| {
-                    if let Some(mut stdin) = c.stdin.take() {
-                        let _ = stdin.write_all(br#"{"resourceLogs":[]}"#);
-                    }
+                    write_stdin(c.stdin.take(), br#"{"resourceLogs":[]}"#);
                     c.wait_with_output()
                 })
                 .map(|o| o.stdout)
                 .unwrap_or_default();
+            write_stdin::<Vec<u8>>(None, b"");
             let mut req_gz = format!(
                 "POST /v1/logs HTTP/1.1\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
                 gz_bytes.len()
@@ -1424,7 +1427,7 @@ mod tests {
 
         let _ = fs::write(
             dir.join("justfile"),
-            "tier0_tree := \"lint\"\ntier0_gates := tier0_tree + tier0_tree + \" fmt\"\ntier1_gates := 'test'\n",
+            "# comment\ntier0_tree := \"lint\"\ntier0_gates := tier0_tree + tier0_tree + unknown_ref + \" fmt\"\ntier1_gates := 'test'\n\ncheck:\n    echo ok\n",
         );
         assert!(run_time_line(&dir).contains("check did not run"));
 
@@ -1524,6 +1527,8 @@ mod tests {
         let (ok_code, ok_msg) = record_merge_verdict(&dir, "HEAD", payload);
         assert_eq!(ok_code, 0, "{ok_msg}");
         assert!(ok_msg.contains("docs/features/prune-comments/verdict.json certifies tree"));
+        let (ok_code2, _) = record_merge_verdict(&dir, "HEAD", payload);
+        assert_eq!(ok_code2, 0);
         let written = fs::read_to_string(dir.join("docs/features/prune-comments/verdict.json"))
             .unwrap_or_default();
         assert!(written.starts_with(

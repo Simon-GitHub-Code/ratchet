@@ -230,9 +230,10 @@ mod tests {
         assert_eq!(bad.none_cell(&BTreeSet::new()), "none");
 
         let custom = parse_catalogue(
-            "# comment\n[types]\nbeta = \"b\"\nalpha = \"a\"\n\n[other]\nkey = \"v\"\n\n[[question]]\nno_name = 1\n\n[[question]]\nname = \"q1\"\napplies-to = [\"beta\"]\n",
+            "# comment\n[types]\n\"\" = \"ignored\"\nbad_type = 123\nbeta = \"b\"\nalpha = \"a\"\n\n[architecture]\n\"code:a\" = \"desc\"\nbad_arch = 123\n\n[other]\nkey = \"v\"\n\n[[question]]\nno_name = 1\n\n[[question]]\nname = \"q1\"\napplies-to = [\"beta\"]\n",
         );
-        assert_eq!(custom.known_type_names(), vec!["beta", "alpha"]);
+        assert_eq!(custom.known_type_names(), vec!["beta", "alpha", ""]);
+        assert_eq!(custom.architecture.len(), 1);
         assert_eq!(custom.narrowed.len(), 1);
         assert_eq!(custom.narrowed[0].name, "q1");
 

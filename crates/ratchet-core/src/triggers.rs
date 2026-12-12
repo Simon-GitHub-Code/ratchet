@@ -2059,7 +2059,7 @@ ignored
             dir.join("docs/adr/0002-deployed.md"),
             concat!(
                 "# ADR 0002\n",
-                "- Architecture review: `life:deployed`\n",
+                "- Architecture review: `life:deployed`, , \n",
                 "- Outcome: changes\n",
                 "- Decided: 2026-01-01\n\n",
                 "## Considered options\n",
