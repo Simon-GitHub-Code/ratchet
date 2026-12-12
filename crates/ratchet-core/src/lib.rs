@@ -14,6 +14,7 @@ pub mod json;
 pub mod migrate;
 pub mod owed;
 pub mod packs;
+pub mod quality_ops;
 pub mod runner;
 pub mod shadow;
 pub mod telemetry;

@@ -3,6 +3,7 @@ mod conformance_cmd;
 mod daemon_cli;
 mod formal_deep_cli;
 mod gate_cmd;
+mod quality_cmd;
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -76,6 +77,7 @@ Commands:
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
   formal <init|check|trace|dst|trace-check|policy|refine|conservation> [...]  Run executable formal verification and DST
+  quality <subcommand> [args...]           Run coverage, mutation, high-assurance, holdout, universe, and smoke engines
   stats [--repo <r>] [--dir <d>] [--since-days <n>] [--record-json <j>] [--json]  Show or record telemetry stats
   fleet [--root <d>...] [--host <h>...] [--versions-dir <d>] [--config <p>] [--json]  Scan local and configured remote repos
   version [--json]                         Print CLI version and target
@@ -2173,6 +2175,9 @@ pub fn run_in_dir(
             attest_cmd::run_attest_command(rest, cwd, executor, stdout, stderr)
         }
         ["formal", rest @ ..] => run_formal_command(rest, cwd, executor, stdout, stderr),
+        ["quality", rest @ ..] => {
+            quality_cmd::run_quality_command(rest, cwd, stdin, stdout, stderr)
+        }
         ["stats", rest @ ..] => run_stats_command(rest, cwd, stdout, stderr),
         ["fleet", rest @ ..] => run_fleet_command(rest, cwd, executor, stdout, stderr),
         ["daemon", rest @ ..] => daemon_cli::run_daemon_command(rest, cwd, stdout, stderr),
