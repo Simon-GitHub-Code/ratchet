@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use ratchet_core::ExitCode;
 use ratchet_core::conformance::{check_incidents, run_conformance};
 use ratchet_core::owed::read_ledger;
-use ratchet_core::triggers::scan_repo_triggers;
+use ratchet_core::triggers::{format_owed_reviews_json, scan_owed_reviews, scan_repo_triggers};
 use ratchet_core::upgrade::{UpgradeOptions, run_upgrade};
 
 fn write_out(stdout: &mut dyn Write, text: &str, trailing_newline: bool) -> ExitCode {
@@ -37,6 +37,7 @@ pub fn run_triggers_command(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let mut json_mode = false;
+    let mut reviews_mode = false;
     let mut root = cwd.to_path_buf();
     let mut i = 0;
     while i < args.len() {
@@ -45,8 +46,18 @@ pub fn run_triggers_command(
                 json_mode = true;
                 i += 1;
             }
+            "--reviews" => {
+                reviews_mode = true;
+                i += 1;
+            }
             "--count" => {
                 i += 1;
+            }
+            "--base" => {
+                if next_flag_value(args, i, "triggers", "--base", stderr).is_none() {
+                    return ExitCode::Usage;
+                }
+                i += 2;
             }
             "--root" => {
                 let Some(val) = next_flag_value(args, i, "triggers", "--root", stderr) else {
@@ -60,6 +71,10 @@ pub fn run_triggers_command(
                 return ExitCode::Usage;
             }
         }
+    }
+    if reviews_mode {
+        let owed = scan_owed_reviews(&root);
+        return write_out(stdout, &format_owed_reviews_json(&owed), true);
     }
     let report = scan_repo_triggers(&root);
     if json_mode {
@@ -76,6 +91,7 @@ pub fn run_owed_command(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let mut fill_first = false;
+    let mut comments_mode = false;
     let mut json_mode = false;
     let mut root = cwd.to_path_buf();
     let mut i = 0;
@@ -83,6 +99,10 @@ pub fn run_owed_command(
         match args[i] {
             "--fill-first" => {
                 fill_first = true;
+                i += 1;
+            }
+            "--comments" => {
+                comments_mode = true;
                 i += 1;
             }
             "--json" => {
@@ -103,6 +123,16 @@ pub fn run_owed_command(
         }
     }
     let ledger = read_ledger(&root);
+    if comments_mode {
+        if json_mode {
+            let filtered = ratchet_core::owed::Ledger {
+                entries: ledger.comments_ordered(),
+                problems: ledger.problems.clone(),
+            };
+            return write_out(stdout, &filtered.to_json(false, &[]), true);
+        }
+        return write_out(stdout, &ledger.format_comments(), false);
+    }
     let waiting = if ledger.entries.is_empty() {
         Vec::new()
     } else {
@@ -314,6 +344,21 @@ mod tests {
             ExitCode::Ok
         );
         assert!(parse_json(&String::from_utf8_lossy(&out)).is_ok());
+        out.clear();
+        assert_eq!(
+            run_triggers_command(
+                &["--reviews", "--base", "main", "--root", &dir_str],
+                &dir,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Ok
+        );
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "[]");
+        assert_eq!(
+            run_triggers_command(&["--base"], &dir, &mut out, &mut err),
+            ExitCode::Usage
+        );
 
         out.clear();
         assert_eq!(
@@ -323,15 +368,35 @@ mod tests {
         assert!(
             write_ledger(
                 &dir,
-                &[OwedEntry::new(
-                    "signs",
-                    "docs/process/binding.md",
-                    "p",
-                    "0.29.0"
-                )]
+                &[
+                    OwedEntry::new("signs", "docs/process/binding.md", "p", "0.29.0"),
+                    OwedEntry::new("comments", "src/a.rs", "prose", "0.29.0"),
+                ]
             )
             .is_ok()
         );
+        out.clear();
+        assert_eq!(
+            run_owed_command(
+                &["--comments", "--root", &dir_str],
+                &dir,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Ok
+        );
+        assert_eq!(String::from_utf8_lossy(&out), "src/a.rs\tprose\n");
+        out.clear();
+        assert_eq!(
+            run_owed_command(
+                &["--comments", "--json", "--root", &dir_str],
+                &dir,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Ok
+        );
+        assert!(parse_json(&String::from_utf8_lossy(&out)).is_ok());
         out.clear();
         assert_eq!(
             run_owed_command(&["--fill-first"], &dir, &mut out, &mut err),
@@ -349,7 +414,7 @@ mod tests {
             run_owed_command(&[], &dir, &mut out, &mut err),
             ExitCode::Ok
         );
-        assert!(String::from_utf8_lossy(&out).contains("1 thing this project owes"));
+        assert!(String::from_utf8_lossy(&out).contains("2 things this project owes"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -62,15 +62,15 @@ Commands:
   daemon <start|stop|status|workspace|invalidate>  Manage local ratchetd gate daemon
   tui [--once] [--json] [--no-ansi]        Render live gate, ceiling, cache, owed, guard TUI
   bite [--self] [--changed] [--gate <n>...] [--shard <k/n>] [--shard-check [n]] [--timing <p>] [--merge-timing <d> --out <p>] [--list] [gates...]  Run or list quality/bites.toml proofs
-  merge-ready [--base <r>] [--head <r>] [--target <b>] [--current] [--tier1 <s>] [--deep <p|s>] [--report <p>] [--attestation <p>] [--attestation-pubkey <p>] [--require-attestation] [--json]  Check merge policy, guards, and review attestation
+  merge-ready [record] [--root <d>] [--base <r>] [--head <r>] [--target <b>] [--current] [--tier1 <s>] [--deep <p|s>] [--report <p>] [--attestation <p>] [--attestation-pubkey <p>] [--require-attestation] [--json]  Check merge policy, guards, and review attestation, or record a review verdict
   attest <keygen|review-sign|generate|verify|report> [...]  Manage out-of-band review attestations and assurance certificates
   watch-ci [--branch <b>] [--repo <r>]     Inspect or watch CI runs via gh
-  ci <subcommand> [...]                    Run CI orchestration helpers (jobs, budget, forge-runs, already-proven, cache-restore, report, red-gates, changed, with-service)
+  ci <subcommand> [...]                    Run CI orchestration helpers (jobs, budget, forge-runs, already-proven, cache-restore, gate-cache, report, red-gates, changed, with-service)
   next                                     Recommend the single next repository action
-  audit [--json]                           Validate ratchet.toml, guards, and bites
+  audit [--root <d>] [--json]              Validate ratchet.toml, guards, and bites
   conformance [--incidents] [--json]       Audit method conformance, bites, workflows, and incidents
-  triggers [--count] [--json]              Scan repository code:* capability triggers
-  owed [--fill-first] [--json]             Inspect and prioritize quality/owed.toml ledger
+  triggers [--count] [--reviews] [--json]  Scan repository code:* capability triggers or owed architecture reviews
+  owed [--fill-first] [--comments] [--json]  Inspect and prioritize quality/owed.toml ledger
   upgrade [--apply] [--version <v>] [--ref <sha>] [--json]  Upgrade Ratchet pins, workflows, and owed ledger
   doctor [--json]                          Check environment and configuration health
   status [--json]                          Show concise repository ratchet status
@@ -101,6 +101,11 @@ Commands:
   adr-renumber <from> <to> [--file <p>]    Renumber an ADR and update its citations
   drift [--window <n>] [--json]            Measure structural drift (co-change, hotspots, crowding)
   release <bump|check|publish-check> [...] Manage release tags, verification, and publish checks
+  publish-check <start.json> [--root <d>] [--before-resume]  Verify a pipeline run published nothing unauthorised
+  telemetry-sink --service <n> [--require <csv>] [--wait <s>] [--port <p>] -- <cmd...>  Capture local OTLP exports and verify service signals
+  application-types [<type>...]            List application types or narrowed method questions
+  run-time <start|end|line> [--root <d>]   Stamp or report pipeline run time and check counts
+  criteria-digest <heading> [<file>]       Compute the git blob digest of a criteria section
   stats [--repo <r>] [--dir <d>] [--since-days <n>] [--record-json <j>] [--json]  Show or record telemetry stats
   fleet [--root <d>...] [--host <h>...] [--versions-dir <d>] [--config <p>] [--json]  Scan local and configured remote repos
   version [--json]                         Print CLI version and target
@@ -638,14 +643,82 @@ fn run_bite_command(
     }
 }
 
+fn run_merge_ready_record_command(
+    args: &[&str],
+    cwd: &Path,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut root = cwd.to_path_buf();
+    let mut head = "HEAD";
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet merge-ready record: --root requires a directory"
+                    );
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                if args.get(i + 1).is_none() {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet merge-ready record: --base requires a value"
+                    );
+                    return ExitCode::Usage;
+                }
+                i += 2;
+            }
+            "--head" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet merge-ready record: --head requires a value"
+                    );
+                    return ExitCode::Usage;
+                };
+                head = *val;
+                i += 2;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet merge-ready record: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let mut raw = String::new();
+    let _ = stdin.read_to_string(&mut raw);
+    let (code, msg) = ratchet_core::pipeline::parity::record_merge_verdict(&root, head, &raw);
+    let _ = writeln!(stdout, "{msg}");
+    if code == 0 {
+        ExitCode::Ok
+    } else {
+        ExitCode::Error
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_merge_ready_command(
     args: &[&str],
     cwd: &Path,
     executor: &dyn CommandExecutor,
+    stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
+    if let Some((&"record", rest)) = args.split_first() {
+        return run_merge_ready_record_command(rest, cwd, stdin, stdout, stderr);
+    }
     let mut root = cwd.to_path_buf();
     let mut base = "main";
     let mut head = "HEAD";
@@ -890,10 +963,30 @@ fn run_audit_command(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let Some(json_mode) = parse_json_flag_only("audit", args, stderr) else {
-        return ExitCode::Usage;
-    };
-    let report = run_audit(cwd);
+    let mut root = cwd.to_path_buf();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet audit: --root requires a directory");
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet audit: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let report = run_audit(&root);
     if json_mode {
         let _ = write_line(stdout, &report.to_json());
     } else {
@@ -2457,7 +2550,9 @@ pub fn run_in_dir(
         ["check-deep", rest @ ..] => run_check_command(rest, &["2"], cwd, executor, stdout, stderr),
         ["gate", rest @ ..] => gate_cmd::run_gate_command(rest, cwd, stdout, stderr),
         ["bite", rest @ ..] => run_bite_command(rest, cwd, executor, stdout, stderr),
-        ["merge-ready", rest @ ..] => run_merge_ready_command(rest, cwd, executor, stdout, stderr),
+        ["merge-ready", rest @ ..] => {
+            run_merge_ready_command(rest, cwd, executor, stdin, stdout, stderr)
+        }
         ["watch-ci", rest @ ..] => run_watch_ci_command(rest, cwd, executor, stdout, stderr),
         ["ci", rest @ ..] => ci_cmd::run_ci_command(rest, cwd, stdin, stdout, stderr),
         ["next"] => write_text(stdout, &recommend_next(cwd).format_text()),
@@ -2512,6 +2607,19 @@ pub fn run_in_dir(
         }
         ["drift", rest @ ..] => pipeline_cmd::run_drift_command(rest, cwd, stdout, stderr),
         ["release", rest @ ..] => pipeline_cmd::run_release_command(rest, cwd, stdout, stderr),
+        ["publish-check", rest @ ..] => {
+            pipeline_cmd::run_publish_check_command(rest, cwd, stdout, stderr)
+        }
+        ["telemetry-sink", rest @ ..] => {
+            pipeline_cmd::run_telemetry_sink_command(rest, cwd, stdout, stderr)
+        }
+        ["application-types", rest @ ..] => {
+            pipeline_cmd::run_application_types_command(rest, stdout, stderr)
+        }
+        ["run-time", rest @ ..] => pipeline_cmd::run_run_time_command(rest, cwd, stdout, stderr),
+        ["criteria-digest", rest @ ..] => {
+            pipeline_cmd::run_criteria_digest_command(rest, cwd, stdin, stdout, stderr)
+        }
         ["stats", rest @ ..] => run_stats_command(rest, cwd, stdout, stderr),
         ["fleet", rest @ ..] => run_fleet_command(rest, cwd, executor, stdout, stderr),
         ["daemon", rest @ ..] => daemon_cli::run_daemon_command(rest, cwd, stdout, stderr),
@@ -5822,6 +5930,89 @@ expect = "ERR"
             &ok_exec,
         );
         assert_eq!(mr_w_err, ExitCode::Error);
+
+        // Top-level dispatch for new parity commands + audit --root + merge-ready record
+        assert_eq!(
+            invoke_dir(&["audit", "--root"], &dir, &ok_exec).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["audit", "--root", &ds, "--json"], &dir, &ok_exec).0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke_dir(&["application-types", "cli"], &dir, &ok_exec).0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke_dir(&["run-time", "line", "--root", &ds], &dir, &ok_exec).0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke_dir(&["publish-check"], &dir, &ok_exec).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["telemetry-sink"], &dir, &ok_exec).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["criteria-digest"], &dir, &ok_exec).0,
+            ExitCode::Usage
+        );
+        for bad_rec in [
+            &["merge-ready", "record", "--root"][..],
+            &["merge-ready", "record", "--base"][..],
+            &["merge-ready", "record", "--head"][..],
+            &["merge-ready", "record", "--bad"][..],
+        ] {
+            assert_eq!(invoke_dir(bad_rec, &dir, &ok_exec).0, ExitCode::Usage);
+        }
+        let rec_repo = temp_workspace("mr-rec");
+        let rec_ds = rec_repo.to_string_lossy().into_owned();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &rec_ds, "init", "-q", "-b", "main"])
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status();
+        let _ = fs::write(rec_repo.join("a.txt"), "hi\n");
+        let _ = std::process::Command::new("git")
+            .args(["-C", &rec_ds, "add", "-A"])
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &rec_ds, "commit", "-q", "-m", "init"])
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status();
+        let (rec_bad, _, _) = invoke_stdin(
+            &[
+                "merge-ready",
+                "record",
+                "--root",
+                &rec_ds,
+                "--base",
+                "main",
+                "--head",
+                "HEAD",
+            ],
+            "not-json",
+        );
+        assert_eq!(rec_bad, ExitCode::Error);
+        let (rec_ok, rec_out, _) = invoke_stdin(
+            &["merge-ready", "record", "--root", &rec_ds],
+            r#"{"slug":"prune-comments","verdict":"approve","unresolved":[],"openQuestions":[]}"#,
+        );
+        assert_eq!(rec_ok, ExitCode::Ok, "{rec_out}");
+        assert!(
+            rec_repo
+                .join("docs/features/prune-comments/verdict.json")
+                .is_file()
+        );
+        let _ = fs::remove_dir_all(&rec_repo);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod application_types;
 pub mod attest;
 pub mod ci_ops;
 pub mod config;
@@ -65,6 +66,7 @@ pub enum ExitCode {
     Ok = 0,
     Error = 1,
     Usage = 2,
+    Unjudged = 3,
 }
 
 impl ExitCode {
@@ -103,13 +105,20 @@ mod tests {
 
     #[test]
     fn exit_code_conversions_and_traits() {
-        let codes = [ExitCode::Ok, ExitCode::Error, ExitCode::Usage];
+        let codes = [
+            ExitCode::Ok,
+            ExitCode::Error,
+            ExitCode::Usage,
+            ExitCode::Unjudged,
+        ];
         assert_eq!(codes[0].as_u8(), 0);
         assert_eq!(codes[1].as_u8(), 1);
         assert_eq!(codes[2].as_u8(), 2);
+        assert_eq!(codes[3].as_u8(), 3);
         assert_eq!(codes[0].as_i32(), 0);
         assert_eq!(codes[1].as_i32(), 1);
         assert_eq!(codes[2].as_i32(), 2);
+        assert_eq!(codes[3].as_i32(), 3);
         let cloned = codes[1];
         assert_eq!(cloned, ExitCode::Error);
         assert_ne!(cloned, ExitCode::Ok);

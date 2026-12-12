@@ -231,6 +231,27 @@ impl Ledger {
     }
 
     #[must_use]
+    pub fn comments_ordered(&self) -> Vec<OwedEntry> {
+        let mut items: Vec<OwedEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.rule == COMMENTS_RULE)
+            .cloned()
+            .collect();
+        items.sort();
+        items
+    }
+
+    #[must_use]
+    pub fn format_comments(&self) -> String {
+        let mut out = String::new();
+        for entry in self.comments_ordered() {
+            let _ = writeln!(out, "{}\t{}", entry.path, entry.problem);
+        }
+        out
+    }
+
+    #[must_use]
     pub fn format_fill_first(&self) -> String {
         let mut out = String::new();
         for entry in self.fill_first_ordered() {
@@ -582,6 +603,14 @@ since = "0.29.0"
         let fill_text = ledger.format_fill_first();
         assert!(fill_text.contains("tier0\tsigns\t"));
         assert!(fill_text.contains("bites\tbites\t"));
+        assert_eq!(ledger.format_comments(), "");
+        let with_comment = parse_ledger(
+            "[[owed]]\nrule = \"comments\"\npath = \"src/b.rs\"\nproblem = \"p2\"\nsince = \"0.29.0\"\n\n[[owed]]\nrule = \"comments\"\npath = \"src/a.rs\"\nproblem = \"p1\"\nsince = \"0.29.0\"\n",
+        );
+        assert_eq!(
+            with_comment.format_comments(),
+            "src/a.rs\tp1\nsrc/b.rs\tp2\n"
+        );
 
         let summary = ledger
             .summary(&[String::from("mutation")])

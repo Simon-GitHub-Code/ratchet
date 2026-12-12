@@ -13,6 +13,7 @@ use ratchet_core::ci_ops::{
     parse_service_url, record_already_proven, run_budget, run_cache_restore, run_changed,
     run_ci_job, run_shared_report, run_with_service, select_already_proven, shape_ci_jobs,
 };
+use ratchet_core::pipeline::gate_cache::{DEFAULT_CACHE_DIR, GateCacheOptions, run_gate_cache};
 
 const fn map_exit(code: i32) -> ExitCode {
     match code {
@@ -1266,6 +1267,85 @@ fn run_with_service_cmd(args: &[&str], cwd: &Path, stderr: &mut dyn Write) -> Ex
     map_exit(outcome.exit_code)
 }
 
+fn run_gate_cache_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let (flag_args, command) = split_dash_dash(args);
+    let mut root = cwd.to_path_buf();
+    let mut key: Option<String> = None;
+    let mut cache_dir_opt: Option<PathBuf> = None;
+    let mut report_opt: Option<PathBuf> = None;
+    let mut inputs = Vec::new();
+    let mut env_vars = Vec::new();
+    let mut version_cmds = Vec::new();
+    let mut i = 0;
+    while i < flag_args.len() {
+        let (flag, inline) = split_opt(flag_args[i]);
+        let res: Result<(), ExitCode> = match flag {
+            "--key" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| key = Some(v.to_owned())),
+            "--root" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| root = PathBuf::from(v)),
+            "--cache-dir" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| cache_dir_opt = Some(PathBuf::from(v))),
+            "--report" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| report_opt = Some(PathBuf::from(v))),
+            "--input" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| inputs.push(v.to_owned())),
+            "--env" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| env_vars.push(v.to_owned())),
+            "--version-cmd" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| version_cmds.push(v.to_owned())),
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet ci gate-cache: unexpected argument '{other}'"
+                );
+                Err(ExitCode::Usage)
+            }
+        };
+        if let Err(code) = res {
+            return code;
+        }
+    }
+    let Some(key) = key else {
+        let _ = writeln!(stderr, "ratchet ci gate-cache: --key is required");
+        return ExitCode::Usage;
+    };
+    let command = command.unwrap_or_default();
+    if command.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "ratchet ci gate-cache: no command: give the command after '--'"
+        );
+        return ExitCode::Usage;
+    }
+    let cache_dir = match cache_dir_opt {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => root.join(p),
+        None => root.join(DEFAULT_CACHE_DIR),
+    };
+    let report = report_opt.map(|p| if p.is_absolute() { p } else { root.join(p) });
+    let code = run_gate_cache(
+        &GateCacheOptions {
+            root,
+            cache_dir,
+            key,
+            inputs,
+            env_vars,
+            version_cmds,
+            report,
+            command,
+        },
+        stdout,
+        stderr,
+    );
+    map_exit(code)
+}
+
 pub fn run_ci_command(
     args: &[&str],
     cwd: &Path,
@@ -1283,6 +1363,7 @@ pub fn run_ci_command(
         ["forge-runs", rest @ ..] => run_forge_runs_cmd(rest, cwd, stdin, stdout, stderr),
         ["already-proven", rest @ ..] => run_already_proven_cmd(rest, cwd, stdin, stdout, stderr),
         ["cache-restore", rest @ ..] => run_cache_restore_cmd(rest, cwd, stdout, stderr),
+        ["gate-cache", rest @ ..] => run_gate_cache_cmd(rest, cwd, stdout, stderr),
         ["report", rest @ ..] => run_report_cmd(rest, cwd, stdout, stderr),
         ["red-gates", rest @ ..] => run_red_gates_cmd(rest, stdout, stderr),
         ["changed", rest @ ..] => run_changed_cmd(rest, cwd, stdout, stderr),
@@ -2074,10 +2155,60 @@ mod tests {
             (&["with-service", "--root"], "", ExitCode::Usage),
             (&["with-service", "--timeout", "bad"], "", ExitCode::Usage),
             (&["with-service", "--bad"], "", ExitCode::Usage),
+            (&["gate-cache"], "", ExitCode::Usage),
+            (&["gate-cache", "--key"], "", ExitCode::Usage),
+            (&["gate-cache", "--key", "k"], "", ExitCode::Usage),
+            (&["gate-cache", "--bad"], "", ExitCode::Usage),
         ];
         for &(argv, input, expected) in cases {
             assert_eq!(run_ci(argv, &dir, input).0, expected);
         }
+        let abs_cache = dir.join("abs-cache").to_string_lossy().into_owned();
+        let abs_rep = dir.join("abs-rep.jsonl").to_string_lossy().into_owned();
+        let (gc_ok, gc_out, _) = run_ci(
+            &[
+                "gate-cache",
+                "--key",
+                "demo",
+                "--root",
+                &dir.to_string_lossy(),
+                "--cache-dir",
+                &abs_cache,
+                "--report",
+                &abs_rep,
+                "--input",
+                "missing",
+                "--env",
+                "PATH",
+                "--version-cmd",
+                "true",
+                "--",
+                "echo",
+                "cached-hi",
+            ],
+            &dir,
+            "",
+        );
+        assert_eq!(gc_ok, ExitCode::Ok);
+        assert!(gc_out.contains("cached-hi"));
+        let (gc_rel, _, _) = run_ci(
+            &[
+                "gate-cache",
+                "--key",
+                "demo2",
+                "--cache-dir",
+                "rel-cache",
+                "--report",
+                "rel.jsonl",
+                "--",
+                "true",
+            ],
+            &dir,
+            "",
+        );
+        assert_eq!(gc_rel, ExitCode::Ok);
+        let (gc_def, _, _) = run_ci(&["gate-cache", "--key", "demo3", "--", "true"], &dir, "");
+        assert_eq!(gc_def, ExitCode::Ok);
         let _ = fs::remove_dir_all(&dir);
     }
 }

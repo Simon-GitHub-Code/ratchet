@@ -1,8 +1,14 @@
-use std::io::Write;
+use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use ratchet_core::ExitCode;
+use ratchet_core::application_types::load_catalogue;
 use ratchet_core::json::JsonValue;
+use ratchet_core::pipeline::parity::{
+    TELEMETRY_SIGNALS, TelemetrySinkOptions, run_criteria_digest, run_telemetry_sink,
+    run_time_line, stamp_run_end, stamp_run_start,
+};
 use ratchet_core::pipeline::records::{
     DRIFT_DEFAULT_WINDOW, documents_cited, documents_expire, documents_passed,
     documents_prunable_line, documents_stale, measure_drift, run_adr_renumber, run_plugin_pin,
@@ -24,6 +30,7 @@ const fn map_exit(code: i32) -> ExitCode {
     match code {
         0 => ExitCode::Ok,
         2 => ExitCode::Usage,
+        3 => ExitCode::Unjudged,
         _ => ExitCode::Error,
     }
 }
@@ -708,54 +715,302 @@ pub fn run_release_command(
             }
             if ok { ExitCode::Ok } else { ExitCode::Error }
         }
-        "publish-check" => {
-            let mut start: Option<PathBuf> = None;
-            let mut root = cwd.to_path_buf();
-            let mut before_resume = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i] {
-                    "--root" => {
-                        match take_val(rest, &mut i, "release publish-check", "--root", stderr) {
-                            Ok(v) => root = PathBuf::from(v),
-                            Err(c) => return c,
-                        }
-                    }
-                    "--before-resume" => {
-                        before_resume = true;
-                        i += 1;
-                    }
-                    other if !other.starts_with('-') && start.is_none() => {
-                        start = Some(PathBuf::from(other));
-                        i += 1;
-                    }
-                    other => {
-                        let _ = writeln!(
-                            stderr,
-                            "ratchet release publish-check: unexpected argument '{other}'"
-                        );
-                        return ExitCode::Usage;
-                    }
-                }
-            }
-            let Some(sp) = start else {
-                let _ = writeln!(
-                    stderr,
-                    "ratchet release publish-check: missing <start.json>"
-                );
-                return ExitCode::Usage;
-            };
-            let (code, lines) = run_publish_check(&sp, &root, before_resume);
-            for l in lines {
-                let _ = writeln!(stdout, "{l}");
-            }
-            map_exit(code)
-        }
+        "publish-check" => run_publish_check_command(rest, cwd, stdout, stderr),
         other => {
             let _ = writeln!(stderr, "ratchet release: unknown subcommand '{other}'");
             ExitCode::Usage
         }
     }
+}
+
+pub fn run_publish_check_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut start: Option<PathBuf> = None;
+    let mut root = cwd.to_path_buf();
+    let mut before_resume = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => match take_val(args, &mut i, "publish-check", "--root", stderr) {
+                Ok(v) => root = PathBuf::from(v),
+                Err(c) => return c,
+            },
+            "--before-resume" => {
+                before_resume = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && start.is_none() => {
+                start = Some(PathBuf::from(other));
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet publish-check: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let Some(sp) = start else {
+        let _ = writeln!(stderr, "ratchet publish-check: missing <start.json>");
+        return ExitCode::Usage;
+    };
+    let (code, lines) = run_publish_check(&sp, &root, before_resume);
+    for l in lines {
+        let _ = writeln!(stdout, "{l}");
+    }
+    map_exit(code)
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn run_telemetry_sink_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let split = args.iter().position(|&a| a == "--").unwrap_or(args.len());
+    let flag_args = &args[..split];
+    let command: Vec<String> = args
+        .get(split + 1..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let mut service: Option<String> = None;
+    let mut require_raw = String::from("traces,metrics,logs");
+    let mut wait_secs = 10.0_f64;
+    let mut port = 0_u16;
+    let mut telemetry_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < flag_args.len() {
+        match flag_args[i] {
+            "--service" => match take_val(flag_args, &mut i, "telemetry-sink", "--service", stderr)
+            {
+                Ok(v) => service = Some(v.to_owned()),
+                Err(c) => return c,
+            },
+            "--require" => match take_val(flag_args, &mut i, "telemetry-sink", "--require", stderr)
+            {
+                Ok(v) => v.clone_into(&mut require_raw),
+                Err(c) => return c,
+            },
+            "--wait" => match take_val(flag_args, &mut i, "telemetry-sink", "--wait", stderr) {
+                Ok(v) => match v.parse::<f64>() {
+                    Ok(w) if w.is_finite() && w >= 0.0 => wait_secs = w,
+                    _ => {
+                        let _ = writeln!(stderr, "ratchet telemetry-sink: invalid --wait '{v}'");
+                        return ExitCode::Usage;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--port" => match take_val(flag_args, &mut i, "telemetry-sink", "--port", stderr) {
+                Ok(v) => {
+                    if let Ok(p) = v.parse::<u16>() {
+                        port = p;
+                    } else {
+                        let _ = writeln!(stderr, "ratchet telemetry-sink: invalid --port '{v}'");
+                        return ExitCode::Usage;
+                    }
+                }
+                Err(c) => return c,
+            },
+            "--telemetry-dir" => {
+                match take_val(
+                    flag_args,
+                    &mut i,
+                    "telemetry-sink",
+                    "--telemetry-dir",
+                    stderr,
+                ) {
+                    Ok(v) => telemetry_dir = Some(PathBuf::from(v)),
+                    Err(c) => return c,
+                }
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet telemetry-sink: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let Some(service) = service else {
+        let _ = writeln!(stderr, "ratchet telemetry-sink: --service is required");
+        return ExitCode::Usage;
+    };
+    let required: Vec<String> = require_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if required.is_empty()
+        || required
+            .iter()
+            .any(|s| !TELEMETRY_SIGNALS.contains(&s.as_str()))
+        || command.is_empty()
+    {
+        let _ = writeln!(
+            stderr,
+            "ratchet telemetry-sink: needs signals from traces,metrics,logs and a command after --"
+        );
+        return ExitCode::Usage;
+    }
+    let outcome = run_telemetry_sink(&TelemetrySinkOptions {
+        service,
+        require: required,
+        wait_secs,
+        port,
+        telemetry_dir,
+        command,
+        cwd: cwd.to_path_buf(),
+    });
+    for line in &outcome.lines {
+        let _ = writeln!(stdout, "{line}");
+    }
+    map_exit(outcome.exit_code)
+}
+
+pub fn run_application_types_command(
+    args: &[&str],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if let Some(bad) = args.iter().find(|a| a.starts_with('-')) {
+        let _ = writeln!(
+            stderr,
+            "ratchet application-types: unexpected argument '{bad}'"
+        );
+        return ExitCode::Usage;
+    }
+    let cat = load_catalogue();
+    match cat.evaluate_types(args) {
+        Ok(lines) => {
+            for line in lines {
+                let _ = writeln!(stdout, "{line}");
+            }
+            ExitCode::Ok
+        }
+        Err(msg) => {
+            let _ = writeln!(stdout, "{msg}");
+            ExitCode::Usage
+        }
+    }
+}
+
+pub fn run_run_time_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut action: Option<&str> = None;
+    let mut root = cwd.to_path_buf();
+    let mut branch: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => match take_val(args, &mut i, "run-time", "--root", stderr) {
+                Ok(v) => root = PathBuf::from(v),
+                Err(c) => return c,
+            },
+            "--branch" => match take_val(args, &mut i, "run-time", "--branch", stderr) {
+                Ok(v) => branch = Some(v),
+                Err(c) => return c,
+            },
+            act @ ("start" | "end" | "line") if action.is_none() => {
+                action = Some(act);
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet run-time: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    match action {
+        Some("start") => {
+            stamp_run_start(&root, branch);
+            ExitCode::Ok
+        }
+        Some("end") => {
+            stamp_run_end(&root);
+            ExitCode::Ok
+        }
+        Some("line") => {
+            let _ = writeln!(stdout, "{}", run_time_line(&root));
+            ExitCode::Ok
+        }
+        _ => {
+            let _ = writeln!(stderr, "ratchet run-time: expected start|end|line");
+            ExitCode::Usage
+        }
+    }
+}
+
+pub fn run_criteria_digest_command(
+    args: &[&str],
+    cwd: &Path,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut pos: Vec<&str> = Vec::new();
+    for &arg in args {
+        if arg.starts_with('-') {
+            let _ = writeln!(
+                stderr,
+                "ratchet criteria-digest: unexpected argument '{arg}'"
+            );
+            return ExitCode::Usage;
+        }
+        pos.push(arg);
+    }
+    if pos.is_empty() || pos.len() > 2 {
+        let _ = writeln!(
+            stderr,
+            "ratchet criteria-digest: requires <heading> [<file>]"
+        );
+        return ExitCode::Usage;
+    }
+    let heading = pos[0];
+    let (source, body) = if let Some(&file_arg) = pos.get(1) {
+        let path = PathBuf::from(file_arg);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        };
+        match fs::read(&resolved) {
+            Ok(bytes) => (file_arg.to_owned(), bytes),
+            Err(err) => {
+                let _ = writeln!(stderr, "criteria digest: {file_arg} cannot be read: {err}");
+                return ExitCode::Usage;
+            }
+        }
+    } else {
+        let mut buf = Vec::new();
+        if let Err(err) = stdin.read_to_end(&mut buf) {
+            let _ = writeln!(stderr, "criteria digest: stdin cannot be read: {err}");
+            return ExitCode::Usage;
+        }
+        (String::from("stdin"), buf)
+    };
+    let (code, digest, err_msg) = run_criteria_digest(heading, &body, &source, cwd);
+    if let Some(msg) = err_msg {
+        let _ = writeln!(stderr, "{msg}");
+    } else {
+        let _ = stdout.write_all(&digest);
+    }
+    map_exit(code)
 }
 
 pub fn run_companions_command(
@@ -1950,6 +2205,176 @@ mod tests {
             call(|o, e| run_documents_command(&["passed", "--root", &nongit_s], &nongit, o, e));
         assert_eq!(passed_code, ExitCode::Error);
         let _ = fs::remove_dir_all(&nongit);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cli_parity_commands_cover_telemetry_app_types_runtime_criteria_and_publish_check() {
+        struct BadReader;
+        impl std::io::Read for BadReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        let dir = temp_dir("parity");
+        git_ok(&dir, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(dir.join("README.md"), "# Demo\n");
+        git_ok(&dir, &["add", "-A"]);
+        git_ok(&dir, &["commit", "-q", "-m", "init"]);
+        let ds = dir.to_string_lossy().into_owned();
+
+        // telemetry-sink usage & error paths
+        for bad in [
+            &[][..],
+            &["--service"],
+            &["--require"],
+            &["--wait"],
+            &["--wait", "bad"],
+            &["--port"],
+            &["--port", "bad"],
+            &["--telemetry-dir"],
+            &["--bogus"],
+            &["--service", "s", "--require", "nope", "--", "true"],
+            &["--service", "s"],
+        ] {
+            assert_eq!(
+                call(|o, e| run_telemetry_sink_command(bad, &dir, o, e)).0,
+                ExitCode::Usage,
+                "bad telemetry-sink: {bad:?}"
+            );
+        }
+        let tdir = dir.join("tel").to_string_lossy().into_owned();
+        let (ts_fail, ts_out, _) = call(|o, e| {
+            run_telemetry_sink_command(
+                &[
+                    "--service",
+                    "svc",
+                    "--require",
+                    "traces",
+                    "--wait",
+                    "0",
+                    "--port",
+                    "0",
+                    "--telemetry-dir",
+                    &tdir,
+                    "--",
+                    "true",
+                ],
+                &dir,
+                o,
+                e,
+            )
+        });
+        assert_eq!(ts_fail, ExitCode::Error);
+        assert!(ts_out.contains("nothing arrived"));
+
+        // application-types
+        let (at_all, at_out, _) = call(|o, e| run_application_types_command(&[], o, e));
+        assert_eq!(at_all, ExitCode::Ok);
+        assert!(at_out.contains("service:"));
+        let (at_cli, at_cli_out, _) = call(|o, e| run_application_types_command(&["cli"], o, e));
+        assert_eq!(at_cli, ExitCode::Ok);
+        assert!(at_cli_out.contains("starts and answers: applies"));
+        assert_eq!(
+            call(|o, e| run_application_types_command(&["--bad"], o, e)).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            call(|o, e| run_application_types_command(&["bogus"], o, e)).0,
+            ExitCode::Usage
+        );
+
+        // run-time
+        for bad in [&[][..], &["--root"], &["--branch"], &["--bad"], &["nope"]] {
+            assert_eq!(
+                call(|o, e| run_run_time_command(bad, &dir, o, e)).0,
+                ExitCode::Usage
+            );
+        }
+        assert_eq!(
+            call(|o, e| run_run_time_command(
+                &["start", "--root", &ds, "--branch", "feat/x"],
+                &dir,
+                o,
+                e
+            ))
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            call(|o, e| run_run_time_command(&["end", "--root", &ds], &dir, o, e)).0,
+            ExitCode::Ok
+        );
+        let (rt_c, rt_o, _) =
+            call(|o, e| run_run_time_command(&["line", "--root", &ds], &dir, o, e));
+        assert_eq!(rt_c, ExitCode::Ok);
+        assert!(rt_o.contains("run time:"));
+
+        // criteria-digest (file, absolute file, stdin, missing heading, errors)
+        let body_path = dir.join("spec.md");
+        let _ = fs::write(&body_path, "## Criteria\n- pass\n");
+        let abs_spec = body_path.to_string_lossy().into_owned();
+        let mut empty = std::io::empty();
+        for bad in [&[][..], &["--bad"], &["## A", "f1", "f2"]] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run_criteria_digest_command(bad, &dir, &mut empty, &mut out, &mut err),
+                ExitCode::Usage
+            );
+        }
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_criteria_digest_command(
+                &["## Criteria", "spec.md"],
+                &dir,
+                &mut empty,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Ok
+        );
+        assert_eq!(String::from_utf8_lossy(&out).trim().len(), 40);
+        out.clear();
+        assert_eq!(
+            run_criteria_digest_command(
+                &["## Criteria", &abs_spec],
+                &dir,
+                &mut empty,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Ok
+        );
+        assert_eq!(
+            run_criteria_digest_command(
+                &["## Criteria", "no-such.md"],
+                &dir,
+                &mut empty,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Usage
+        );
+        let mut cursor = std::io::Cursor::new(b"## Criteria\n- pass\n");
+        out.clear();
+        assert_eq!(
+            run_criteria_digest_command(&["## Criteria"], &dir, &mut cursor, &mut out, &mut err),
+            ExitCode::Ok
+        );
+        let mut cursor2 = std::io::Cursor::new(b"## Other\n- x\n");
+        assert_eq!(
+            run_criteria_digest_command(&["## Missing"], &dir, &mut cursor2, &mut out, &mut err),
+            ExitCode::Unjudged
+        );
+        let mut bad_r = BadReader;
+        assert_eq!(
+            run_criteria_digest_command(&["## Criteria"], &dir, &mut bad_r, &mut out, &mut err),
+            ExitCode::Usage
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

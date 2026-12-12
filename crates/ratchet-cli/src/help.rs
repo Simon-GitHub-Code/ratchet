@@ -28,8 +28,13 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "merge-ready",
-        "[--root <d>] [--base <r>] [--head <r>] [--target <b>] [--current] [--tier1 <s>] [--tier2 <s>|--deep <p|s>] [--pr-tier2 <s>] [--fixes-tier2] [--report <p>] [--attestation <p>] [--attestation-pubkey <p|hex>] [--attestation-dir <d>] [--require-attestation] [--json]",
+        "[record] [--root <d>] [--base <r>] [--head <r>] [--target <b>] [--current] [--tier1 <s>] [--tier2 <s>|--deep <p|s>] [--pr-tier2 <s>] [--fixes-tier2] [--report <p>] [--attestation <p>] [--attestation-pubkey <p|hex>] [--attestation-dir <d>] [--require-attestation] [--json]",
         "Check merge policy, guard paths, records, and review attestation for a change",
+    ),
+    (
+        "merge-ready record",
+        "[--root <d>] [--base <r>] [--head <r>]",
+        "Read a verdict JSON object from stdin, stamp HEAD's tree, and write docs/features/<slug>/verdict.json",
     ),
     (
         "attest",
@@ -137,6 +142,11 @@ pub const ENTRIES: &[Entry] = &[
         "Measure restored cache bytes and record cache-restore timing JSONL",
     ),
     (
+        "ci gate-cache",
+        "--key <k> [--root <dir>] [--cache-dir <dir>] [--report <jsonl>] [--input <spec>...] [--env <var>...] [--version-cmd <cmd>...] -- <cmd...>",
+        "Cache green gate outputs by input file digests, env vars, and tool versions",
+    ),
+    (
         "ci report",
         "<name> [--reader <recipe>] [--produce <cmd>] [--path <p>] [--reuse-tree] [--input <glob>...] [--root <dir>]",
         "Coordinate single-run shared report production with file locking",
@@ -159,7 +169,7 @@ pub const ENTRIES: &[Entry] = &[
     ("next", "", "Recommend the single next repository action"),
     (
         "audit",
-        "[--json]",
+        "[--root <d>] [--json]",
         "Validate ratchet.toml, guards, and bites",
     ),
     (
@@ -169,12 +179,12 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "triggers",
-        "[--root <d>] [--count] [--json]",
-        "Scan repository code:* capability triggers",
+        "[--root <d>] [--base <r>] [--count] [--reviews] [--json]",
+        "Scan repository code:* capability triggers or owed architecture reviews",
     ),
     (
         "owed",
-        "[--root <d>] [--fill-first] [--json]",
+        "[--root <d>] [--fill-first] [--comments] [--json]",
         "Inspect and prioritize the quality/owed.toml ledger",
     ),
     (
@@ -409,7 +419,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "quality load-smoke",
-        "--url <spec>... [--concurrency <n>] [--requests <n>] [--seconds <f>] [--min-requests <n>] [--timeout <f>] [--json]",
+        "[--url <spec>...] [--ready <url>] [--health-only] [--until-stopped] [--concurrency <n>] [--requests <n>] [--seconds <f>] [--min-requests <n>] [--timeout <f>] [--json]",
         "Send concurrent requests to a booted deliverable and require zero errors",
     ),
     (
@@ -516,6 +526,46 @@ pub const ENTRIES: &[Entry] = &[
         "release publish-check",
         "<start.json> [--root <d>] [--before-resume]",
         "Check that a pipeline run published only what it may",
+    ),
+    (
+        "publish-check",
+        "<start.json> [--root <d>] [--before-resume]",
+        "Check that a pipeline run published only what it may",
+    ),
+    (
+        "telemetry-sink",
+        "--service <name> [--require <csv>] [--wait <secs>] [--port <p>] [--telemetry-dir <d>] -- <cmd...>",
+        "Run a command with a local OTLP HTTP sink and verify required signals arrive for the service",
+    ),
+    (
+        "application-types",
+        "[<type>...]",
+        "List application types or print which narrowed method questions apply",
+    ),
+    (
+        "run-time",
+        "<start|end|line> [--root <d>] [--branch <b>]",
+        "Stamp or report pipeline run time and check counts",
+    ),
+    (
+        "run-time start",
+        "[--root <d>] [--branch <b>]",
+        "Stamp the start time of a pipeline run in .ratchet/run-time.json",
+    ),
+    (
+        "run-time end",
+        "[--root <d>]",
+        "Stamp the end time of a pipeline run in .ratchet/run-time.json",
+    ),
+    (
+        "run-time line",
+        "[--root <d>]",
+        "Print the formatted run-time and check-count summary line",
+    ),
+    (
+        "criteria-digest",
+        "<heading> [<file>]",
+        "Compute the git blob digest of a markdown criteria section from a file or stdin",
     ),
     (
         "stats",

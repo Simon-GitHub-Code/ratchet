@@ -6504,6 +6504,80 @@ fn send_http_probe(target: &LoadTarget, timeout: Duration) -> Result<(f64, u16),
     Ok((elapsed, status))
 }
 
+#[must_use]
+pub fn same_url_place(a: &str, b: &str) -> bool {
+    let split = |u: &str| -> (String, String, String) {
+        let rest = u
+            .strip_prefix("http://")
+            .or_else(|| u.strip_prefix("https://"))
+            .unwrap_or(u);
+        let (netloc, after_host) = rest
+            .find(['/', '?'])
+            .map_or((rest, ""), |i| (&rest[..i], &rest[i..]));
+        let (path_raw, query) = after_host
+            .split_once('?')
+            .map_or((after_host, ""), |(p, q)| (p, q));
+        let path = if path_raw.is_empty() { "/" } else { path_raw };
+        (netloc.to_owned(), path.to_owned(), query.to_owned())
+    };
+    split(a) == split(b)
+}
+
+/// Resolve load-smoke targets enforcing the readiness-only guard unless `--health-only` is set.
+///
+/// # Errors
+/// Returns `(is_usage, message)` when no target can be resolved or when every target is the
+/// readiness URL without `--health-only`.
+pub fn resolve_load_smoke_targets(
+    urls: Vec<LoadTarget>,
+    ready: Option<&LoadTarget>,
+    health_only: bool,
+) -> Result<(Vec<LoadTarget>, Option<String>), (bool, String)> {
+    let targets = if !urls.is_empty() {
+        urls
+    } else if health_only {
+        if let Some(r) = ready {
+            vec![r.clone()]
+        } else {
+            return Err((
+                true,
+                String::from(
+                    "ratchet quality load-smoke: --health-only requires --ready or RATCHET_READY",
+                ),
+            ));
+        }
+    } else {
+        return Err((
+            true,
+            String::from(
+                "ratchet quality load-smoke: name a --url per route, or --health-only while readiness is the only route",
+            ),
+        ));
+    };
+    if let Some(ready_target) = ready
+        && targets
+            .iter()
+            .all(|t| same_url_place(&t.url, &ready_target.url))
+    {
+        if health_only {
+            return Ok((
+                targets,
+                Some(String::from(
+                    "load-smoke: health only: readiness is the one route requested (--health-only); name the first real route here when it lands",
+                )),
+            ));
+        }
+        return Err((
+            false,
+            format!(
+                "every --url is the readiness URL {}: the smoke overlaps no request a user makes; add a --url per route worth overlapping, or pass --health-only while readiness is the service's only route",
+                ready_target.url
+            ),
+        ));
+    }
+    Ok((targets, None))
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadSmokeOptions {
     pub targets: Vec<LoadTarget>,
@@ -8199,6 +8273,39 @@ fn test_panic() {
         let _ = srv.join();
         assert!(ok_smoke.ok);
         assert!(ok_smoke.format_text().contains("load-smoke: green"));
+
+        assert!(same_url_place(
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080/"
+        ));
+        assert!(same_url_place(
+            "https://127.0.0.1:8443/api?k=1",
+            "https://127.0.0.1:8443/api?k=1"
+        ));
+        assert!(!same_url_place(
+            "http://127.0.0.1:8080/health",
+            "http://127.0.0.1:8080/api"
+        ));
+        let ready_t = parse_load_target("http://127.0.0.1:8080/health").ok();
+        let api_t = parse_load_target("http://127.0.0.1:8080/api").ok();
+        assert!(resolve_load_smoke_targets(Vec::new(), None, false).is_err());
+        assert!(resolve_load_smoke_targets(Vec::new(), None, true).is_err());
+        assert!(
+            resolve_load_smoke_targets(Vec::new(), ready_t.as_ref(), true)
+                .is_ok_and(|(ts, note)| ts.len() == 1 && note.is_some())
+        );
+        assert!(
+            resolve_load_smoke_targets(
+                ready_t.clone().into_iter().collect(),
+                ready_t.as_ref(),
+                false
+            )
+            .is_err_and(|(is_usage, msg)| !is_usage && msg.contains("--health-only"))
+        );
+        assert!(
+            resolve_load_smoke_targets(api_t.into_iter().collect(), ready_t.as_ref(), false)
+                .is_ok_and(|(ts, note)| ts.len() == 1 && note.is_none())
+        );
 
         let fuzz_lister = run_parser_fuzz(
             &root,
