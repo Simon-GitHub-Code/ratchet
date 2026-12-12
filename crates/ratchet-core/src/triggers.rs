@@ -1,0 +1,1865 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use crate::config::glob_matches;
+use crate::json::JsonValue;
+
+pub const BINDING_REL: &str = "docs/process/binding.md";
+const TRIGGERS_HEADING: &str = "## Triggers";
+const GATES_HEADING: &str = "## Gates";
+const SHOWN_INSTANCES: usize = 5;
+
+const IGNORED_WALK_DIRS: [&str; 7] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".ratchet",
+    "dist",
+];
+
+pub const KNOWN_CODE_KINDS: [&str; 22] = [
+    "source",
+    "entry-point",
+    "listener",
+    "outbound-call",
+    "config-read",
+    "stored-format",
+    "public-interface",
+    "untrusted-input",
+    "user-interface",
+    "container",
+    "dependency",
+    "concurrency",
+    "doc-example",
+    "flag",
+    "layer",
+    "formal-model",
+    "state-machine",
+    "scheduled-work",
+    "access-control",
+    "exact-quantity",
+    "auth",
+    "money",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerKind {
+    pub name: String,
+    pub paths: Vec<String>,
+    pub pattern: Option<String>,
+    pub never: String,
+}
+
+impl TriggerKind {
+    #[must_use]
+    pub fn matches_path(&self, path: &str) -> bool {
+        self.paths.iter().any(|glob| glob_matches(glob, path))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingGateRow {
+    pub question: String,
+    pub tool: String,
+    pub tier: String,
+    pub threshold_source: String,
+    pub command: String,
+}
+
+impl BindingGateRow {
+    #[must_use]
+    pub fn gate(&self) -> &str {
+        let mut parts = self.command.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some("just"), Some(recipe)) => recipe,
+            (Some(first), _) => self.command.split_whitespace().last().unwrap_or(first),
+            (None, _) => "",
+        }
+    }
+
+    #[must_use]
+    pub fn later_trigger(&self) -> Option<&str> {
+        let stripped = self.tool.trim().trim_matches('`').trim();
+        stripped.strip_prefix("later:").map(str::trim)
+    }
+
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        let stripped = self.tool.trim().trim_matches('`').trim();
+        stripped == "none"
+            || stripped.starts_with("none:")
+            || stripped.starts_with("none ")
+            || stripped.starts_with("none,")
+            || stripped.starts_with("none;")
+            || stripped.starts_with("none-")
+    }
+
+    #[must_use]
+    pub fn is_shipped(&self) -> bool {
+        let trimmed = self.tool.trim();
+        trimmed.starts_with("`ratchet` plugin `") && trimmed.ends_with('`')
+    }
+
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        !self.tool.trim().is_empty()
+            && !self.is_none()
+            && self.later_trigger().is_none()
+            && !self.is_shipped()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerMatch {
+    pub name: String,
+    pub count: usize,
+    pub never: String,
+    pub instances: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedTrigger {
+    pub question: String,
+    pub trigger: String,
+    pub name: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggersReport {
+    pub source: String,
+    pub kinds: Vec<TriggerMatch>,
+    pub owed: Vec<OwedTrigger>,
+    pub problems: Vec<String>,
+}
+
+impl TriggersReport {
+    #[must_use]
+    pub fn fired_code_kinds(&self) -> BTreeSet<String> {
+        self.kinds
+            .iter()
+            .filter(|k| k.count > 0)
+            .map(|k| k.name.clone())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let kinds = self
+            .kinds
+            .iter()
+            .map(|k| {
+                JsonValue::Object(vec![
+                    (String::from("name"), JsonValue::Str(k.name.clone())),
+                    (String::from("count"), JsonValue::U64(k.count as u64)),
+                    (String::from("fired"), JsonValue::Bool(k.count > 0)),
+                    (String::from("never"), JsonValue::Str(k.never.clone())),
+                    (
+                        String::from("instances"),
+                        JsonValue::Array(
+                            k.instances
+                                .iter()
+                                .take(SHOWN_INSTANCES)
+                                .cloned()
+                                .map(JsonValue::Str)
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        let owed = self
+            .owed
+            .iter()
+            .map(|o| {
+                JsonValue::Object(vec![
+                    (String::from("question"), JsonValue::Str(o.question.clone())),
+                    (String::from("trigger"), JsonValue::Str(o.trigger.clone())),
+                    (String::from("name"), JsonValue::Str(o.name.clone())),
+                    (String::from("count"), JsonValue::U64(o.count as u64)),
+                ])
+            })
+            .collect();
+        let problems = self.problems.iter().cloned().map(JsonValue::Str).collect();
+        JsonValue::Object(vec![
+            (String::from("source"), JsonValue::Str(self.source.clone())),
+            (String::from("kinds"), JsonValue::Array(kinds)),
+            (String::from("owed"), JsonValue::Array(owed)),
+            (String::from("problems"), JsonValue::Array(problems)),
+        ])
+        .to_json()
+    }
+
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        for problem in &self.problems {
+            let _ = writeln!(out, "triggers: {problem}");
+        }
+        for kind in &self.kinds {
+            if !kind.never.is_empty() {
+                let _ = writeln!(out, "{}: none: {}", kind.name, kind.never);
+            } else if kind.instances.is_empty() {
+                let _ = writeln!(out, "{}: 0", kind.name);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{}: {} ({})",
+                    kind.name,
+                    kind.count,
+                    format_listing(&kind.instances)
+                );
+            }
+        }
+        for owed in &self.owed {
+            let _ = writeln!(
+                out,
+                "owed: {} (trigger: {}, {}={})",
+                owed.question, owed.trigger, owed.name, owed.count
+            );
+        }
+        out
+    }
+}
+
+#[must_use]
+pub fn format_listing(items: &[String]) -> String {
+    let shown: Vec<&str> = items
+        .iter()
+        .take(SHOWN_INSTANCES)
+        .map(String::as_str)
+        .collect();
+    if items.len() > SHOWN_INSTANCES {
+        format!(
+            "{} and {} more",
+            shown.join(", "),
+            items.len() - SHOWN_INSTANCES
+        )
+    } else {
+        shown.join(", ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerExpr {
+    Always,
+    Code(String),
+    Life(String),
+    And(Vec<Self>),
+    Or(Vec<Self>),
+}
+
+/// Parse a Ratchet boolean trigger expression supporting `and`, `or`, parentheses, `always`,
+/// `code:<kind>`, and `life:<event>`.
+///
+/// # Errors
+/// Returns a descriptive error string when the expression is empty, malformed, or has unbalanced
+/// parentheses.
+pub fn parse_trigger_expr(input: &str) -> Result<TriggerExpr, String> {
+    let tokens = tokenize_trigger_expr(input)?;
+    if tokens.is_empty() {
+        return Err(String::from("empty trigger expression"));
+    }
+    let mut pos = 0;
+    let expr = parse_or_expr(&tokens, &mut pos)?;
+    if pos != tokens.len() {
+        return Err(format!(
+            "unexpected token '{}' in trigger expression",
+            tokens[pos]
+        ));
+    }
+    Ok(expr)
+}
+
+fn tokenize_trigger_expr(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in input.chars() {
+        if ch == '(' || ch == ')' {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            tokens.push(ch.to_string());
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    if tokens.iter().any(|t| t.contains('`')) {
+        return Err(String::from("unexpected backtick in trigger expression"));
+    }
+    Ok(tokens)
+}
+
+fn parse_or_expr(tokens: &[String], pos: &mut usize) -> Result<TriggerExpr, String> {
+    let mut items = vec![parse_and_expr(tokens, pos)?];
+    while *pos < tokens.len() && tokens[*pos] == "or" {
+        *pos += 1;
+        items.push(parse_and_expr(tokens, pos)?);
+    }
+    if items.len() == 1 {
+        Ok(items.remove(0))
+    } else {
+        Ok(TriggerExpr::Or(items))
+    }
+}
+
+fn parse_and_expr(tokens: &[String], pos: &mut usize) -> Result<TriggerExpr, String> {
+    let mut items = vec![parse_primary_expr(tokens, pos)?];
+    while *pos < tokens.len() && tokens[*pos] == "and" {
+        *pos += 1;
+        items.push(parse_primary_expr(tokens, pos)?);
+    }
+    if items.len() == 1 {
+        Ok(items.remove(0))
+    } else {
+        Ok(TriggerExpr::And(items))
+    }
+}
+
+fn parse_primary_expr(tokens: &[String], pos: &mut usize) -> Result<TriggerExpr, String> {
+    let Some(tok) = tokens.get(*pos) else {
+        return Err(String::from("unexpected end of trigger expression"));
+    };
+    if tok == "(" {
+        *pos += 1;
+        let inner = parse_or_expr(tokens, pos)?;
+        if tokens.get(*pos).map(String::as_str) != Some(")") {
+            return Err(String::from("unclosed '(' in trigger expression"));
+        }
+        *pos += 1;
+        return Ok(inner);
+    }
+    *pos += 1;
+    if tok == "always" {
+        return Ok(TriggerExpr::Always);
+    }
+    if let Some(kind) = tok.strip_prefix("code:")
+        && !kind.is_empty()
+    {
+        return Ok(TriggerExpr::Code(kind.to_owned()));
+    }
+    if let Some(event) = tok.strip_prefix("life:")
+        && !event.is_empty()
+    {
+        return Ok(TriggerExpr::Life(event.to_owned()));
+    }
+    Err(format!("invalid trigger term '{tok}'"))
+}
+
+#[must_use]
+pub fn eval_trigger_expr(
+    expr: &TriggerExpr,
+    fired_code: &BTreeSet<String>,
+    life_events: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        TriggerExpr::Always => true,
+        TriggerExpr::Code(kind) => fired_code.contains(kind),
+        TriggerExpr::Life(event) => life_events.contains(event),
+        TriggerExpr::And(items) => items
+            .iter()
+            .all(|item| eval_trigger_expr(item, fired_code, life_events)),
+        TriggerExpr::Or(items) => items
+            .iter()
+            .any(|item| eval_trigger_expr(item, fired_code, life_events)),
+    }
+}
+
+#[must_use]
+pub fn trigger_code_kinds(expr: &TriggerExpr) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_code_kinds(expr, &mut out);
+    out
+}
+
+fn collect_code_kinds(expr: &TriggerExpr, out: &mut Vec<String>) {
+    match expr {
+        TriggerExpr::Code(kind) => {
+            if !out.contains(kind) {
+                out.push(kind.clone());
+            }
+        }
+        TriggerExpr::And(items) | TriggerExpr::Or(items) => {
+            for item in items {
+                collect_code_kinds(item, out);
+            }
+        }
+        TriggerExpr::Always | TriggerExpr::Life(_) => {}
+    }
+}
+
+fn first_matched_term(
+    expr: &TriggerExpr,
+    fired_code: &BTreeSet<String>,
+    life_events: &BTreeSet<String>,
+) -> Option<(String, bool)> {
+    match expr {
+        TriggerExpr::Always => None,
+        TriggerExpr::Code(kind) => fired_code.contains(kind).then(|| (kind.clone(), true)),
+        TriggerExpr::Life(event) => life_events.contains(event).then(|| (event.clone(), false)),
+        TriggerExpr::And(items) => {
+            for item in items {
+                if let Some((name, true)) = first_matched_term(item, fired_code, life_events) {
+                    return Some((name, true));
+                }
+            }
+            items
+                .iter()
+                .find_map(|item| first_matched_term(item, fired_code, life_events))
+        }
+        TriggerExpr::Or(items) => items
+            .iter()
+            .find_map(|item| first_matched_term(item, fired_code, life_events)),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CharMatcher {
+    Any,
+    Literal(char),
+    Digit,
+    Word,
+    Space,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        digits: bool,
+        words: bool,
+        spaces: bool,
+    },
+}
+
+impl CharMatcher {
+    fn matches(&self, ch: char) -> bool {
+        match self {
+            Self::Any => ch != '\n',
+            Self::Literal(expected) => ch == *expected,
+            Self::Digit => ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::Space => ch.is_whitespace(),
+            Self::Class {
+                negated,
+                ranges,
+                digits,
+                words,
+                spaces,
+            } => {
+                let hit = ranges.iter().any(|(lo, hi)| ch >= *lo && ch <= *hi)
+                    || (*digits && ch.is_ascii_digit())
+                    || (*words && (ch.is_ascii_alphanumeric() || ch == '_'))
+                    || (*spaces && ch.is_whitespace());
+                if *negated { !hit } else { hit }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Instr {
+    Char(CharMatcher, usize),
+    Split(usize, usize),
+    Jump(usize),
+    StartAnchor(usize),
+    EndAnchor(usize),
+    WordBoundary(usize),
+    Match,
+}
+
+#[derive(Debug, Clone)]
+pub struct Regex {
+    instrs: Vec<Instr>,
+    start: usize,
+}
+
+impl Regex {
+    /// Compile a regular expression supporting alternation, groups, non-capturing groups,
+    /// anchors (`^`, `$`, `\b`), character classes, escapes (`\d`, `\w`, `\s`, `\xHH`),
+    /// and quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`).
+    ///
+    /// # Errors
+    /// Returns an error string on invalid regex syntax.
+    pub fn compile(pattern: &str) -> Result<Self, String> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut parser = RegexParser {
+            chars: &chars,
+            pos: 0,
+            instrs: Vec::new(),
+        };
+        let (start, end) = parser.parse_alt()?;
+        if parser.pos != chars.len() {
+            return Err(format!(
+                "unexpected '{}' at offset {} in regex",
+                chars[parser.pos], parser.pos
+            ));
+        }
+        let accept = parser.emit(Instr::Match);
+        parser.patch(end, accept);
+        Ok(Self {
+            instrs: parser.instrs,
+            start,
+        })
+    }
+
+    #[must_use]
+    pub fn is_match(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let n = self.instrs.len();
+        let mut current = Vec::new();
+        let mut next = Vec::new();
+        let mut seen = vec![0usize; n];
+        let mut epoch = 1usize;
+
+        self.add_state(self.start, &chars, 0, &mut current, &mut seen, epoch);
+        if current
+            .iter()
+            .any(|&pc| matches!(self.instrs[pc], Instr::Match))
+        {
+            return true;
+        }
+        for (offset, &ch) in chars.iter().enumerate() {
+            next.clear();
+            epoch += 1;
+            for &pc in &current {
+                if let Instr::Char(ref matcher, target) = self.instrs[pc]
+                    && matcher.matches(ch)
+                {
+                    self.add_state(target, &chars, offset + 1, &mut next, &mut seen, epoch);
+                }
+            }
+            self.add_state(self.start, &chars, offset + 1, &mut next, &mut seen, epoch);
+            if next
+                .iter()
+                .any(|&pc| matches!(self.instrs[pc], Instr::Match))
+            {
+                return true;
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        false
+    }
+
+    fn add_state(
+        &self,
+        pc: usize,
+        chars: &[char],
+        idx: usize,
+        out: &mut Vec<usize>,
+        seen: &mut [usize],
+        epoch: usize,
+    ) {
+        if seen[pc] == epoch {
+            return;
+        }
+        seen[pc] = epoch;
+        match self.instrs[pc] {
+            Instr::Split(a, b) => {
+                self.add_state(a, chars, idx, out, seen, epoch);
+                self.add_state(b, chars, idx, out, seen, epoch);
+            }
+            Instr::Jump(target) => {
+                self.add_state(target, chars, idx, out, seen, epoch);
+            }
+            Instr::StartAnchor(target) => {
+                if idx == 0 {
+                    self.add_state(target, chars, idx, out, seen, epoch);
+                }
+            }
+            Instr::EndAnchor(target) => {
+                if idx == chars.len() {
+                    self.add_state(target, chars, idx, out, seen, epoch);
+                }
+            }
+            Instr::WordBoundary(target) => {
+                let left = idx > 0 && is_word_char(chars[idx - 1]);
+                let right = idx < chars.len() && is_word_char(chars[idx]);
+                if left != right {
+                    self.add_state(target, chars, idx, out, seen, epoch);
+                }
+            }
+            Instr::Char(_, _) | Instr::Match => out.push(pc),
+        }
+    }
+}
+
+const fn is_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+struct RegexParser<'a> {
+    chars: &'a [char],
+    pos: usize,
+    instrs: Vec<Instr>,
+}
+
+const PLACEHOLDER: usize = usize::MAX;
+
+impl RegexParser<'_> {
+    fn emit(&mut self, instr: Instr) -> usize {
+        let id = self.instrs.len();
+        self.instrs.push(instr);
+        id
+    }
+
+    fn patch(&mut self, mut list: Vec<usize>, target: usize) {
+        for pc in list.drain(..) {
+            if let Instr::Split(_, b)
+            | Instr::Char(_, b)
+            | Instr::Jump(b)
+            | Instr::StartAnchor(b)
+            | Instr::EndAnchor(b)
+            | Instr::WordBoundary(b) = &mut self.instrs[pc]
+            {
+                *b = target;
+            }
+        }
+    }
+
+    fn parse_alt(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let (mut start, mut ends) = self.parse_concat()?;
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            let (rhs_start, rhs_ends) = self.parse_concat()?;
+            let split = self.emit(Instr::Split(start, rhs_start));
+            start = split;
+            ends.extend(rhs_ends);
+        }
+        Ok((start, ends))
+    }
+
+    fn parse_concat(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let mut head: Option<(usize, Vec<usize>)> = None;
+        while let Some(ch) = self.peek() {
+            if ch == '|' || ch == ')' {
+                break;
+            }
+            let atom = self.parse_quantified()?;
+            head = Some(match head {
+                None => atom,
+                Some((start, ends)) => {
+                    self.patch(ends, atom.0);
+                    (start, atom.1)
+                }
+            });
+        }
+        Ok(if let Some(frag) = head {
+            frag
+        } else {
+            let noop = self.emit(Instr::Jump(PLACEHOLDER));
+            (noop, vec![noop])
+        })
+    }
+
+    fn parse_quantified(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let atom_start = self.pos;
+        let frag = self.parse_atom()?;
+        let Some(q) = self.peek() else {
+            return Ok(frag);
+        };
+        match q {
+            '*' => {
+                self.pos += 1;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                }
+                let split = self.emit(Instr::Split(frag.0, PLACEHOLDER));
+                self.patch(frag.1, split);
+                Ok((split, vec![split]))
+            }
+            '+' => {
+                self.pos += 1;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                }
+                let split = self.emit(Instr::Split(frag.0, PLACEHOLDER));
+                self.patch(frag.1, split);
+                Ok((frag.0, vec![split]))
+            }
+            '?' => {
+                self.pos += 1;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                }
+                let split = self.emit(Instr::Split(frag.0, PLACEHOLDER));
+                let mut ends = frag.1;
+                ends.push(split);
+                Ok((split, ends))
+            }
+            '{' => {
+                let atom_end = self.pos;
+                let Some((min_rep, max_rep)) = self.try_parse_braces() else {
+                    return Ok(frag);
+                };
+                self.apply_braces(atom_start, atom_end, frag, min_rep, max_rep)
+            }
+            _ => Ok(frag),
+        }
+    }
+
+    fn apply_braces(
+        &mut self,
+        atom_start: usize,
+        atom_end: usize,
+        first_frag: (usize, Vec<usize>),
+        min_rep: usize,
+        max_rep: Option<usize>,
+    ) -> Result<(usize, Vec<usize>), String> {
+        let saved_pos = self.pos;
+        let mut head: Option<(usize, Vec<usize>)> = None;
+        let mut first = Some(first_frag);
+        for _ in 0..min_rep {
+            let next_frag = if let Some(f) = first.take() {
+                f
+            } else {
+                self.reparse_atom(atom_start, atom_end)?
+            };
+            head = Some(match head {
+                None => next_frag,
+                Some((s, e)) => {
+                    self.patch(e, next_frag.0);
+                    (s, next_frag.1)
+                }
+            });
+        }
+        if let Some(max_n) = max_rep {
+            for _ in min_rep..max_n {
+                let next_frag = if let Some(f) = first.take() {
+                    f
+                } else {
+                    self.reparse_atom(atom_start, atom_end)?
+                };
+                let split = self.emit(Instr::Split(next_frag.0, PLACEHOLDER));
+                let mut ends = next_frag.1;
+                ends.push(split);
+                head = Some(match head {
+                    None => (split, ends),
+                    Some((s, e)) => {
+                        self.patch(e, split);
+                        (s, ends)
+                    }
+                });
+            }
+        } else {
+            let next_frag = if let Some(f) = first.take() {
+                f
+            } else {
+                self.reparse_atom(atom_start, atom_end)?
+            };
+            let split = self.emit(Instr::Split(next_frag.0, PLACEHOLDER));
+            self.patch(next_frag.1, split);
+            head = Some(match head {
+                None => (split, vec![split]),
+                Some((s, e)) => {
+                    self.patch(e, split);
+                    (s, vec![split])
+                }
+            });
+        }
+        self.pos = saved_pos;
+        Ok(if let Some(h) = head {
+            h
+        } else {
+            let noop = self.emit(Instr::Jump(PLACEHOLDER));
+            (noop, vec![noop])
+        })
+    }
+
+    fn reparse_atom(&mut self, start: usize, end: usize) -> Result<(usize, Vec<usize>), String> {
+        let saved = self.pos;
+        self.pos = start;
+        let frag = self.parse_atom()?;
+        debug_assert_eq!(self.pos, end);
+        self.pos = saved;
+        Ok(frag)
+    }
+
+    fn try_parse_braces(&mut self) -> Option<(usize, Option<usize>)> {
+        let saved = self.pos;
+        self.pos += 1;
+        let min_str = self.take_digits();
+        let Ok(min_rep) = min_str.parse::<usize>() else {
+            self.pos = saved;
+            return None;
+        };
+        match self.peek() {
+            Some('}') => {
+                self.pos += 1;
+                Some((min_rep, Some(min_rep)))
+            }
+            Some(',') => {
+                self.pos += 1;
+                let max_str = self.take_digits();
+                if self.peek() != Some('}') {
+                    self.pos = saved;
+                    return None;
+                }
+                self.pos += 1;
+                if max_str.is_empty() {
+                    Some((min_rep, None))
+                } else {
+                    let max_rep = max_str.parse::<usize>().ok().filter(|&m| m >= min_rep);
+                    if max_rep.is_none() {
+                        self.pos = saved;
+                    }
+                    max_rep.map(|m| (min_rep, Some(m)))
+                }
+            }
+            _ => {
+                self.pos = saved;
+                None
+            }
+        }
+    }
+
+    fn take_digits(&mut self) -> String {
+        let mut s = String::new();
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_digit() {
+                s.push(ch);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        s
+    }
+
+    fn parse_atom(&mut self) -> Result<(usize, Vec<usize>), String> {
+        let ch = self.chars[self.pos];
+        match ch {
+            '(' => {
+                self.pos += 1;
+                if self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':') {
+                    self.pos += 2;
+                }
+                let inner = self.parse_alt()?;
+                if self.peek() != Some(')') {
+                    return Err(String::from("unclosed '(' in regex"));
+                }
+                self.pos += 1;
+                Ok(inner)
+            }
+            '[' => self.parse_class(),
+            '^' => {
+                self.pos += 1;
+                let pc = self.emit(Instr::StartAnchor(PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            '$' => {
+                self.pos += 1;
+                let pc = self.emit(Instr::EndAnchor(PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            '.' => {
+                self.pos += 1;
+                let pc = self.emit(Instr::Char(CharMatcher::Any, PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            '\\' => self.parse_escape(),
+            '*' | '+' | '?' => Err(format!("nothing to repeat before '{ch}'")),
+            lit => {
+                self.pos += 1;
+                let pc = self.emit(Instr::Char(CharMatcher::Literal(lit), PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<(usize, Vec<usize>), String> {
+        self.pos += 1;
+        let Some(esc) = self.peek() else {
+            return Err(String::from("trailing backslash in regex"));
+        };
+        self.pos += 1;
+        match esc {
+            'b' => {
+                let pc = self.emit(Instr::WordBoundary(PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            'd' => {
+                let pc = self.emit(Instr::Char(CharMatcher::Digit, PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            'w' => {
+                let pc = self.emit(Instr::Char(CharMatcher::Word, PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            's' => {
+                let pc = self.emit(Instr::Char(CharMatcher::Space, PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            'x' => {
+                let ch = self.parse_hex_escape()?;
+                let pc = self.emit(Instr::Char(CharMatcher::Literal(ch), PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            't' => {
+                let pc = self.emit(Instr::Char(CharMatcher::Literal('\t'), PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            'n' => {
+                let pc = self.emit(Instr::Char(CharMatcher::Literal('\n'), PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+            other => {
+                let pc = self.emit(Instr::Char(CharMatcher::Literal(other), PLACEHOLDER));
+                Ok((pc, vec![pc]))
+            }
+        }
+    }
+
+    fn parse_hex_escape(&mut self) -> Result<char, String> {
+        let Some(&h1) = self.chars.get(self.pos) else {
+            return Err(String::from("incomplete \\x escape in regex"));
+        };
+        let Some(&h2) = self.chars.get(self.pos + 1) else {
+            return Err(String::from("incomplete \\x escape in regex"));
+        };
+        self.pos += 2;
+        let hex: String = [h1, h2].into_iter().collect();
+        let byte = u8::from_str_radix(&hex, 16)
+            .map_err(|_| format!("invalid \\x{hex} escape in regex"))?;
+        Ok(char::from(byte))
+    }
+
+    fn parse_class(&mut self) -> Result<(usize, Vec<usize>), String> {
+        self.pos += 1;
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges = Vec::new();
+        let mut digits = false;
+        let mut words = false;
+        let mut spaces = false;
+        let mut first = true;
+        while let Some(ch) = self.peek() {
+            if ch == ']' && !first {
+                self.pos += 1;
+                let pc = self.emit(Instr::Char(
+                    CharMatcher::Class {
+                        negated,
+                        ranges,
+                        digits,
+                        words,
+                        spaces,
+                    },
+                    PLACEHOLDER,
+                ));
+                return Ok((pc, vec![pc]));
+            }
+            first = false;
+            if ch == '\\' {
+                self.pos += 1;
+                let Some(esc) = self.peek() else {
+                    return Err(String::from("unterminated character class in regex"));
+                };
+                self.pos += 1;
+                match esc {
+                    'd' => digits = true,
+                    'w' => words = true,
+                    's' => spaces = true,
+                    't' => ranges.push(('\t', '\t')),
+                    'n' => ranges.push(('\n', '\n')),
+                    'x' => {
+                        let c = self.parse_hex_escape()?;
+                        ranges.push((c, c));
+                    }
+                    other => ranges.push((other, other)),
+                }
+                continue;
+            }
+            self.pos += 1;
+            if self.peek() == Some('-')
+                && self.chars.get(self.pos + 1).is_some_and(|&end| end != ']')
+            {
+                self.pos += 1;
+                let end_ch = self.chars[self.pos];
+                self.pos += 1;
+                ranges.push((ch, end_ch));
+            } else {
+                ranges.push((ch, ch));
+            }
+        }
+        Err(String::from("unterminated character class in regex"))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+}
+
+#[must_use]
+pub fn unwrap_cell(cell: &str) -> String {
+    let trimmed = cell.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("``")
+        .and_then(|s| s.strip_suffix("``"))
+    {
+        return inner.trim().to_owned();
+    }
+    trimmed
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_owned()
+}
+
+fn split_unescaped_pipes(line: &str) -> Vec<String> {
+    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut prev_slash = false;
+    for ch in inner.chars() {
+        if ch == '|' && !prev_slash {
+            cells.push(cur.trim().to_owned());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+        prev_slash = ch == '\\' && !prev_slash;
+    }
+    cells.push(cur.trim().to_owned());
+    cells
+}
+
+fn is_separator_row(cells: &[String]) -> bool {
+    let joined: String = cells.iter().map(String::as_str).collect();
+    !joined.is_empty() && joined.chars().all(|c| c == '-' || c == ':' || c == ' ')
+}
+
+#[must_use]
+pub fn extract_markdown_section(text: &str, heading: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut body = Vec::new();
+    for line in text.lines() {
+        let stripped = line.split("<!--").next().unwrap_or(line).trim_end();
+        if !in_section {
+            if stripped == heading {
+                in_section = true;
+            }
+            continue;
+        }
+        if line.starts_with("## ") {
+            break;
+        }
+        body.push(line);
+    }
+    in_section.then(|| body.join("\n"))
+}
+
+#[must_use]
+pub fn parse_markdown_table_rows(section_body: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut saw_header = false;
+    for raw in section_body.lines() {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells = split_unescaped_pipes(trimmed);
+        if is_separator_row(&cells) {
+            continue;
+        }
+        if !saw_header {
+            saw_header = true;
+            continue;
+        }
+        rows.push(cells);
+    }
+    rows
+}
+
+#[must_use]
+pub fn parse_triggers_table(binding_text: &str) -> (Vec<TriggerKind>, Vec<String>) {
+    let Some(section) = extract_markdown_section(binding_text, TRIGGERS_HEADING) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut kinds = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut problems = Vec::new();
+    for row in parse_markdown_table_rows(&section) {
+        let name = row.first().map_or_else(String::new, |s| unwrap_cell(s));
+        let raw_paths_cell = row.get(1).map_or("", String::as_str).trim();
+        let paths_cell = unwrap_cell(raw_paths_cell);
+        let pattern_cell = row
+            .get(2)
+            .map_or_else(String::new, |s| unwrap_cell(s).replace("\\|", "|"));
+        if !seen.insert(name.clone()) {
+            problems.push(format!("the Triggers table names '{name}' twice"));
+            continue;
+        }
+        let lower_paths = paths_cell.to_ascii_lowercase();
+        if lower_paths.starts_with("none:") {
+            let reason = paths_cell[5..].trim().to_owned();
+            kinds.push(TriggerKind {
+                name,
+                paths: Vec::new(),
+                pattern: None,
+                never: reason,
+            });
+            continue;
+        }
+        if raw_paths_cell.is_empty() {
+            problems.push(format!(
+                "Triggers row '{name}' has no Paths: write globs, or `none: <reason>`"
+            ));
+            continue;
+        }
+        let paths: Vec<String> = raw_paths_cell
+            .split(',')
+            .map(unwrap_cell)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let pattern = if pattern_cell.is_empty() {
+            None
+        } else if let Err(err) = Regex::compile(&pattern_cell) {
+            problems.push(format!(
+                "Triggers row '{name}' has a Pattern that is not a regex: {err}"
+            ));
+            continue;
+        } else {
+            Some(pattern_cell)
+        };
+        kinds.push(TriggerKind {
+            name,
+            paths,
+            pattern,
+            never: String::new(),
+        });
+    }
+    (kinds, problems)
+}
+
+#[must_use]
+pub fn parse_life_events(binding_text: &str) -> BTreeSet<String> {
+    let mut events = BTreeSet::new();
+    for line in binding_text.lines() {
+        if let Some(rest) = line.strip_prefix("- Life events:") {
+            for item in rest.split(',') {
+                let cleaned = item.trim().trim_matches('`').trim();
+                if !cleaned.is_empty() && cleaned != "none" {
+                    events.insert(cleaned.to_owned());
+                }
+            }
+        }
+    }
+    events
+}
+
+#[must_use]
+pub fn parse_binding_gate_rows(binding_text: &str) -> Vec<BindingGateRow> {
+    let Some(section) = extract_markdown_section(binding_text, GATES_HEADING) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for cells in parse_markdown_table_rows(&section) {
+        if cells.len() < 5 {
+            continue;
+        }
+        let command = extract_first_backtick(&cells[4]).unwrap_or_default();
+        rows.push(BindingGateRow {
+            question: cells[0].clone(),
+            tool: cells[1].clone(),
+            tier: cells[2].clone(),
+            threshold_source: cells[3].clone(),
+            command,
+        });
+    }
+    rows
+}
+
+fn extract_first_backtick(text: &str) -> Option<String> {
+    let start = text.find('`')?;
+    let rest = &text[start + 1..];
+    let end = rest.find('`')?;
+    Some(rest[..end].to_owned())
+}
+
+const DEFAULT_TRIGGER_DEFS: [(&str, &[&str], Option<&str>); 22] = [
+    (
+        "source",
+        &[
+            "src/**/*.rs",
+            "src/**/*.py",
+            "src/**/*.ts",
+            "src/**/*.tsx",
+            "src/**/*.js",
+            "src/**/*.go",
+            "crates/**/*.rs",
+            "scripts/**/*.py",
+            "hooks/**/*.py",
+        ],
+        None,
+    ),
+    (
+        "entry-point",
+        &["src/**/*", "crates/**/src/**/*.rs", "scripts/**/*.py"],
+        Some(r"fn main\(|def main\(|axum::routing::|app\.(get|post|put|delete)\("),
+    ),
+    (
+        "listener",
+        &["src/**/*", "crates/**/src/**/*.rs"],
+        Some(r"TcpListener::bind\(|axum::serve\(|UnixListener::bind\(|listen\("),
+    ),
+    (
+        "outbound-call",
+        &["src/**/*", "crates/**/src/**/*.rs", "scripts/**/*.py"],
+        Some(r"reqwest::|urllib\.request|http\.client|fetch\("),
+    ),
+    (
+        "config-read",
+        &["src/**/*", "crates/**/src/**/*.rs", "scripts/**/*.py"],
+        Some(r"std::env::(?:var|vars|var_os)|os\.environ|process\.env"),
+    ),
+    (
+        "stored-format",
+        &[
+            "db/migrations/**/*.sql",
+            "migrations/**/*.sql",
+            "schema/**/*.sql",
+        ],
+        None,
+    ),
+    (
+        "public-interface",
+        &[
+            "contracts/**/*.json",
+            "contracts/**/*.yaml",
+            "openapi*.yaml",
+            "openapi*.json",
+        ],
+        None,
+    ),
+    (
+        "untrusted-input",
+        &[
+            "src/**/*parse*",
+            "crates/**/src/**/*parse*",
+            "crates/**/src/**/*json*",
+            "crates/**/src/**/*toml*",
+        ],
+        None,
+    ),
+    (
+        "user-interface",
+        &[
+            "src/**/*.tsx",
+            "src/**/*.jsx",
+            "web/**/*.tsx",
+            "app/**/*.tsx",
+        ],
+        None,
+    ),
+    (
+        "container",
+        &[
+            "Dockerfile*",
+            "docker-compose*.yml",
+            "k8s/**/*.yaml",
+            "helm/**/*.yaml",
+        ],
+        None,
+    ),
+    (
+        "dependency",
+        &[
+            "Cargo.toml",
+            "crates/*/Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+        ],
+        Some(r#"\[(?:workspace\.)?dependencies\]|dependencies\s*=|"dependencies""#),
+    ),
+    (
+        "concurrency",
+        &["src/**/*", "crates/**/src/**/*.rs", "scripts/**/*.py"],
+        Some(r"std::thread::spawn|tokio::spawn|Mutex::new|RwLock::new|ThreadPoolExecutor"),
+    ),
+    ("doc-example", &["docs/examples/**/*.md"], None),
+    ("flag", &["flags.toml"], Some(r"^\[\[flag\]\]")),
+    ("layer", &[BINDING_REL], Some(r"^\| [a-zA-Z0-9_-]+ \| `")),
+    (
+        "formal-model",
+        &["formal/**/*.tla", "formal/**/*.als", "formal/**/*.lean"],
+        None,
+    ),
+    (
+        "state-machine",
+        &["src/**/*", "crates/**/src/**/*.rs"],
+        Some(r"enum\s+[A-Za-z0-9_]*State\b"),
+    ),
+    (
+        "scheduled-work",
+        &[
+            "src/**/sched*",
+            "src/**/scheduler/**",
+            "crates/**/src/**/sched*",
+            "crates/**/src/**/scheduler/**",
+            "src/**/cron*",
+            "crates/**/src/**/jobs/**",
+        ],
+        None,
+    ),
+    (
+        "access-control",
+        &[
+            "src/**/auth*",
+            "src/**/auth/**",
+            "crates/**/src/**/auth*",
+            "crates/**/src/**/auth/**",
+            "src/**/policy*",
+            "crates/**/src/**/policy*",
+        ],
+        None,
+    ),
+    (
+        "exact-quantity",
+        &["src/**/*", "crates/**/src/**/*.rs"],
+        Some(r"Decimal\b|FixedDecimal\b|Money\b|minor_units\b"),
+    ),
+    (
+        "auth",
+        &[
+            "src/**/auth*",
+            "src/**/auth/**",
+            "crates/**/src/**/auth*",
+            "crates/**/src/**/auth/**",
+            "src/**/session*",
+            "crates/**/src/**/session*",
+        ],
+        None,
+    ),
+    (
+        "money",
+        &[
+            "src/**/billing*",
+            "src/**/billing/**",
+            "src/**/payment*",
+            "src/**/payment/**",
+            "src/**/ledger*",
+            "crates/**/src/**/ledger*",
+        ],
+        None,
+    ),
+];
+
+#[must_use]
+pub fn default_trigger_kinds() -> Vec<TriggerKind> {
+    DEFAULT_TRIGGER_DEFS
+        .into_iter()
+        .map(|(name, paths, pat)| TriggerKind {
+            name: String::from(name),
+            paths: paths.iter().map(|p| String::from(*p)).collect(),
+            pattern: pat.map(String::from),
+            never: String::new(),
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn list_tracked_files(root: &Path) -> Vec<String> {
+    if root.join(".git").exists()
+        && let Ok(output) = Command::new("git")
+            .args(["-C", &root.to_string_lossy(), "ls-files", "-z"])
+            .output()
+        && output.status.success()
+    {
+        let mut files: Vec<String> = output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .filter(|rel| root.join(rel).is_file())
+            .map(String::from)
+            .collect();
+        files.sort();
+        return files;
+    }
+    let mut files = Vec::new();
+    walk_files(root, root, &mut files);
+    files.sort();
+    files
+}
+
+fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if !IGNORED_WALK_DIRS.contains(&name) {
+                walk_files(root, &path, out);
+            }
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+#[must_use]
+pub fn scan_kinds(root: &Path, kinds: &[TriggerKind], tracked: &[String]) -> Vec<TriggerMatch> {
+    let mut file_cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut results = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        if !kind.never.is_empty() {
+            results.push(TriggerMatch {
+                name: kind.name.clone(),
+                count: 0,
+                never: kind.never.clone(),
+                instances: Vec::new(),
+            });
+            continue;
+        }
+        let matched: Vec<String> = tracked
+            .iter()
+            .filter(|path| kind.matches_path(path))
+            .cloned()
+            .collect();
+        let instances = match &kind.pattern {
+            None => matched,
+            Some(pat) => match Regex::compile(pat) {
+                Err(_) => Vec::new(),
+                Ok(regex) => {
+                    let mut hits = Vec::new();
+                    for path in matched {
+                        let content = file_cache.entry(path.clone()).or_insert_with(|| {
+                            fs::read_to_string(root.join(&path)).unwrap_or_default()
+                        });
+                        for (idx, line) in content.lines().enumerate() {
+                            if regex.is_match(line) {
+                                hits.push(format!("{path}:{}", idx + 1));
+                            }
+                        }
+                    }
+                    hits
+                }
+            },
+        };
+        let count = instances.len();
+        results.push(TriggerMatch {
+            name: kind.name.clone(),
+            count,
+            never: String::new(),
+            instances,
+        });
+    }
+    results
+}
+
+#[must_use]
+pub fn compute_owed_triggers(
+    gate_rows: &[BindingGateRow],
+    matches: &[TriggerMatch],
+    life_events: &BTreeSet<String>,
+) -> Vec<OwedTrigger> {
+    let counts: BTreeMap<&str, usize> =
+        matches.iter().map(|m| (m.name.as_str(), m.count)).collect();
+    let fired_code: BTreeSet<String> = matches
+        .iter()
+        .filter(|m| m.count > 0)
+        .map(|m| m.name.clone())
+        .collect();
+    let mut owed = Vec::new();
+    for row in gate_rows {
+        let Some(trigger) = row.later_trigger() else {
+            continue;
+        };
+        let Ok(expr) = parse_trigger_expr(trigger) else {
+            continue;
+        };
+        if !eval_trigger_expr(&expr, &fired_code, life_events) {
+            continue;
+        }
+        if let Some((name, is_code)) = first_matched_term(&expr, &fired_code, life_events) {
+            let count = if is_code {
+                counts.get(name.as_str()).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            owed.push(OwedTrigger {
+                question: row.question.clone(),
+                trigger: trigger.to_owned(),
+                name,
+                count,
+            });
+        }
+    }
+    owed
+}
+
+#[must_use]
+pub fn scan_repo_triggers(root: &Path) -> TriggersReport {
+    let binding_text = fs::read_to_string(root.join(BINDING_REL)).unwrap_or_default();
+    let (parsed_kinds, problems) = parse_triggers_table(&binding_text);
+    let (source, kinds) = if parsed_kinds.is_empty() && problems.is_empty() {
+        (String::from("built-in"), default_trigger_kinds())
+    } else {
+        (String::from(BINDING_REL), parsed_kinds)
+    };
+    let tracked = list_tracked_files(root);
+    let matches = scan_kinds(root, &kinds, &tracked);
+    let gate_rows = parse_binding_gate_rows(&binding_text);
+    let life_events = parse_life_events(&binding_text);
+    let owed = compute_owed_triggers(&gate_rows, &matches, &life_events);
+    TriggersReport {
+        source,
+        kinds: matches,
+        owed,
+        problems,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{
+        BindingGateRow, KNOWN_CODE_KINDS, Regex, TriggerExpr, TriggerKind, compute_owed_triggers,
+        default_trigger_kinds, eval_trigger_expr, format_listing, parse_binding_gate_rows,
+        parse_life_events, parse_trigger_expr, parse_triggers_table, scan_kinds,
+        scan_repo_triggers, trigger_code_kinds, unwrap_cell,
+    };
+    use crate::json::parse_json;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ratchet-triggers-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn regex_engine_covers_alternation_groups_escapes_classes_and_quantifiers() {
+        let cases = [
+            (
+                r"axum::routing::(?:get|post|put)\(",
+                "axum::routing::post(h)",
+                true,
+            ),
+            (
+                r"axum::routing::(?:get|post|put)\(",
+                "axum::routing::head(h)",
+                false,
+            ),
+            (r"^\[\[flag\]\]", "[[flag]]", true),
+            (r"^\[\[flag\]\]", "  [[flag]]", false),
+            (r"^\x7c (domain|web) \x7c", "| domain |", true),
+            (r"^\x7c (domain|web) \x7c", "| other |", false),
+            (
+                r"Worker\b|Atomic(?:Bool|U64)\b",
+                "let x = AtomicBool::new(false);",
+                true,
+            ),
+            (r"Worker\b", "Workers", false),
+            (r"^a{2,3}$", "aa", true),
+            (r"^a{2,3}$", "aaa", true),
+            (r"^a{2,3}$", "aaaa", false),
+            (r"^a{2}$", "aa", true),
+            (r"^a{2,}$", "aaaa", true),
+            (r"^a{0,2}$", "", true),
+            (r"^a{0,}$", "", true),
+            (r"^a{0,}$", "aa", true),
+            (r"^a{1,2}$", "a", true),
+            (r"a+?b*c?", "aab", true),
+            (r"a*?b", "b", true),
+            (r"a??b", "ab", true),
+            (r"[a-z0-9_]+", "abc_1", true),
+            (r"[^0-9]+", "abc", true),
+            (r"[^0-9]+", "123", false),
+            (r"[\d\w\s\t\n\x41\-]", "A", true),
+            (r"\d+\s+\w+\t\n", "42  foo\t\n", true),
+            (r"a.c", "abc", true),
+            (r"a.c", "a\nc", false),
+            (r"foo{bar}", "foo{bar}", true),
+            (r"foo{2,1}", "foo{2,1}", true),
+            (r"foo{2,x}", "foo{2,x}", true),
+            (r"foo{2", "foo{2", true),
+            (r"a{0,0}b", "b", true),
+            (r"()", "", true),
+        ];
+        for (pat, text, expected) in cases {
+            let re = Regex::compile(pat).ok();
+            assert!(re.is_some(), "failed to compile {pat}");
+            assert_eq!(
+                re.is_some_and(|r| r.is_match(text)),
+                expected,
+                "pat={pat} text={text}"
+            );
+        }
+        for bad in [
+            "(unclosed",
+            "(",
+            "trailing)",
+            "*bad",
+            "+bad",
+            "?bad",
+            "\\",
+            "\\x",
+            "\\x4",
+            "\\xZZ",
+            "[unterminated",
+            "[abc\\",
+        ] {
+            assert!(Regex::compile(bad).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn trigger_expr_parser_and_evaluator_handle_boolean_combinations() -> Result<(), String> {
+        let parsed =
+            parse_trigger_expr("code:scheduled-work or (code:concurrency and code:outbound-call)")?;
+        assert_eq!(
+            trigger_code_kinds(&parsed),
+            vec!["scheduled-work", "concurrency", "outbound-call"]
+        );
+        let mut code = BTreeSet::new();
+        let life = BTreeSet::new();
+        assert!(!eval_trigger_expr(&parsed, &code, &life));
+        code.insert(String::from("concurrency"));
+        assert!(!eval_trigger_expr(&parsed, &code, &life));
+        code.insert(String::from("outbound-call"));
+        assert!(eval_trigger_expr(&parsed, &code, &life));
+        code.clear();
+        code.insert(String::from("scheduled-work"));
+        assert!(eval_trigger_expr(&parsed, &code, &life));
+
+        let always = parse_trigger_expr("always")?;
+        assert_eq!(always, TriggerExpr::Always);
+        assert!(eval_trigger_expr(
+            &always,
+            &BTreeSet::new(),
+            &BTreeSet::new()
+        ));
+        assert_eq!(trigger_code_kinds(&always).len(), 0);
+
+        let life_expr = parse_trigger_expr("life:deployed and code:stored-format")?;
+        let mut code2 = BTreeSet::new();
+        let mut life2 = BTreeSet::new();
+        code2.insert(String::from("stored-format"));
+        assert!(!eval_trigger_expr(&life_expr, &code2, &life2));
+        life2.insert(String::from("deployed"));
+        assert!(eval_trigger_expr(&life_expr, &code2, &life2));
+
+        for bad in [
+            "",
+            "   ",
+            "(code:source",
+            "code:source)",
+            "code:",
+            "life:",
+            "bogus:thing",
+            "`code:source`",
+            "code:source and",
+        ] {
+            assert!(parse_trigger_expr(bad).is_err(), "expected err for {bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_binding_triggers_table_and_scans_repository_files() {
+        let dir = temp_dir("binding");
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("target"));
+        let _ = fs::write(dir.join("target/ignored.rs"), "fn main() {}\n");
+        let _ = fs::write(
+            dir.join("src/app.rs"),
+            "fn main() {\n  let _ = std::env::var(\"KEY\");\n}\n",
+        );
+        let binding = "\
+# Binding
+
+- Life events: `deployed`, none
+
+## Gates
+
+| Question | Tool | Tier | Threshold source | Entry point |
+| --- | --- | --- | --- | --- |
+| format | rustfmt | 0 | `rustfmt.toml` | `just fmt` |
+| bad config | later: code:config-read | 1 | `none` | `just cfg` |
+| e2e | later: life:deployed | 2 | `none` | `just e2e` |
+| rollback | later: life:deployed and code:stored-format | 2 | `none` | `just rb` |
+| unparsed | later: (bad | 2 | `none` | `just bad` |
+| skipped | none: not a service | 1 | `none` | `none` |
+| shipped | `ratchet` plugin `triggers.py` | 1 | `none` | `just triggers` |
+| short row | only two cells |
+
+## Triggers
+
+| Kind | Paths | Pattern |
+| --- | --- | --- |
+| source | `src/**/*.rs` | |
+| config-read | `src/**/*.rs` | `std::env::(?:var\\|vars)` |
+| stored-format | `none: stateless app` | |
+| source | `src/**/*.rs` | |
+| empty-paths | | |
+| bad-regex | `src/**/*.rs` | `[unclosed` |
+
+## Other
+ignored
+";
+        let _ = fs::write(dir.join("docs/process/binding.md"), binding);
+
+        let report = scan_repo_triggers(&dir);
+        assert_eq!(report.source, "docs/process/binding.md");
+        assert_eq!(report.problems.len(), 3);
+        assert_eq!(report.kinds.len(), 3);
+        assert!(report.fired_code_kinds().contains("source"));
+        assert!(report.fired_code_kinds().contains("config-read"));
+        assert!(!report.fired_code_kinds().contains("stored-format"));
+        assert_eq!(report.owed.len(), 2);
+        assert_eq!(report.owed[0].question, "bad config");
+        assert_eq!(report.owed[0].count, 1);
+        assert_eq!(report.owed[1].question, "e2e");
+        assert_eq!(report.owed[1].count, 0);
+
+        let text = report.format_text();
+        assert!(text.contains("source: 1 (src/app.rs)"));
+        assert!(text.contains("config-read: 1 (src/app.rs:2)"));
+        assert!(text.contains("stored-format: none: stateless app"));
+        assert!(text.contains("owed: bad config"));
+
+        let json_str = report.to_json();
+        let parsed = parse_json(&json_str);
+        assert!(parsed.is_ok());
+
+        let rows = parse_binding_gate_rows(binding);
+        assert_eq!(rows[0].gate(), "fmt");
+        assert!(rows[0].is_bound());
+        assert!(!rows[5].is_bound());
+        assert!(!rows[6].is_bound());
+        let plain_row = BindingGateRow {
+            question: String::from("q"),
+            tool: String::from("t"),
+            tier: String::from("0"),
+            threshold_source: String::new(),
+            command: String::from("cargo test"),
+        };
+        assert_eq!(plain_row.gate(), "test");
+        let empty_row = BindingGateRow {
+            question: String::from("q"),
+            tool: String::new(),
+            tier: String::from("0"),
+            threshold_source: String::new(),
+            command: String::new(),
+        };
+        assert_eq!(empty_row.gate(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_builtin_triggers_and_helpers_work_without_binding() {
+        let dir = temp_dir("builtin");
+        let _ = fs::create_dir_all(dir.join("src/auth"));
+        let _ = fs::write(dir.join("src/auth/login.rs"), "fn main() {}\n");
+        let _ = fs::write(dir.join("Dockerfile"), "FROM scratch\n");
+        let report = scan_repo_triggers(&dir);
+        assert_eq!(report.source, "built-in");
+        assert_eq!(report.kinds.len(), KNOWN_CODE_KINDS.len());
+        assert!(report.fired_code_kinds().contains("source"));
+        assert!(report.fired_code_kinds().contains("container"));
+        assert!(report.fired_code_kinds().contains("auth"));
+        assert!(report.format_text().contains("scheduled-work: 0"));
+
+        let many: Vec<String> = (1..=7).map(|i| format!("f{i}.rs")).collect();
+        assert_eq!(
+            format_listing(&many),
+            "f1.rs, f2.rs, f3.rs, f4.rs, f5.rs and 2 more"
+        );
+        assert_eq!(unwrap_cell(" `` foo `` "), "foo");
+        assert_eq!(default_trigger_kinds().len(), KNOWN_CODE_KINDS.len());
+
+        let bad_kind = vec![TriggerKind {
+            name: String::from("bad"),
+            paths: vec![String::from("src/**")],
+            pattern: Some(String::from("[unclosed")),
+            never: String::new(),
+        }];
+        let scanned = scan_kinds(&dir, &bad_kind, &[String::from("src/auth/login.rs")]);
+        assert_eq!(scanned[0].count, 0);
+
+        let rows = vec![
+            BindingGateRow {
+                question: String::from("q1"),
+                tool: String::from("later: life:deployed and life:depended-on"),
+                tier: String::from("2"),
+                threshold_source: String::new(),
+                command: String::from("just q1"),
+            },
+            BindingGateRow {
+                question: String::from("q2"),
+                tool: String::from("later: always"),
+                tier: String::from("0"),
+                threshold_source: String::new(),
+                command: String::from("just q2"),
+            },
+            BindingGateRow {
+                question: String::from("q3"),
+                tool: String::from("later: life:deployed and code:source"),
+                tier: String::from("1"),
+                threshold_source: String::new(),
+                command: String::from("just q3"),
+            },
+            BindingGateRow {
+                question: String::from("q4"),
+                tool: String::from("later: code:scheduled-work or code:source"),
+                tier: String::from("1"),
+                threshold_source: String::new(),
+                command: String::from("just q4"),
+            },
+        ];
+        let life = parse_life_events("- Life events: deployed, depended-on\n");
+        let owed = compute_owed_triggers(&rows, &report.kinds, &life);
+        assert_eq!(owed.len(), 3);
+        assert_eq!(owed[0].name, "deployed");
+        assert_eq!(owed[1].name, "source");
+        assert_eq!(owed[2].name, "source");
+
+        let (empty_k, empty_p) = parse_triggers_table("# No triggers here\n");
+        assert!(empty_k.is_empty() && empty_p.is_empty());
+
+        // Exercise git ls-files path and non-existent dir walk_files path
+        let _ = std::process::Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "init", "-q"])
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "add", "Dockerfile"])
+            .status();
+        let git_files = super::list_tracked_files(&dir);
+        assert!(git_files.contains(&String::from("Dockerfile")));
+        let missing_files = super::list_tracked_files(&dir.join("does-not-exist"));
+        assert_eq!(missing_files.len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
