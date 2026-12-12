@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import ModuleType
@@ -339,15 +340,20 @@ def test_the_plugin_root_is_resolved_from_the_package() -> None:
     assert verdict.rule == "guard-path-locked"
 
 
-@pytest.mark.parametrize("event", ["SessionStart", "SubagentStart"])
-def test_hooks_json_registers_the_session_shim_for_sessions_and_subagents(event: str) -> None:
+@pytest.mark.parametrize(
+    ("event", "subcmd"),
+    [("SessionStart", "session-start"), ("SubagentStart", "subagent-start")],
+)
+def test_hooks_json_registers_the_session_shim_for_sessions_and_subagents(
+    event: str, subcmd: str
+) -> None:
     registered = json.loads((PLUGIN_ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))
     [entry] = registered["hooks"][event]
     assert "matcher" not in entry
     [command] = entry["hooks"]
     assert command == {
         "type": "command",
-        "command": 'python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/session.py"',
+        "command": f'"${{CLAUDE_PLUGIN_ROOT}}/hooks/ratchet-hook.sh" {subcmd}',
         "timeout": 10,
     }
 
@@ -363,7 +369,7 @@ def test_hooks_json_registers_the_shim_for_edits_and_bash() -> None:
     [command] = entry["hooks"]
     assert command == {
         "type": "command",
-        "command": 'python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/guard.py"',
+        "command": '"${CLAUDE_PLUGIN_ROOT}/hooks/ratchet-hook.sh" pre-tool',
         "timeout": 10,
     }
 
@@ -375,7 +381,7 @@ def test_hooks_json_registers_the_ci_watch_shim_for_post_tool_and_stop() -> None
     assert post_entry["hooks"] == [
         {
             "type": "command",
-            "command": 'python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/ci_watch.py"',
+            "command": '"${CLAUDE_PLUGIN_ROOT}/hooks/ratchet-hook.sh" post-tool',
             "timeout": 10,
         }
     ]
@@ -384,7 +390,7 @@ def test_hooks_json_registers_the_ci_watch_shim_for_post_tool_and_stop() -> None
     assert stop_entry["hooks"] == [
         {
             "type": "command",
-            "command": 'python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/ci_watch.py"',
+            "command": '"${CLAUDE_PLUGIN_ROOT}/hooks/ratchet-hook.sh" stop',
             "timeout": 15,
         }
     ]
@@ -645,3 +651,56 @@ def test_a_shapeless_antigravity_call_is_unreadable() -> None:
     for payload in ({"toolCall": None, "cwd": "/"}, {"toolCall": {"name": "run_command"}}):
         verdict = hook.decide(payload, make_guard())
         assert verdict == Verdict("unreadable", "the hook input lacks tool_name, tool_input or cwd")
+
+
+def test_ratchet_hook_sh_is_zero_python_and_fails_closed_offline(tmp_path: Path) -> None:
+    hook_sh = PLUGIN_ROOT / "hooks/ratchet-hook.sh"
+    assert hook_sh.is_file()
+    assert os.access(hook_sh, os.X_OK)
+    script_text = hook_sh.read_text(encoding="utf-8")
+    assert "python" not in script_text.lower()
+
+    empty_home = tmp_path / "home"
+    empty_home.mkdir()
+    offline_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(empty_home),
+        "RATCHET_OFFLINE": "1",
+        "CLAUDE_PLUGIN_ROOT": str(PLUGIN_ROOT),
+    }
+    pre_fail = subprocess.run(  # noqa: S603 # -- fixed argv invoking plugin hook shell shim
+        [str(hook_sh), "pre-tool"],
+        input="{}",
+        capture_output=True,
+        text=True,
+        env=offline_env,
+        check=False,
+    )
+    assert pre_fail.returncode == 2
+    assert "ratchet-hook:" in pre_fail.stderr
+
+    session_pass = subprocess.run(  # noqa: S603 # -- fixed argv invoking plugin hook shell shim
+        [str(hook_sh), "session-start"],
+        input="{}",
+        capture_output=True,
+        text=True,
+        env=offline_env,
+        check=False,
+    )
+    assert session_pass.returncode == 0
+
+    fake_bin = tmp_path / "fake-ratchet"
+    fake_bin.write_text(
+        '#!/bin/sh\nprintf "%s|%s|%s\\n" "$1" "$2" "$RATCHET_PLUGIN_ROOT"\n',
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+    ok = subprocess.run(  # noqa: S603 # -- fixed argv invoking plugin hook shell shim
+        [str(hook_sh), "pre-tool"],
+        input="{}",
+        capture_output=True,
+        text=True,
+        env={**offline_env, "RATCHET_BIN": str(fake_bin)},
+        check=True,
+    )
+    assert ok.stdout.strip() == f"hook|pre-tool|{PLUGIN_ROOT}"

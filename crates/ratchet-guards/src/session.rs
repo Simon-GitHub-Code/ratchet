@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use ratchet_core::git::find_repo_root;
+use ratchet_core::git::{atomic_write, find_repo_root, git_dirs};
 
 const INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 const STANZA: &str = "ratchet:method";
@@ -9,6 +9,7 @@ const BINDING_PATH: &str = "docs/process/binding.md";
 const IGNORE_FILE: &str = ".ratchet-ignore";
 const METHOD_SKILL: &str = "skills/method/SKILL.md";
 const STANCE_HEADING: &str = "## The stance";
+const PLUGIN_RECORD: &str = "ratchet-plugin";
 
 fn names_method(root: &Path) -> bool {
     INSTRUCTION_FILES.iter().any(|name| {
@@ -28,6 +29,14 @@ fn read_stance(base: &Path) -> Option<String> {
     Some(String::from(body[..end].trim()))
 }
 
+fn record_plugin_root(root: &Path, plugin_root: &Path) {
+    if let Some(dirs) = git_dirs(root) {
+        let record = dirs.common_dir.join(PLUGIN_RECORD);
+        let content = format!("{}\n", plugin_root.to_string_lossy());
+        let _ = atomic_write(&record, &content);
+    }
+}
+
 #[must_use]
 pub fn session_message(cwd: &Path, plugin_root: Option<&Path>) -> Option<String> {
     let root = find_repo_root(cwd)?;
@@ -44,6 +53,9 @@ pub fn session_message(cwd: &Path, plugin_root: Option<&Path>) -> Option<String>
         return Some(format!(
             "Ratchet Method (unbound; Ratchet Safety active): {root_str} names the method in AGENTS.md but has no docs/process/binding.md, so no gate is bound yet. Load ratchet:method and ask the owner to run /ratchet:adopt before building; until then, say in your first reply that nothing checks the code."
         ));
+    }
+    if let Some(plugin) = plugin_root {
+        record_plugin_root(&root, plugin);
     }
     let mut parts = vec![format!(
         "Ratchet Method: {root_str} is on the method. Load the ratchet:method skill before any work; the binding's `check` entry point is the gate, and a denied edit is a dispute, not a puzzle."
@@ -128,8 +140,25 @@ mod tests {
                 .is_some_and(|s| s.contains("Work carefully."))
         );
 
+        let plugin_dir = temp_dir("plugin");
+        let _ = fs::create_dir_all(plugin_dir.join("skills/method"));
+        let _ = fs::write(
+            plugin_dir.join("skills/method/SKILL.md"),
+            "# Method\n\n## The stance\n\nPlugin stance.\n",
+        );
+        let with_plugin = session_message(&base, Some(&plugin_dir));
+        assert!(
+            with_plugin
+                .as_deref()
+                .is_some_and(|s| s.contains("Plugin stance."))
+        );
+        let recorded = fs::read_to_string(base.join(".git/ratchet-plugin")).unwrap_or_default();
+        assert_eq!(recorded, format!("{}\n", plugin_dir.to_string_lossy()));
+        super::record_plugin_root(&plugin_dir, &plugin_dir);
+
         let _ = fs::write(base.join(".ratchet-ignore"), "");
         assert_eq!(session_message(&base, None), None);
+        let _ = fs::remove_dir_all(&plugin_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -12,6 +12,7 @@ use crate::attest::{
 use crate::config::{CONFIG_FILENAME, GateConfig, RatchetConfig, glob_matches};
 use crate::git::{git_dirs, read_head};
 use crate::json::JsonValue;
+use crate::telemetry::emit_gate_run_telemetry;
 use crate::toml::{TomlValue, parse_toml};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,10 +56,12 @@ impl CommandExecutor for SystemExecutor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckFilter {
     pub tiers: Vec<String>,
     pub gate: Option<String>,
+    pub gates: Vec<String>,
+    pub fail_fast: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,8 +173,9 @@ pub fn run_gates(
         .gates
         .iter()
         .filter(|g| {
-            if let Some(ref wanted) = filter.gate {
-                &g.name == wanted
+            if filter.gate.is_some() || !filter.gates.is_empty() {
+                filter.gate.as_deref() == Some(g.name.as_str())
+                    || filter.gates.iter().any(|wanted| wanted == &g.name)
             } else {
                 filter.tiers.iter().any(|t| t == &g.tier)
             }
@@ -193,6 +197,16 @@ pub fn run_gates(
         }
         total_ms = total_ms.saturating_add(out.duration_ms);
         *tier_totals.entry(gate.tier.as_str()).or_insert(0) += out.duration_ms;
+
+        emit_gate_run_telemetry(
+            root,
+            &config.project.name,
+            &gate.name,
+            &gate.tier,
+            passed,
+            out.duration_ms,
+            false,
+        );
 
         let limit_secs = config
             .ceilings
@@ -219,6 +233,9 @@ pub fn run_gates(
             stdout: out.stdout,
             stderr: out.stderr,
         });
+        if !passed && filter.fail_fast {
+            break;
+        }
     }
 
     for (tier, ceiling) in [
@@ -1515,7 +1532,7 @@ paths = [".claude/**"]
             &dir,
             &CheckFilter {
                 tiers: vec![String::from("0"), String::from("1")],
-                gate: None,
+                ..CheckFilter::default()
             },
             &mock,
         );
@@ -1529,13 +1546,15 @@ paths = [".claude/**"]
         assert!(txt.contains("[FAIL] tier 1 test"));
         assert!(txt.contains("test failed"));
         assert!(txt.contains("WARN:"));
+        let telemetry_events = crate::telemetry::ingest_repo_local(&dir, "demo");
+        assert!(telemetry_events.len() >= 2);
 
         let single = run_gates(
             &cfg,
             &dir,
             &CheckFilter {
-                tiers: vec![],
                 gate: Some(String::from("drill")),
+                ..CheckFilter::default()
             },
             &MockExecutor::new(vec![]),
         );
@@ -1553,13 +1572,73 @@ paths = [".claude/**"]
                     String::from("1"),
                     String::from("0"),
                 ],
-                gate: None,
+                ..CheckFilter::default()
             },
             &MockExecutor::new(vec![]),
         );
         assert_eq!(deep.results[0].name, "lint");
         assert_eq!(deep.results[2].name, "fuzz");
         assert_eq!(deep.results[3].name, "drill");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_gates_supports_gate_list_fail_fast_and_telemetry() {
+        let dir = temp_dir("gates-ff");
+        let cfg = sample_config();
+        let subset = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                gates: vec![String::from("lint"), String::from("fuzz")],
+                ..CheckFilter::default()
+            },
+            &MockExecutor::new(vec![]),
+        );
+        assert!(subset.passed);
+        assert_eq!(subset.results.len(), 2);
+        assert_eq!(subset.results[0].name, "lint");
+        assert_eq!(subset.results[1].name, "fuzz");
+
+        let ff_mock = MockExecutor::new(vec![
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::from("lint failed"),
+                duration_ms: 5,
+            },
+            CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 5,
+            },
+        ]);
+        let ff_report = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![String::from("0"), String::from("1")],
+                fail_fast: true,
+                ..CheckFilter::default()
+            },
+            &ff_mock,
+        );
+        assert!(!ff_report.passed);
+        assert_eq!(ff_report.results.len(), 1);
+        assert_eq!(ff_report.results[0].name, "lint");
+
+        let mut unnamed_cfg = cfg;
+        unnamed_cfg.project.name.clear();
+        let _ = run_gates(
+            &unnamed_cfg,
+            &dir,
+            &CheckFilter {
+                gate: Some(String::from("lint")),
+                ..CheckFilter::default()
+            },
+            &MockExecutor::new(vec![]),
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
