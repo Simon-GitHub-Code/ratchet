@@ -1394,9 +1394,7 @@ mod tests {
     }
 
     fn write_ok(path: &Path, content: &str) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let _ = path.parent().map(fs::create_dir_all);
         assert!(fs::write(path, content).is_ok());
     }
 
@@ -1745,6 +1743,54 @@ mod tests {
         for &(argv, input, expected) in cases {
             assert_eq!(run_ci(argv, &dir, input).0, expected);
         }
+        let mut out_top = Vec::new();
+        let mut err_top = Vec::new();
+        assert_eq!(
+            crate::run(
+                &[String::from("ci"), String::from("--help")],
+                &mut out_top,
+                &mut err_top,
+            ),
+            ExitCode::Ok
+        );
+        assert!(write_or_append_file(Path::new(""), "x", false).is_err());
+        let green_tip = format!(
+            r#"{{"total_count":1,"workflow_runs":[{{"id":1,"name":"deep","head_repository":{{"full_name":"o/r"}},"event":"push","status":"completed","conclusion":"success","head_sha":"{sha}","created_at":"2026-04-15T10:00:00Z"}}]}}"#
+        );
+        let ans_hold = dir.join("deep_hold.json");
+        let ans_hold_s = ans_hold.to_string_lossy().into_owned();
+        let (code_deep_hold, out_deep_hold, _) = run_ci(
+            &[
+                "forge-runs",
+                "deep",
+                "--tip",
+                "HEAD",
+                "--repository",
+                "o/r",
+                "--answer",
+                &ans_hold_s,
+            ],
+            &dir,
+            &green_tip,
+        );
+        assert_eq!(code_deep_hold, ExitCode::Ok);
+        assert_eq!(out_deep_hold, "");
+        let d_str = dir.to_string_lossy().into_owned();
+        assert_eq!(
+            run_ci(&["cache-restore", "--root", &d_str], &dir, "").0,
+            ExitCode::Ok
+        );
+        write_ok(&dir.join("docs/process/binding.md"), "# Binding\n");
+        let _ = git_ok(&dir, &["add", "."]);
+        let _ = git_ok(&dir, &["commit", "-m", "binding"]);
+        let _ = git_ok(&dir, &["checkout", "-b", "feat/chg"]);
+        write_ok(&dir.join("c2.txt"), "2\n");
+        let _ = git_ok(&dir, &["add", "."]);
+        let _ = git_ok(&dir, &["commit", "-m", "c2"]);
+        assert_eq!(
+            run_ci(&["changed", "--root", &d_str, "--", "true"], &dir, "").0,
+            ExitCode::Ok
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

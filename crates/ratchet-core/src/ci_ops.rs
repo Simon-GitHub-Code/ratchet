@@ -542,13 +542,17 @@ fn env_non_empty(name: &str) -> Option<String> {
     (!val.is_empty()).then_some(val)
 }
 
+fn env_non_empty_or(name: &str, default: &str) -> String {
+    env_non_empty(name).unwrap_or_else(|| default.to_owned())
+}
+
 fn is_truthy_ci(v: &str) -> bool {
     !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
 }
 
 #[must_use]
 pub fn run_stamp(root: &Path, tree: Option<&str>) -> Vec<(String, JsonValue)> {
-    let run_val = env_non_empty(RUN_ENV).unwrap_or_else(|| String::from(NO_RUN));
+    let run_val = env_non_empty_or(RUN_ENV, NO_RUN);
     let tree_val = tree.map_or_else(|| tree_id(root), str::to_owned);
     vec![
         (String::from("at"), JsonValue::Str(now_utc_iso())),
@@ -1719,14 +1723,14 @@ fn execute_parallel_gates(
                     }
                     Err(e) => (127, format!("failed to execute {prog_s} {gate}: {e}\n")),
                 };
-                if let Ok(mut guard) = res.lock() {
-                    guard.push(GateRunRecord {
+                res.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(GateRunRecord {
                         gate,
                         code,
                         secs,
                         body,
                     });
-                }
             }
         }));
     }
@@ -2164,9 +2168,7 @@ pub fn with_toml_table_entry(text: &str, table: &str, key: &str, value: f64) -> 
         out_lines.insert(insert_at, rendered_line);
     }
     let mut out = out_lines.join("\n");
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
+    out.push('\n');
     out
 }
 
@@ -3799,7 +3801,7 @@ fn judge_loop_reading(
 #[must_use]
 pub fn evaluate_forge_loop(opts: &ForgeLoopOptions, jobs_text: Option<&str>) -> ForgeLoopOutcome {
     let mut lines = Vec::new();
-    let run_id = env_non_empty(RUN_ENV).unwrap_or_else(|| String::from(NO_RUN));
+    let run_id = env_non_empty_or(RUN_ENV, NO_RUN);
     let tree = tree_id(&opts.root);
     let (_, thresholds_text) = load_thresholds_text(&opts.root, Path::new(THRESHOLDS_PATH));
     let budget = read_loop_ceiling(&thresholds_text, false);
@@ -4886,8 +4888,8 @@ fn run_shared_report_with(
         Some(p) => vec![p.clone()],
         None => spec.paths.clone(),
     };
-    let shard = env::var("SHARD").unwrap_or_else(|_| String::from("1"));
-    let shards = env::var("SHARDS").unwrap_or_else(|_| String::from("1"));
+    let shard = env_non_empty_or("SHARD", "1");
+    let shards = env_non_empty_or("SHARDS", "1");
     let folder = opts.root.join(STATE_DIR).join("reports");
     if let Err(err) = fs::create_dir_all(&folder) {
         return ReportOutcome {
@@ -5764,9 +5766,7 @@ mod tests {
 
         fn write(&self, rel: &str, content: &str) -> PathBuf {
             let full = self.path.join(rel);
-            if let Some(parent) = full.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
+            let _ = full.parent().map(fs::create_dir_all);
             assert!(fs::write(&full, content).is_ok());
             full
         }
@@ -7394,23 +7394,35 @@ top: true
             assert!(parse_shared_reports(Some("## Shared reports\n| Report | Producer | Paths | Readers | Judged by |\n| --- | --- | --- | --- | --- |\n| `r` | `just p` | `a` | `just r1`, `just r2` | `just r1` |\n| `r` | `just p` | `a` | `just r1`, `just r2` | `just r1` |\n")).is_err());
 
             let _ = dir.write("r.out", "x\n");
-            let rep_reuse1 = run_shared_report(&ReportOptions {
-                root: dir.path().to_path_buf(),
-                name: String::from("r"),
-                reader: None,
-                produce: Some(String::from("sh -c 'printf \"x\\n\" > r.out'")),
-                path: Some(String::from("r.out")),
-                reuse_tree: true,
-            });
+            let rep_reuse1 = run_shared_report_with(
+                &ReportOptions {
+                    root: dir.path().to_path_buf(),
+                    name: String::from("r"),
+                    reader: None,
+                    produce: Some(String::from("sh -c 'printf \"x\\n\" > r.out'")),
+                    path: Some(String::from("r.out")),
+                    reuse_tree: true,
+                },
+                Duration::from_secs(30),
+                "",
+                false,
+                None,
+            );
             assert_eq!(rep_reuse1.exit_code, 0);
-            let rep_reuse2 = run_shared_report(&ReportOptions {
-                root: dir.path().to_path_buf(),
-                name: String::from("r"),
-                reader: None,
-                produce: Some(String::from("false")),
-                path: Some(String::from("r.out")),
-                reuse_tree: true,
-            });
+            let rep_reuse2 = run_shared_report_with(
+                &ReportOptions {
+                    root: dir.path().to_path_buf(),
+                    name: String::from("r"),
+                    reader: None,
+                    produce: Some(String::from("false")),
+                    path: Some(String::from("r.out")),
+                    reuse_tree: true,
+                },
+                Duration::from_secs(30),
+                "",
+                false,
+                None,
+            );
             assert_eq!(rep_reuse2.exit_code, 0);
             let rep_missing = run_shared_report(&ReportOptions {
                 root: dir.path().to_path_buf(),
@@ -7505,7 +7517,7 @@ top: true
                     &dir.path().join("sigkill.log"),
                 )
                 .is_ok_and(|mut guard| {
-                    guard.stop_group_with_grace(Duration::from_millis(50));
+                    guard.stop_group_with_grace(Duration::ZERO);
                     true
                 })
             );
@@ -8380,11 +8392,11 @@ jobs:
         assert!(TcpListener::bind("127.0.0.1:0").is_ok_and(|srv| {
             let port = srv.local_addr().map_or(0, |a| a.port());
             let handle = thread::spawn(move || {
-                if let Ok((mut stream, _)) = srv.accept() {
+                let _ = srv.accept().map(|(mut stream, _)| {
                     let _ = stream.write_all(
                         b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
                     );
-                }
+                });
             });
             let res = probe_ready_url(&format!("http://127.0.0.1:{port}/"), Duration::from_secs(1));
             let _ = handle.join();
@@ -8778,6 +8790,7 @@ jobs:
 
         assert!(env_non_empty("PATH").is_some());
         assert!(env_non_empty("__RATCHET_UNSET_ENV_XYZ__").is_none());
+        assert_eq!(env_non_empty_or("__RATCHET_UNSET_ENV_XYZ__", "def"), "def");
         assert!(is_truthy_ci("true"));
         assert!(!is_truthy_ci("0"));
         assert!(!is_truthy_ci("false"));
@@ -9091,9 +9104,9 @@ jobs:
         assert!(TcpListener::bind("127.0.0.1:0").is_ok_and(|srv| {
             let port = srv.local_addr().map_or(0, |a| a.port());
             let h = thread::spawn(move || {
-                if let Ok((_stream, _)) = srv.accept() {
+                let _ = srv.accept().map(|(_stream, _)| {
                     thread::sleep(Duration::from_millis(250));
-                }
+                });
             });
             let res = probe_ready_url(
                 &format!("http://127.0.0.1:{port}/"),
@@ -9133,5 +9146,156 @@ jobs:
             command: Vec::new(),
         });
         assert_eq!(port_in_env.exit_code, 1);
+    }
+
+    #[test]
+    fn coverage_ci_stable_implicit_else_branches() {
+        let dir = TempDir::new("cov-ci-stable");
+        init_git_repo(&dir);
+        let _ = fs::remove_file(dir.path().join("README.md"));
+        assert_eq!(tree_id(dir.path()).len(), 40);
+
+        dir.write(BINDING_PATH, "## Speed\n- Default branch:   \n");
+        assert_ne!(default_branch_candidates(dir.path()).len(), 0);
+
+        assert_eq!(markdown_bullets("- no colon here\n").len(), 0);
+        assert_eq!(markdown_ticked("``").len(), 0);
+
+        assert_eq!(shell_split("  a  b\\"), vec!["a", "b"]);
+        assert_eq!(
+            justfile_echoed_recipe("bar:\n    # comment\n    echo ok\n", "bar"),
+            Some(String::from("ok"))
+        );
+        assert_eq!(
+            gate_shard_cap("## Speed\n- Stability shards: 2\n", "test-stability", 4),
+            2
+        );
+        assert_eq!(
+            waiting_gates(
+                "## Gates\n| Gate | Tool |\n| --- | --- |\n| `a` | plain |\n",
+                "",
+            )
+            .len(),
+            0
+        );
+
+        let all_idle = TempDir::new("cov-all-idle");
+        all_idle.write(
+            BINDING_PATH,
+            "## Gates\n| Gate | Tool |\n| --- | --- |\n| `w` | `later: wait` |\n## Speed\n- Shards: 2\n",
+        );
+        all_idle.write(
+            "justfile",
+            "tier1_gates := \"w\"\ntier1_sharded := \"\"\ntier1_jobs := \"w\"\nw:\n    @echo 'later: wait'\n",
+        );
+        assert!(shape_ci_jobs(all_idle.path(), false).is_ok_and(|s| s.short.is_empty()));
+
+        assert_eq!(
+            scoped_seconds_ceilings("[ceilings.seconds]\nbad = \"x\"\nneg = -1\n", false).len(),
+            0
+        );
+        let bad_sec_rec = vec![JsonValue::Object(vec![
+            (String::from("key"), JsonValue::Str(String::from("k"))),
+            (
+                String::from("status"),
+                JsonValue::Str(String::from("green")),
+            ),
+            (String::from("exit"), JsonValue::I64(0)),
+            (String::from("seconds"), json_f64(-1.0)),
+        ])];
+        assert_eq!(qualifying_seconds(&bad_sec_rec, "k").len(), 0);
+
+        let unrelated_tip = format!(
+            r#"{{"total_count":1,"workflow_runs":[{{"head_repository":{{"full_name":"o/r"}},"status":"completed","event":"push","conclusion":"success","head_sha":"{}","created_at":"2026-04-15T10:00:00Z"}}]}}"#,
+            "0".repeat(40)
+        );
+        assert_eq!(
+            evaluate_on_tip(&unrelated_tip, dir.path(), "HEAD", "o/r", false),
+            "none"
+        );
+
+        let weird_yaml = "\
+jobs:
+  - not_a_job
+  a:
+    needs:
+      - \"\"
+      - b
+on:
+  push:
+";
+        let weird_dag = parse_workflow_needs(weird_yaml);
+        assert_eq!(weird_dag.get("a").map(Vec::len), Some(1));
+
+        append_kv_output(Some(Path::new("")), "k", "v");
+
+        let repo_ord = TempDir::new("cov-sel-ord");
+        init_git_repo(&repo_ord);
+        git_ok(repo_ord.path(), &["checkout", "-b", "feat/ord"]);
+        repo_ord.write("o.txt", "1\n");
+        git_ok(repo_ord.path(), &["add", "."]);
+        git_ok(repo_ord.path(), &["commit", "-m", "ord"]);
+        let ord_sha = git_ok(repo_ord.path(), &["rev-parse", "HEAD"]);
+        git_ok(repo_ord.path(), &["checkout", "main"]);
+        git_ok(
+            repo_ord.path(),
+            &["merge", "--no-ff", "feat/ord", "-m", "merge ord"],
+        );
+        let newer_first = format!(
+            r#"{{"workflow_runs":[
+                {{"id":20,"repository":{{"full_name":"o/r"}},"path":".github/workflows/ci.yml","event":"pull_request","status":"completed","conclusion":"success","head_sha":"{ord_sha}","created_at":"2026-04-15T10:05:00Z"}},
+                {{"id":19,"repository":{{"full_name":"o/r"}},"path":".github/workflows/ci.yml","event":"pull_request","status":"completed","conclusion":"success","head_sha":"{ord_sha}","created_at":"2026-04-15T10:00:00Z"}}
+            ]}}"#
+        );
+        let sel_ord = select_already_proven(
+            &AlreadyProvenSelectOptions {
+                root: repo_ord.path().to_path_buf(),
+                repository: String::from("o/r"),
+                base_branch: String::from("main"),
+                attempt: String::from("1"),
+                max_age: 3600.0,
+                now: Some(String::from("2026-04-15T10:10:00Z")),
+                head: None,
+                output: None,
+            },
+            Some(&newer_first),
+        );
+        assert!(sel_ord.contains("candidate 20"));
+
+        repo_ord.write("t_mixed/ignore.txt", "hi");
+        repo_ord.write(
+            "t_mixed/a.jsonl",
+            "{\"key\":\"tier0\",\"seconds\":0.5,\"status\":\"green\",\"exit\":0,\"run\":\"20\",\"gates\":[123,\"lint\"]}\n",
+        );
+        assert!(
+            validate_timings_for_proven(
+                &repo_ord.path().join("t_mixed"),
+                "",
+                &BTreeSet::new(),
+                "20"
+            )
+            .is_ok()
+        );
+
+        let rep_non_judge = TempDir::new("cov-rep-nonjudge");
+        rep_non_judge.write(
+            BINDING_PATH,
+            "## Shared reports\n| Report | Producer | Paths | Readers | Judged by |\n| --- | --- | --- | --- | --- |\n| `r` | `just __ratchet_no_such_recipe__` | `out.txt` | `just r1`, `just r2` | `just r1` |\n",
+        );
+        let non_judge_fail = run_shared_report_with(
+            &ReportOptions {
+                root: rep_non_judge.path().to_path_buf(),
+                name: String::from("r"),
+                reader: Some(String::from("r2")),
+                produce: None,
+                path: None,
+                reuse_tree: false,
+            },
+            Duration::from_secs(5),
+            "",
+            false,
+            Some("   "),
+        );
+        assert_eq!(non_judge_fail.exit_code, 1);
     }
 }
