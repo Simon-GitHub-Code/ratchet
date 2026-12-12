@@ -14,7 +14,10 @@ use crate::config::{CONFIG_FILENAME, GateConfig, RatchetConfig};
 use crate::crypto::{encode_hex, sha256};
 use crate::json::{JsonValue, parse_json};
 use crate::runner::CommandOutput;
-use crate::workspace::{FileFingerprintCache, WorkspaceGraph, list_workspace_files};
+use crate::telemetry::emit_gate_run_telemetry;
+use crate::workspace::{
+    FileFingerprintCache, WorkspaceGraph, is_ignored_workspace_path, list_workspace_files,
+};
 
 pub const DAEMON_SOCK_ENV: &str = "RATCHET_DAEMON_SOCK";
 pub const DAEMON_AUTO_ENV: &str = "RATCHET_DAEMON";
@@ -539,12 +542,14 @@ impl DaemonStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaemonCheckRequest {
     pub tiers: Vec<String>,
     pub gate: Option<String>,
+    pub gates: Vec<String>,
     pub changed: Vec<String>,
     pub stream: bool,
+    pub fail_fast: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -830,6 +835,11 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         .get("gate")
         .and_then(JsonValue::as_str)
         .map(str::to_owned);
+    let selected_names = extract_string_array(req.get("gates"));
+    let fail_fast = req
+        .get("fail_fast")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     let stream_events = req
         .get("stream")
         .and_then(JsonValue::as_bool)
@@ -850,8 +860,9 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
             .gates
             .iter()
             .filter(|g| {
-                if let Some(ref wanted) = gate_filter {
-                    &g.name == wanted
+                if gate_filter.is_some() || !selected_names.is_empty() {
+                    gate_filter.as_deref() == Some(g.name.as_str())
+                        || selected_names.iter().any(|wanted| wanted == &g.name)
                 } else {
                     tiers.iter().any(|t| t == &g.tier)
                 }
@@ -973,6 +984,15 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         if !gate_res.passed {
             all_passed = false;
         }
+        emit_gate_run_telemetry(
+            &repo_root,
+            &cfg.project.name,
+            &gate_res.name,
+            &gate_res.tier,
+            gate_res.passed,
+            gate_res.duration_ms,
+            gate_res.cache_hit,
+        );
         *tier_totals.entry(gate_res.tier.clone()).or_insert(0) += gate_res.duration_ms;
         if stream_events {
             let done_line = JsonValue::Object(vec![
@@ -995,7 +1015,11 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
             .to_json();
             write_json_line(stream, &done_line);
         }
+        let stop_early = !gate_res.passed && fail_fast;
         results.push(gate_res);
+        if stop_early {
+            break;
+        }
     }
 
     for (tier, ceiling) in [
@@ -1184,6 +1208,7 @@ fn file_mtime_size(path: &Path) -> Option<FileSig> {
 fn snapshot_tree(root: &Path) -> TreeSnapshot {
     let map: BTreeMap<String, FileSig> = list_workspace_files(root)
         .into_iter()
+        .filter(|rel| !is_ignored_workspace_path(rel))
         .filter_map(|rel| file_mtime_size(&root.join(&rel)).map(|info| (rel, info)))
         .collect();
     let git_head = file_mtime_size(&root.join(".git/HEAD"));
@@ -1228,15 +1253,13 @@ fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[
             .affected_gates(&cfg, changed_paths)
             .into_iter()
             .collect();
-        for name in &affected {
-            state.disk_cache.entries.remove(name);
-        }
         let graph = state.graph.clone();
         let mut to_run = Vec::new();
         for gate in &cfg.gates {
-            let should_warm =
-                gate.tier == "0" || (gate.tier == "1" && affected.contains(&gate.name));
-            if !should_warm {
+            if gate.tier != "0" {
+                if affected.contains(&gate.name) {
+                    state.disk_cache.entries.remove(&gate.name);
+                }
                 continue;
             }
             let input_fp = graph.gate_fingerprint(
@@ -1519,9 +1542,19 @@ pub fn check_via_daemon(
             ),
         ),
         (String::from("stream"), JsonValue::Bool(request.stream)),
+        (
+            String::from("fail_fast"),
+            JsonValue::Bool(request.fail_fast),
+        ),
     ];
     if let Some(ref gate) = request.gate {
         fields.push((String::from("gate"), JsonValue::Str(gate.clone())));
+    }
+    if !request.gates.is_empty() {
+        fields.push((
+            String::from("gates"),
+            JsonValue::Array(request.gates.iter().cloned().map(JsonValue::Str).collect()),
+        ));
     }
     let req_json = JsonValue::Object(fields).to_json();
     let mut stream = UnixStream::connect(socket_path)?;
@@ -1690,9 +1723,8 @@ paths = ["crates/c/**"]
         let mut chunks: Vec<(String, String, String)> = Vec::new();
         let req = DaemonCheckRequest {
             tiers: vec![String::from("0"), String::from("1")],
-            gate: None,
-            changed: Vec::new(),
             stream: true,
+            ..DaemonCheckRequest::default()
         };
         let mut on_chunk = |g: &str, s: &str, l: &str| {
             chunks.push((g.to_owned(), s.to_owned(), l.to_owned()));
@@ -1751,10 +1783,8 @@ paths = ["crates/c/**"]
         assert_eq!(inv_all.len(), 2);
 
         let single_gate_req = DaemonCheckRequest {
-            tiers: Vec::new(),
             gate: Some(String::from("gate-a")),
-            changed: Vec::new(),
-            stream: false,
+            ..DaemonCheckRequest::default()
         };
         let single = check_via_daemon(&sock, &single_gate_req, &mut noop_chunk)?;
         assert_eq!(single.results.len(), 1);
@@ -1838,9 +1868,8 @@ command = "echo deep"
 
         let req = DaemonCheckRequest {
             tiers: vec![String::from("0")],
-            gate: None,
-            changed: Vec::new(),
             stream: true,
+            ..DaemonCheckRequest::default()
         };
         let rep = check_via_daemon(&sock, &req, &mut noop_chunk)?;
         assert!(!rep.passed);
@@ -2011,6 +2040,122 @@ command = "echo deep"
         assert!(ping(&mock_sock).is_err());
         let _ = mock_thread.join();
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn watcher_ignores_caches_never_prewarms_tier1_or_tier2_and_caches_failing_tier0_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("prewarm-bounds");
+        write_file(&dir, "src/lib.rs", "pub const V: u32 = 1;\n");
+        let counter_file = dir.join(".ratchet/fail-runs.count");
+        let tier1_marker = dir.join(".ratchet/tier1-ran");
+        let tier2_marker = dir.join(".ratchet/tier2-ran");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            &format!(
+                r#"
+[project]
+name = "prewarm-bounds"
+schema_version = 1
+
+[[gate]]
+name = "t0-fail"
+tier = "0"
+command = "echo run >> '{}' && exit 1"
+
+[[gate]]
+name = "t0-pass"
+tier = "0"
+command = "echo ok"
+
+[[gate]]
+name = "t1-heavy"
+tier = "1"
+command = "echo ran > '{}'"
+
+[[gate]]
+name = "t2-deep"
+tier = "2"
+command = "echo ran > '{}'"
+"#,
+                counter_file.display(),
+                tier1_marker.display(),
+                tier2_marker.display()
+            ),
+        );
+
+        let (snap_before, _) = snapshot_tree(&dir);
+        write_file(&dir, ".ratchet/daemon-cache.json", "{\"entries\":[]}\n");
+        write_file(&dir, ".ruff_cache/0.1/abc", "cache-data");
+        write_file(&dir, "quality/snapshots/ruff.toml", "snap");
+        write_file(&dir, "tsconfig.tsbuildinfo", "{}");
+        let (snap_after, _) = snapshot_tree(&dir);
+        assert_eq!(
+            diff_snapshots(&snap_before, &snap_after),
+            Vec::<String>::new()
+        );
+
+        let sock = dir.join(".ratchet/bounds.sock");
+        let state_arc = Arc::new(Mutex::new(DaemonState::new(dir.clone(), sock.clone())));
+        prewarm_affected_gates(&state_arc, &[String::from("src/lib.rs")]);
+        assert!(!tier1_marker.exists());
+        assert!(!tier2_marker.exists());
+        let first_runs = fs::read_to_string(&counter_file)?.lines().count();
+        assert_eq!(first_runs, 1);
+
+        prewarm_affected_gates(&state_arc, &[String::from("src/lib.rs")]);
+        prewarm_affected_gates(&state_arc, &[]);
+        let second_runs = fs::read_to_string(&counter_file)?.lines().count();
+        assert_eq!(second_runs, 1);
+        assert!(!tier1_marker.exists());
+        assert!(!tier2_marker.exists());
+
+        write_file(&dir, "src/lib.rs", "pub const V: u32 = 2;\n");
+        prewarm_affected_gates(&state_arc, &[String::from("src/lib.rs")]);
+        let third_runs = fs::read_to_string(&counter_file)?.lines().count();
+        assert_eq!(third_runs, 2);
+
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        let subset_req = DaemonCheckRequest {
+            gates: vec![String::from("t0-fail"), String::from("t0-pass")],
+            fail_fast: true,
+            ..DaemonCheckRequest::default()
+        };
+        let ff_res = check_via_daemon(&sock, &subset_req, &mut noop_chunk)?;
+        assert!(!ff_res.passed);
+        assert_eq!(ff_res.results.len(), 1);
+        assert_eq!(ff_res.results[0].name, "t0-fail");
+        assert!(ff_res.results[0].cache_hit);
+
+        let pass_req = DaemonCheckRequest {
+            gates: vec![String::from("t0-pass")],
+            ..DaemonCheckRequest::default()
+        };
+        let p1 = check_via_daemon(&sock, &pass_req, &mut noop_chunk)?;
+        assert!(p1.passed);
+        let p2 = check_via_daemon(&sock, &pass_req, &mut noop_chunk)?;
+        assert!(p2.passed);
+        assert_eq!(p2.cache_hits, 1);
+
+        let events = crate::telemetry::ingest_repo_local(&dir, "prewarm-bounds");
+        let stats = crate::telemetry::compute_stats(
+            &events,
+            Some("prewarm-bounds"),
+            None,
+            crate::telemetry::now_epoch_secs(),
+        );
+        assert!(stats.cache_hit_ratio.is_some());
+        assert!(stats.mean_time_to_green_s.is_some());
+
+        handle.stop();
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

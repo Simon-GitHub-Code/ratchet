@@ -1695,6 +1695,10 @@ def check_suppressions(root: Path) -> Iterable[Finding]:
 
 COMMENTS_STOPS = "the comments gate, which judges nothing until its lister is bound"
 COMMENTS_QUESTION = "no prose comments"
+NATIVE_COMMENT_EXEMPT = frozenset({"ratchet.toml"})
+RATCHET_CLI_CHECK = re.compile(
+    r"(?:\bratchet\b|\{\{\s*ratchet[_a-z]*\s*\}\})\s+check(?:-push|-deep)?\b"
+)
 
 
 def first_arrival_kinds(root: Path) -> tuple[triggers.Kind, ...]:
@@ -1712,7 +1716,9 @@ def first_arrival_kinds(root: Path) -> tuple[triggers.Kind, ...]:
 
 def unmatched_comments(root: Path, found: comments.Table) -> list[str]:
     unmatched = [
-        path for path in comments.tracked_text(root) if comments.row_of(found, path) is None
+        path
+        for path in comments.tracked_text(root)
+        if path not in NATIVE_COMMENT_EXEMPT and comments.row_of(found, path) is None
     ]
     if not unmatched:
         return []
@@ -4844,6 +4850,17 @@ def tier_list_of(justfile: str, recipe: str) -> str | None:
     )
 
 
+def recipe_runs_ratchet_cli(justfile: str, recipe: str) -> bool:
+    names = {recipe, *justfile_text.reaches(justfile, recipe)}
+    return any(
+        RATCHET_CLI_CHECK.search(
+            justfile_text.code_of("\n".join(justfile_text.definition(justfile, name)))
+        )
+        is not None
+        for name in names
+    )
+
+
 def unrun_gates(binding: str, justfile: str) -> Iterable[Finding]:
     tiers = tier_recipes(binding, justfile)
     template = template_file("justfile")
@@ -4854,7 +4871,9 @@ def unrun_gates(binding: str, justfile: str) -> Iterable[Finding]:
         recipe = tiers.get(tier)
         if recipe is None or justfile_text.undefined(justfile, recipe):
             continue
-        if row.gate in justfile_text.reaches(justfile, recipe):
+        if row.gate in justfile_text.reaches(justfile, recipe) or recipe_runs_ratchet_cli(
+            justfile, recipe
+        ):
             continue
         tree = tiers.get("tier0-tree")
         target = (

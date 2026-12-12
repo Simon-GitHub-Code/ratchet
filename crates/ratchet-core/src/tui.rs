@@ -749,9 +749,8 @@ command = "exit 1"
             &sock,
             &DaemonCheckRequest {
                 tiers: vec![String::from("0")],
-                gate: None,
-                changed: Vec::new(),
                 stream: true,
+                ..DaemonCheckRequest::default()
             },
             &mut |_, _, _| {},
         );

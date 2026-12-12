@@ -8,17 +8,26 @@ use crate::crypto::{encode_hex, sha256};
 use crate::json::{JsonValue, parse_json};
 use crate::toml::{TomlValue, parse_toml};
 
-pub const SKIPPED_DIRS: [&str; 9] = [
+pub const SKIPPED_DIRS: [&str; 15] = [
     ".git",
+    ".ratchet",
+    "target",
     "node_modules",
     ".venv",
-    "target",
-    ".ratchet",
+    "venv",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".hypothesis",
+    "__pycache__",
+    "coverage",
     "dist",
     "build",
-    "__pycache__",
-    "venv",
+    ".impeccable",
 ];
+
+pub const SKIPPED_REL_DIRS: [&str; 1] = ["quality/snapshots"];
+pub const SKIPPED_FILE_SUFFIXES: [&str; 1] = [".tsbuildinfo"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ecosystem {
@@ -192,6 +201,23 @@ fn is_skipped_dir(name: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_ignored_workspace_path(rel_path: &str) -> bool {
+    let norm = normalize_rel_path(rel_path);
+    if norm.split('/').any(is_skipped_dir) {
+        return true;
+    }
+    if SKIPPED_REL_DIRS
+        .iter()
+        .any(|prefix| norm == *prefix || norm.starts_with(&format!("{prefix}/")))
+    {
+        return true;
+    }
+    SKIPPED_FILE_SUFFIXES
+        .iter()
+        .any(|suffix| norm.ends_with(suffix))
+}
+
+#[must_use]
 pub fn list_workspace_files(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -205,16 +231,17 @@ pub fn list_workspace_files(root: &Path) -> Vec<String> {
             .into_iter()
             .filter_map(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
         {
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if meta.file_type().is_symlink() {
                 continue;
             }
+            let rel = path_to_rel_posix(root, &path);
+            if is_ignored_workspace_path(&rel) {
+                continue;
+            }
             if meta.is_dir() {
-                if !is_skipped_dir(file_name) {
-                    stack.push(path);
-                }
+                stack.push(path);
             } else {
-                files.push(path_to_rel_posix(root, &path));
+                files.push(rel);
             }
         }
     }
@@ -1237,5 +1264,47 @@ command = "echo all"
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn ignores_cache_build_metadata_dirs_snapshots_and_tsbuildinfo_files() {
+        let dir = temp_dir("ignores");
+        write_file(&dir, "src/lib.rs", "pub fn ok() {}\n");
+        write_file(&dir, ".ratchet/daemon-cache.json", "{}\n");
+        write_file(&dir, ".git/index", "x");
+        write_file(&dir, "target/debug/app", "x");
+        write_file(&dir, "node_modules/pkg/index.js", "x");
+        write_file(&dir, ".venv/lib/a.py", "x");
+        write_file(&dir, "venv/lib/b.py", "x");
+        write_file(&dir, ".ruff_cache/0.1/entry", "x");
+        write_file(&dir, ".pytest_cache/v/cache/lastfailed", "{}");
+        write_file(&dir, ".mypy_cache/3.12/mod.json", "{}");
+        write_file(&dir, ".hypothesis/examples/abc", "x");
+        write_file(&dir, "pkg/__pycache__/mod.pyc", "x");
+        write_file(&dir, "coverage/lcov.info", "x");
+        write_file(&dir, "dist/bundle.js", "x");
+        write_file(&dir, "build/out.o", "x");
+        write_file(&dir, ".impeccable/comp.png", "x");
+        write_file(&dir, "quality/snapshots/ruff.toml", "x");
+        write_file(&dir, "quality/thresholds.toml", "min = 100\n");
+        write_file(&dir, "web/tsconfig.tsbuildinfo", "{}");
+
+        let files = list_workspace_files(&dir);
+        assert_eq!(
+            files,
+            vec![
+                String::from("quality/thresholds.toml"),
+                String::from("src/lib.rs"),
+            ]
+        );
+        assert!(super::is_ignored_workspace_path(".ruff_cache/foo"));
+        assert!(super::is_ignored_workspace_path("quality/snapshots"));
+        assert!(super::is_ignored_workspace_path(
+            "quality/snapshots/tool.json"
+        ));
+        assert!(super::is_ignored_workspace_path("app.tsbuildinfo"));
+        assert!(!super::is_ignored_workspace_path("src/lib.rs"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
