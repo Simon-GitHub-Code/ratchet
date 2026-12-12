@@ -9166,6 +9166,11 @@ jobs:
             Some(String::from("ok"))
         );
         assert_eq!(
+            justfile_echoed_recipe("bar:\n    @printf 'ok'\n", "bar"),
+            Some(String::from("ok"))
+        );
+        assert_eq!(justfile_echoed_recipe("bar:\n    run-tool\n", "bar"), None);
+        assert_eq!(
             gate_shard_cap("## Speed\n- Stability shards: 2\n", "test-stability", 4),
             2
         );
@@ -9297,5 +9302,37 @@ on:
             Some("   "),
         );
         assert_eq!(non_judge_fail.exit_code, 1);
+
+        let mixed_files = TempDir::new("cov-collect-files");
+        mixed_files.write("sub/other.txt", "ignore");
+        mixed_files.write("sub/timing.jsonl", "{}\n");
+        let mut found_files = Vec::new();
+        collect_files_named(mixed_files.path(), "timing.jsonl", &mut found_files);
+        assert_eq!(found_files.len(), 1);
+        assert_eq!(
+            measure_cache_paths(
+                mixed_files.path(),
+                &[String::from("sub/*.txt"), String::from("sub/other.txt")],
+            ),
+            6
+        );
+        let mut budget_out = Vec::new();
+        assert!(
+            run_budget(
+                &BudgetOptions {
+                    root: mixed_files.path().to_path_buf(),
+                    key: String::from("k"),
+                    file: PathBuf::from(THRESHOLDS_PATH),
+                    tier: None,
+                    over: OverPolicy::Report,
+                    report: None,
+                    set_headroom: None,
+                    work: Vec::new(),
+                    command: Some(vec![String::from("__ratchet_nonexistent_budget_bin__")]),
+                },
+                &mut budget_out,
+            )
+            .is_err()
+        );
     }
 }
