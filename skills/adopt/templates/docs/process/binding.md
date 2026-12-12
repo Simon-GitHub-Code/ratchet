@@ -8,7 +8,7 @@ This repository's binding of the Ratchet method (`ratchet:method`; `skills/metho
 
 - Ratchet plugin: <X.Y.Z> at <ratchet-sha> tree <ratchet-tree-id>
 
-The plugin version has this one home. Every workflow checks the plugin out at this commit. The tree id is the pinned commit's tree without harness-managed files; CI holds it to the commit it checks out. Only the pinned release runs a local gate: a local tier runs the copy of the plugin whose tree id is this one, wherever it is on disk, beside the recorded folder too, and is red when no copy matches (`plugin-pin`). To upgrade, run the plugin's `scripts/upgrade.py --apply`: it changes this line, every workflow `ref` and the permission rules together, adds what the new version's templates hold, and lists the rest for an agent or the owner. The upgrade is one change.
+The plugin version has this one home. Every workflow checks the plugin out at this commit. The tree id is the pinned commit's tree without harness-managed files; CI holds it to the commit it checks out. Only the pinned release runs a local gate: a local tier runs the copy of the plugin whose tree id is this one, wherever it is on disk, beside the recorded folder too, and is red when no copy matches (`plugin-pin`). To upgrade, run `ratchet upgrade --apply`: it changes this line, every workflow `ref` and the permission rules together, adds what the new version's templates hold, and lists the rest for an agent or the owner. The upgrade is one change.
 
 ## Forge
 
@@ -107,53 +107,53 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | dead code and dependency hygiene | | 0 | unused code, undeclared/unused dependencies, and single-caller cross-file pass-through wrappers | `just deadcode` |
 | scripts and CI lint | | 0 | | `just lint-workflows` |
 | secrets | | 0 | | `just secrets` |
-| feature flags declared | `ratchet` plugin `scripts/flags.py` | 0 | `flags.toml`, and the merge base's copy | `just flags` |
-| pins and least privilege | `ratchet` plugin `scripts/pins.py` plus the lockfile check | 0 | | `just pins` |
+| feature flags declared | `ratchet` plugin `ratchet gate flags` | 0 | `flags.toml`, and the merge base's copy | `just flags` |
+| pins and least privilege | `ratchet` plugin `ratchet gate pins` plus the lockfile check | 0 | | `just pins` |
 | size and complexity limits | | 0 | the Limits section below (complexity, nesting, LCOM4 cohesion, efferent coupling, parameter count) | `just limits` |
-| marker comments did not rise | `ratchet` plugin `scripts/markers.py` | 0 | the merge base's own counts | `just markers` |
-| prose vocabulary | `ratchet` plugin `scripts/prose.py` | 0 | `GLOSSARY.md` | `just prose` |
-| effective-config snapshots | `ratchet` plugin `scripts/snapshots.py` | 0 | `quality/snapshots/` | `just snapshots-check` |
-| no threshold lowered | `ratchet` plugin `scripts/lowered.py` | 0 | `quality/thresholds.toml` at the merge base | `just ratchet-lowered` |
-| no suppression kind rose, no focus marker | `ratchet` plugin `scripts/suppressions.py` | 0 | the Suppressions section below, as the merge base holds it | `just suppressions` |
-| no prose comments | `ratchet` plugin `scripts/comments.py`, over this binding's lister | 0 | the Comments and Suppressions sections and the Architecture section's published interface, as the merge base holds them | `just comments` |
-| commit subjects follow the convention | `ratchet` plugin `scripts/commits.py` | 0 | | `just commits` |
+| marker comments did not rise | `ratchet` plugin `ratchet gate markers` | 0 | the merge base's own counts | `just markers` |
+| prose vocabulary | `ratchet` plugin `ratchet gate prose` | 0 | `GLOSSARY.md` | `just prose` |
+| effective-config snapshots | `ratchet` plugin `ratchet gate snapshots` | 0 | `quality/snapshots/` | `just snapshots-check` |
+| no threshold lowered | `ratchet` plugin `ratchet gate ratchet-lowered` | 0 | `quality/thresholds.toml` at the merge base | `just ratchet-lowered` |
+| no suppression kind rose, no focus marker | `ratchet` plugin `ratchet gate suppressions` | 0 | the Suppressions section below, as the merge base holds it | `just suppressions` |
+| no prose comments | `ratchet` plugin `ratchet gate comments`, over this binding's lister | 0 | the Comments and Suppressions sections and the Architecture section's published interface, as the merge base holds them | `just comments` |
+| commit subjects follow the convention | `ratchet` plugin `ratchet gate commits` | 0 | | `just commits` |
 | unit, property and fitness tests | | 1 | | `just test` |
-| coverage, absolute and ratcheted | `ratchet` plugin `scripts/coverage_groups.py` over the suite's Cobertura or LCOV report | 1 | 100% for absolute paths; `quality/thresholds.toml` for the rest | `just coverage` |
+| coverage, absolute and ratcheted | `ratchet` plugin `ratchet quality coverage-groups` over the suite's Cobertura or LCOV report | 1 | 100% for absolute paths; `quality/thresholds.toml` for the rest | `just coverage` |
 | diff coverage | | 1 | every changed line and branch | `just diff-coverage` |
 | test count did not fall | | 1 | the merge base's count | `just test-counts` |
-| no skipped or assertion-free tests | | 1 | zero unexpected skipped tests (`scripts/junit_slice.py --check-skipped`) and zero assertion-free tests | `just test-hygiene` |
-| changed tests run | the suites' own runners, through `ratchet` plugin `scripts/changed_tests.py` | 1 | the suites table of the Tests section | `just tests-changed` |
+| no skipped or assertion-free tests | | 1 | zero unexpected skipped tests (`ratchet quality junit-slice --check-skipped`) and zero assertion-free tests | `just test-hygiene` |
+| changed tests run | the suites' own runners, through `ratchet` plugin `ratchet quality changed-tests` | 1 | the suites table of the Tests section | `just tests-changed` |
 | changed tests order-independent | | 1 | | `just test-stability-changed` |
-| changed-code mutation | the mutation tool, judged by `ratchet` plugin `scripts/mutation_survivors.py` | 1 | `quality/mutation-register.toml` | `just mutation-changed` |
+| changed-code mutation | the mutation tool, judged by `ratchet` plugin `ratchet quality mutation-survivors` | 1 | `quality/mutation-register.toml` | `just mutation-changed` |
 | contract drift | | 1 | | `just contracts-check` |
 | shipped-dependency audit | | 1 | any advisory fails | `just audit` |
 | supply-chain install and integrity hygiene | | 1 | install-script allowlist, lockfile integrity digests, and new-package cooldown or transitive fan-out escalation | `just supply-chain` |
 | duplication | | 1 | whole-repo ceiling and diff-scoped zero new product clones (35-50+ tokens), exempting Test paths | `just duplication` |
 | hotspot complexity did not rise | | 1 | merge base peak and total cognitive complexity on high-churn hotspot files | `just hotspot-complexity` |
 | build | | 1 | | `just build` |
-| starts and answers | `ratchet` plugin `scripts/with_service.py` on the runner's `boot` and `ready` | 1 | | `just smoke` |
+| starts and answers | `ratchet` plugin `ratchet ci with-service` on the runner's `boot` and `ready` | 1 | | `just smoke` |
 | telemetry emitted | | 1 | the Telemetry section below | `just telemetry` |
 | changed flags off and on | | 1 | `flags.toml` against the merge base | `just flag-states` |
-| load smoke | `ratchet` plugin `scripts/load_smoke.py` inside `with_service.py` | 1 | zero errors; the Limits section below | `just load-smoke` |
+| load smoke | `ratchet` plugin `ratchet quality load-smoke` inside `ratchet ci with-service` | 1 | zero errors; the Limits section below | `just load-smoke` |
 | bounded query and call amplification | | 1 | bounded storage and outbound call count per list or batch path | `just amplification-bounds` |
 | survives failing dependencies | | 1 | every outbound call has a timeout | `just dependency-faults` |
 | test doubles match real adapters | | 1 | shared contract suite passing against both test double and real adapter | `just double-parity` |
 | refuses bad configuration | | 1 | | `just config-refusal` |
 | documented flags and env vars match code | | 1 | every documented CLI flag, environment variable, and default matches code | `just config-doc-parity` |
 | shuts down gracefully | | 1 | the seconds it may take to exit | `just graceful-stop` |
-| client bundle within budget | | 1 | built client bundle byte ceilings in the Limits section below (`scripts/high_assurance_checks.py check-bundle-budget`) | `just bundle-budget` |
+| client bundle within budget | | 1 | built client bundle byte ceilings in the Limits section below (`ratchet quality high-assurance check-bundle-budget`) | `just bundle-budget` |
 | zero console, hydration, and keyboard-trap faults | | 1 | zero console, page, hydration, or 4xx/5xx errors, keyboard-only focus reachability, and Unicode/DST boundary checks | `just ui-faults` |
-| every changed gate still bites | `ratchet` plugin `scripts/project_bite.py --changed` | 1 | `quality/bites.toml` | `just bite` |
+| every changed gate still bites | `ratchet` plugin `ratchet bite --changed` | 1 | `quality/bites.toml` | `just bite` |
 | public surface changed on purpose | | 1 | `quality/snapshots/` | `just api-check` |
-| semantic and forward wire compatibility | | 1 | breaking changes require a major bump and N-1 readers ignore additive unknown fields (`scripts/high_assurance_checks.py check-wire-compat`) | `just wire-compat` |
+| semantic and forward wire compatibility | | 1 | breaking changes require a major bump and N-1 readers ignore additive unknown fields (`ratchet quality high-assurance check-wire-compat`) | `just wire-compat` |
 | old data still loads | | 1 | | `just data-compat` |
 | rolls back safely | | 1 | | `just rollback` |
 | documentation examples run | | 1 | | `just doctests` |
 | static security analysis | | 1 | | `just sast` |
 | authorization and tenant isolation | | 1 | | `just authz-check` |
 | sensitive data kept out of logs | | 1 | | `just log-redaction` |
-| outbound SSRF refusal | | 1 | private, loopback, link-local, and cloud-metadata targets refused (`scripts/high_assurance_checks.py check-ssrf-target`) | `just ssrf-refusal` |
-| error envelopes hide internals | | 1 | sanitized error envelopes with cryptographic hygiene and zero leaked stack traces, internal paths, or secrets (`scripts/high_assurance_checks.py check-error-envelope`) | `just error-envelopes` |
+| outbound SSRF refusal | | 1 | private, loopback, link-local, and cloud-metadata targets refused (`ratchet quality high-assurance check-ssrf-target`) | `just ssrf-refusal` |
+| error envelopes hide internals | | 1 | sanitized error envelopes with cryptographic hygiene and zero leaked stack traces, internal paths, or secrets (`ratchet quality high-assurance check-error-envelope`) | `just error-envelopes` |
 | execution determinism and replay | | 1 | | `just determinism` |
 | exact-value and unit safety | | 1 | | `just exact-values` |
 | differential oracle agreement | | 1 | | `just oracle` |
@@ -164,14 +164,14 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | artefact and image scan | | 1 | | `just artefact-scan` |
 | type coverage, ratcheted | | 1 | `quality/thresholds.toml` | `just type-coverage` |
 | documentation coverage, ratcheted | | 1 | `quality/thresholds.toml` | `just doc-coverage` |
-| change size | `ratchet` plugin `scripts/change_size.py` | 1 | `quality/thresholds.toml` `[ceilings.change]`, and the Test paths section below | `just change-size` |
-| guard paths changed | `ratchet` plugin `ratchet_guards.diff` | 1 | `guards/manifest.toml` | `just guard-diff` |
-| permission rules mirror the manifest | `ratchet` plugin `scripts/settings_rules.py` | 1 | `guards/manifest.toml` | `just settings-check` |
-| method conformance | `ratchet` plugin `scripts/conformance.py` | 1 | | `just conformance` |
-| incidents tighten a gate | `ratchet` plugin `scripts/conformance.py` | 1 | `docs/incidents/` against `quality/bites.toml` | `just incidents` |
-| safeguards bound before more instances | `ratchet` plugin `scripts/triggers.py` | 1 | the Triggers section below, as the merge base holds it | `just triggers` |
-| architecture reviewed when its shape changes | `ratchet` plugin `scripts/triggers.py` | 1 | the Triggers section below and `docs/adr/`, as the merge base holds them | `just triggers` |
-| full mutation | the mutation tool, judged by `ratchet` plugin `scripts/mutation_survivors.py` | 2 | `quality/mutation-register.toml` | `just mutation` |
+| change size | `ratchet` plugin `ratchet gate change-size` | 1 | `quality/thresholds.toml` `[ceilings.change]`, and the Test paths section below | `just change-size` |
+| guard paths changed | `ratchet` plugin `ratchet gate guard-diff` | 1 | `guards/manifest.toml` | `just guard-diff` |
+| permission rules mirror the manifest | `ratchet` plugin `ratchet gate settings` | 1 | `guards/manifest.toml` | `just settings-check` |
+| method conformance | `ratchet` plugin `ratchet conformance` | 1 | | `just conformance` |
+| incidents tighten a gate | `ratchet` plugin `ratchet conformance --incidents` | 1 | `docs/incidents/` against `quality/bites.toml` | `just incidents` |
+| safeguards bound before more instances | `ratchet` plugin `ratchet triggers` | 1 | the Triggers section below, as the merge base holds it | `just triggers` |
+| architecture reviewed when its shape changes | `ratchet` plugin `ratchet triggers` | 1 | the Triggers section below and `docs/adr/`, as the merge base holds them | `just triggers` |
+| full mutation | the mutation tool, judged by `ratchet` plugin `ratchet quality mutation-survivors` | 2 | `quality/mutation-register.toml` | `just mutation` |
 | deep interface conformance | | 2 | | `just api-deep` |
 | symbolic checking | | 2 | the recipe's `each` (seconds a target) and `cap` (seconds in total) | `just symbolic` |
 | fuzzing | | 2 | the recipe's `each` (seconds a target) and `cap` (seconds in total) | `just fuzz` |
@@ -183,8 +183,8 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | dynamic security scan | | 2 | | `just dast` |
 | active security scan | | 2 | | `just pentest` |
 | load | | off-ci | the Limits section below | `just load` |
-| telemetry arrives | `ratchet` plugin `scripts/telemetry_sink.py` around `with_service.py` | 2 | the Telemetry section below | `just telemetry-e2e` |
-| no flag past its removal date | `ratchet` plugin `scripts/flags.py --expired` | 2 | `flags.toml` | `just flags-expired` |
+| telemetry arrives | `ratchet` plugin `ratchet telemetry-sink` around `ratchet ci with-service` | 2 | the Telemetry section below | `just telemetry-e2e` |
+| no flag past its removal date | `ratchet` plugin `ratchet gate flags --expired` | 2 | `flags.toml` | `just flags-expired` |
 | accessibility | | 2 | | `just a11y` |
 | survives storage faults and aborted requests | | 2 | | `just storage-faults` |
 | crash-consistent local persistence | | 2 | `ENOSPC`, torn-write, and truncated-prefix crash recovery | `just crash-persistence` |
@@ -195,7 +195,7 @@ For `static security analysis`, state in the row or beside it whether the gate r
 | formal verification of untrusted input | | 2 | the project-local verification skill | `just formal` |
 | formal verification of state | | 2 | the project-local verification skill | `just formal` |
 | deterministic simulation | | 2 | seeded virtual clock and fault schedule (`SEED=` replay; `clock-skew-bug`, `simulated-partition-split`) | `just dst` |
-| every gate bites | `ratchet` plugin `scripts/bite.py` and `scripts/project_bite.py` | 2 | `quality/bites.toml` | `just bite-all` |
+| every gate bites | `ratchet` plugin `ratchet bite --self` and `ratchet bite` | 2 | `quality/bites.toml` | `just bite-all` |
 | backup restores | | weekly | | `just restore-drill` |
 | production answers | | weekly | | `just prod-probe` |
 
@@ -253,7 +253,7 @@ What `guard-diff` and the merge judge read to tell a change that only adds or ra
 
 ## Image pins
 
-Which files of this project name a container image to build from or run, and how a line of one writes it, so the `pins` gate can hold each image to a digest (ADR 0050). The method knows no container tool: name this stack's files and write the pattern from what you know of the format. `Files` are comma-separated globs over tracked files, each in backticks. `Reference` is one regular expression in backticks (`python3` `re`; a literal `|` in it is written `\|`) that each line of those files is searched with: group 1 is the image reference, which must carry a digest (`@<algorithm>:<hex>`), and an optional group 2 is a name the line gives to a stage that later lines may build from. Write the pattern so a line that names no external image does not match. A project that names no image in a file of its own writes one row, `none: <reason>`, in `Files`. The gate reads this section at the merge base, so a change cannot narrow what it checks; until it is filled no such file is read. Workflow files are always read.
+Which files of this project name a container image to build from or run, and how a line of one writes it, so the `pins` gate can hold each image to a digest (ADR 0050). The method knows no container tool: name this stack's files and write the pattern from what you know of the format. `Files` are comma-separated globs over tracked files, each in backticks. `Reference` is one regular expression in backticks (a regular expression; a literal `|` in it is written `\|`) that each line of those files is searched with: group 1 is the image reference, which must carry a digest (`@<algorithm>:<hex>`), and an optional group 2 is a name the line gives to a stage that later lines may build from. Write the pattern so a line that names no external image does not match. A project that names no image in a file of its own writes one row, `none: <reason>`, in `Files`. The gate reads this section at the merge base, so a change cannot narrow what it checks; until it is filled no such file is read. Workflow files are always read.
 
 | Files | Reference |
 | --- | --- |
@@ -344,7 +344,7 @@ What the change-size gate reads to count tests apart from product code and exclu
 
 ## Recorded outputs
 
-Where expect tests keep recorded outputs (files or inline snapshots) beside the tests, never under `quality/**` (ADR 0092). `Paths` are comma-separated globs over tracked files, each in backticks, or `none: <reason>` where no separate recorded-output files or inline patterns exist. `Pattern` is an optional regular expression (`python3` `re`; a literal `|` is written `\|`) matching an inline recorded-output line inside a test file; leave it empty when every matching file is a recorded output on its own. Once `- Life events:` declares `depended-on`, altering a recorded output that existed at the merge base sends the merge to the owner (`expect-output`), read from this table at the merge base.
+Where expect tests keep recorded outputs (files or inline snapshots) beside the tests, never under `quality/**` (ADR 0092). `Paths` are comma-separated globs over tracked files, each in backticks, or `none: <reason>` where no separate recorded-output files or inline patterns exist. `Pattern` is an optional regular expression (a regular expression; a literal `|` is written `\|`) matching an inline recorded-output line inside a test file; leave it empty when every matching file is a recorded output on its own. Once `- Life events:` declares `depended-on`, altering a recorded output that existed at the merge base sends the merge to the owner (`expect-output`), read from this table at the merge base.
 
 | Paths | Pattern |
 | --- | --- |
@@ -366,7 +366,7 @@ Where expect tests keep recorded outputs (files or inline snapshots) beside the 
 
 How this repository stays fast, from the first commit (the Speed section of `skills/method/tiers.md` in the `ratchet` plugin). One line per concept, each saying how this stack meets it; the conformance gate is red while a line is missing or unfilled. The `Shards` line holds a whole number and nothing else: the CI workflows read it and run each long gate as that many jobs, so adding runners is this one number (optional `- Bite shards: N`, `- Mutation shards: N`, `- Mutation sharding: file|mutant`, and `- Stability shards: N` lines cap individual gates or file-sharded mutation runs).
 
-The `justfile`'s `serial` and `alone` variables say which gates never run at once and which run with nothing beside them, and the bite proof reads them from the recipes as `parallel.py` does (ADR 0086). The `Apart`, `Alone` and `Wide` lines add to them, for a gate a recipe cannot pass as plain text: each code span of `Apart` is a group of gates that never run at once, such as two that write one file or bind one port; `Alone` names the gates that run with nothing beside them, such as one that judges elapsed time; `Wide` names the gates that are themselves parallel, which a tier run tells their share of its jobs in `RATCHET_JOBS`. Every runner keeps everything the recipes and these lines say. Each proof lane is told its share of the cores in `RATCHET_JOBS`, and an `Alone` gate the whole of it. CI runs tier 1 as the jobs the `justfile`'s `tier1_jobs` names: the proof `bite` alone, alone each gate with a reason the conformance check can read (its own seconds ceiling, a place in `tier1_sharded`, a step the workflow sets up for it alone, or a code span of the `Own jobs` line), and `rest`, every other gate. Each gate of a group job is held to its own ceiling and the tier's by its own seconds.
+The `justfile`'s `serial` and `alone` variables say which gates never run at once and which run with nothing beside them, and the bite proof reads them from the recipes as `ratchet check` does (ADR 0086). The `Apart`, `Alone` and `Wide` lines add to them, for a gate a recipe cannot pass as plain text: each code span of `Apart` is a group of gates that never run at once, such as two that write one file or bind one port; `Alone` names the gates that run with nothing beside them, such as one that judges elapsed time; `Wide` names the gates that are themselves parallel, which a tier run tells their share of its jobs in `RATCHET_JOBS`. Every runner keeps everything the recipes and these lines say. Each proof lane is told its share of the cores in `RATCHET_JOBS`, and an `Alone` gate the whole of it. CI runs tier 1 as the jobs the `justfile`'s `tier1_jobs` names: the proof `bite` alone, alone each gate with a reason the conformance check can read (its own seconds ceiling, a place in `tier1_sharded`, a step the workflow sets up for it alone, or a code span of the `Own jobs` line), and `rest`, every other gate. Each gate of a group job is held to its own ceiling and the tier's by its own seconds.
 
 - Parallel: <how the suite uses every core on a developer's machine and in CI, what keeps the tests isolated enough for that, and how the suite takes its worker count from `RATCHET_JOBS` when a runner sets it>
 - Apart: <each group of gates that never run at once and that no recipe passes as `--serial`, as a code span; leave this placeholder while none is>
@@ -386,7 +386,7 @@ The `justfile`'s `serial` and `alone` variables say which gates never run at onc
 
 ## Shared reports
 
-A report that more than one gate reads is produced once for each run (ADR 0071). One row per report: the recipe that produces it, the paths it writes, the recipes that read it, and the reader that judges a failed run. When the run that produced the report failed, every reader is red, and each reader but the judge says in one line that the judge's gate names the failure. A reader never opens a path itself: it runs `scripts/report.py <report>` of the `ratchet` plugin, which prints the paths. Take out of Readers any gate this stack's tools cannot answer from the files the producer writes, and bind that gate to run its own command: conformance holds every reader to `report.py`, so a reader is only a gate that can be one. The judge stays a reader. A report left with fewer than two readers is not shared, and its Report cell says `none: <reason>`. With no report shared, the Report cell says `none: <reason>`.
+A report that more than one gate reads is produced once for each run (ADR 0071). One row per report: the recipe that produces it, the paths it writes, the recipes that read it, and the reader that judges a failed run. When the run that produced the report failed, every reader is red, and each reader but the judge says in one line that the judge's gate names the failure. A reader never opens a path itself: it runs `ratchet ci report <report>`, which prints the paths. Take out of Readers any gate this stack's tools cannot answer from the files the producer writes, and bind that gate to run its own command: conformance holds every reader to `ratchet ci report`, so a reader is only a gate that can be one. The judge stays a reader. A report left with fewer than two readers is not shared, and its Report cell says `none: <reason>`. With no report shared, the Report cell says `none: <reason>`.
 
 | Report | Producer | Paths | Readers | Judged by |
 | --- | --- | --- | --- | --- |

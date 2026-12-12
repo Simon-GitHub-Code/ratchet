@@ -244,6 +244,15 @@ def flagged(words: list[str]) -> tuple[Schedule, list[str], list[str]]:
     return Schedule({APART: groups[APART], **each}), missed, assumed
 
 
+def runner_index(words: list[str]) -> int:
+    for at, word in enumerate(words):
+        if word.rsplit("/", 1)[-1] == RUNNER:
+            return at
+        if word == "check" and at + 1 < len(words) and words[at + 1] == "--runner":
+            return at
+    return len(words)
+
+
 def passed(
     line: str,
 ) -> tuple[Schedule, tuple[str, ...], tuple[str, ...] | None, tuple[str, ...]]:
@@ -253,8 +262,7 @@ def passed(
         words = list(lexer)
     except ValueError:
         return Schedule(), (shown(line.strip()),), None, ()
-    named = (at for at, word in enumerate(words) if word.rsplit("/", 1)[-1] == RUNNER)
-    after = words[next(named, len(words)) + 1 :]
+    after = words[runner_index(words) + 1 :]
     ends = (at for at, word in enumerate(after) if set(word) <= SHELL)
     command = after[: next(ends, len(after))]
     split = command.index("--") if "--" in command else len(command)
@@ -277,7 +285,9 @@ def recipes(justfile: str) -> tuple[Schedule, list[Unread], list[Assumed]]:
             functools.partial(interpolated, justfile, frozenset(block.parsed.params)),
             justfile_text.code_of(body),
         ).replace("{{", hidden("{{"))
-        for line in (line for line in text.splitlines() if RUNNER in line):
+        for line in (
+            line for line in text.splitlines() if RUNNER in line or " check --runner" in line
+        ):
             given, missed, gates, read_as = passed(line)
             kept = kept.joined(given)
             unread += [Unread(block.name, missed, gates)] if missed else []

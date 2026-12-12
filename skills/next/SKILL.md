@@ -13,8 +13,8 @@ disable-model-invocation: true
 1. **Run the route.** Run both commands in one Bash call (add `--fleet` or `--repo <path>` when the owner asks for a multi-repo view or runs `/ratchet:next` outside an adopted repository):
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root . --summary
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/owed.py" --root .
+   ratchet route --root . --summary
+   ratchet owed --root .
    ```
 
    - `route.py --summary` prints a compact `state:` header (branch, PR/CI summary, open disputes, owed/upgrade count, ready tickets), then `next:` the command, `why:` the state of the checkout or tracker that decides it, `then:` the step after, optional `option:` multi-path recommendations when blocked, and `also:` lines.
@@ -40,14 +40,14 @@ disable-model-invocation: true
    Done when the owner has the state header, three lines, any blocked options, and the sentence, and, in either case above, the choice spelled out.
 
 4. **Relay each `also:` line.**
-   - **It says the plugin in use is newer than the one the binding pins:** relay it as it is, and leave the command it names for the owner to type. Then add one sentence: the upgrade moves what the line names, writes the workflows, files and recipes the newer version supplies and the rows and sections it adds, and may leave owed what the newer version asks that it cannot write, which its report counts when it runs. Take that sentence from the line and from the opening of `${CLAUDE_PLUGIN_ROOT}/scripts/upgrade.py`, and give no count of what is owed: only the upgrade's run knows it.
+   - **It says the plugin in use is newer than the one the binding pins:** relay it as it is, and leave the command it names for the owner to type. Then add one sentence: the upgrade moves what the line names, writes the workflows, files and recipes the newer version supplies and the rows and sections it adds, and may leave owed what the newer version asks that it cannot write, which its report counts when it runs. Take that sentence from the line and from `ratchet upgrade --help`, and give no count of what is owed: only the upgrade's run knows it.
    - **It offers a standing answer**: relay it as it is. When the owner says yes, add the key and the answer to `## Standing answers` in `AGENTS.md` ([records.md](../method/records.md)) on a branch of its own. Agents follow `AGENTS.md` from the moment it is written, so the write asks the owner once, and the owner merges the change.
    - **It names a sign of a life event:** it is a product question. Ask it in plain words, with the sign it names:
      - **Ask** `event.deployed`: "Is it now running somewhere that people other than you can reach?"
      - **Ask** `event.irreplaceable-data`: "Does it now hold anything that could not be got back if it were lost?"
      - **Ask** `event.depended-on`: "Do people other than you now rely on it?"
 
-     **On yes:** the next command is `/ratchet:safeguard <event>`, which they type. **On not yet:** run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root . --decline <event>` in one Bash call.
+     **On yes:** the next command is `/ratchet:safeguard <event>`, which they type. **On not yet:** run `ratchet route --root . --decline <event>` in one Bash call.
    - **It names `loop.wait`:** it is a product question. Ask it in plain words with the check times the line gives:
      - **Ask** `loop.wait`: "When you ask for a check on a small change, how long will you wait for the answer?"
 

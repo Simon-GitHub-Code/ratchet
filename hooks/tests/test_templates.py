@@ -28,6 +28,7 @@ import schedule
 import suites as suites_module
 import with_service
 from tests import repos
+from tests.ratchet_shim import write_shim
 
 TEMPLATES = Path(__file__).resolve().parents[2] / "skills/adopt/templates"
 PLUGIN_ROOT = TEMPLATES.parents[2]
@@ -80,10 +81,16 @@ def shards(
     (tmp_path / "justfile").write_text(justfile, encoding="utf-8")
     output = tmp_path / "output"
     output.write_text("", encoding="utf-8")
+    shim = write_shim(tmp_path / ".shim")
     done = subprocess.run(  # noqa: S603 # -- a fixed argv; the script is the template's own
         [bash, "-e", "-c", textwrap.dedent(step.group(1))],
         cwd=tmp_path,
-        env={**os.environ, "GITHUB_OUTPUT": str(output), "RATCHET_PLUGIN": str(PLUGIN_ROOT)},
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "RATCHET_PLUGIN": str(PLUGIN_ROOT),
+            "RATCHET_BIN": str(shim),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -183,8 +190,8 @@ def dry_run(recipe_name: str, justfile: Path = TEMPLATES / "justfile") -> str:
     return " ".join(done.stderr.split())
 
 
-PIN_CALL = re.compile(r'python3 -E -s .*"\$RATCHET_PLUGIN_DIR/scripts/plugin_pin.py"')
-RUNNER = '"$RATCHET_PLUGIN_DIR/scripts/parallel.py" --runner'
+PIN_CALL = re.compile(r'"\$RATCHET_BIN"\s+plugin-pin')
+RUNNER = '"$RATCHET_BIN" check --runner'
 
 
 @pytest.mark.parametrize(
@@ -241,8 +248,8 @@ def test_hook_lanes_and_staged_recipes_are_configured_independently() -> None:
     needs_just()
     assert "ratchet.hook-jobs" in JUSTFILE
     assert "RATCHET_HOOK_JOBS" in JUSTFILE
-    assert 'suppressions.py" --staged' in recipe("suppressions-staged")
-    assert 'markers.py" --staged' in recipe("markers-staged")
+    assert "gate suppressions --staged" in recipe("suppressions-staged")
+    assert "gate markers --staged" in recipe("markers-staged")
     just = shutil.which("just")
     assert just
     env = {**os.environ, "RATCHET_HOOK_JOBS": "2", "RATCHET_JOBS": "7"}
@@ -319,13 +326,12 @@ def test_a_recipe_learns_its_shard_from_the_environment_and_is_whole_without_one
     for name in ("suite-report", "mutation-changed", "mutation", "e2e"):
         assert "shard {{shard}} of {{shards}}" in recipe(name), name
     for gate in ("test", "coverage", "diff-coverage", "test-counts"):
-        assert f"report.py --reader {gate}" in recipe(gate), f"{gate} reads the shared suite report"
+        assert f"ci report --reader {gate}" in recipe(gate), f"{gate} reads the shared suite report"
     body = recipe("coverage")
-    assert 'report="$(' in body, "coverage keeps report.py's exit status"
+    assert 'report="$(' in body, "coverage keeps report exit status"
     assert "--reader coverage --path " in body, "coverage asks for its path"
     assert (
-        '&& {{plugin_py}} "{{ratchet_plugin}}/scripts/coverage_groups.py"'
-        ' --report "$report" --check-unrecorded' in body
+        '&& {{ratchet_cli}} quality coverage-groups --report "$report" --check-unrecorded' in body
     )
     assert "--report coverage.xml" not in recipe("coverage")
     assert "test_runner" in recipe("suite-report"), "the producer runs the runner adoption set up"
@@ -334,7 +340,7 @@ def test_a_recipe_learns_its_shard_from_the_environment_and_is_whole_without_one
 def test_a_gate_that_requests_routes_boots_with_the_flags_due_for_removal_on() -> None:
     assert re.search(r'^flags_on := "bind: NAME=VALUE, ', JUSTFILE, re.MULTILINE)
     assert "probed := booted + ' --env \"' + flags_on + '\"'" in JUSTFILE
-    assert "flags.py --temporary" in JUSTFILE
+    assert "ratchet gate flags --temporary" in JUSTFILE
     for name in ("api-deep", "dast", "pentest", "load"):
         assert "booted through probed" in recipe(name), name
     for name in ("smoke", "telemetry-e2e"):
@@ -342,24 +348,20 @@ def test_a_gate_that_requests_routes_boots_with_the_flags_due_for_removal_on() -
 
 
 def test_the_three_service_gates_arrive_bound_to_the_shipped_scripts() -> None:
-    assert (
-        "/scripts/with_service.py\" --boot ' + quote(boot) + ' --ready ' + quote(ready)" in JUSTFILE
-    )
+    assert "ci with-service --boot ' + quote(boot) + ' --ready ' + quote(ready)" in JUSTFILE
     assert recipe("smoke").strip() == "{{booted}}"
-    assert recipe("load-smoke").startswith("    {{probed}} -- {{plugin_py}} ")
-    assert 'scripts/load_smoke.py" --url "bind: METHOD URL' in recipe("load-smoke")
+    assert recipe("load-smoke").startswith("    {{probed}} -- {{ratchet_cli}} ")
+    assert 'quality load-smoke --url "bind: METHOD URL' in recipe("load-smoke")
     assert "{{ready}}" not in recipe("load-smoke"), "readiness alone overlaps nothing a user asks"
-    assert 'scripts/telemetry_sink.py" --service "{{service}}" -- {{booted}} --' in recipe(
-        "telemetry-e2e"
-    )
+    assert 'telemetry-sink --service "{{service}}" -- {{booted}} --' in recipe("telemetry-e2e")
     for name in ("boot", "ready", "service", "test_runner"):
         assert re.search(rf'^{name} := "bind: ', JUSTFILE, re.MULTILINE), name
-    for question, script in (
-        ("starts and answers", "with_service.py"),
-        ("load smoke", "load_smoke.py"),
-        ("telemetry arrives", "telemetry_sink.py"),
+    for question, cmd in (
+        ("starts and answers", "ratchet ci with-service"),
+        ("load smoke", "ratchet quality load-smoke"),
+        ("telemetry arrives", "ratchet telemetry-sink"),
     ):
-        assert f"\n| {question} | `ratchet` plugin `scripts/{script}`" in BINDING
+        assert f"\n| {question} | `ratchet` plugin `{cmd}`" in BINDING
 
 
 def all_recipes() -> set[str]:
@@ -494,7 +496,11 @@ def smoke(tmp_path: Path, sets: list[str], port: str | None = None) -> str:
     binding = tmp_path / "docs/process/binding.md"
     binding.parent.mkdir(parents=True)
     binding.write_text(f"{pin} tree {plugin_pin.copy_tree_id(copy)}\n", encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if k != "PORT"} | {"RATCHET_PLUGIN": str(copy)}
+    shim = write_shim(tmp_path / ".shim", copy)
+    env = {k: v for k, v in os.environ.items() if k != "PORT"} | {
+        "RATCHET_PLUGIN": str(copy),
+        "RATCHET_BIN": str(shim),
+    }
     sets = [*sets, "--set", "ready", "http://127.0.0.1:{port}/"]
     done = subprocess.run(  # noqa: S603 # -- a fixed argv; the justfile is the template's own
         [just, "--justfile", str(TEMPLATES / "justfile"), "-d", str(tmp_path), *sets, "smoke"],
@@ -610,9 +616,9 @@ def test_ci_reports_tier0_and_tier1_ceilings_on_every_event_and_caches_timing_lo
     ci, deep = WORKFLOWS["ci.yml"], WORKFLOWS["deep.yml"]
     assert "  OVER:" not in ci
     assert '"$OVER"' not in ci
-    assert ci.count('budget.py" tier0 --over report --report') == 1
-    assert ci.count('budget.py" "${{ matrix.gate }}" --tier tier1 --over report --report') == 2
-    assert ci.count("budget.py") == 3
+    assert ci.count("ci budget tier0 --over report --report") == 1
+    assert ci.count('ci budget "${{ matrix.gate }}" --tier tier1 --over report --report') == 2
+    assert ci.count("ci budget") == 3
     for job_name in ("tier0", "tier1", "tier1-long"):
         after_head = ci.split(f"\n  {job_name}:\n", 1)[1]
         section = re.split(r"\n  (?=[A-Za-z_][\w-]*:)", after_head, maxsplit=1)[0]
@@ -620,9 +626,9 @@ def test_ci_reports_tier0_and_tier1_ceilings_on_every_event_and_caches_timing_lo
             ".ratchet/timing.jsonl"
             in section.split("uses: actions/cache@", 1)[1].split("key:", 1)[0]
         )
-    assert deep.count('budget.py" "${{ matrix.gate }}" --tier tier2 --report') == 2
+    assert deep.count('ci budget "${{ matrix.gate }}" --tier tier2 --report') == 2
     assert "--over" not in deep, "the nightly and the default branch block"
-    assert deep.count("budget.py") == 2
+    assert deep.count("ci budget") == 2
     for job_name in ("tier2", "tier2-long"):
         after_head = deep.split(f"\n  {job_name}:\n", 1)[1]
         section = re.split(r"\n  (?=[A-Za-z_][\w-]*:)", after_head, maxsplit=1)[0]
@@ -656,6 +662,7 @@ def test_budget_recipe_reads_timing_log_with_set_and_runs_gate_without_it(tmp_pa
         ),
         encoding="utf-8",
     )
+    shim = write_shim(tmp_path / ".shim", copy)
     done = subprocess.run(  # noqa: S603 # -- a fixed argv; the justfile is the template's own
         [
             shutil.which("just") or "just",
@@ -668,7 +675,7 @@ def test_budget_recipe_reads_timing_log_with_set_and_runs_gate_without_it(tmp_pa
             "--set",
         ],
         cwd=tmp_path,
-        env={**os.environ, "RATCHET_PLUGIN": str(copy)},
+        env={**os.environ, "RATCHET_PLUGIN": str(copy), "RATCHET_BIN": str(shim)},
         capture_output=True,
         text=True,
         check=False,
@@ -860,12 +867,14 @@ def finding(root: Path, open_issue: str) -> tuple[list[str], str]:
     gh.chmod(0o755)
     calls = root / "calls"
     calls.write_text("", encoding="utf-8")
+    shim = write_shim(root / ".shim")
     env = {
         "PATH": f"{gh.parent}:{os.environ['PATH']}",
         "CALLS": str(calls),
         "OPEN_ISSUE": open_issue,
         "RUN": "https://forge.example/run/1",
         "RATCHET_PLUGIN": str(PLUGIN_ROOT),
+        "RATCHET_BIN": str(shim),
     }
     subprocess.run(  # noqa: S603 # -- a fixed argv; the script is the template's own
         [bash, "-e", "-c", textwrap.dedent(step.group(1))],
@@ -918,12 +927,28 @@ def test_the_plugin_version_has_one_home_the_binding() -> None:
     assert "https://github.com/Simon-GitHub-Code/ratchet" in text
 
 
-def pin_recipe(root: Path, plugin: Path) -> tuple[int, str]:
+def pin_recipe(
+    root: Path, plugin: Path, *, shim: Path | None = None, isolated: bool = False
+) -> tuple[int, str]:
     just = shutil.which("just")
     assert just
+    if isolated:
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(root),
+            "RATCHET_PLUGIN": str(plugin),
+            "RATCHET_BIN": "",
+            "RATCHET_NO_DOWNLOAD": "1",
+        }
+    else:
+        env = {
+            **os.environ,
+            "RATCHET_PLUGIN": str(plugin),
+            "RATCHET_BIN": str(shim or write_shim(root / ".shim", plugin)),
+        }
     done = subprocess.run(  # noqa: S603 # -- a fixed argv; the justfile is the template's own
         [just, "--justfile", str(TEMPLATES / "justfile"), "-d", str(root), "plugin-pin"],
-        env={**os.environ, "RATCHET_PLUGIN": str(plugin)},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -935,9 +960,9 @@ def test_a_tier_says_what_to_set_when_no_plugin_is_where_the_justfile_looks(
     tmp_path: Path,
 ) -> None:
     needs_just()
-    code, said = pin_recipe(tmp_path, tmp_path / "absent")
+    code, said = pin_recipe(tmp_path, tmp_path / "absent", isolated=True)
     assert code == 1
-    assert f"the plugin at {tmp_path / 'absent'} cannot be checked" in said
+    assert "no compiled ratchet binary found: set RATCHET_BIN" in said
 
 
 def test_a_tier_is_red_until_the_binding_pins_the_plugin_it_runs_from(tmp_path: Path) -> None:
@@ -1099,6 +1124,7 @@ def merge_job(tmp_path: Path, world: dict[str, Any]) -> tuple[int, str, str]:
     (scripts / "merge_ready.py").write_text(FAKE_JUDGE, encoding="utf-8")
     for name in ("forge_runs.py", "gatelib.py", "unproven.py"):
         shutil.copy(TEMPLATES.parents[2] / "scripts" / name, scripts / name)
+    shim = write_shim(tmp_path / ".shim", tmp_path / "plugin")
     (tmp_path / "world.json").write_text(json.dumps(world), encoding="utf-8")
     calls = tmp_path / "calls"
     done = subprocess.run(  # noqa: S603 # -- a fixed argv; the script is the template's own
@@ -1111,6 +1137,7 @@ def merge_job(tmp_path: Path, world: dict[str, Any]) -> tuple[int, str, str]:
             "CALLS": str(calls),
             "RUNNER_TEMP": str(tmp_path),
             "RATCHET_PLUGIN": str(tmp_path / "plugin"),
+            "RATCHET_BIN": str(shim),
             "DEFAULT_BRANCH": "main",
             "GITHUB_REPOSITORY": "owner/repo",
         },
@@ -1292,13 +1319,10 @@ def test_no_markdown_template_escapes_a_backtick_inside_inline_code() -> None:
 
 
 def test_every_plugin_script_runs_through_the_one_interpreter_variable() -> None:
-    allowed = ("plugin_py :=", "printf ")
     bare = [
         line
         for line in JUSTFILE.splitlines()
-        if not line.lstrip().startswith("#")
-        and re.search(r"\bpython3 (?!-I )", line)
-        and not any(part in line for part in allowed)
+        if not line.lstrip().startswith("#") and re.search(r"\bpython3\b", line)
     ]
     assert bare == []
 
@@ -1308,8 +1332,7 @@ def test_the_tests_changed_recipe_runs_the_plugin_script_through_changed_and_tak
 ):
     body = recipe("tests-changed")
     assert body.strip() == (
-        '{{changed}} -- {{plugin_py}} "{{ratchet_plugin}}/scripts/changed_tests.py"'
-        " --base {base} {{suites}}"
+        "{{changed}} -- {{ratchet_cli}} quality changed-tests --base {base} {{suites}}"
     )
     assert re.search(r"^tests-changed \*suites: _plugin$", JUSTFILE, re.MULTILINE)
     assert "tests-changed" in gate_list("tier1_gates")
@@ -1338,9 +1361,9 @@ def test_the_binding_template_holds_the_suites_table_and_names_the_gate_in_affec
 def test_the_stability_recipes_point_to_test_stability_and_replay_output() -> None:
     assert "test-stability-changed" in gate_list("tier1_gates")
     assert "test-stability-changed" not in gate_list("tier1_sharded")
-    assert "scripts/test_stability.py --changed" in recipe("test-stability-changed")
+    assert "ratchet quality test-stability --changed" in recipe("test-stability-changed")
     assert "replay:" in recipe("test-stability-changed")
-    assert "scripts/test_stability.py" in recipe("test-stability")
+    assert "ratchet quality test-stability" in recipe("test-stability")
     assert "replay:" in recipe("test-stability")
 
 
@@ -1632,7 +1655,7 @@ def test_ci_wires_already_proven_skip_with_least_privilege_actions_read() -> Non
         assert "needs.shape.result == 'success'" in job
         assert f"needs.shape.outputs.{output} != '[]'" in job
     tier0 = ci.split("\n  tier0:\n", 1)[1].split("\n  shape:\n", 1)[0]
-    assert "already_proven.py" in tier0
+    assert "ci already-proven" in tier0
     assert "proven.json" in tier0
     assert "name: proven" in tier0
 
@@ -1675,6 +1698,8 @@ def test_the_proven_check_step_decides_skip_safely_end_to_end(tmp_path: Path) ->
     }
     proven_obj = {"schema": 1, "base": base_sha, "head": head_sha, "tree": tree_sha}
 
+    shim = write_shim(tmp_path / ".shim")
+
     def run_step(*, attempt: str = "1", gh_mode: str = "ok") -> dict[str, str]:
         output = tmp_path / f"output-{attempt}-{gh_mode}"
         output.write_text("", encoding="utf-8")
@@ -1689,6 +1714,7 @@ def test_the_proven_check_step_decides_skip_safely_end_to_end(tmp_path: Path) ->
                 "GITHUB_REF_NAME": "main",
                 "GITHUB_RUN_ATTEMPT": attempt,
                 "RATCHET_PLUGIN": str(PLUGIN_ROOT),
+                "RATCHET_BIN": str(shim),
                 "HEAD_SHA": head_sha,
                 "GH_MODE": gh_mode,
                 "RUNS_JSON": json.dumps({"workflow_runs": [run_obj]}),
@@ -1749,6 +1775,7 @@ def test_the_proven_check_step_skips_clean_squash_merges_end_to_end(tmp_path: Pa
     sq_proven = {"schema": 1, "base": sq_base, "head": sq_head, "tree": sq_tree}
     sq_out = tmp_path / "output-squash"
     sq_out.write_text("", encoding="utf-8")
+    shim = write_shim(tmp_path / ".shim")
     done = subprocess.run(  # noqa: S603 # -- fixed argv; script is the template's own
         [bash, "-e", "-c", textwrap.dedent(step.group(1))],
         cwd=squash,
@@ -1761,6 +1788,7 @@ def test_the_proven_check_step_skips_clean_squash_merges_end_to_end(tmp_path: Pa
             "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_SHA": sq_sha,
             "RATCHET_PLUGIN": str(PLUGIN_ROOT),
+            "RATCHET_BIN": str(shim),
             "HEAD_SHA": sq_head,
             "PULL_HEAD_SHA": sq_head,
             "GH_MODE": "ok",
@@ -1837,6 +1865,7 @@ def run_real_merge_step(tmp_path: Path, repo: Path, world: dict[str, Any]) -> tu
     calls.write_text("", encoding="utf-8")
     temp_dir = tmp_path / "runner_temp"
     temp_dir.mkdir(exist_ok=True)
+    shim = write_shim(tmp_path / ".shim")
     done = subprocess.run(  # noqa: S603 # -- a fixed argv; the script is the template's own
         [bash, "-e", "-c", textwrap.dedent(step.group(1))],
         cwd=repo,
@@ -1847,6 +1876,7 @@ def run_real_merge_step(tmp_path: Path, repo: Path, world: dict[str, Any]) -> tu
             "CALLS": str(calls),
             "RUNNER_TEMP": str(temp_dir),
             "RATCHET_PLUGIN": str(PLUGIN_ROOT),
+            "RATCHET_BIN": str(shim),
             "DEFAULT_BRANCH": "main",
             "GITHUB_REPOSITORY": "owner/repo",
         },
@@ -1965,10 +1995,13 @@ def test_deep_workflow_speaks_job_writes_summary_and_dispatches_merge(tmp_path: 
     deep = WORKFLOWS["deep.yml"]
     assert "\n  speaks:\n" in deep
     speaks_block = deep.partition("\n  speaks:\n")[2]
-    assert "if: always()" in speaks_block
-    assert "needs: [shape, tier2, tier2-long]" in speaks_block
-    assert "contents: read" in speaks_block
-    assert "actions: write" in speaks_block
+    for marker in (
+        "if: always()",
+        "needs: [shape, tier2, tier2-long]",
+        "contents: read",
+        "actions: write",
+    ):
+        assert marker in speaks_block
     step = SPEAKS_STEP.search(deep)
     bash = shutil.which("bash")
     assert step
@@ -1998,6 +2031,17 @@ def test_deep_workflow_speaks_job_writes_summary_and_dispatches_merge(tmp_path: 
         },
         "dispatch_fail": "",
     }
+    shim = write_shim(tmp_path / ".shim")
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "WORLD": str(tmp_path / "world.json"),
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_SHA": tip_sha,
+        "DEFAULT_BRANCH": "main",
+        "RATCHET_PLUGIN": str(PLUGIN_ROOT),
+        "RATCHET_BIN": str(shim),
+    }
     for shape_res, t2_res, t2_long_res, expected_state in (
         ("success", "success", "skipped", "green"),
         ("success", "failure", "skipped", "red"),
@@ -2005,22 +2049,16 @@ def test_deep_workflow_speaks_job_writes_summary_and_dispatches_merge(tmp_path: 
     ):
         (tmp_path / "world.json").write_text(json.dumps(world), encoding="utf-8")
         calls = tmp_path / f"calls-{expected_state}-{t2_res}"
-        calls.write_text("", encoding="utf-8")
         summary = tmp_path / f"summary-{expected_state}-{t2_res}.md"
+        calls.write_text("", encoding="utf-8")
         summary.write_text("", encoding="utf-8")
         done = subprocess.run(  # noqa: S603 # -- fixed argv; script is the template's own
             [bash, "-e", "-c", textwrap.dedent(step.group(1))],
             cwd=repo,
             env={
-                **os.environ,
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-                "WORLD": str(tmp_path / "world.json"),
+                **base_env,
                 "CALLS": str(calls),
                 "GITHUB_STEP_SUMMARY": str(summary),
-                "GITHUB_REPOSITORY": "owner/repo",
-                "GITHUB_SHA": tip_sha,
-                "DEFAULT_BRANCH": "main",
-                "RATCHET_PLUGIN": str(PLUGIN_ROOT),
                 "SHAPE_RESULT": shape_res,
                 "TIER2_RESULT": t2_res,
                 "TIER2_LONG_RESULT": t2_long_res,
@@ -2042,15 +2080,9 @@ def test_deep_workflow_speaks_job_writes_summary_and_dispatches_merge(tmp_path: 
         [bash, "-e", "-c", textwrap.dedent(step.group(1))],
         cwd=repo,
         env={
-            **os.environ,
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "WORLD": str(tmp_path / "world.json"),
+            **base_env,
             "CALLS": str(tmp_path / "calls-fail"),
             "GITHUB_STEP_SUMMARY": str(summary_fail),
-            "GITHUB_REPOSITORY": "owner/repo",
-            "GITHUB_SHA": tip_sha,
-            "DEFAULT_BRANCH": "main",
-            "RATCHET_PLUGIN": str(PLUGIN_ROOT),
             "SHAPE_RESULT": "success",
             "TIER2_RESULT": "success",
             "TIER2_LONG_RESULT": "success",
@@ -2065,14 +2097,14 @@ def test_deep_workflow_speaks_job_writes_summary_and_dispatches_merge(tmp_path: 
 
 def test_ci_template_prints_and_records_restored_cache_size_in_every_cached_job() -> None:
     ci = WORKFLOWS["ci.yml"]
-    assert ci.count("cache_restore.py") == 3
+    assert ci.count("ci cache-restore") == 3
     for job_name in ("tier0", "tier1", "tier1-long"):
         after_head = ci.split(f"\n  {job_name}:\n", 1)[1]
         section = re.split(r"\n  (?=[A-Za-z_][\w-]*:)", after_head, maxsplit=1)[0]
         assert "id: cache" in section
-        assert "cache_restore.py" in section
+        assert "ci cache-restore" in section
         assert "--report .ratchet/timing.jsonl" in section
-        assert section.index("uses: actions/cache@") < section.index("cache_restore.py")
+        assert section.index("uses: actions/cache@") < section.index("ci cache-restore")
 
 
 LOOP_STEP = re.compile(
@@ -2095,7 +2127,7 @@ def test_ci_template_wires_loop_cache_download_and_judges_end_to_end(tmp_path: P
     assert "uses: actions/cache/save@" in loop_block
     assert "uses: actions/download-artifact@" in loop_block
     assert 'pattern: "timing-*"' in loop_block
-    assert 'forge_runs.py" loop' in loop_block
+    assert "ci forge-runs loop" in loop_block
 
     step = LOOP_STEP.search(ci)
     bash = shutil.which("bash")
@@ -2127,6 +2159,8 @@ def test_ci_template_wires_loop_cache_download_and_judges_end_to_end(tmp_path: P
     }
     (timings / "timing.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
 
+    shim = write_shim(tmp_path / ".shim")
+
     def run_judge(event: str, *, end_s: int, gh_mode: str = "ok") -> tuple[int, str]:
         jobs = {
             "jobs": [
@@ -2150,6 +2184,7 @@ def test_ci_template_wires_loop_cache_download_and_judges_end_to_end(tmp_path: P
                 "GITHUB_REPOSITORY": "owner/repo",
                 "GITHUB_RUN_ID": "99",
                 "RATCHET_PLUGIN": str(PLUGIN_ROOT),
+                "RATCHET_BIN": str(shim),
                 "EVENT_NAME": event,
                 "GH_MODE": gh_mode,
                 "JOBS_JSON": json.dumps(jobs),
@@ -2194,13 +2229,11 @@ def test_bite_and_bite_all_shard_across_slices_and_deep_shape_checks_partition(
     assert "bite" in gate_list("tier1_sharded")
     assert "bite-all" in gate_list("tier2_sharded")
 
-    assert 'scripts/project_bite.py" --changed --shard "${SHARD:-1}/${SHARDS:-1}"' in dry_run(
-        "bite"
-    )
+    assert 'bite --changed --shard "${SHARD:-1}/${SHARDS:-1}"' in dry_run("bite")
     bite_all = dry_run("bite-all")
     assert 'if [ "${SHARD:-1}" = "1" ]; then' in bite_all
-    assert 'scripts/bite.py"' in bite_all
-    assert 'scripts/project_bite.py" --shard "${SHARD:-1}/${SHARDS:-1}"' in bite_all
+    assert "bite --self" in bite_all
+    assert 'bite --shard "${SHARD:-1}/${SHARDS:-1}"' in bite_all
 
     bash = shutil.which("bash")
     assert bash
@@ -2225,7 +2258,7 @@ def test_bite_and_bite_all_shard_across_slices_and_deep_shape_checks_partition(
     shape_block = deep.split("\n  shape:\n", 1)[1].split("\n  tier2:\n", 1)[0]
     assert "quality/" in shape_block
     assert "repository: Simon-GitHub-Code/ratchet" in shape_block
-    assert 'project_bite.py" --shard-check "${{ steps.shards.outputs.count }}"' in shape_block
+    assert 'bite --shard-check "${{ steps.shards.outputs.count }}"' in shape_block
 
     _, outputs, _ = shards(BINDING.replace("- Shards: 1", "- Shards: 3"), tmp_path, "deep.yml")
     assert outputs["count"] == "3"

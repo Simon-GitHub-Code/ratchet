@@ -13,7 +13,7 @@ SKILLS = PLUGIN / "skills"
 def test_help_skill_runs_help_cmd_and_lists_all_shipped_commands() -> None:
     text = (SKILLS / "help/SKILL.md").read_text(encoding="utf-8")
     assert "disable-model-invocation: true" in text
-    assert 'scripts/help_cmd.py" --root .' in text
+    assert "ratchet help --root ." in text
     shipped = {
         path.parent.name for path in SKILLS.glob("*/SKILL.md") if path.parent.name != "method"
     }

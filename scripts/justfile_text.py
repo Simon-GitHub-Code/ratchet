@@ -204,40 +204,70 @@ def private_helper(template: str, name: str) -> bool:
 
 
 CARRIED_VARIABLE = "plugin_py"
+CARRIED_VARIABLES = frozenset({CARRIED_VARIABLE, "ratchet_cli"})
 BLOCK_FIRST = "plugin_choice"
 BLOCK_LAST = "ratchet_plugin"
+BLOCK_LAST_CANDIDATES = ("ratchet_plugin", "ratchet_cli")
 
 
 def plugin_block(template: str) -> list[str]:
     lines = template.split("\n")
     first = next((i for i, line in enumerate(lines) if line.startswith(f"{BLOCK_FIRST} :=")), None)
-    last = next((i for i, line in enumerate(lines) if line.startswith(f"{BLOCK_LAST} :=")), None)
+    last = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if any(line.startswith(f"{name} :=") for name in BLOCK_LAST_CANDIDATES)
+        ),
+        None,
+    )
     if first is None or last is None or last < first:
         return []
     while first > 0 and lines[first - 1].startswith("#"):
         first -= 1
-    return uncommented(lines[first:last])
+    end = last + 1 if lines[last].startswith("ratchet_cli :=") else last
+    return uncommented(lines[first:end])
 
 
 def with_plugin_block(template: str) -> Want:
     block = plugin_block(template)
+    carried = "ratchet_cli" if defines_variable(template, "ratchet_cli") else CARRIED_VARIABLE
 
     def want(current: str | None) -> str:
         text = str(current or "")
-        if (
-            not block
-            or defines_variable(text, CARRIED_VARIABLE)
-            or defines_variable(text, BLOCK_FIRST)
-        ):
+        if not block or defines_variable(text, carried):
             return text
         lines = text.split("\n")
-        at = next((i for i, line in enumerate(lines) if line.startswith(f"{BLOCK_LAST} :=")), None)
+        at = next(
+            (
+                i
+                for i, line in enumerate(lines)
+                if any(line.startswith(f"{name} :=") for name in BLOCK_LAST_CANDIDATES)
+            ),
+            None,
+        )
         if at is None:
             at = next((b.start for b in blocks(lines) if b.parsed), len(lines))
-        lines[at:at] = [*block, ""] if at < len(lines) else block
+        insert = (
+            [line for line in block if line.startswith(("export RATCHET_BIN :=", "ratchet_cli :="))]
+            if carried == "ratchet_cli" and defines_variable(text, BLOCK_FIRST)
+            else block
+        )
+        lines[at:at] = (
+            [*insert, ""]
+            if at < len(lines) and not lines[at].startswith("ratchet_plugin :=")
+            else insert
+        )
         return "\n".join(lines)
 
     return want
+
+
+def carries(project: str, word: str) -> bool:
+    return word == CARRIED_VARIABLE or (
+        word == "ratchet_cli"
+        and (defines_variable(project, BLOCK_FIRST) or defines_variable(project, BLOCK_LAST))
+    )
 
 
 def unmet(template: str, project: str, name: str) -> tuple[str, ...]:
@@ -258,7 +288,7 @@ def unmet(template: str, project: str, name: str) -> tuple[str, ...]:
             defines_recipe(project, word)
             or defines_variable(project, word)
             or private_helper(template, word)
-            or word == CARRIED_VARIABLE
+            or carries(project, word)
         )
     ]
     if lacking:
@@ -296,7 +326,7 @@ def with_recipe(template: str, name: str) -> Want:
         if private_helper(template, word)
     ]
 
-    carries = CARRIED_VARIABLE in INTERPOLATION.findall("\n".join(copy))
+    carries = any(v in INTERPOLATION.findall("\n".join(copy)) for v in CARRIED_VARIABLES)
 
     def want(current: str | None) -> str:
         text = current or ""
@@ -491,6 +521,18 @@ def reaches(justfile: str, recipe: str) -> set[str]:
     return set(_reaches(justfile, recipe))
 
 
+def is_command_variable(justfile: str, name: str, seen: frozenset[str] = frozenset()) -> bool:
+    if name in CARRIED_VARIABLES:
+        return True
+    value = variables(justfile).get(name)
+    if value is None or name in seen:
+        return False
+    return any(
+        is_command_variable(justfile, built, seen | {name})
+        for built in BARE_NAME.findall(STRING.sub(" ", value))
+    )
+
+
 @functools.lru_cache(maxsize=1024)
 def _reaches(justfile: str, recipe: str) -> frozenset[str]:
     lines = justfile.split("\n")
@@ -507,7 +549,8 @@ def _reaches(justfile: str, recipe: str) -> frozenset[str]:
         body = code_of("\n".join(lines[block.head + 1 : block.end]))
         waiting += [*head.before, *head.after, *JUST_CALL.findall(body)]
         for variable in INTERPOLATION.findall(body):
-            waiting += sorted(listed(justfile, variable))
+            if not is_command_variable(justfile, variable):
+                waiting += sorted(listed(justfile, variable))
     return frozenset(found - {recipe})
 
 

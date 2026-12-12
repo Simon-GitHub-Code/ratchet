@@ -14,7 +14,7 @@ SKILLS = PLUGIN / "skills"
 def test_status_skill_runs_status_script() -> None:
     text = (SKILLS / "status/SKILL.md").read_text(encoding="utf-8")
     assert "disable-model-invocation: true" in text
-    assert 'scripts/status.py" --root .' in text
+    assert "ratchet status --root ." in text
 
 
 def test_mode_detection_and_pr_ci_helpers(tmp_path: Path) -> None:

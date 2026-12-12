@@ -4,7 +4,7 @@ Every change is a **conjecture** that **stands** only while no **criticism** of 
 
 ## Standalone and optional composition
 
-Ratchet runs **standalone** with zero required dependencies: its guards, tiered deterministic gates, records, route, and isolated-role feature pipeline all work on their own. When any subset of the optional companion plugins below is installed, Ratchet detects it automatically via `scripts/companions.py` and composes with it without tight coupling:
+Ratchet runs **standalone** with zero required dependencies: its guards, tiered deterministic gates, records, route, and isolated-role feature pipeline all work on their own. When any subset of the optional companion plugins below is installed, Ratchet detects it automatically via `ratchet companions` and composes with it without tight coupling:
 
 - `mattpocock-skills` *(optional)*: how the work is done. `tdd`, `prototype`, `codebase-design`, `/mattpocock-skills:improve-codebase-architecture`, `domain-modeling`, `code-review`, `diagnosing-bugs`, `grilling`, `pr`, `research`.
 - `pstack` *(optional)*: in what style and with which levers. `poteto-mode`, `architect`, `blast-radius`, `interrogate`, `arena`, `benchmark-checklist`, `correct`, `principle-attack-the-premise`, the formal verification skills.
@@ -15,7 +15,7 @@ Ratchet runs **standalone** with zero required dependencies: its guards, tiered 
 
 - **Zero tight coupling.** Installing 0, 1, 2, or all 3 optional companions works cleanly. When a companion is absent, Ratchet falls back to self-contained instructions with zero softened gates or broken commands.
 - **Ratchet wins on merge safety.** Whenever an installed companion skill's default conflicts with Ratchet's guards, binding (`docs/process/binding.md`), or merge judge (for example rebasing onto `main`, force-pushing, merging behind the judge, deleting prose comments in a repo that forbids or requires specific comment rules, or editing guard paths on the default branch), Ratchet's rule wins.
-- **Paired builds with `pstack` use `.agents/playbooks/ratchet.md`.** Repositories using `pstack` ship `.agents/playbooks/ratchet.md` (a native `pstack` `extends:` playbook, verified by `scripts/companions.py --check --root .`) so `pstack:poteto-mode` runs as the paired Ratchet build lane with zero conflict against the guards or merge judge.
+- **Paired builds with `pstack` use `.agents/playbooks/ratchet.md`.** Repositories using `pstack` ship `.agents/playbooks/ratchet.md` (a native `pstack` `extends:` playbook, verified by `ratchet companions --check --root .`) so `pstack:poteto-mode` runs as the paired Ratchet build lane with zero conflict against the guards or merge judge.
 - **`tdd` tie-breaker.** When both `mattpocock-skills` and `pstack` are installed, always use `mattpocock-skills:tdd` (vertical-slice red-green-refactor), never pstack's `tdd` skill.
 
 ## Words

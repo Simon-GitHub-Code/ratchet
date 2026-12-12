@@ -13,8 +13,8 @@ disable-model-invocation: true
 1. **Inspect current state and pin health.** Run in one Bash call:
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/doctor.py" --root .
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/plugin_pin.py" --root .
+   ratchet doctor --root .
+   ratchet plugin-pin --root .
    ```
 
    - Ensure the working tree is clean on the default branch before creating the upgrade branch. If dirty, report the uncommitted files and stop.
@@ -25,7 +25,7 @@ disable-model-invocation: true
 2. **Apply the upgrade.** Run `upgrade.py --apply` on the upgrade branch:
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/upgrade.py" --apply --root .
+   ratchet upgrade --apply --root .
    ```
 
    Relay what `upgrade.py` moved (binding pin, workflow refs, permission rules, recipes, and any newly owed rows).
@@ -35,7 +35,7 @@ disable-model-invocation: true
 3. **Repair and prune pin caches.** Ensure `~/.ratchet/versions/<ver>` holds the pinned release cleanly, and prune stale unreferenced versions when requested or when older versions remain unused:
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/doctor.py" --root . --repair-pins --prune-pins
+   ratchet doctor --root . --repair-pins --prune-pins
    ```
 
    Done when the pin cache check passes.
@@ -43,8 +43,8 @@ disable-model-invocation: true
 4. **Check what is owed.** Run:
 
    ```bash
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/owed.py" --root . --fill-first
-   python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/owed.py" --root .
+   ratchet owed --root . --fill-first
+   ratchet owed --root .
    ```
 
    - If `--fill-first` lists rows, follow `/ratchet:fill` on the same upgrade branch (or note `/ratchet:fill` as the immediate next step if the owner wants the pin move landed first), then rerun `upgrade.py --apply` so settled entries drop from `quality/owed.toml`.
@@ -53,4 +53,4 @@ disable-model-invocation: true
 
 5. **Verify and land.** Run the binding's `check` entry point, commit on the upgrade branch, and open a pull request (or run `just merge <branch>` when there is no forge). Guard-path updates route to the owner's merge.
 
-6. **End with the route.** Run `python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode "${CLAUDE_PLUGIN_ROOT}/scripts/route.py" --root .` in one Bash call and print its lines as they are.
+6. **End with the route.** Run `ratchet route --root .` in one Bash call and print its lines as they are.

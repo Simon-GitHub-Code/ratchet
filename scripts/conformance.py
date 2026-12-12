@@ -137,15 +137,28 @@ REUSABLE_MERGE_SHAPE = (
     ("pull-requests: write", "may say what the judge found on a pull request"),
     ("actions: write", "may start tier 2 on the default branch after a merge"),
 )
+Marker = str | tuple[str, ...]
+
+
+def has_marker(text: str, marker: Marker) -> bool:
+    if isinstance(marker, tuple):
+        return any(item in text for item in marker)
+    return marker in text
+
+
+def marker_label(marker: Marker) -> str:
+    return marker[0] if isinstance(marker, tuple) else marker
+
+
 TIER1_FLAG = "--tier1"
 TIER1_ARGUMENT = '--tier1 "$tier1"'
 TIER2_FLAG = '--tier2 "$tier2"'
 DEEP_ARGUMENT = '--deep "$answer"'
 DEEP_FINISH_MARKER = "cancel-in-progress: false"
-DEEP_SPEAKS_MARKER = 'forge_runs.py" speaks'
+DEEP_SPEAKS_MARKER: Marker = ("ci forge-runs speaks", 'forge_runs.py" speaks')
 DEEP_SHARD_CHECK_MARKER = "--shard-check"
 DEEP_BITE_TIMING_MARKER = "--merge-timing"
-DEEP_CI_JOBS_MARKER = "ci_jobs.py"
+DEEP_CI_JOBS_MARKER: Marker = ("ci jobs", "ci_jobs.py")
 LEGACY_DEEP_SHARDS_STEP = (
     "      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4\n"
     "      - id: shards\n"
@@ -166,9 +179,12 @@ LEGACY_DEEP_SHARDS_STEP = (
     '          echo "tier2_long=$(json "$long")" >> "$GITHUB_OUTPUT"\n'
 )
 NEW_DEEP_SHARDS_STEP = (
+    "      - name: Resolve ratchet binary\n"
+    '        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)"'
+    ' >> "$GITHUB_ENV"\n'
     "      - id: shards\n"
     "        run: |\n"
-    '          python3 "$RATCHET_PLUGIN/scripts/ci_jobs.py" --deep --output "$GITHUB_OUTPUT"\n'
+    '          "$RATCHET_BIN" ci jobs --deep --output "$GITHUB_OUTPUT"\n'
 )
 DEEP_SLICE_REQUIREMENTS = (
     ("needs.shape.outputs.tier2_long", "runs the gates of `tier2_sharded`"),
@@ -191,13 +207,24 @@ SHARDED_BITE_RECIPES = (
     ("tier2_sharded", "bite-all"),
 )
 OLD_BITE_RECIPES = {
-    "bite": (
-        'bite: _plugin\n    {{plugin_py}} "{{ratchet_plugin}}/scripts/project_bite.py" --changed'
+    "bite": frozenset(
+        {
+            "bite: _plugin\n    {{ratchet_cli}} bite --changed",
+            (
+                "bite: _plugin\n"
+                '    {{plugin_py}} "{{ratchet_plugin}}/scripts/project_bite.py" --changed'
+            ),
+        }
     ),
-    "bite-all": (
-        "bite-all: _plugin\n"
-        '    {{plugin_py}} "{{ratchet_plugin}}/scripts/bite.py"\n'
-        '    {{plugin_py}} "{{ratchet_plugin}}/scripts/project_bite.py"'
+    "bite-all": frozenset(
+        {
+            "bite-all: _plugin\n    {{ratchet_cli}} bite --self\n    {{ratchet_cli}} bite",
+            (
+                "bite-all: _plugin\n"
+                '    {{plugin_py}} "{{ratchet_plugin}}/scripts/bite.py"\n'
+                '    {{plugin_py}} "{{ratchet_plugin}}/scripts/project_bite.py"'
+            ),
+        }
     ),
 }
 DEEP_TRIGGER = "workflows: [ci, deep]"
@@ -207,10 +234,10 @@ DEEP_MERGE_MARKERS = frozenset({DEEP_TRIGGER, DEEP_DISPATCH, DEEP_FLAG})
 KEPT_BRANCH = "base=$branch"
 RUN_VARIABLE = "RATCHET_RUN"
 RUN_UNEXPORTED = re.compile(rf"{RUN_VARIABLE}[ \t]*:=")
-MERGE_SHAPE = (
+MERGE_SHAPE: tuple[tuple[Marker, str], ...] = (
     ("workflow_run:", "runs it after `ci`, as the default branch holds it"),
-    ("merge_ready.py", "asks the merge judge"),
-    ("forge_runs.py", "says which `ci` and `deep` runs count (ADR 0024)"),
+    (("merge-ready", "merge_ready.py"), "asks the merge judge"),
+    (("ci forge-runs", "forge_runs.py"), "says which `ci` and `deep` runs count (ADR 0024)"),
     (
         "--tier1",
         "leaves every merge to the owner while `ci` is red on the default branch (ADR 0069)",
@@ -226,18 +253,22 @@ MERGE_SHAPE = (
     ("actions: write", "may start tier 2 on the default branch after a merge"),
 )
 WEEKLY_WORKFLOW = "weekly.yml"
-WEEKLY_SHAPE = (
+WEEKLY_SHAPE: tuple[tuple[Marker, str], ...] = (
     ("schedule:", "runs the weekly gates on a schedule"),
     ("issues: write", "may open the issue a finding gets"),
     ("just weekly", "runs the weekly gates"),
     ("gh issue create", "opens the issue a finding gets"),
 )
-JOB_LIST_SHAPE = ("ci_jobs.py", "turns the justfile's job list into the jobs tier 1 runs")
+JOB_LIST_SHAPE: tuple[Marker, str] = (
+    ("ci jobs", "ci_jobs.py"),
+    "turns the justfile's job list into the jobs tier 1 runs",
+)
 CI_RUN_MARKER = "RATCHET_RUN: ${{ github.run_id }}"
-CI_LOOP_MARKER = 'forge_runs.py" loop'
+CI_LOOP_MARKER = "ci forge-runs loop"
+CI_LOOP_MARKERS: Marker = (CI_LOOP_MARKER, 'forge_runs.py" loop')
 CORE_CI_JOBS = frozenset({"proven", "tier0", "shape", "tier1", "tier1-long"})
 REQUIRED_CI_JOBS = CORE_CI_JOBS - {"proven"}
-TIER_STEP_SHAPE = {
+TIER_STEP_SHAPE: dict[str, tuple[tuple[Marker, str], ...]] = {
     "ci.yml": (JOB_LIST_SHAPE,),
     "deep.yml": (
         (DEEP_CI_JOBS_MARKER, "turns the justfile's tier lists into the jobs tier 2 runs"),
@@ -281,7 +312,11 @@ OLD_SHAPE_STEP = (
 OLD_NEEDS = "    needs: [tier0, shape]"
 NEW_NEEDS = "    needs: shape"
 OLD_RUN, NEW_RUN = ' -- just "${{ matrix.gate }}"', ' -- just ci-job "${{ matrix.gate }}"'
-EXEMPT_STEPS = (
+EXEMPT_STEPS: tuple[tuple[str, str], ...] = (
+    (
+        "ratchet-hook.sh",
+        "resolves the SHA-256-verified compiled ratchet binary",
+    ),
     (
         "contents: read",
         "every workflow reads its own checkout, and a project without it fails at the checkout",
@@ -295,7 +330,7 @@ EXEMPT_STEPS = (
         "the proven check reads the pull request associated with a squash-merged commit on a push",
     ),
     (
-        "already_proven.py",
+        "ci already-proven",
         "skips default-branch push CI when a pull request run already settled tree and base",
     ),
     (
@@ -307,7 +342,7 @@ EXEMPT_STEPS = (
         "the deep workflow dispatches the merge workflow when it finishes",
     ),
     (
-        "cache_restore.py",
+        "ci cache-restore",
         "prints and records how many bytes the CI cache restored",
     ),
     (
@@ -346,6 +381,13 @@ OLD_TIER0_BUDGET = (
 OLD_GATE_BUDGET = (
     'python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}" --report'
     ' .ratchet/timing.jsonl -- just "${{ matrix.gate }}"'
+)
+PURE_TIER0_BUDGET = (
+    "'\"$RATCHET_BIN\" ci budget tier0 --report .ratchet/timing.jsonl -- just tier0'"
+)
+PURE_GATE_BUDGET = (
+    '\'"$RATCHET_BIN" ci budget "${{ matrix.gate }}" --report'
+    ' .ratchet/timing.jsonl -- just "${{ matrix.gate }}"\''
 )
 PLUGIN_ENV = "  RATCHET_PLUGIN: "
 TOP_KEY = re.compile(r"^ {0,2}\S")
@@ -427,12 +469,27 @@ PLUGIN_VARIABLE = "ratchet_plugin"
 MARKETPLACE_FALLBACK = ".claude/plugins/marketplaces/ratchet"
 PLUGIN_LINE = re.compile(
     r"^(?:(?:plugin_(?:choice|pyc)[ \t]*:=[ \t]*```(?s:.*?)```"
-    r"|(?:export[ \t]+)?(?:RATCHET_PLUGIN_(?:DIR|REFUSAL|CHECKED)|PYTHONPYCACHEPREFIX"
-    r"|PYTHONDONTWRITEBYTECODE|RATCHET_PYC_(?:NOTE|SAID|PREFIX)|plugin_tree|plugin_pyc_ok|pyc_said"
-    r"|plugin_py)[ \t]*:=.*)\n)*"
-    rf"{PLUGIN_VARIABLE}[ \t]*:=.*$",
+    r"|(?:export[ \t]+)?(?:RATCHET_BIN|ratchet_cli|RATCHET_PLUGIN_(?:DIR|REFUSAL|CHECKED)"
+    r"|PYTHONPYCACHEPREFIX|PYTHONDONTWRITEBYTECODE|RATCHET_PYC_(?:NOTE|SAID|PREFIX)"
+    r"|plugin_tree|plugin_pyc_ok|pyc_said|plugin_py)[ \t]*:=.*)\n)*"
+    rf"(?:ratchet_cli|{PLUGIN_VARIABLE})[ \t]*:=.*$",
     re.MULTILINE,
 )
+LEGACY_REFS = re.compile(r"\b(?:plugin_py|ratchet_plugin)\b")
+LEGACY_BRIDGE_LINES = (
+    'plugin_py := "python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode"\n'
+    'export RATCHET_PLUGIN_DIR := env_var_or_default("RATCHET_PLUGIN", "")\n'
+    'ratchet_plugin := "$RATCHET_PLUGIN_DIR"'
+)
+LEGACY_INLINE_LINES = {
+    (
+        "        python3 -c 'import sys, urllib.request;"
+        ' urllib.request.urlopen(sys.argv[1]).close()\' "{{ready}}"'
+    ): (
+        "        {{plugin_py}} -P -c 'import sys, urllib.request;"
+        ' urllib.request.urlopen(sys.argv[1]).close()\' "{{ready}}"'
+    ),
+}
 PLUGIN_GUARD = "_plugin"
 INTERPRETER_VARIABLE = "plugin_py"
 BARE_SCRIPT_CALL = re.compile(r'(?<![\w-])python3(?= +"\{\{ratchet_plugin\}\}/)')
@@ -442,6 +499,10 @@ BARE_GUARD_DIFF = re.compile(
 )
 GUARD_DIFF_CALL = re.compile(
     r"\{\{plugin_py\}\} -P -c 'import sys; sys\.path[^\n]*?\{\{ratchet_plugin\}\}/hooks\""
+)
+LEGACY_GUARD_DIFF_CALL = (
+    "{{plugin_py}} -P -c 'import sys; sys.path.insert(0, sys.argv.pop(1));"
+    ' from ratchet_guards import diff; sys.exit(diff.main())\' "{{ratchet_plugin}}/hooks"'
 )
 NO_EXIT_MESSAGE = "[no-exit-message]"
 TOOLCHAIN_MARKER = "bind: toolchain setup"
@@ -1924,7 +1985,7 @@ def unignored_paths(root: Path, shared: report.Report) -> Iterable[Finding]:
 
 
 def outside_path_argument(line: str, path: str) -> str:
-    if report.SCRIPT not in line:
+    if report.SCRIPT not in line and "ci report" not in line:
         return line
     argument = re.compile(rf"--path[ =]+(['\"]?){re.escape(path)}\1(?![\w./-])")
     return argument.sub("", line)
@@ -2392,7 +2453,7 @@ def _copied_workflow_speed_findings(root: Path, path: Path, content: str) -> Ite
     yield from ci_proven_guard_findings(root, path, content)
     regroupable_ci = (
         path.name == "ci.yml"
-        and JOB_LIST_SHAPE[0] not in content
+        and not has_marker(content, JOB_LIST_SHAPE[0])
         and not isinstance(regroup(content), Kept)
     )
     if not regroupable_ci:
@@ -2805,7 +2866,8 @@ def per_run_keys(current: str | None) -> str:
 def timing_cache_findings(root: Path, path: Path, content: str) -> Iterable[Finding]:
     rel = str(path.relative_to(root))
     for job, job_lines in workflow_job_blocks(content):
-        if "budget.py" not in "\n".join(job_lines):
+        joined_job = "\n".join(job_lines)
+        if "budget.py" not in joined_job and "ci budget" not in joined_job:
             continue
         steps = mapping_section(job_lines, "steps")
         cache_steps = [
@@ -2868,7 +2930,12 @@ def with_timing_cache() -> gatelib.Want:
 def budget_flags(workflow: str) -> gatelib.Want:
     tier = "tier2" if workflow == "deep.yml" else "tier1"
     over = " --over report" if workflow == "ci.yml" else ""
-    flags = {OLD_TIER0_BUDGET: over, OLD_GATE_BUDGET: f" --tier {tier}{over}"}
+    flags = {
+        OLD_TIER0_BUDGET: over,
+        OLD_GATE_BUDGET: f" --tier {tier}{over}",
+        PURE_TIER0_BUDGET: over,
+        PURE_GATE_BUDGET: f" --tier {tier}{over}",
+    }
 
     def want(current: str | None) -> str:
         lines = str(current or "").split("\n")
@@ -2881,7 +2948,7 @@ def budget_flags(workflow: str) -> gatelib.Want:
             elif (
                 not indent.strip()
                 and workflow == "ci.yml"
-                and "budget.py" in run
+                and ("budget.py" in run or "ci budget" in run)
                 and OLD_OVER_FLAG in run
             ):
                 lines[index] = f"{indent}- run: {run.replace(OLD_OVER_FLAG, '--over report')}"
@@ -3127,7 +3194,7 @@ def check_doors(root: Path) -> Iterable[Finding]:
 
 
 def forge_workflow(
-    root: Path, name: str, *, unmet: str, shape: tuple[tuple[str, str], ...]
+    root: Path, name: str, *, unmet: str, shape: tuple[tuple[Marker, str], ...]
 ) -> Iterable[Finding]:
     if not (root / WORKFLOWS / "ci.yml").is_file():
         return
@@ -3136,9 +3203,10 @@ def forge_workflow(
         yield whole_file(str(WORKFLOWS / name), f"missing; {unmet}")
         return
     for marker, meaning in shape:
-        if marker in text:
+        if has_marker(text, marker):
             continue
-        problem = f"nothing {meaning} ('{marker}' absent)"
+        label = marker_label(marker)
+        problem = f"nothing {meaning} ('{label}' absent)"
         path = str(WORKFLOWS / name)
         template = ADOPT_TEMPLATES / WORKFLOWS / name
         if name == MERGE_WORKFLOW and marker == TIER1_FLAG:
@@ -3328,7 +3396,9 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
     template = template_file(f".github/workflows/{name}")
     new_shape = template[template.index("\n  shape:\n") + 1 : template.index("\n  tier2:\n") + 1]
     shape_lines = new_shape.splitlines()
-    ci_jobs_idx = next(i for i, line in enumerate(shape_lines) if "ci_jobs.py" in line)
+    ci_jobs_idx = next(
+        i for i, line in enumerate(shape_lines) if has_marker(line, DEEP_CI_JOBS_MARKER)
+    )
     stripped = [
         line.replace('\\nquality/"', '"')
         for line in shape_lines[: ci_jobs_idx + 1]
@@ -3344,9 +3414,22 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
             and stripped[index + 1].lstrip().startswith("- ")
         )
     ]
-    old_shape = "\n".join(kept) + "\n"
-    prior_shape = old_shape.replace("    runs-on: ubuntu-slim\n", "    runs-on: ubuntu-latest\n", 1)
-    legacy_shape = prior_shape.replace(NEW_DEEP_SHARDS_STEP, LEGACY_DEEP_SHARDS_STEP, 1)
+    with_resolve = "\n".join(kept) + "\n"
+    without_resolve = (
+        "\n".join(
+            line
+            for line in kept
+            if "Resolve ratchet binary" not in line and "ratchet-hook.sh" not in line
+        )
+        + "\n"
+    )
+    prior_resolved = with_resolve.replace(
+        "    runs-on: ubuntu-slim\n", "    runs-on: ubuntu-latest\n", 1
+    )
+    prior_shape = without_resolve.replace(
+        "    runs-on: ubuntu-slim\n", "    runs-on: ubuntu-latest\n", 1
+    )
+    legacy_shape = prior_resolved.replace(NEW_DEEP_SHARDS_STEP, LEGACY_DEEP_SHARDS_STEP, 1)
 
     def want(current: str | None) -> str:
         text = current or ""
@@ -3357,7 +3440,13 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
             return text
         ref = next(iter(refs))
         after = new_shape.replace(PLUGIN_CHECKOUT_PLACEHOLDER, ref)
-        for candidate in (old_shape, prior_shape, legacy_shape):
+        for candidate in (
+            with_resolve,
+            without_resolve,
+            prior_resolved,
+            prior_shape,
+            legacy_shape,
+        ):
             before = candidate.replace(PLUGIN_CHECKOUT_PLACEHOLDER, ref)
             if body.count(before) == 1:
                 updated = body.replace(before, after, 1)
@@ -3370,7 +3459,10 @@ def with_deep_shard_check(name: str) -> gatelib.Want:
 @functools.cache
 def with_deep_bite_timing(name: str) -> gatelib.Want:
     template = template_file(f".github/workflows/{name}")
-    shard_anchor = '      - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --shard-check'
+    shard_anchor = '      - run: \'"$RATCHET_BIN" bite --shard-check'
+    legacy_shard_anchor = (
+        '      - run: python3 "$RATCHET_PLUGIN/scripts/project_bite.py" --shard-check'
+    )
     shape_steps = template[
         template.index("      - uses: actions/cache/restore@") : template.index(shard_anchor)
     ]
@@ -3387,15 +3479,19 @@ def with_deep_bite_timing(name: str) -> gatelib.Want:
         eol = "\r\n" if "\r\n" in text else "\n"
         updated = text.replace("\r\n", "\n")
         head, sep, rest = updated.partition("\n  tier2:\n")
-        if shard_anchor in head and "name: bite-timing" not in head:
+        anchors = (shard_anchor, legacy_shard_anchor)
+        if any(a in head for a in anchors) and "name: bite-timing" not in head:
             lines = head.split("\n")
             new_lines: list[str] = []
             for line in lines:
                 updated_line = line
-                if line.startswith(shard_anchor):
+                if line.startswith(anchors):
                     new_lines.extend(shape_steps.rstrip("\n").split("\n"))
                     if BITE_TIMING_FLAG not in line:
-                        updated_line = f"{line} {BITE_TIMING_FLAG}"
+                        if line.endswith("'"):
+                            updated_line = f"{line[:-1]} {BITE_TIMING_FLAG}'"
+                        else:
+                            updated_line = f"{line} {BITE_TIMING_FLAG}"
                 new_lines.append(updated_line)
             updated = "\n".join(new_lines) + sep + rest
         updated = with_deep_tier2_guard(updated)
@@ -3456,7 +3552,7 @@ def with_kept_branch(name: str) -> gatelib.Want:
 
 
 def ci_loop_findings(root: Path, path: Path, content: str) -> Iterable[Finding]:
-    if path.name != "ci.yml" or JOB_LIST_SHAPE[0] not in content:
+    if path.name != "ci.yml" or not has_marker(content, JOB_LIST_SHAPE[0]):
         return
     name = str(path.relative_to(root))
     if CI_RUN_MARKER not in content:
@@ -3465,7 +3561,7 @@ def ci_loop_findings(root: Path, path: Path, content: str) -> Iterable[Finding]:
         )
         does = "pass `RATCHET_RUN` to every job of the CI run, as the template does"
         yield Finding(name, problem, Edit(does, with_ci_run(path.name), Agent()))
-    if CI_LOOP_MARKER not in content:
+    if not has_marker(content, CI_LOOP_MARKERS):
         problem = (
             "nothing judges the run's work path against the loop budget"
             f" ('{CI_LOOP_MARKER}' absent)"
@@ -3584,7 +3680,7 @@ def with_ci_loop(name: str) -> gatelib.Want:
         text = current or ""
         eol = "\r\n" if "\r\n" in text else "\n"
         lines = text.replace("\r\n", "\n").split("\n")
-        if "jobs:" not in lines or CI_LOOP_MARKER in text:
+        if "jobs:" not in lines or has_marker(text, CI_LOOP_MARKERS):
             return text
         heads = job_heads(lines)
         found_jobs = set(heads.values())
@@ -3607,8 +3703,8 @@ def with_ci_loop(name: str) -> gatelib.Want:
 def tier_step_findings(root: Path, path: Path, content: str) -> Iterable[Finding]:
     for marker, meaning in TIER_STEP_SHAPE.get(path.name, ()):
         name = str(path.relative_to(root))
-        problem = f"nothing {meaning} ('{marker}' absent)"
-        if marker in content:
+        problem = f"nothing {meaning} ('{marker_label(marker)}' absent)"
+        if has_marker(content, marker):
             continue
         if marker == DEEP_FINISH_MARKER:
             does = "let a deep run that started finish, as the template does"
@@ -3626,7 +3722,7 @@ def tier_step_findings(root: Path, path: Path, content: str) -> Iterable[Finding
             )
             yield Finding(name, problem, Edit(does, with_deep_speaks(path.name), Agent()))
         elif path.name == "deep.yml":
-            does = "shape tier 2 through `ci_jobs.py --deep`, as the template does"
+            does = "shape tier 2 through `ratchet ci jobs --deep`, as the template does"
             yield Finding(name, problem, Edit(does, with_deep_ci_jobs(), Agent()))
         elif ci_jobs.JOBS not in content:
             justfile = read_justfile(root) or ""
@@ -3670,8 +3766,9 @@ def regroup_hunks() -> tuple[Hunk, ...]:
     lines = template_file(".github/workflows/ci.yml").split("\n")
     at = lines.index("      - id: shards")
     end = next(i for i in range(at + 1, len(lines)) if not lines[i].startswith(STEP_BODY))
-    run = next(line for line in lines if line.endswith(NEW_RUN))
-    tier0_run = next(line for line in lines if '" tier0 ' in line)
+    shape_checkout = next(i for i in range(at - 1, -1, -1) if "actions/checkout@" in lines[i])
+    run = next(line for line in lines if NEW_RUN in line)
+    tier0_run = next(line for line in lines if " tier0 " in line and "--over report" in line)
     guard = next(
         line
         for line in lines
@@ -3695,10 +3792,7 @@ def regroup_hunks() -> tuple[Hunk, ...]:
     cache_uses = "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6"
     cache_path = ("          path: |", "            .cache")
     cache_path_with_timing = (*cache_path, f"            {TIMING_LOG}")
-    cache_step = (
-        '      - run: python3 "$RATCHET_PLUGIN/scripts/cache_restore.py"'
-        ' --report .ratchet/timing.jsonl --hit "${{ steps.cache.outputs.cache-hit }}" -- .cache'
-    )
+    cache_step = next(line for line in lines if "ci cache-restore" in line)
     run_line = f"  {CI_RUN_MARKER}"
     loop_at = lines.index("  loop:")
     upload_at = next(
@@ -3737,21 +3831,37 @@ def regroup_hunks() -> tuple[Hunk, ...]:
     )
     long_old_shards = ("          SHARDS: ${{ needs.shape.outputs.count }}",)
     long_new_shards = ("          SHARDS: ${{ matrix.shards }}",)
+    resolve_step = (
+        "      - name: Resolve ratchet binary",
+        (
+            '        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)"'
+            ' >> "$GITHUB_ENV"'
+        ),
+    )
+    setup_just = (
+        "      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4"
+    )
+    plugin_checkout = lines[shape_checkout + 1]
+    old_tier0_run = (
+        '      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" tier0'
+        f" {OLD_OVER_FLAG} --report {TIMING_LOG} -- just tier0"
+    )
+    old_gate_run = (
+        '      - run: python3 "$RATCHET_PLUGIN/scripts/budget.py" "${{ matrix.gate }}"'
+        f" --tier tier1 {OLD_OVER_FLAG} --report {TIMING_LOG}{OLD_RUN}"
+    )
     return (
-        ("the shape job's steps", OLD_SHAPE_STEP, tuple(lines[at - 2 : end])),
+        ("the shape job's steps", OLD_SHAPE_STEP, tuple(lines[shape_checkout:end])),
         ("the `tier1:` line", ("  tier1:",), ("  tier1:", guard)),
         ("the `tier1-long:` guard", (TIER1_PROVEN_OLD["tier1-long"],), (long_guard,)),
         ("the tier 1 jobs' `needs:` lines", (OLD_NEEDS,), (NEW_NEEDS,)),
         (
-            "the tier 0 budget call's run line",
-            (tier0_run.replace("--over report", OLD_OVER_FLAG),),
-            (tier0_run,),
+            "the resolve binary steps",
+            (plugin_checkout, setup_just),
+            (plugin_checkout, *resolve_step, setup_just),
         ),
-        (
-            "the budget calls' run lines",
-            (run.removesuffix(NEW_RUN).replace("--over report", OLD_OVER_FLAG) + OLD_RUN,),
-            (run,),
-        ),
+        ("the tier 0 budget call's run line", (old_tier0_run,), (tier0_run,)),
+        ("the budget calls' run lines", (old_gate_run,), (run,)),
         (
             "the `proven:` job and `tier0:` guard",
             ("  tier0:",),
@@ -3938,11 +4048,14 @@ def regroup_difference() -> tuple[str, ...]:
 
 def workflow_markers(name: str) -> tuple[str, ...]:
     shapes = {MERGE_WORKFLOW: MERGE_SHAPE, WEEKLY_WORKFLOW: WEEKLY_SHAPE}
-    held = [*(() if name == MERGE_WORKFLOW else CI_SHAPE), *shapes.get(name, ())]
+    held: list[tuple[Marker, str]] = [
+        *(() if name == MERGE_WORKFLOW else CI_SHAPE),
+        *shapes.get(name, ()),
+    ]
     if name in TIER_WORKFLOWS:
         held += [*TIER_STEP_SHAPE[name], *((m, w) for n, m, w in CEILING_SHAPE if n == name)]
         held.append((SHARD_MATRIX, ""))
-    return tuple(marker for marker, _ in held)
+    return tuple(marker_label(marker) for marker, _ in held)
 
 
 def unmarked_template_lines(name: str, text: str) -> list[tuple[int, str]]:
@@ -4136,26 +4249,59 @@ def tier_recipes(binding: str, justfile: str) -> dict[str, str]:
     return named
 
 
+def desired_plugin_block(
+    justfile: str, template_block: str, held: re.Match[str], *, include_py: bool = False
+) -> str:
+    outside = justfile[: held.start()] + justfile[held.end() :]
+    outside_code = justfile_text.code_of(outside)
+    block_text = held.group(0)
+    extras: list[str] = []
+    if (
+        (include_py or justfile_text.defines_variable(block_text, "plugin_py"))
+        and re.search(r"\bplugin_py\b", outside_code)
+        and not justfile_text.defines_variable(outside, "plugin_py")
+    ):
+        extras.append(
+            'plugin_py := "python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode"'
+        )
+    if (
+        (include_py or justfile_text.defines_variable(block_text, "ratchet_plugin"))
+        and re.search(r"\bratchet_plugin\b", outside_code)
+        and not justfile_text.defines_variable(outside, "ratchet_plugin")
+    ):
+        extras.append('export RATCHET_PLUGIN_DIR := env_var_or_default("RATCHET_PLUGIN", "")')
+        extras.append('ratchet_plugin := "$RATCHET_PLUGIN_DIR"')
+    if extras:
+        return "\n".join([template_block, *extras])
+    return template_block
+
+
 def check_plugin_fallback(root: Path) -> Iterable[Finding]:
     justfile = read_justfile(root)
     held = PLUGIN_LINE.search(justfile or "")
     template = template_file("justfile")
     line = PLUGIN_LINE.search(template)
     if (
-        held is None
+        justfile is None
+        or held is None
         or line is None
-        or held.group(0) == line.group(0)
         or justfile_text.template_recipe(template, PLUGIN_GUARD) is None
     ):
+        return
+    desired = desired_plugin_block(justfile, line.group(0), held)
+    if held.group(0) == desired:
         return
     guarded = [
         name
         for name in justfile_text.first_dependents(template, PLUGIN_GUARD)
-        if justfile_text.defines_recipe(justfile or "", name)
+        if justfile_text.defines_recipe(justfile, name)
     ]
 
     def want(current: str | None) -> str:
-        return PLUGIN_LINE.sub(lambda _: line.group(0), current or "", count=1)
+        text = current or ""
+        found = PLUGIN_LINE.search(text)
+        target = desired_plugin_block(text, line.group(0), found) if found else line.group(0)
+        return PLUGIN_LINE.sub(lambda _: target, text, count=1)
 
     does = f"rewrite the `{PLUGIN_VARIABLE}` line to the template's, which reads the recorded one"
     edit = Edit(
@@ -4187,23 +4333,10 @@ def check_plugin_fallback(root: Path) -> Iterable[Finding]:
     )
 
 
-@functools.cache
-def bare_template_lines(template: str) -> dict[str, str]:
-    bare = {}
-    for line in template.split("\n"):
-        held = line.replace(f"{{{{{INTERPRETER_VARIABLE}}}}} -P", "python3")
-        held = held.replace(f"' + {INTERPRETER_VARIABLE} + '", "python3")
-        if held != line:
-            bare[held] = line
-    return bare
-
-
-def interpreter_calls(justfile: str, guard_diff: str, template: str) -> str:
-    inline = bare_template_lines(template)
-
+def interpreter_calls(justfile: str, guard_diff: str, _template: str) -> str:
     def fixed(line: str) -> str:
-        if line in inline:
-            return inline[line]
+        if line in LEGACY_INLINE_LINES:
+            return LEGACY_INLINE_LINES[line]
         if line.lstrip().startswith("#"):
             return line
         call = BARE_SCRIPT_CALL.sub(f"{{{{{INTERPRETER_VARIABLE}}}}}", line)
@@ -4234,17 +4367,23 @@ def bare_calls(justfile: str, guard_diff: str, template: str) -> list[str]:
 def check_plugin_interpreter(root: Path) -> Iterable[Finding]:
     justfile = read_justfile(root)
     template = template_file("justfile")
-    call = GUARD_DIFF_CALL.search(template)
     block = PLUGIN_LINE.search(template)
-    if justfile is None or call is None or block is None or PLUGIN_LINE.search(justfile) is None:
+    if justfile is None or block is None or PLUGIN_LINE.search(justfile) is None:
         return
-    guard_diff = call.group(0)
+    call = GUARD_DIFF_CALL.search(template)
+    guard_diff = call.group(0) if call is not None else LEGACY_GUARD_DIFF_CALL
     if interpreter_calls(justfile, guard_diff, template) == justfile:
         return
 
     def want(current: str | None) -> str:
-        held = PLUGIN_LINE.sub(lambda _: block.group(0), current or "", count=1)
-        return interpreter_calls(held, guard_diff, template)
+        text = interpreter_calls(current or "", guard_diff, template)
+        found = PLUGIN_LINE.search(text)
+        target = (
+            desired_plugin_block(text, block.group(0), found, include_py=True)
+            if found
+            else block.group(0)
+        )
+        return PLUGIN_LINE.sub(lambda _: target, text, count=1)
 
     calls = "; ".join(bare_calls(justfile, guard_diff, template))
     yield Finding(
@@ -4323,7 +4462,12 @@ def with_run_id(declaration: str) -> gatelib.Want:
         text = str(current or "")
         lines = text.split("\n")
         anchor = next(
-            (i for i, line in enumerate(lines) if line.startswith("ratchet_plugin :=")), None
+            (
+                i
+                for i, line in enumerate(lines)
+                if line.startswith(("ratchet_cli :=", "ratchet_plugin :="))
+            ),
+            None,
         )
         bare = next((i for i, line in enumerate(lines) if RUN_UNEXPORTED.match(line)), None)
         if exports_run(text):
@@ -4358,6 +4502,12 @@ def check_run_id(root: Path) -> Iterable[Finding]:
     yield Finding("justfile", problem, fix, identity=f"no {RUN_VARIABLE} export")
 
 
+def runs_pin(justfile: str, recipe: str) -> bool:
+    return justfile_text.runs(justfile, recipe, PIN_RECIPE) or justfile_text.runs(
+        justfile, recipe, PIN_SCRIPT
+    )
+
+
 def check_pre_commit_recipe(root: Path) -> Iterable[Finding]:
     justfile = read_justfile(root)
     template = template_file("justfile")
@@ -4372,7 +4522,7 @@ def check_pre_commit_recipe(root: Path) -> Iterable[Finding]:
     ):
         return
     quiet = NO_EXIT_MESSAGE in justfile_text.definition(justfile, name)
-    if quiet and justfile_text.runs(justfile, name, PIN_SCRIPT):
+    if quiet and runs_pin(justfile, name):
         return
     fix: Fix = (
         Edit(
@@ -4472,12 +4622,10 @@ def check_pin_recipe(root: Path) -> Iterable[Finding]:
     if justfile is None:
         return
     tiers = tier_recipes(read(root / BINDING_PATH) or "", justfile)
-    unpinned = {
-        tier: recipe
-        for tier, recipe in tiers.items()
-        if not justfile_text.runs(justfile, recipe, PIN_SCRIPT)
-    }
-    if not unpinned and (tiers or PIN_SCRIPT in justfile_text.code_of(justfile)):
+    unpinned = {tier: recipe for tier, recipe in tiers.items() if not runs_pin(justfile, recipe)}
+    code = justfile_text.code_of(justfile)
+    has_pin_call = PIN_SCRIPT in code or "}} plugin-pin" in code or "ratchet plugin-pin" in code
+    if not unpinned and (tiers or has_pin_call):
         return
     text = template_file("justfile")
     problem = (
@@ -4789,7 +4937,7 @@ def job_list_findings(
     found: ci_jobs.Lists | ci_jobs.Own, known: ci_jobs.Facts, *, justfile: str, workflow: str
 ) -> Iterable[Finding]:
     if isinstance(found, ci_jobs.Own) and (
-        ci_jobs.SCRIPT in workflow or is_reusable_caller("ci.yml", workflow)
+        has_marker(workflow, JOB_LIST_SHAPE[0]) or is_reusable_caller("ci.yml", workflow)
     ):
         refused = (
             f"{found.reason}, and `{ci_jobs.SCRIPT}` in `{WORKFLOWS / 'ci.yml'}` reads it, so the"
@@ -4803,7 +4951,7 @@ def job_list_findings(
         start = (f"the template's form of `{ci_jobs.JOBS}` and its CI:", *regroup_difference())
         yield Finding("justfile", left, Agent(start=start), identity=OWN_JOB_LIST)
         return
-    read_in_ci = ci_jobs.SCRIPT in workflow or ci_jobs.JOBS in workflow
+    read_in_ci = has_marker(workflow, JOB_LIST_SHAPE[0]) or ci_jobs.JOBS in workflow
     writes = not read_in_ci or ci_jobs.routed(workflow, justfile)
     for problem in ci_jobs.problems(found, known):
         made = JOB_FIXES.get(problem.kind)
@@ -5039,9 +5187,11 @@ def check_loop_budget(justfile: str) -> Iterable[Finding]:
     for recipe in LOOP_RECIPES:
         body = "\n".join(justfile_text.definition(justfile, recipe))
         code = justfile_text.code_of(body)
-        if ("{{parallel}}" not in code and "parallel.py" not in code) or (
-            LOOP_BUDGET_FLAG in code or "--budget=loop" in code
-        ):
+        if (
+            "{{parallel}}" not in code
+            and "parallel.py" not in code
+            and "check --runner" not in code
+        ) or (LOOP_BUDGET_FLAG in code or "--budget=loop" in code):
             continue
         problem = (
             f"the `{recipe}` recipe runs `parallel.py` without `{LOOP_BUDGET_FLAG}`,"
@@ -5057,7 +5207,11 @@ def check_first_tier0(justfile: str) -> Iterable[Finding]:
         body = "\n".join(justfile_text.definition(justfile, recipe))
         code = justfile_text.code_of(body)
         if (
-            ("{{parallel}}" not in code and "parallel.py" not in code)
+            (
+                "{{parallel}}" not in code
+                and "parallel.py" not in code
+                and "check --runner" not in code
+            )
             or "--first" in code
             or "{{tier0_gates}}" not in code
         ):
@@ -5092,7 +5246,11 @@ def check_bite_timing(justfile: str) -> Iterable[Finding]:
     if not defn:
         return
     code = justfile_text.code_of("\n".join(defn))
-    if "project_bite.py" not in code or not SHARD_FLAG.search(code) or BITE_TIMING_FLAG in code:
+    if (
+        ("project_bite.py" not in code and " bite " not in code)
+        or not SHARD_FLAG.search(code)
+        or BITE_TIMING_FLAG in code
+    ):
         return
     problem = (
         f"`bite-all` passes `--shard` without `{BITE_TIMING_FLAG}`, so shards"
@@ -5125,7 +5283,7 @@ def check_runner(root: Path) -> Iterable[Finding]:
         for row in project_bite.gate_rows(binding_text)
         if row.gate in TIMED and row.tier == "2" and row.gate in gates
     }
-    if gates & OVER_THE_CHANGE and "changed.py" not in code:
+    if gates & OVER_THE_CHANGE and "changed.py" not in code and "ci changed" not in code:
         yield Finding(
             "justfile",
             "no gate runs through `changed.py`, so a gate over the change has no base on the"
@@ -5144,7 +5302,11 @@ def check_runner(root: Path) -> Iterable[Finding]:
             " and the bite copies at once; use the template's `jobs` variable",
             Agent(start=template_definition("jobs")),
         )
-    if tier2_timed and "parallel.py" in code and "--alone" not in code:
+    if (
+        tier2_timed
+        and ("parallel.py" in code or "check --runner" in code)
+        and "--alone" not in code
+    ):
         yield Finding(
             "justfile",
             "nothing runs `perf` and `load` alone, so other gates disturb the time they judge;"
@@ -5493,7 +5655,9 @@ def coverage_unrecorded_problems(root: Path) -> Iterable[Finding]:
     if justfile is None or not justfile_text.defines_recipe(justfile, "coverage"):
         return
     body = justfile_text.code_of("\n".join(justfile_text.definition(justfile, "coverage")))
-    if "coverage_groups.py" not in body or "--check-unrecorded" in body:
+    if (
+        "coverage_groups.py" not in body and "coverage-groups" not in body
+    ) or "--check-unrecorded" in body:
         return
     if not any(group.absolute for group in coverage_groups.groups(gatelib.thresholds(root))):
         return
@@ -5527,7 +5691,7 @@ def bite_recipe_sharding(justfile: str) -> Iterable[Finding]:
         )
         reasons = justfile_text.unmet(template, justfile, recipe)
         agent_fix = Agent(start=template_definition(recipe), then=reasons)
-        if not reasons and "\n".join(justfile_text.uncommented(defn)) == OLD_BITE_RECIPES[recipe]:
+        if not reasons and "\n".join(justfile_text.uncommented(defn)) in OLD_BITE_RECIPES[recipe]:
             does = (
                 f'pass `--shard "${{SHARD:-1}}/${{SHARDS:-1}}"` in `{recipe}`, as the template does'
             )
@@ -6187,7 +6351,7 @@ def upgrade_mutations() -> list[Mutation]:
         ),
         (
             "justfile with no gate run through changed.py",
-            rewrite("justfile", "/scripts/changed.py", "/scripts/base.py"),
+            rewrite("justfile", "ci changed", "ci base"),
         ),
         (
             "justfile whose ratchet recipe does not ask whether hooks run",
@@ -6202,7 +6366,7 @@ def upgrade_mutations() -> list[Mutation]:
         ("justfile timing perf and load beside other gates", untimed_perf_load),
         (
             "justfile booting the route gates with the defaults only",
-            rewrite("justfile", "flags.py --temporary on", "every flag on"),
+            rewrite("justfile", "ratchet gate flags --temporary on", "every flag on"),
         ),
         (
             "justfile without the list of tier 1 gates the workflow reads",
@@ -6494,7 +6658,10 @@ def speed_mutations() -> list[Mutation]:
             ),
         ),
         ("CI workflow without a shard matrix", rewrite(ci, SHARD_MATRIX, "matrix.part")),
-        ("CI that reads no job list for tier 1", rewrite(ci, JOB_LIST_SHAPE[0], "jobs.py")),
+        (
+            "CI that reads no job list for tier 1",
+            rewrite(ci, marker_label(JOB_LIST_SHAPE[0]), "ci tasks"),
+        ),
         ("CI without RATCHET_RUN", rewrite(ci, CI_RUN_MARKER, "RATCHET_OLD: 1")),
         ("CI without the loop job", rewrite(ci, CI_LOOP_MARKER, "echo skip")),
         (
@@ -6538,16 +6705,16 @@ def speed_mutations() -> list[Mutation]:
             "sharded bite recipe that omits --shard",
             rewrite(
                 "justfile",
-                'project_bite.py" --changed --shard "${SHARD:-1}/${SHARDS:-1}"',
-                'project_bite.py" --changed',
+                'bite --changed --shard "${SHARD:-1}/${SHARDS:-1}"',
+                "bite --changed",
             ),
         ),
         (
             "sharded bite-all recipe that omits --shard",
             rewrite(
                 "justfile",
-                'project_bite.py" --shard "${SHARD:-1}/${SHARDS:-1}"',
-                'project_bite.py"',
+                'bite --shard "${SHARD:-1}/${SHARDS:-1}"',
+                "bite",
             ),
         ),
         (
@@ -6659,7 +6826,7 @@ def merge_mutations() -> list[Mutation]:
         ("forge without the merge workflow", no_merge_workflow),
         (
             "merge workflow that does not ask the judge",
-            rewrite(workflow, "merge_ready.py", "merged.py"),
+            rewrite(workflow, "merge-ready", "merged-ready"),
         ),
         (
             "merge workflow that a pull request could change",
@@ -6714,7 +6881,7 @@ def pin_mutations() -> list[Mutation]:
         ),
         (
             "justfile whose tiers skip the plugin pin",
-            rewrite("justfile", "plugin_pin.py", "pin.py"),
+            rewrite("justfile", "@{{ratchet_cli}} plugin-pin", "@{{ratchet_cli}} pin"),
         ),
     ]
 

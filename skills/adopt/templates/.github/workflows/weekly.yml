@@ -25,6 +25,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -45,7 +47,7 @@ jobs:
             echo "The weekly gates were red in $RUN. Each finding gets its own pull request; close this issue when a run is green."
             echo
             echo '```'
-            python3 "$RATCHET_PLUGIN/scripts/red_gates.py" weekly.txt 2>/dev/null \
+            "$RATCHET_BIN" ci red-gates weekly.txt 2>/dev/null \
               || tail -n 60 weekly.txt 2>/dev/null || echo "the run failed before the gates started"
             echo '```'
           } > finding.md

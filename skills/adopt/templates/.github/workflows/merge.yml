@@ -36,11 +36,13 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { repository: Simon-GitHub-Code/ratchet, ref: "<ratchet-sha>", path: ratchet }
+      - name: Resolve ratchet binary
+        run: echo "RATCHET_BIN=$("$RATCHET_PLUGIN/hooks/ratchet-hook.sh" --resolve)" >> "$GITHUB_ENV"
       - name: Judge every green pull request, say what was found, merge what passed
         run: |
           fetch() { git fetch --no-tags -q origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" "$@"; }
           runs() { gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs" -f per_page=100 "${@:2}" || true; }
-          counted() { python3 "$RATCHET_PLUGIN/scripts/forge_runs.py" "$@" --repository "$GITHUB_REPOSITORY"; }
+          counted() { "$RATCHET_BIN" ci forge-runs "$@" --repository "$GITHUB_REPOSITORY"; }
           comment() {
             id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$1/comments" --paginate \
               --jq '.[] | select(.body | startswith("<!-- ratchet:merge -->")) | .id' | head -n 1)"
@@ -57,17 +59,9 @@ jobs:
           if [ "$need" = start ]; then
             if ! err="$(gh workflow run deep.yml --ref "$DEFAULT_BRANCH" 2>&1)"; then
               echo "::warning::deep.yml could not be dispatched: $err"
-              RATCHET_DISPATCH_ERR="$err" python3 - "$answer" <<'PY'
-          import json, os, sys
-          from pathlib import Path
-          p = Path(sys.argv[1])
-          d = json.loads(p.read_text(encoding="utf-8"))
-          raw = os.fsencode(os.environ.get("RATCHET_DISPATCH_ERR", "")).decode("utf-8", "replace")
-          first = next((line.strip() for line in raw.splitlines() if line.strip()), "unknown error")
-          clean = "".join(ch if ch.isprintable() else " " for ch in first)[:200]
-          d["start"] = f"starting a deep run failed ({clean})"
-          p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
-          PY
+              first="$(printf '%s\n' "$err" | sed -n '/[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}')"
+              clean="$(printf '%s' "${first:-unknown error}" | tr -c '[:print:]' ' ' | cut -c 1-200)"
+              jq --arg msg "starting a deep run failed ($clean)" '.start = $msg' "$answer" > "$answer.tmp" && mv "$answer.tmp" "$answer"
             fi
           fi
           gh pr list --state open --limit 100 --json number,headRefOid,headRefName,baseRefName,isCrossRepository \
@@ -88,7 +82,7 @@ jobs:
             report="$RUNNER_TEMP/merge-$number.md"
             judged="$RUNNER_TEMP/judged-$number.txt"
             code=0
-            python3 "$RATCHET_PLUGIN/scripts/merge_ready.py" --base "origin/$DEFAULT_BRANCH" --head "$sha" \
+            "$RATCHET_BIN" merge-ready --base "origin/$DEFAULT_BRANCH" --head "$sha" \
               --target "$target" --current --tier1 "$tier1" --deep "$answer" --report "$report" > "$judged" || code=$?
             cat "$judged"
             if [ ! -s "$report" ]; then echo "#$number: the judge wrote no report"; failed=1; continue; fi
