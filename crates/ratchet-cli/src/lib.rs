@@ -1,4 +1,5 @@
 mod attest_cmd;
+mod conformance_cmd;
 mod daemon_cli;
 mod formal_deep_cli;
 mod gate_cmd;
@@ -60,6 +61,10 @@ Commands:
   watch-ci [--branch <b>] [--repo <r>]     Inspect or watch CI runs via gh
   next                                     Recommend the single next repository action
   audit [--json]                           Validate ratchet.toml, guards, and bites
+  conformance [--incidents] [--json]       Audit method conformance, bites, workflows, and incidents
+  triggers [--count] [--json]              Scan repository code:* capability triggers
+  owed [--fill-first] [--json]             Inspect and prioritize quality/owed.toml ledger
+  upgrade [--apply] [--version <v>] [--ref <sha>] [--json]  Upgrade Ratchet pins, workflows, and owed ledger
   doctor [--json]                          Check environment and configuration health
   status [--json]                          Show concise repository ratchet status
   dispute [--list | --new <s> --reason <t>]  List or create dispute records
@@ -2146,6 +2151,12 @@ pub fn run_in_dir(
         ["watch-ci", rest @ ..] => run_watch_ci_command(rest, cwd, executor, stdout, stderr),
         ["next"] => write_text(stdout, &recommend_next(cwd).format_text()),
         ["audit", rest @ ..] => run_audit_command(rest, cwd, stdout, stderr),
+        ["conformance", rest @ ..] => {
+            conformance_cmd::run_conformance_command(rest, cwd, stdout, stderr)
+        }
+        ["triggers", rest @ ..] => conformance_cmd::run_triggers_command(rest, cwd, stdout, stderr),
+        ["owed", rest @ ..] => conformance_cmd::run_owed_command(rest, cwd, stdout, stderr),
+        ["upgrade", rest @ ..] => conformance_cmd::run_upgrade_command(rest, cwd, stdout, stderr),
         ["doctor", rest @ ..] => run_doctor_command(rest, cwd, executor, stdout, stderr),
         ["status", rest @ ..] => run_status_command(rest, cwd, stdout, stderr),
         ["dispute", rest @ ..] => run_dispute_command(rest, cwd, stdout, stderr),
