@@ -1,4 +1,5 @@
 mod attest_cmd;
+mod ci_cmd;
 mod daemon_cli;
 mod formal_deep_cli;
 
@@ -56,6 +57,7 @@ Commands:
   merge-ready [--base <r>] [--head <r>] [--attestation <p>] [--attestation-pubkey <p>] [--require-attestation] [--json]  Check merge policy, guards, and review attestation
   attest <keygen|review-sign|generate|verify|report> [...]  Manage out-of-band review attestations and assurance certificates
   watch-ci [--branch <b>] [--repo <r>]     Inspect or watch CI runs via gh
+  ci <subcommand> [...]                    Run CI orchestration helpers (jobs, budget, forge-runs, already-proven, cache-restore, report, red-gates, changed, with-service)
   next                                     Recommend the single next repository action
   audit [--json]                           Validate ratchet.toml, guards, and bites
   doctor [--json]                          Check environment and configuration health
@@ -2064,6 +2066,7 @@ pub fn run_in_dir(
         ["bite", rest @ ..] => run_bite_command(rest, cwd, executor, stdout, stderr),
         ["merge-ready", rest @ ..] => run_merge_ready_command(rest, cwd, executor, stdout, stderr),
         ["watch-ci", rest @ ..] => run_watch_ci_command(rest, cwd, executor, stdout, stderr),
+        ["ci", rest @ ..] => ci_cmd::run_ci_command(rest, cwd, stdin, stdout, stderr),
         ["next"] => write_text(stdout, &recommend_next(cwd).format_text()),
         ["audit", rest @ ..] => run_audit_command(rest, cwd, stdout, stderr),
         ["doctor", rest @ ..] => run_doctor_command(rest, cwd, executor, stdout, stderr),
