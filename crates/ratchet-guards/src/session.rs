@@ -154,6 +154,7 @@ mod tests {
         );
         let recorded = fs::read_to_string(base.join(".git/ratchet-plugin")).unwrap_or_default();
         assert_eq!(recorded, format!("{}\n", plugin_dir.to_string_lossy()));
+        super::record_plugin_root(&plugin_dir, &plugin_dir);
 
         let _ = fs::write(base.join(".ratchet-ignore"), "");
         assert_eq!(session_message(&base, None), None);
