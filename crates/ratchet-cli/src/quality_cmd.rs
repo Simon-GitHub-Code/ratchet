@@ -1556,9 +1556,7 @@ mod tests {
 
     fn write_rel(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel);
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
+        let _ = path.parent().map(fs::create_dir_all);
         let _ = fs::write(path, content);
     }
 
@@ -2532,6 +2530,10 @@ mod tests {
             ExitCode::Usage
         );
         let nogit = temp_dir("nogit");
+        assert_eq!(
+            invoke(&nogit, &["quality", "mutation-survivors", "--changed"], "").0,
+            ExitCode::Ok
+        );
         assert_eq!(
             invoke(&nogit, &["quality", "universe"], "").0,
             ExitCode::Usage

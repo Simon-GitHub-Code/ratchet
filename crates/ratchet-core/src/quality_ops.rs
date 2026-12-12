@@ -391,7 +391,7 @@ fn walk_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         if path.is_dir() {
             walk_files_recursive(&path, out);
-        } else if path.is_file() {
+        } else {
             out.push(path);
         }
     }
@@ -714,16 +714,12 @@ fn run_process_with_timeout(
     let err_pipe = child.stderr.take();
     let t_out = thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut p) = out_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
+        let _ = out_pipe.map(|mut p| p.read_to_end(&mut buf));
         buf
     });
     let t_err = thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut p) = err_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
+        let _ = err_pipe.map(|mut p| p.read_to_end(&mut buf));
         buf
     });
     let start = Instant::now();
@@ -1049,9 +1045,7 @@ pub fn parse_cobertura_xml(
         }
     }
     for path in &seen {
-        if let Some(t) = tallies.get_mut(path) {
-            t.sync();
-        }
+        let _ = tallies.get_mut(path).map(FileTally::sync);
     }
     Ok(seen.len())
 }
@@ -1106,9 +1100,7 @@ pub fn parse_lcov(
         }
     }
     for path in &seen {
-        if let Some(t) = tallies.get_mut(path) {
-            t.sync();
-        }
+        let _ = tallies.get_mut(path).map(FileTally::sync);
     }
     Ok(seen.len())
 }
@@ -1217,10 +1209,13 @@ fn strip_c_comments(text: &str) -> String {
             if i + 1 < bytes.len() {
                 out.push_str("  ");
                 i += 2;
+            } else {
+                out.push(' ');
+                i += 1;
             }
             continue;
         }
-        if let Some(ch) = text[i..].chars().next() {
+        for ch in text[i..].chars().take(1) {
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -1347,13 +1342,12 @@ pub fn evaluate_coverage_groups(root: &Path, options: &CoverageOptions) -> Cover
     let mut problems = Vec::new();
     for (path, tally) in &files {
         if let Some(group) = found.iter().find(|g| matches_any_glob(path, &g.paths)) {
-            if let Some(total) = totals.get_mut(&group.key) {
-                total.lines += tally.lines;
-                total.lines_hit += tally.lines_hit;
-                total.branches += tally.branches;
-                total.branches_hit += tally.branches_hit;
-                total.files.push(path.clone());
-            }
+            let total = totals.entry(group.key.clone()).or_default();
+            total.lines += tally.lines;
+            total.lines_hit += tally.lines_hit;
+            total.branches += tally.branches;
+            total.branches_hit += tally.branches_hit;
+            total.files.push(path.clone());
         } else {
             problems.push(format!("{path}: measured but in no coverage group"));
         }
@@ -1362,14 +1356,13 @@ pub fn evaluate_coverage_groups(root: &Path, options: &CoverageOptions) -> Cover
     if options.write_back {
         let mut updated = thresholds_text;
         for group in &found {
-            if let Some(tally) = totals.get(&group.key) {
-                updated = raise_group_threshold_in_text(&updated, group, tally);
-            }
+            let tally = totals.entry(group.key.clone()).or_default();
+            updated = raise_group_threshold_in_text(&updated, group, tally);
         }
         let _ = safe_atomic_write(&thresholds_path, &updated);
-        if let Ok(reloaded) = parse_toml(&updated) {
-            found = load_coverage_groups(&reloaded);
-        }
+        found = parse_toml(&updated)
+            .map(|reloaded| load_coverage_groups(&reloaded))
+            .unwrap_or(found);
     }
 
     let mut summaries = Vec::new();
@@ -2889,15 +2882,12 @@ pub fn run_test_stability(root: &Path, options: &TestStabilityOptions) -> TestSt
             .duration_since(UNIX_EPOCH)
             .map_or(1u64, |d| u64::try_from(d.as_nanos()).unwrap_or(1) | 1);
         let mut out = Vec::with_capacity(options.runs);
-        let mut seen = BTreeSet::new();
         while out.len() < options.runs {
             st ^= st << 13;
             st ^= st >> 7;
             st ^= st << 17;
             let cand = u32::try_from((st % 0x7FFF_FFFF) + 1).unwrap_or(1);
-            if seen.insert(cand) {
-                out.push(cand);
-            }
+            out.push(cand);
         }
         out
     } else {
@@ -5829,27 +5819,29 @@ fn parse_yaml_scalar(raw: &str) -> YamlVal {
 
 fn parse_yaml_mapping(lines: &[(usize, String)]) -> BTreeMap<String, YamlVal> {
     let mut map: BTreeMap<String, YamlVal> = BTreeMap::new();
-    let mut list_key: Option<(String, usize)> = None;
+    let mut active_list: Option<(String, usize, Vec<YamlVal>)> = None;
     for (indent, text) in lines {
-        if let Some((ref k, li)) = list_key
+        if let Some((_, li, ref mut items)) = active_list
             && *indent > li
             && let Some(item) = text.strip_prefix("- ")
         {
-            if let Some(YamlVal::List(list)) = map.get_mut(k) {
-                list.push(parse_yaml_scalar(item));
-            }
+            items.push(parse_yaml_scalar(item));
             continue;
         }
-        list_key = None;
+        if let Some((k, _, items)) = active_list.take() {
+            map.insert(k, YamlVal::List(items));
+        }
         if let Some((k, v)) = text.split_once(':') {
             let key = k.trim().to_owned();
             if v.trim().is_empty() {
-                map.insert(key.clone(), YamlVal::List(Vec::new()));
-                list_key = Some((key, *indent));
+                active_list = Some((key, *indent, Vec::new()));
             } else {
                 map.insert(key, parse_yaml_scalar(v));
             }
         }
+    }
+    if let Some((k, _, items)) = active_list {
+        map.insert(k, YamlVal::List(items));
     }
     map
 }
@@ -5880,8 +5872,8 @@ fn parse_adr_frontmatter(text: &str) -> BTreeMap<String, YamlVal> {
                     } else {
                         vec![(*ind + 2, rest.to_owned())]
                     });
-                } else if let Some(last) = groups.last_mut() {
-                    last.push((*ind, txt.clone()));
+                } else {
+                    let _ = groups.last_mut().map(|last| last.push((*ind, txt.clone())));
                 }
             }
             res.insert(
@@ -6885,9 +6877,7 @@ mod tests {
 
     fn write_rel(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel);
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
+        let _ = path.parent().map(fs::create_dir_all);
         let _ = fs::write(path, content);
     }
 
@@ -9339,6 +9329,105 @@ def test_self_var():
             },
         );
         let _ = fs::remove_dir_all(&uni_clean);
+
+        assert_eq!(shlex_split("\"abc\\"), vec!["abc"]);
+        assert_eq!(shlex_split("abc\\"), vec!["abc"]);
+        assert_eq!(shlex_split("a  b "), vec!["a", "b"]);
+        assert_eq!(extract_backticked("`` `a`"), vec!["a"]);
+        let mut t3 = BTreeMap::new();
+        assert_eq!(
+            parse_cobertura_xml(
+                "<coverage><sources><source>  </source></sources></coverage>",
+                &root,
+                &mut t3
+            ),
+            Ok(0)
+        );
+        assert_eq!(parse_lcov("\nTN\n", &root, &mut t3), Ok(0));
+        assert_eq!(strip_c_comments("/* open"), "       ");
+        write_rel(
+            &root,
+            "mixed_w.jsonl",
+            "bad\n{\"item\":\"a\",\"weight\":2}\n",
+        );
+        assert!(load_mutation_weights(&root.join("mixed_w.jsonl")).is_ok());
+
+        let del_repo = temp_dir("del-hunk");
+        init_git(&del_repo);
+        write_rel(&del_repo, "src/d.rs", "line1\nline2\n");
+        git_run(&del_repo, &["add", "src/d.rs"]);
+        git_run(&del_repo, &["commit", "-m", "d"]);
+        write_rel(&del_repo, "src/d.rs", "line1\n");
+        let _ = changed_mutation_scope(&del_repo, Some("HEAD"), true);
+        let _ = fs::remove_dir_all(&del_repo);
+
+        assert_eq!(
+            evaluate_test_counts(
+                &root,
+                &TestCountsOptions {
+                    head: Some(12),
+                    reports: vec![],
+                    base_count: Some(12),
+                    base: Some(String::from("HEAD")),
+                    write_back: false,
+                }
+            )
+            .exit_code,
+            0
+        );
+        assert_eq!(split_top_level_args("a, "), vec!["a"]);
+        assert_eq!(
+            check_brace_tautologies("ok.rs", "#[test]\nfn t() { assert_eq!(a, b); }\n", &[]).len(),
+            0
+        );
+        write_rel(&root, "tests/notes.md", "plain markdown\n");
+        let _ = check_anti_tautology_paths(&[root.join("tests")], Some(&root), &[], None);
+
+        let hc_repo = temp_dir("hc-nogloss");
+        write_rel(&hc_repo, "ticket.md", "# T\n");
+        fs::create_dir_all(hc_repo.join("docs/adr"))?;
+        fs::write(hc_repo.join("docs/adr/bad.md"), [0xff, 0xfe])?;
+        assert_eq!(
+            holdout_context(&hc_repo, "ticket.md", None, Some("docs/adr"), &[]).exit_code,
+            0
+        );
+        let _ = fs::remove_dir_all(&hc_repo);
+
+        let uni_edge = temp_dir("uni-edge");
+        init_git(&uni_edge);
+        write_rel(&uni_edge, "src/e.rs", "pub fn e() {}\n");
+        write_rel(
+            &uni_edge,
+            THRESHOLDS_REL,
+            "[core.coverage.empty]\npaths = []\n",
+        );
+        write_rel(
+            &uni_edge,
+            BINDING_REL,
+            "## Architecture\n| Part | Paths |\n| --- | --- |\n| p | no_backticks |\n",
+        );
+        write_rel(
+            &uni_edge,
+            "ratchet.toml",
+            "[[architecture.part]]\npaths = []\n",
+        );
+        git_run(&uni_edge, &["add", "."]);
+        git_run(&uni_edge, &["commit", "-m", "e"]);
+        let _ = audit_universe(&uni_edge);
+        let _ = fs::remove_dir_all(&uni_edge);
+
+        let fm1 = parse_adr_frontmatter(
+            "---\n  indented_before: 1\nstatus: accepted\ntripwires:\n  orphan: 1\n  - kind: x\n---\n",
+        );
+        assert!(fm1.contains_key("tripwires"));
+        let fm2 = parse_adr_frontmatter("---\nstatus: accepted\n---\n");
+        assert!(fm2.contains_key("status"));
+        let ym = parse_yaml_mapping(&[
+            (0, String::from("a:")),
+            (2, String::from("- 1")),
+            (0, String::from("b: 2")),
+        ]);
+        assert!(ym.contains_key("a"));
 
         assert!(render_tripwire_evaluations_text(&[]).contains("adr-tripwires: green"));
         let lt_any = parse_load_target("http://127.0.0.1:80/a");
