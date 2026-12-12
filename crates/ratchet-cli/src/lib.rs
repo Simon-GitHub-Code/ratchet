@@ -4,6 +4,7 @@ mod conformance_cmd;
 mod daemon_cli;
 mod formal_deep_cli;
 mod gate_cmd;
+mod pipeline_cmd;
 mod quality_cmd;
 
 use std::fs;
@@ -31,9 +32,11 @@ use ratchet_core::packs::{
     update_registry, verify_pack,
 };
 use ratchet_core::runner::{
-    CheckFilter, CommandExecutor, MergeReadyOptions, SystemExecutor, create_dispute,
-    evaluate_merge_ready_with_options, list_disputes, recommend_next, run_audit, run_bites,
-    run_doctor, run_gates, run_status, run_watch_ci,
+    BiteOptions, CheckFilter, CommandExecutor, MergeReadyOptions, SystemExecutor,
+    check_bite_shards, create_dispute, evaluate_merge_ready_with_options, list_disputes,
+    load_bites, load_config_or_manifest, merge_bite_timings, parse_bite_shard, recommend_next,
+    run_audit, run_bites_with_options, run_doctor, run_gates, run_self_bites, run_status,
+    run_watch_ci,
 };
 use ratchet_core::shadow::{
     EnforceOptions, ShadowAdoptOptions, ShadowReportOptions, adopt_shadow, enforce_shadow,
@@ -51,14 +54,14 @@ Usage: ratchet <command>
 
 Commands:
   hook <event> [--format <fmt>]            Run guard hook reading JSON from stdin
-  check [--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--fail-fast] [--daemon|--no-daemon] [--socket <p>] [--json]  Run gates
+  check [--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--first <csv>] [--serial <csv>] [--fail-fast] [--daemon|--no-daemon] [--socket <p>] [--json]  Run gates
   check-push [--json]                      Run Tier 0 and Tier 1 pre-push gates
   check-deep [--json]                      Run Tier 2 deep gates
   gate <name> [args...]                    Run a built-in zero-dependency Ratchet gate (--list, --help)
   daemon <start|stop|status|workspace|invalidate>  Manage local ratchetd gate daemon
   tui [--once] [--json] [--no-ansi]        Render live gate, ceiling, cache, owed, guard TUI
-  bite [--gate <name>] [--list]            Run or list quality/bites.toml proofs
-  merge-ready [--base <r>] [--head <r>] [--attestation <p>] [--attestation-pubkey <p>] [--require-attestation] [--json]  Check merge policy, guards, and review attestation
+  bite [--self] [--changed] [--gate <n>...] [--shard <k/n>] [--shard-check [n]] [--timing <p>] [--merge-timing <d> --out <p>] [--list] [gates...]  Run or list quality/bites.toml proofs
+  merge-ready [--base <r>] [--head <r>] [--target <b>] [--current] [--tier1 <s>] [--deep <p|s>] [--report <p>] [--attestation <p>] [--attestation-pubkey <p>] [--require-attestation] [--json]  Check merge policy, guards, and review attestation
   attest <keygen|review-sign|generate|verify|report> [...]  Manage out-of-band review attestations and assurance certificates
   watch-ci [--branch <b>] [--repo <r>]     Inspect or watch CI runs via gh
   ci <subcommand> [...]                    Run CI orchestration helpers (jobs, budget, forge-runs, already-proven, cache-restore, report, red-gates, changed, with-service)
@@ -80,6 +83,23 @@ Commands:
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
   formal <init|check|trace|dst|trace-check|policy|refine|conservation> [...]  Run executable formal verification and DST
   quality <subcommand> [args...]           Run coverage, mutation, high-assurance, holdout, universe, and smoke engines
+  merge [<branch>|--records|--deep]        Merge local branch, records, or run deep tip proof
+  drain <action> [ref] [options]           Drain queued tickets across parallel worktrees
+  feature-preflight <ref> [options]        Verify ticket, branch, and working-tree readiness
+  lane [--touches <base> <p...>] [<base>]  Classify changed files into pages or full lane
+  split <check|apply> <ref> --plan <f>     Validate or apply a ticket split plan
+  route [--summary] [--fleet] [--json]     Recommend next method step or fleet summary
+  companions [--check|--preamble|--roles|--config|--discover|--json]  Inspect companion plugins
+  plugin-pin [--root <d>] [--plugin <d>]   Verify pinned Ratchet plugin version and tree
+  documents <expire|cited|stale|passed|prunable> [pages...]  Manage method documents
+  questions <record|report> [options]      Record or report standing-answer proposals
+  timed <secs> [--grace <s>] -- <cmd...>   Run a command with a wall-clock process-group timeout
+  expect-outputs [--base <r>] [--json]     List added or altered recorded outputs
+  fault-proxy --upstream <h:p> -- <cmd...> Run TCP fault-injection proxy with HTTP control API
+  quotes <findings.json> [--record k=p]    Verify review finding quotes against records
+  adr-renumber <from> <to> [--file <p>]    Renumber an ADR and update its citations
+  drift [--window <n>] [--json]            Measure structural drift (co-change, hotspots, crowding)
+  release <bump|check|publish-check> [...] Manage release tags, verification, and publish checks
   stats [--repo <r>] [--dir <d>] [--since-days <n>] [--record-json <j>] [--json]  Show or record telemetry stats
   fleet [--root <d>...] [--host <h>...] [--versions-dir <d>] [--config <p>] [--json]  Scan local and configured remote repos
   version [--json]                         Print CLI version and target
@@ -228,12 +248,30 @@ struct CheckCliArgs {
     tiers: Vec<String>,
     gate: Option<String>,
     gates: Vec<String>,
+    first: Vec<String>,
+    serial: Vec<String>,
     fail_fast: bool,
     json_mode: bool,
     daemon_mode: DaemonMode,
     socket_override: Option<PathBuf>,
 }
 
+fn parse_csv_flag(val: &str, flag: &str, stderr: &mut dyn Write) -> Option<Vec<String>> {
+    let parsed: Vec<String> = val
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if parsed.is_empty() {
+        let _ = writeln!(stderr, "ratchet check: {flag} requires at least one gate");
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn parse_check_args(
     args: &[&str],
     default_tiers: &[&str],
@@ -242,6 +280,8 @@ fn parse_check_args(
     let mut tier_override: Option<String> = None;
     let mut gate: Option<String> = None;
     let mut gates: Vec<String> = Vec::new();
+    let mut first: Vec<String> = Vec::new();
+    let mut serial: Vec<String> = Vec::new();
     let mut fail_fast = false;
     let mut json_mode = false;
     let mut daemon_mode = default_daemon_mode(daemon_cli::daemon_auto_enabled());
@@ -274,17 +314,23 @@ fn parse_check_args(
                     let _ = writeln!(stderr, "ratchet check: --gates requires a CSV list");
                     return None;
                 };
-                let parsed: Vec<String> = val
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                if parsed.is_empty() {
-                    let _ = writeln!(stderr, "ratchet check: --gates requires at least one gate");
+                gates = parse_csv_flag(val, "--gates", stderr)?;
+                i += 2;
+            }
+            "--first" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --first requires a CSV list");
                     return None;
-                }
-                gates = parsed;
+                };
+                first.extend(parse_csv_flag(val, "--first", stderr)?);
+                i += 2;
+            }
+            "--serial" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --serial requires a CSV list");
+                    return None;
+                };
+                serial.extend(parse_csv_flag(val, "--serial", stderr)?);
                 i += 2;
             }
             "--fail-fast" => {
@@ -317,6 +363,9 @@ fn parse_check_args(
             }
         }
     }
+    if !first.is_empty() || !serial.is_empty() {
+        daemon_mode = DaemonMode::Direct;
+    }
     let tiers: Vec<String> = tier_override.map_or_else(
         || default_tiers.iter().map(|s| (*s).to_owned()).collect(),
         |t| vec![t],
@@ -325,6 +374,8 @@ fn parse_check_args(
         tiers,
         gate,
         gates,
+        first,
+        serial,
         fail_fast,
         json_mode,
         daemon_mode,
@@ -368,6 +419,8 @@ fn run_check_command(
             tiers: cli.tiers,
             gate: cli.gate,
             gates: cli.gates,
+            first: cli.first,
+            serial: cli.serial,
             fail_fast: cli.fail_fast,
         },
         executor,
@@ -384,6 +437,7 @@ fn run_check_command(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_bite_command(
     args: &[&str],
     cwd: &Path,
@@ -391,35 +445,185 @@ fn run_bite_command(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let mut gate: Option<&str> = None;
-    let mut list_only = false;
+    let mut root = cwd.to_path_buf();
+    let mut self_mode = false;
+    let mut merge_timing: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut opts = BiteOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args[i] {
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: --root requires a directory");
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--self" => {
+                self_mode = true;
+                i += 1;
+            }
+            "--changed" => {
+                opts.changed = true;
+                i += 1;
+            }
+            "--pull-request-gates" => {
+                opts.pull_request_gates = true;
+                i += 1;
+            }
+            "--check-plantable" => {
+                opts.check_plantable = true;
+                i += 1;
+            }
+            "--list" => {
+                opts.list_only = true;
+                i += 1;
+            }
             "--gate" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet bite: --gate requires a value");
                     return ExitCode::Usage;
                 };
-                gate = Some(*val);
+                opts.gates.push((*val).to_owned());
                 i += 2;
             }
-            "--list" => {
-                list_only = true;
-                i += 1;
+            "--shard" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: --shard requires K/N");
+                    return ExitCode::Usage;
+                };
+                match parse_bite_shard(val) {
+                    Ok(s) => opts.shard = Some(s),
+                    Err(e) => {
+                        let _ = writeln!(stderr, "ratchet bite: {e}");
+                        return ExitCode::Usage;
+                    }
+                }
+                i += 2;
             }
-            other => {
+            "--shard-check" => {
+                if let Some(next) = args.get(i + 1)
+                    && let Ok(n) = next.parse::<usize>()
+                {
+                    if n == 0 {
+                        let _ = writeln!(stderr, "ratchet bite: --shard-check must be positive");
+                        return ExitCode::Usage;
+                    }
+                    opts.shard_check = Some(n);
+                    i += 2;
+                } else {
+                    opts.shard_check = Some(1);
+                    i += 1;
+                }
+            }
+            "--timing" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: --timing requires a path");
+                    return ExitCode::Usage;
+                };
+                opts.timing = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--merge-timing" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: --merge-timing requires a directory");
+                    return ExitCode::Usage;
+                };
+                merge_timing = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: --out requires a path");
+                    return ExitCode::Usage;
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--jobs" | "--limit" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: {} requires a value", args[i]);
+                    return ExitCode::Usage;
+                };
+                if val.parse::<f64>().is_err() {
+                    let _ = writeln!(stderr, "ratchet bite: invalid {} '{val}'", args[i]);
+                    return ExitCode::Usage;
+                }
+                i += 2;
+            }
+            other if other.starts_with('-') => {
                 let _ = writeln!(stderr, "ratchet bite: unexpected argument '{other}'");
                 return ExitCode::Usage;
             }
+            pos => {
+                opts.gates.push((*pos).to_owned());
+                i += 1;
+            }
         }
     }
-    let Some(cfg) = load_config_or_err(cwd, stderr) else {
+    if opts.changed && opts.pull_request_gates {
+        let _ = writeln!(
+            stderr,
+            "ratchet bite: --changed and --pull-request-gates are mutually exclusive"
+        );
+        return ExitCode::Usage;
+    }
+    if opts.shard.is_some() && opts.shard_check.is_some() {
+        let _ = writeln!(
+            stderr,
+            "ratchet bite: --shard and --shard-check cannot be used together"
+        );
+        return ExitCode::Usage;
+    }
+    if let Some(src_dir) = merge_timing {
+        let dest = out_path.unwrap_or_else(|| root.join(".ratchet/bite-timing.jsonl"));
+        return match merge_bite_timings(&src_dir, &dest) {
+            Ok(msg) => write_line(stdout, &msg),
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet bite: {err}");
+                ExitCode::Error
+            }
+        };
+    }
+    if self_mode {
+        let report = run_self_bites();
+        let _ = write_text(stdout, &report.format_text());
+        return bool_exit(report.passed);
+    }
+    if let Some(shards) = opts.shard_check {
+        let bites = match load_bites(&root) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet bite: {err}");
+                return ExitCode::Error;
+            }
+        };
+        let (ok, msg) = check_bite_shards(&bites, shards, opts.timing.as_deref());
+        let _ = write_line(stdout, &msg);
+        return if ok { ExitCode::Ok } else { ExitCode::Error };
+    }
+    let Some(cfg) = load_config_or_err(&root, stderr) else {
         return ExitCode::Error;
     };
-    match run_bites(&cfg, cwd, gate, list_only, executor) {
+    match run_bites_with_options(&cfg, &root, &opts, executor) {
         Ok(report) => {
-            let _ = write_text(stdout, &report.format_text());
+            if report.outcomes.is_empty() && opts.changed {
+                let _ = write_line(
+                    stdout,
+                    "bite: green: the gates the change affects have no bite; nothing to prove",
+                );
+            } else if report.outcomes.is_empty()
+                && let Some((idx, total)) = opts.shard
+            {
+                let _ = write_line(
+                    stdout,
+                    &format!("bite: green: slice {idx}/{total} has no faults to prove"),
+                );
+            } else {
+                let _ = write_text(stdout, &report.format_text());
+            }
             if report.passed {
                 ExitCode::Ok
             } else {
@@ -433,6 +637,7 @@ fn run_bite_command(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_merge_ready_command(
     args: &[&str],
     cwd: &Path,
@@ -440,6 +645,7 @@ fn run_merge_ready_command(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
+    let mut root = cwd.to_path_buf();
     let mut base = "main";
     let mut head = "HEAD";
     let mut json_mode = false;
@@ -447,6 +653,14 @@ fn run_merge_ready_command(
     let mut i = 0;
     while i < args.len() {
         match args[i] {
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet merge-ready: --root requires a directory");
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
             "--base" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet merge-ready: --base requires a value");
@@ -461,6 +675,61 @@ fn run_merge_ready_command(
                     return ExitCode::Usage;
                 };
                 head = *val;
+                i += 2;
+            }
+            "--target" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet merge-ready: --target requires a branch");
+                    return ExitCode::Usage;
+                };
+                opts.target = Some((*val).to_owned());
+                i += 2;
+            }
+            "--current" => {
+                opts.current = true;
+                i += 1;
+            }
+            "--tier1" | "--tier2" | "--pr-tier2" => {
+                let flag = args[i];
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet merge-ready: {flag} requires a status");
+                    return ExitCode::Usage;
+                };
+                if !matches!(*val, "green" | "red" | "none") {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet merge-ready: {flag} must be green, red, or none"
+                    );
+                    return ExitCode::Usage;
+                }
+                match flag {
+                    "--tier1" => opts.tier1 = Some((*val).to_owned()),
+                    "--tier2" => opts.tier2 = Some((*val).to_owned()),
+                    _ => opts.pr_tier2 = Some((*val).to_owned()),
+                }
+                i += 2;
+            }
+            "--deep" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet merge-ready: --deep requires a path or status"
+                    );
+                    return ExitCode::Usage;
+                };
+                opts.deep = Some((*val).to_owned());
+                i += 2;
+            }
+            "--fixes-tier2" => {
+                opts.fixes_tier2 = true;
+                i += 1;
+            }
+            "--report" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet merge-ready: --report requires a path");
+                    return ExitCode::Usage;
+                };
+                opts.report_path = Some(PathBuf::from(val));
                 i += 2;
             }
             "--attestation" => {
@@ -507,16 +776,50 @@ fn run_merge_ready_command(
             }
         }
     }
-    let Some(cfg) = load_config_or_err(cwd, stderr) else {
-        return ExitCode::Error;
+    let workflow_mode = opts.report_path.is_some()
+        || opts.current
+        || opts.target.is_some()
+        || opts.tier1.is_some()
+        || opts.tier2.is_some()
+        || opts.deep.is_some();
+    let cfg = if workflow_mode {
+        load_config_or_manifest(&root)
+    } else {
+        None
     };
-    let report = evaluate_merge_ready_with_options(&cfg, cwd, base, head, &opts, executor);
+    let cfg = if let Some(c) = cfg {
+        c
+    } else {
+        let Some(c) = load_config_or_err(&root, stderr) else {
+            return ExitCode::Error;
+        };
+        c
+    };
+    let report = evaluate_merge_ready_with_options(&cfg, &root, base, head, &opts, executor);
+    if let Some(report_path) = opts.report_path.as_deref() {
+        let md = report.format_markdown_report(head);
+        if let Some(parent) = report_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(err) = fs::write(report_path, md) {
+            let _ = writeln!(stderr, "ratchet merge-ready: {err}");
+            return ExitCode::Error;
+        }
+    }
     if json_mode {
         let _ = write_line(stdout, &report.to_json());
+    } else if workflow_mode {
+        let _ = write_text(stdout, &report.format_workflow_text());
     } else {
         let _ = write_text(stdout, &report.format_text());
     }
-    if report.ready {
+    bool_exit(report.ready)
+}
+
+const fn bool_exit(passed: bool) -> ExitCode {
+    if passed {
         ExitCode::Ok
     } else {
         ExitCode::Error
@@ -2181,6 +2484,31 @@ pub fn run_in_dir(
         ["quality", rest @ ..] => {
             quality_cmd::run_quality_command(rest, cwd, stdin, stdout, stderr)
         }
+        ["merge", rest @ ..] => pipeline_cmd::run_merge_command(rest, cwd, stdout, stderr),
+        ["drain", rest @ ..] => pipeline_cmd::run_drain_command(rest, cwd, stdout, stderr),
+        ["feature-preflight", rest @ ..] => {
+            pipeline_cmd::run_feature_preflight_command(rest, cwd, stdout, stderr)
+        }
+        ["lane", rest @ ..] => pipeline_cmd::run_lane_command(rest, cwd, stdout),
+        ["split", rest @ ..] => pipeline_cmd::run_split_command(rest, cwd, stdout, stderr),
+        ["route", rest @ ..] => pipeline_cmd::run_route_command(rest, cwd, stdout, stderr),
+        ["companions", rest @ ..] => pipeline_cmd::run_companions_command(rest, stdout, stderr),
+        ["plugin-pin", rest @ ..] => {
+            pipeline_cmd::run_plugin_pin_command(rest, cwd, stdout, stderr)
+        }
+        ["documents", rest @ ..] => pipeline_cmd::run_documents_command(rest, cwd, stdout, stderr),
+        ["questions", rest @ ..] => pipeline_cmd::run_questions_command(rest, cwd, stdout, stderr),
+        ["timed", rest @ ..] => pipeline_cmd::run_timed_command(rest, stderr),
+        ["expect-outputs", rest @ ..] => {
+            pipeline_cmd::run_expect_outputs_command(rest, cwd, stdout, stderr)
+        }
+        ["fault-proxy", rest @ ..] => pipeline_cmd::run_fault_proxy_command(rest, cwd, stderr),
+        ["quotes", rest @ ..] => pipeline_cmd::run_quotes_command(rest, cwd, stdout, stderr),
+        ["adr-renumber", rest @ ..] => {
+            pipeline_cmd::run_adr_renumber_command(rest, cwd, stdout, stderr)
+        }
+        ["drift", rest @ ..] => pipeline_cmd::run_drift_command(rest, cwd, stdout, stderr),
+        ["release", rest @ ..] => pipeline_cmd::run_release_command(rest, cwd, stdout, stderr),
         ["stats", rest @ ..] => run_stats_command(rest, cwd, stdout, stderr),
         ["fleet", rest @ ..] => run_fleet_command(rest, cwd, executor, stdout, stderr),
         ["daemon", rest @ ..] => daemon_cli::run_daemon_command(rest, cwd, stdout, stderr),
@@ -5092,6 +5420,405 @@ command = "echo g3"
             super::DaemonMode::AutoStart
         );
         assert_eq!(super::default_daemon_mode(false), super::DaemonMode::Attach);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn check_first_serial_bite_and_merge_ready_workflow_parity() {
+        let dir = temp_workspace("parity-flags");
+        let ds = dir.to_string_lossy().into_owned();
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            r#"
+[project]
+name = "parity"
+schema_version = 1
+merge = "agent"
+
+[[gate]]
+name = "g0"
+tier = "0"
+command = "echo g0"
+
+[[gate]]
+name = "g0-fail"
+tier = "0"
+command = "exit 1"
+
+[[gate]]
+name = "g1"
+tier = "1"
+command = "echo g1"
+
+[[gate]]
+name = "g2"
+tier = "2"
+command = "echo g2"
+"#,
+        );
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            r#"
+[[bite]]
+gate = "g0"
+name = "b0"
+write = { path = "x.txt", content = "bad\n" }
+expect = "ERR"
+
+[[bite]]
+gate = "g1"
+name = "b1"
+write = { path = "y.txt", content = "bad\n" }
+expect = "ERR"
+"#,
+        );
+        let sys = SystemExecutor;
+
+        assert_eq!(
+            invoke_dir(&["check", "--first"], &dir, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["check", "--first", " , "], &dir, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["check", "--serial"], &dir, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["check", "--serial", " , "], &dir, &sys).0,
+            ExitCode::Usage
+        );
+
+        let (cf_c, cf_o, _) = invoke_dir(
+            &["check", "--first", "g0-fail", "--serial", "g1,g0", "--json"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(cf_c, ExitCode::Error);
+        assert!(cf_o.contains("g0-fail"));
+        assert!(!cf_o.contains("\"name\":\"g1\""));
+
+        let (cs_c, cs_o, _) = invoke_dir(
+            &[
+                "check", "--gates", "g0,g1", "--first", "g0", "--serial", "g0,g1", "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(cs_c, ExitCode::Ok);
+        assert!(cs_o.contains("g1"));
+
+        for bad in [
+            &["bite", "--root"][..],
+            &["bite", "--shard"],
+            &["bite", "--shard", "bad"],
+            &["bite", "--shard", "a/2"],
+            &["bite", "--shard", "1/b"],
+            &["bite", "--shard", "0/2"],
+            &["bite", "--shard", "3/2"],
+            &["bite", "--shard-check", "0"],
+            &["bite", "--timing"],
+            &["bite", "--merge-timing"],
+            &["bite", "--out"],
+            &["bite", "--jobs"],
+            &["bite", "--jobs", "bad"],
+            &["bite", "--limit", "bad"],
+            &["bite", "--changed", "--pull-request-gates"],
+            &["bite", "--shard", "1/2", "--shard-check", "2"],
+            &["bite", "--unknown"],
+        ] {
+            assert_eq!(invoke_dir(bad, &dir, &sys).0, ExitCode::Usage, "{bad:?}");
+        }
+
+        let (self_c, self_o, _) = invoke_dir(&["bite", "--self"], &dir, &sys);
+        assert_eq!(self_c, ExitCode::Ok, "{self_o}");
+        assert!(self_o.contains("ratchet bite: ok"));
+
+        let (sc_c, sc_o, _) =
+            invoke_dir(&["bite", "--root", &ds, "--shard-check", "2"], &dir, &sys);
+        assert_eq!(sc_c, ExitCode::Ok);
+        assert!(sc_o.contains("shard-check: green"));
+        assert_eq!(
+            invoke_dir(&["bite", "--root", &ds, "--shard-check"], &dir, &sys).0,
+            ExitCode::Ok
+        );
+
+        let timing_p = dir.join("bite-timing.jsonl");
+        let timing_s = timing_p.to_string_lossy().into_owned();
+        let _ = fs::write(
+            &timing_p,
+            "{\"gate\":\"g0\",\"bite\":\"b0\",\"seconds\":1.5}\n",
+        );
+        let (pl_c, _, _) = invoke_dir(
+            &[
+                "bite",
+                "--root",
+                &ds,
+                "--check-plantable",
+                "--pull-request-gates",
+                "--shard",
+                "1/2",
+                "--timing",
+                &timing_s,
+                "--jobs",
+                "2",
+                "--limit",
+                "30",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(pl_c, ExitCode::Ok);
+        let (empty_sh, empty_o, _) =
+            invoke_dir(&["bite", "--root", &ds, "--shard", "3/3", "g0"], &dir, &sys);
+        assert_eq!(empty_sh, ExitCode::Ok);
+        assert!(empty_o.contains("slice 3/3 has no faults"));
+
+        let (chg_c, chg_o, _) = invoke_dir(
+            &["bite", "--root", &ds, "--changed"],
+            &dir,
+            &StubExec {
+                code: 0,
+                out: String::new(),
+            },
+        );
+        assert_eq!(chg_c, ExitCode::Ok);
+        assert!(chg_o.contains("nothing to prove"));
+
+        let merge_dir = dir.join("timings");
+        let _ = fs::create_dir_all(&merge_dir);
+        let merged_out = dir.join("merged/out.jsonl");
+        assert_eq!(
+            invoke_dir(
+                &[
+                    "bite",
+                    "--merge-timing",
+                    &merge_dir.to_string_lossy(),
+                    "--out",
+                    &merged_out.to_string_lossy()
+                ],
+                &dir,
+                &sys,
+            )
+            .0,
+            ExitCode::Ok
+        );
+        let _ = fs::write(
+            merge_dir.join("a.jsonl"),
+            "{\"key\":\"a\"}\n{\"key\":\"a\"}\n",
+        );
+        let (mt_c, mt_o, _) = invoke_dir(
+            &[
+                "bite",
+                "--merge-timing",
+                &merge_dir.to_string_lossy(),
+                "--out",
+                &merged_out.to_string_lossy(),
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(mt_c, ExitCode::Ok);
+        assert!(mt_o.contains("merged 1 timing records"));
+
+        for bad in [
+            &["merge-ready", "--root"][..],
+            &["merge-ready", "--target"],
+            &["merge-ready", "--tier1"],
+            &["merge-ready", "--tier1", "bad"],
+            &["merge-ready", "--tier2", "bad"],
+            &["merge-ready", "--pr-tier2", "bad"],
+            &["merge-ready", "--deep"],
+            &["merge-ready", "--report"],
+        ] {
+            assert_eq!(invoke_dir(bad, &dir, &sys).0, ExitCode::Usage, "{bad:?}");
+        }
+
+        let rep_file = dir.join("sub/merge-report.md");
+        let rep_s = rep_file.to_string_lossy().into_owned();
+        let ok_exec = StubExec {
+            code: 0,
+            out: String::new(),
+        };
+        let (mr_ok, mr_out, _) = invoke_dir(
+            &[
+                "merge-ready",
+                "--root",
+                &ds,
+                "--base",
+                "origin/main",
+                "--head",
+                "abcdef1234567890",
+                "--target",
+                "main",
+                "--current",
+                "--tier1",
+                "green",
+                "--tier2",
+                "none",
+                "--deep",
+                "green",
+                "--report",
+                &rep_s,
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(mr_ok, ExitCode::Ok);
+        assert!(mr_out.starts_with("merge: agent\n"));
+        assert!(
+            fs::read_to_string(&rep_file)
+                .unwrap_or_default()
+                .contains("<!-- ratchet:merge -->")
+        );
+
+        let deep_wait = dir.join("deep-wait.json");
+        let _ = fs::write(&deep_wait, r#"{"runs":[],"start":"dispatched"}"#);
+        let (mr_w, mr_w_out, _) = invoke_dir(
+            &[
+                "merge-ready",
+                "--root",
+                &ds,
+                "--deep",
+                &deep_wait.to_string_lossy(),
+                "--report",
+                &rep_s,
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(mr_w, ExitCode::Error);
+        assert!(mr_w_out.starts_with("merge: wait\n"));
+
+        let deep_red = dir.join("deep-red.json");
+        let _ = fs::write(&deep_red, r#"{"runs":[{"state":"red"}],"start":""}"#);
+        let (mr_r, mr_r_out, _) = invoke_dir(
+            &[
+                "merge-ready",
+                "--root",
+                &ds,
+                "--target",
+                "other",
+                "--tier1",
+                "red",
+                "--tier2",
+                "red",
+                "--deep",
+                &deep_red.to_string_lossy(),
+                "--report",
+                &rep_s,
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(mr_r, ExitCode::Error);
+        assert!(mr_r_out.starts_with("merge: owner\n"));
+
+        let (mr_fix, _, _) = invoke_dir(
+            &[
+                "merge-ready",
+                "--root",
+                &ds,
+                "--tier2",
+                "red",
+                "--pr-tier2",
+                "green",
+                "--fixes-tier2",
+                "--deep",
+                "red",
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(mr_fix, ExitCode::Ok);
+
+        for cmd in [
+            &["merge", "--deep", "--root", &ds][..],
+            &["drain", "plan", "--root", &ds],
+            &["feature-preflight", "missing", "--root", &ds],
+            &["lane"],
+            &["split"],
+            &["route", "--root", &ds, "--fast"],
+            &["companions", "--check", "--home", &ds],
+            &["plugin-pin", "--root", &ds, "--plugin", &ds],
+            &["documents", "prunable", "--root", &ds],
+            &["questions", "report", "--root", &ds],
+            &["timed", "2", "--", "true"],
+            &["expect-outputs", "--root", &ds],
+            &["fault-proxy", "--upstream", "127.0.0.1:1", "--", "true"],
+            &["quotes"],
+            &["adr-renumber"],
+            &["drift", "--root", &ds],
+            &["release"],
+        ] {
+            let _ = invoke_dir(cmd, &dir, &sys);
+        }
+
+        let bad_merge_in = dir.join("in_for_err");
+        let _ = fs::create_dir_all(&bad_merge_in);
+        let _ = fs::write(bad_merge_in.join("a.jsonl"), "{\"gate\":\"lint\"}\n");
+        let bad_merge_out = dir.join("out_is_dir");
+        let _ = fs::create_dir_all(&bad_merge_out);
+        let (bm_default, _, _) = invoke_dir(
+            &[
+                "bite",
+                "--root",
+                &ds,
+                "--merge-timing",
+                &bad_merge_in.to_string_lossy(),
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(bm_default, ExitCode::Ok);
+        let (bm_code, _, _) = invoke_dir(
+            &[
+                "bite",
+                "--root",
+                &ds,
+                "--merge-timing",
+                &bad_merge_in.to_string_lossy(),
+                "--out",
+                &bad_merge_out.to_string_lossy(),
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(bm_code, ExitCode::Error);
+
+        let bad_bites_dir = dir.join("bad_bites");
+        let _ = fs::create_dir_all(bad_bites_dir.join("quality"));
+        let _ = fs::write(bad_bites_dir.join("quality/bites.toml"), "[[bite]\nbad");
+        let (sc_err, _, _) = invoke_dir(
+            &[
+                "bite",
+                "--root",
+                &bad_bites_dir.to_string_lossy(),
+                "--shard-check",
+                "2",
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(sc_err, ExitCode::Error);
+
+        let (mr_w_err, _, _) = invoke_dir(
+            &[
+                "merge-ready",
+                "--root",
+                &ds,
+                "--report",
+                &bad_merge_out.to_string_lossy(),
+            ],
+            &dir,
+            &ok_exec,
+        );
+        assert_eq!(mr_w_err, ExitCode::Error);
 
         let _ = fs::remove_dir_all(&dir);
     }

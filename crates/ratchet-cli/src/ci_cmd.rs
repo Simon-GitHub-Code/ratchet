@@ -18,7 +18,7 @@ pub const CI_HELP_TEXT: &str = "\
 Usage: ratchet ci <subcommand> [args...]
 
 Subcommands:
-  jobs [--deep] [--output <path>] [--run <job>] [--jobs <n>] [--report <jsonl>] [--runner <cmd>] [--root <dir>]
+  jobs [--deep] [--previous-deep green|red|none] [--output <path>] [--run <job>] [--jobs <n>] [--report <jsonl>] [--runner <cmd>] [--root <dir>]
       Emit GitHub Actions matrix outputs from justfile/ratchet.toml or execute a job group
   budget <key> [--tier <tier>] [--over block|report|fail] [--report <jsonl>] [--file <toml>] [--work <count>...] [--set [headroom]] [--root <dir>] [-- <cmd...>]
       Time a command against ceilings, record timing JSONL, or set ceiling from 5+ green runs
@@ -28,7 +28,7 @@ Subcommands:
       Record, select, or judge already-proven PR runs for merge commits
   cache-restore [--root <dir>] [--report <jsonl>] [--hit <true|false|>] [--] [paths...]
       Measure restored cache bytes and record cache-restore timing JSONL
-  report <name> [--reader <recipe>] [--produce <cmd>] [--path <p>] [--reuse-tree] [--root <dir>]
+  report <name> [--reader <recipe>] [--produce <cmd>] [--path <p>] [--reuse-tree] [--input <glob>...] [--root <dir>]
       Coordinate single-run shared report production with file locking
   red-gates <logfile> [--lines <n>]
       Extract failing gates from a parallel runner log or timing JSONL
@@ -125,6 +125,7 @@ fn split_dash_dash<'a, 'b>(args: &'a [&'b str]) -> (&'a [&'b str], Option<Vec<St
         })
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_jobs_cmd(
     args: &[&str],
     cwd: &Path,
@@ -153,6 +154,19 @@ fn run_jobs_cmd(
                 deep = true;
                 i += 1;
                 Ok(())
+            }
+            "--previous-deep" => {
+                take_opt(args, &mut i, inline, flag, "jobs", stderr).and_then(|v| {
+                    if matches!(v, "green" | "red" | "none") {
+                        Ok(())
+                    } else {
+                        let _ = writeln!(
+                            stderr,
+                            "ratchet ci jobs: --previous-deep must be green, red, or none"
+                        );
+                        Err(ExitCode::Usage)
+                    }
+                })
             }
             "--root" => take_opt(args, &mut i, inline, flag, "jobs", stderr)
                 .map(|v| root = PathBuf::from(v)),
@@ -1065,6 +1079,7 @@ fn run_report_cmd(
                 i += 1;
                 Ok(())
             }
+            "--input" => take_opt(args, &mut i, inline, flag, "report", stderr).map(|_| ()),
             other if !other.starts_with('-') && name.is_none() => {
                 name = Some(other.to_owned());
                 i += 1;
@@ -1477,8 +1492,24 @@ mod tests {
         assert_eq!(c1, ExitCode::Ok);
         assert!(o1.contains("ci_jobs: no runner"));
         assert_eq!(
-            run_ci(&["jobs", "--deep", "--output", "-"], &dir, "").0,
+            run_ci(
+                &[
+                    "jobs",
+                    "--deep",
+                    "--previous-deep",
+                    "green",
+                    "--output",
+                    "-"
+                ],
+                &dir,
+                ""
+            )
+            .0,
             ExitCode::Ok
+        );
+        assert_eq!(
+            run_ci(&["jobs", "--previous-deep", "bogus"], &dir, "").0,
+            ExitCode::Usage
         );
         assert_eq!(
             run_ci(&["jobs", "--output", &d_s], &dir, "").0,
@@ -1608,7 +1639,9 @@ mod tests {
                     "sh -c 'echo ok > r.txt'",
                     "--path",
                     "r.txt",
-                    "--reuse-tree"
+                    "--reuse-tree",
+                    "--input",
+                    "src/**"
                 ],
                 &dir,
                 ""

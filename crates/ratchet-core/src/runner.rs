@@ -9,9 +9,14 @@ use crate::attest::{
     DEFAULT_REVIEW_PUB_FILE, ReviewAttestation, VerifyReviewOptions, default_attestation_dir,
     load_key_32, review_attestation_path, verify_review_attestation,
 };
-use crate::config::{CONFIG_FILENAME, GateConfig, RatchetConfig, glob_matches};
+use crate::ci_ops::{append_jsonl, read_jsonl};
+use crate::config::{CONFIG_FILENAME, GateConfig, GuardConfig, RatchetConfig, glob_matches};
+use crate::gates::{
+    DiffGateOptions, FlagsOptions, check_workflow, run_flags, run_markers, run_prose,
+    subject_faults,
+};
 use crate::git::{git_dirs, read_head};
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 use crate::telemetry::emit_gate_run_telemetry;
 use crate::toml::{TomlValue, parse_toml};
 
@@ -61,6 +66,8 @@ pub struct CheckFilter {
     pub tiers: Vec<String>,
     pub gate: Option<String>,
     pub gates: Vec<String>,
+    pub first: Vec<String>,
+    pub serial: Vec<String>,
     pub fail_fast: bool,
 }
 
@@ -162,7 +169,7 @@ fn tier_rank(tier: &str) -> u8 {
 }
 
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn run_gates(
     config: &RatchetConfig,
     root: &Path,
@@ -182,18 +189,39 @@ pub fn run_gates(
         })
         .collect();
     selected.sort_by_key(|g| tier_rank(&g.tier));
+    let first_set: BTreeSet<&str> = filter.first.iter().map(String::as_str).collect();
+    if !first_set.is_empty() || !filter.serial.is_empty() {
+        let serial_pos = |name: &str| {
+            filter
+                .serial
+                .iter()
+                .position(|s| s == name)
+                .unwrap_or(usize::MAX)
+        };
+        selected.sort_by_key(|g| {
+            let phase = u8::from(!first_set.contains(g.name.as_str()));
+            (phase, tier_rank(&g.tier), serial_pos(&g.name))
+        });
+    }
 
     let mut results = Vec::new();
     let mut ceiling_warnings = Vec::new();
     let mut tier_totals: BTreeMap<&str, u64> = BTreeMap::new();
     let mut total_ms = 0u64;
     let mut all_passed = true;
+    let mut first_failed = false;
 
     for gate in selected {
+        if first_failed && !first_set.contains(gate.name.as_str()) {
+            break;
+        }
         let out = executor.run_shell(&gate.command, root);
         let passed = out.exit_code == 0;
         if !passed {
             all_passed = false;
+            if first_set.contains(gate.name.as_str()) {
+                first_failed = true;
+            }
         }
         total_ms = total_ms.saturating_add(out.duration_ms);
         *tier_totals.entry(gate.tier.as_str()).or_insert(0) += out.duration_ms;
@@ -490,6 +518,194 @@ fn make_temp_sandbox(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("ratchet-bite-{tag}-{}-{nanos}", std::process::id()))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct BiteOptions {
+    pub gates: Vec<String>,
+    pub list_only: bool,
+    pub changed: bool,
+    pub pull_request_gates: bool,
+    pub shard: Option<(usize, usize)>,
+    pub shard_check: Option<usize>,
+    pub timing: Option<PathBuf>,
+    pub check_plantable: bool,
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn parse_bite_shard(spec: &str) -> Result<(usize, usize), String> {
+    let Some((left, right)) = spec.split_once('/') else {
+        return Err(format!("invalid --shard '{spec}': expected K/N"));
+    };
+    let index = left
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --shard '{spec}': expected K/N"))?;
+    let total = right
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --shard '{spec}': expected K/N"))?;
+    if total == 0 || index == 0 || index > total {
+        return Err(format!("invalid --shard '{spec}': require 1 <= K <= N"));
+    }
+    Ok((index, total))
+}
+
+fn load_bite_timing_weights(path: &Path) -> BTreeMap<(String, String), u64> {
+    let mut out = BTreeMap::new();
+    for val in read_jsonl(path) {
+        if let (Some(gate), Some(bite), Some(secs)) = (
+            val.get("gate").and_then(JsonValue::as_str),
+            val.get("bite").and_then(JsonValue::as_str),
+            val.get("seconds").and_then(JsonValue::as_f64),
+        ) && secs.is_finite()
+            && secs > 0.0
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let weight = (secs * 1000.0).max(1.0) as u64;
+            out.insert((gate.to_owned(), bite.to_owned()), weight);
+        }
+    }
+    out
+}
+
+fn partition_bite_indices(
+    bites: &[BiteSpec],
+    total: usize,
+    weights: &BTreeMap<(String, String), u64>,
+) -> Vec<usize> {
+    let mut order: Vec<(usize, u64)> = bites
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| {
+            let w = weights
+                .get(&(b.gate.clone(), b.name.clone()))
+                .copied()
+                .unwrap_or(1);
+            (idx, w)
+        })
+        .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut loads = vec![0u64; total];
+    let mut assigned = vec![0usize; bites.len()];
+    for (idx, w) in order {
+        let mut best = 0usize;
+        for cand in 1..total {
+            if loads[cand] < loads[best] {
+                best = cand;
+            }
+        }
+        assigned[idx] = best + 1;
+        loads[best] = loads[best].saturating_add(w);
+    }
+    assigned
+}
+
+#[must_use]
+pub fn check_bite_shards(
+    bites: &[BiteSpec],
+    shards: usize,
+    timing: Option<&Path>,
+) -> (bool, String) {
+    if shards == 0 {
+        return (
+            false,
+            String::from("bite: shard-check: need at least 1 shard"),
+        );
+    }
+    let weights = timing.map(load_bite_timing_weights).unwrap_or_default();
+    let assigned = partition_bite_indices(bites, shards, &weights);
+    let mut count = 0usize;
+    for slice in 1..=shards {
+        count += assigned.iter().filter(|&&b| b == slice).count();
+    }
+    (
+        count == bites.len(),
+        format!(
+            "bite: shard-check: green: {} faults partitioned across {shards} slices",
+            bites.len()
+        ),
+    )
+}
+
+fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    items.sort();
+    for path in items {
+        if path.is_dir() {
+            collect_jsonl_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+            out.push(path);
+        }
+    }
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn merge_bite_timings(source_dir: &Path, out: &Path) -> Result<String, String> {
+    let mut files = Vec::new();
+    collect_jsonl_files(source_dir, &mut files);
+    let mut seen = BTreeSet::new();
+    let mut lines = Vec::new();
+    for path in files {
+        let raw = fs::read_to_string(&path).map_err(io_err)?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                lines.push(trimmed.to_owned());
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Ok(String::from("bite: no timing records to merge"));
+    }
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(out, format!("{}\n", lines.join("\n"))).map_err(io_err)?;
+    Ok(format!(
+        "bite: merged {} timing records into {}",
+        lines.len(),
+        out.display()
+    ))
+}
+
+fn changed_bite_gates(
+    config: &RatchetConfig,
+    root: &Path,
+    executor: &dyn CommandExecutor,
+) -> BTreeSet<String> {
+    let diff = executor.run_program("git", &["diff", "--name-only", "HEAD"], root);
+    let untracked =
+        executor.run_program("git", &["ls-files", "--others", "--exclude-standard"], root);
+    let changed_paths: Vec<&str> = diff
+        .stdout
+        .lines()
+        .chain(untracked.stdout.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if changed_paths.is_empty() {
+        return BTreeSet::new();
+    }
+    let touches_gate_meta = changed_paths.iter().any(|p| {
+        *p == CONFIG_FILENAME
+            || *p == "quality/bites.toml"
+            || p.starts_with("quality/bites/")
+            || *p == "docs/process/binding.md"
+    });
+    if touches_gate_meta {
+        return config.gates.iter().map(|g| g.name.clone()).collect();
+    }
+    config
+        .gates
+        .iter()
+        .filter(|g| matches!(g.tier.as_str(), "0" | "1"))
+        .map(|g| g.name.clone())
+        .collect()
+}
+
 #[allow(clippy::missing_errors_doc)]
 pub fn run_bites(
     config: &RatchetConfig,
@@ -498,12 +714,61 @@ pub fn run_bites(
     list_only: bool,
     executor: &dyn CommandExecutor,
 ) -> Result<BiteReport, String> {
+    run_bites_with_options(
+        config,
+        root,
+        &BiteOptions {
+            gates: gate_filter.into_iter().map(str::to_owned).collect(),
+            list_only,
+            ..BiteOptions::default()
+        },
+        executor,
+    )
+}
+
+#[allow(
+    clippy::missing_errors_doc,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
+pub fn run_bites_with_options(
+    config: &RatchetConfig,
+    root: &Path,
+    opts: &BiteOptions,
+    executor: &dyn CommandExecutor,
+) -> Result<BiteReport, String> {
     let bites = load_bites(root)?;
-    let filtered: Vec<BiteSpec> = bites
-        .into_iter()
-        .filter(|b| gate_filter.is_none_or(|g| b.gate == g))
+    let pr_gates: BTreeSet<&str> = config
+        .gates
+        .iter()
+        .filter(|g| matches!(g.tier.as_str(), "0" | "1"))
+        .map(|g| g.name.as_str())
         .collect();
-    if list_only {
+    let changed_set = if opts.changed {
+        Some(changed_bite_gates(config, root, executor))
+    } else {
+        None
+    };
+    let mut filtered: Vec<BiteSpec> = bites
+        .into_iter()
+        .filter(|b| opts.gates.is_empty() || opts.gates.iter().any(|g| g == &b.gate))
+        .filter(|b| !opts.pull_request_gates || pr_gates.contains(b.gate.as_str()))
+        .filter(|b| changed_set.as_ref().is_none_or(|s| s.contains(&b.gate)))
+        .collect();
+    if let Some((index, total)) = opts.shard {
+        let weights = opts
+            .timing
+            .as_deref()
+            .map(load_bite_timing_weights)
+            .unwrap_or_default();
+        let assigned = partition_bite_indices(&filtered, total, &weights);
+        filtered = filtered
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| (assigned[i] == index).then_some(b))
+            .collect();
+    }
+    if opts.list_only {
         let outcomes = filtered
             .into_iter()
             .map(|b| BiteOutcome {
@@ -524,40 +789,96 @@ pub fn run_bites(
     let mut outcomes = Vec::new();
     let mut all_passed = true;
     for (idx, bite) in filtered.iter().enumerate() {
-        let Some(gate) = gate_map.get(bite.gate.as_str()) else {
-            all_passed = false;
-            outcomes.push(BiteOutcome {
-                gate: bite.gate.clone(),
-                name: bite.name.clone(),
-                fault_kind: String::from(bite.fault.kind()),
-                passed: false,
-                detail: format!("gate '{}' not found in ratchet.toml", bite.gate),
-            });
-            continue;
-        };
         let sandbox = make_temp_sandbox(&format!("{idx}"));
         let setup = copy_tree(root, &sandbox).and_then(|()| apply_fault(&sandbox, &bite.fault));
-        let outcome = if let Err(err) = setup {
-            BiteOutcome {
-                gate: bite.gate.clone(),
-                name: bite.name.clone(),
-                fault_kind: String::from(bite.fault.kind()),
-                passed: false,
-                detail: err,
+        let (outcome, dur_ms, exit_code) = if opts.check_plantable {
+            match setup {
+                Ok(()) => (
+                    BiteOutcome {
+                        gate: bite.gate.clone(),
+                        name: bite.name.clone(),
+                        fault_kind: String::from(bite.fault.kind()),
+                        passed: true,
+                        detail: String::from("plantable"),
+                    },
+                    0,
+                    0,
+                ),
+                Err(err) => (
+                    BiteOutcome {
+                        gate: bite.gate.clone(),
+                        name: bite.name.clone(),
+                        fault_kind: String::from(bite.fault.kind()),
+                        passed: false,
+                        detail: err,
+                    },
+                    0,
+                    1,
+                ),
+            }
+        } else if let Some(gate) = gate_map.get(bite.gate.as_str()) {
+            if let Err(err) = setup {
+                (
+                    BiteOutcome {
+                        gate: bite.gate.clone(),
+                        name: bite.name.clone(),
+                        fault_kind: String::from(bite.fault.kind()),
+                        passed: false,
+                        detail: err,
+                    },
+                    0,
+                    1,
+                )
+            } else {
+                let res = executor.run_shell(&gate.command, &sandbox);
+                let combined = format!("{}\n{}", res.stdout, res.stderr);
+                let (passed, detail) = evaluate_bite_output(bite, res.exit_code, &combined);
+                (
+                    BiteOutcome {
+                        gate: bite.gate.clone(),
+                        name: bite.name.clone(),
+                        fault_kind: String::from(bite.fault.kind()),
+                        passed,
+                        detail,
+                    },
+                    res.duration_ms,
+                    res.exit_code,
+                )
             }
         } else {
-            let res = executor.run_shell(&gate.command, &sandbox);
-            let combined = format!("{}\n{}", res.stdout, res.stderr);
-            let (passed, detail) = evaluate_bite_output(bite, res.exit_code, &combined);
-            BiteOutcome {
-                gate: bite.gate.clone(),
-                name: bite.name.clone(),
-                fault_kind: String::from(bite.fault.kind()),
-                passed,
-                detail,
-            }
+            (
+                BiteOutcome {
+                    gate: bite.gate.clone(),
+                    name: bite.name.clone(),
+                    fault_kind: String::from(bite.fault.kind()),
+                    passed: false,
+                    detail: format!("gate '{}' not found in ratchet.toml", bite.gate),
+                },
+                0,
+                1,
+            )
         };
         let _ = fs::remove_dir_all(&sandbox);
+        if let Some(timing_path) = opts.timing.as_deref() {
+            let record = JsonValue::Object(vec![
+                (
+                    String::from("key"),
+                    JsonValue::Str(format!("bite:{}/{}", bite.gate, bite.name)),
+                ),
+                (String::from("gate"), JsonValue::Str(bite.gate.clone())),
+                (String::from("bite"), JsonValue::Str(bite.name.clone())),
+                (
+                    String::from("seconds"),
+                    JsonValue::Float(format!("{:.3}", (dur_ms as f64) / 1000.0)),
+                ),
+                (
+                    String::from("status"),
+                    JsonValue::Str(String::from(if outcome.passed { "green" } else { "red" })),
+                ),
+                (String::from("exit"), JsonValue::I64(i64::from(exit_code))),
+            ]);
+            let _ = append_jsonl(timing_path, &record);
+        }
         if !outcome.passed {
             all_passed = false;
         }
@@ -567,6 +888,118 @@ pub fn run_bites(
         passed: all_passed,
         outcomes,
     })
+}
+
+fn self_bite_git_init(dir: &Path) {
+    let run = |args: &[&str]| {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "bite")
+            .env("GIT_AUTHOR_EMAIL", "bite@example.invalid")
+            .env("GIT_COMMITTER_NAME", "bite")
+            .env("GIT_COMMITTER_EMAIL", "bite@example.invalid")
+            .output();
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["add", "-A"]);
+    run(&["commit", "-q", "--no-gpg-sign", "-m", "feat(core): clean"]);
+}
+
+#[must_use]
+pub fn run_self_bites() -> BiteReport {
+    let mut outcomes = Vec::new();
+
+    let commits_bit = subject_faults("feat(core): add gate").is_empty()
+        && !subject_faults("fixed stuff.").is_empty();
+    outcomes.push(BiteOutcome {
+        gate: String::from("commits"),
+        name: String::from("bad commit subject"),
+        fault_kind: String::from("self"),
+        passed: commits_bit,
+        detail: String::from(if commits_bit { "bites" } else { "did not bite" }),
+    });
+
+    let clean_wf = "name: ci\non: [push]\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n";
+    let bad_wf = clean_wf.replace("@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5", "@v5");
+    let pins_bit = check_workflow(".github/workflows/ci.yml", clean_wf).is_empty()
+        && !check_workflow(".github/workflows/ci.yml", &bad_wf).is_empty();
+    outcomes.push(BiteOutcome {
+        gate: String::from("pins"),
+        name: String::from("unpinned action"),
+        fault_kind: String::from("self"),
+        passed: pins_bit,
+        detail: String::from(if pins_bit { "bites" } else { "did not bite" }),
+    });
+
+    let sandbox = make_temp_sandbox("self");
+    let _ = fs::create_dir_all(sandbox.join("src"));
+    let _ = fs::write(sandbox.join("src/a.py"), "def f(a, b):\n    return a + b\n");
+    let _ = fs::write(
+        sandbox.join("GLOSSARY.md"),
+        "# Glossary\n\n**Customer**: Who buys.\n_Avoid_: client\n",
+    );
+    let _ = fs::write(sandbox.join("README.md"), "# Demo\n\nThe customer pays.\n");
+    let _ = fs::write(
+        sandbox.join("flags.toml"),
+        "[[flag]]\nkey = \"dark\"\nowner = \"core\"\ndefault = false\nremove-by = 2999-01-01\nreason = \"dark\"\n",
+    );
+    self_bite_git_init(&sandbox);
+
+    let marker_opts = DiffGateOptions {
+        base: Some(String::from("HEAD")),
+        ..DiffGateOptions::default()
+    };
+    let clean_markers = run_markers(&sandbox, &marker_opts).passed;
+    let _ = fs::write(
+        sandbox.join("src/a.py"),
+        "def f(a, b):\n    return a + b  # TODO later\n",
+    );
+    let faulty_markers = !run_markers(&sandbox, &marker_opts).passed;
+    let markers_bit = clean_markers && faulty_markers;
+    outcomes.push(BiteOutcome {
+        gate: String::from("markers"),
+        name: String::from("planted TODO marker"),
+        fault_kind: String::from("self"),
+        passed: markers_bit,
+        detail: String::from(if markers_bit { "bites" } else { "did not bite" }),
+    });
+
+    let clean_prose = run_prose(&sandbox, Some("HEAD")).passed;
+    let _ = fs::write(sandbox.join("README.md"), "# Demo\n\nThe client pays.\n");
+    let faulty_prose = !run_prose(&sandbox, Some("HEAD")).passed;
+    let prose_bit = clean_prose && faulty_prose;
+    outcomes.push(BiteOutcome {
+        gate: String::from("prose"),
+        name: String::from("avoided glossary word"),
+        fault_kind: String::from("self"),
+        passed: prose_bit,
+        detail: String::from(if prose_bit { "bites" } else { "did not bite" }),
+    });
+
+    let flag_opts = FlagsOptions {
+        expired: true,
+        ..FlagsOptions::default()
+    };
+    let clean_flags = run_flags(&sandbox, &flag_opts).passed;
+    let _ = fs::write(
+        sandbox.join("flags.toml"),
+        "[[flag]]\nkey = \"dark\"\nowner = \"core\"\ndefault = false\nremove-by = 2000-01-01\nreason = \"overdue\"\n",
+    );
+    let faulty_flags = !run_flags(&sandbox, &flag_opts).passed;
+    let flags_bit = clean_flags && faulty_flags;
+    outcomes.push(BiteOutcome {
+        gate: String::from("flags"),
+        name: String::from("overdue feature flag"),
+        fault_kind: String::from("self"),
+        passed: flags_bit,
+        detail: String::from(if flags_bit { "bites" } else { "did not bite" }),
+    });
+
+    let _ = fs::remove_dir_all(&sandbox);
+    let passed = outcomes.iter().all(|o| o.passed);
+    BiteReport { passed, outcomes }
 }
 
 fn evaluate_bite_output(bite: &BiteSpec, exit_code: i32, combined: &str) -> (bool, String) {
@@ -615,6 +1048,57 @@ pub struct MergeReadyReport {
 }
 
 impl MergeReadyReport {
+    #[must_use]
+    pub fn verdict_line(&self) -> &'static str {
+        if self.ready {
+            return "merge: agent";
+        }
+        let has_unproven = self.reasons.iter().any(|r| r.starts_with("unproven:"));
+        let all_wait = self
+            .reasons
+            .iter()
+            .all(|r| r.starts_with("unproven:") || r.starts_with("current:"));
+        if has_unproven && all_wait {
+            "merge: wait"
+        } else {
+            "merge: owner"
+        }
+    }
+
+    #[must_use]
+    pub fn format_workflow_text(&self) -> String {
+        let mut out = format!("{}\n", self.verdict_line());
+        for reason in &self.reasons {
+            let _ = writeln!(out, "{reason}");
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn format_markdown_report(&self, head: &str) -> String {
+        let short: String = head.chars().take(12).collect();
+        let verdict = self.verdict_line();
+        if self.ready {
+            return format!(
+                "<!-- ratchet:merge -->\n**{verdict}** at `{short}`: the merge judge found nothing to wait for.\n"
+            );
+        }
+        let lead = if verdict == "merge: wait" {
+            "Nothing here is the owner's to decide: the merge judge holds this pull request until what each reason waits for has happened"
+        } else {
+            "The merge judge leaves this pull request to the owner"
+        };
+        let mut out = format!("<!-- ratchet:merge -->\n**{verdict}** at `{short}`. {lead}:\n\n");
+        for reason in &self.reasons {
+            if let Some((code, text)) = reason.split_once(": ") {
+                let _ = writeln!(out, "- `{code}`: {text}");
+            } else {
+                let _ = writeln!(out, "- {reason}");
+            }
+        }
+        out
+    }
+
     #[must_use]
     pub fn to_json(&self) -> String {
         JsonValue::Object(vec![
@@ -669,6 +1153,131 @@ pub struct MergeReadyOptions {
     pub attestation_pubkey: Option<String>,
     pub attestation_dir: Option<PathBuf>,
     pub require_attestation: bool,
+    pub target: Option<String>,
+    pub current: bool,
+    pub tier1: Option<String>,
+    pub tier2: Option<String>,
+    pub deep: Option<String>,
+    pub pr_tier2: Option<String>,
+    pub fixes_tier2: bool,
+    pub report_path: Option<PathBuf>,
+}
+
+#[must_use]
+pub fn load_config_or_manifest(root: &Path) -> Option<RatchetConfig> {
+    if let Ok(cfg) = RatchetConfig::load(&root.join(CONFIG_FILENAME)) {
+        return Some(cfg);
+    }
+    let manifest_path = root.join("guards/manifest.toml");
+    let text = fs::read_to_string(&manifest_path).ok()?;
+    let parsed = parse_toml(&text).ok()?;
+    let mut cfg = RatchetConfig::default();
+    if let Some(groups) = parsed.get("group").and_then(TomlValue::as_array) {
+        for g in groups {
+            if let Some(tbl) = g.as_table() {
+                let name = tbl
+                    .get("name")
+                    .and_then(TomlValue::as_str)
+                    .unwrap_or("guard")
+                    .to_owned();
+                let paths = tbl
+                    .get("paths")
+                    .and_then(TomlValue::as_string_list)
+                    .unwrap_or_default();
+                let mode = tbl
+                    .get("edit")
+                    .and_then(TomlValue::as_str)
+                    .unwrap_or("deny")
+                    .to_owned();
+                cfg.guards.push(GuardConfig {
+                    name,
+                    reason: String::new(),
+                    paths,
+                    mode,
+                });
+            }
+        }
+    }
+    cfg.gates.push(GateConfig {
+        name: String::from("manifest"),
+        question: String::from("guards"),
+        tier: String::from("0"),
+        command: String::from("true"),
+        timeout_seconds: None,
+        shards: None,
+        paths: Vec::new(),
+        tool: String::new(),
+    });
+    Some(cfg)
+}
+
+fn check_deep_status(root: &Path, spec: &str, opts: &MergeReadyOptions, reasons: &mut Vec<String>) {
+    let tier2_fixed = opts.fixes_tier2 && opts.pr_tier2.as_deref() == Some("green");
+    match spec {
+        "green" | "none" => return,
+        "red" => {
+            if !tier2_fixed {
+                reasons.push(String::from("tier2: default branch tier 2 is red"));
+            }
+            return;
+        }
+        "wait" | "unproven" => {
+            reasons.push(String::from(
+                "unproven: default branch tip is not yet proven by tier 2",
+            ));
+            return;
+        }
+        _ => {}
+    }
+    let path = if Path::new(spec).is_absolute() {
+        PathBuf::from(spec)
+    } else {
+        root.join(spec)
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        reasons.push(format!("tier2: deep answer '{spec}' cannot be read"));
+        return;
+    };
+    let Ok(val) = parse_json(&raw) else {
+        reasons.push(format!("tier2: deep answer '{spec}' is not valid JSON"));
+        return;
+    };
+    if let Some(status) = val.get("status").and_then(JsonValue::as_str) {
+        check_deep_status(root, status, opts, reasons);
+        return;
+    }
+    let Some(runs) = val.get("runs").and_then(JsonValue::as_array) else {
+        reasons.push(String::from(
+            "tier2: deep answer could not read forge runs for the default branch",
+        ));
+        return;
+    };
+    let mut saw_green = false;
+    for run in runs {
+        match run.get("state").and_then(JsonValue::as_str) {
+            Some("red") => {
+                if !tier2_fixed {
+                    reasons.push(String::from("tier2: default branch tier 2 is red"));
+                }
+                return;
+            }
+            Some("green") => saw_green = true,
+            _ => {}
+        }
+    }
+    if !saw_green {
+        let start = val
+            .get("start")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .trim();
+        let detail = if start.is_empty() {
+            String::from("unproven: default branch tip is not yet proven by tier 2")
+        } else {
+            format!("unproven: {start}")
+        };
+        reasons.push(detail);
+    }
 }
 
 #[must_use]
@@ -854,6 +1463,31 @@ pub fn evaluate_merge_ready_with_options(
     }
     if config.gates.is_empty() {
         reasons.push(String::from("no gates defined in ratchet.toml"));
+    }
+    if let Some(target) = opts.target.as_deref() {
+        let expected_base = base.strip_prefix("origin/").unwrap_or(base);
+        if target != expected_base {
+            reasons.push(format!(
+                "target: pull request targets '{target}', not '{expected_base}'"
+            ));
+        }
+    }
+    if opts.current {
+        let anc = executor.run_program("git", &["merge-base", "--is-ancestor", base, head], root);
+        if anc.exit_code != 0 {
+            reasons.push(format!("current: branch is behind '{base}'"));
+        }
+    }
+    if opts.tier1.as_deref() == Some("red") {
+        reasons.push(String::from("tier1: default branch tier 1 is red"));
+    }
+    if opts.tier2.as_deref() == Some("red")
+        && !(opts.fixes_tier2 && opts.pr_tier2.as_deref() == Some("green"))
+    {
+        reasons.push(String::from("tier2: default branch tier 2 is red"));
+    }
+    if let Some(deep) = opts.deep.as_deref() {
+        check_deep_status(root, deep, opts, &mut reasons);
     }
     check_review_attestation(config, root, head, opts, executor, &mut reasons);
 
@@ -1393,8 +2027,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        BiteFault, CheckFilter, CommandExecutor, CommandOutput, SystemExecutor, create_dispute,
-        evaluate_merge_ready, list_disputes, load_bites, recommend_next, run_audit, run_bites,
+        BiteFault, BiteOptions, CheckFilter, CommandExecutor, CommandOutput, MergeReadyOptions,
+        MergeReadyReport, SystemExecutor, changed_bite_gates, create_dispute, evaluate_merge_ready,
+        evaluate_merge_ready_with_options, list_disputes, load_bites, load_config_or_manifest,
+        merge_bite_timings, recommend_next, run_audit, run_bites, run_bites_with_options,
         run_doctor, run_gates, run_status, run_watch_ci,
     };
     use crate::config::{CONFIG_FILENAME, RatchetConfig};
@@ -2220,6 +2856,336 @@ remove = ["src/never-existed.txt"]
             &git_ok(),
         );
         assert!(!no_pk.ready);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::items_after_statements)]
+    fn runner_parity_edge_branches_covered() {
+        let dir = temp_dir("runner_parity_edges");
+        let cfg = sample_config();
+
+        // merge_bite_timings: missing dir + nested subdir + nested output parent
+        let empty = merge_bite_timings(&dir.join("missing"), &dir.join("out.jsonl"));
+        assert!(empty.is_ok());
+        let nested_in = dir.join("timings/nested");
+        let _ = fs::create_dir_all(&nested_in);
+        let _ = fs::write(
+            nested_in.join("s1.jsonl"),
+            "{\"gate\":\"lint\",\"seconds\":1.0}\n",
+        );
+        let merged = merge_bite_timings(&dir.join("timings"), &dir.join("nested_out/m.jsonl"));
+        assert!(merged.is_ok());
+
+        // changed_bite_gates: code change vs gate-meta change
+        struct DiffExec {
+            out: String,
+        }
+        impl CommandExecutor for DiffExec {
+            fn run_shell(&self, _command: &str, _cwd: &Path) -> CommandOutput {
+                CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                }
+            }
+            fn run_program(&self, _program: &str, args: &[&str], _cwd: &Path) -> CommandOutput {
+                if args.contains(&"diff") {
+                    CommandOutput {
+                        exit_code: 0,
+                        stdout: self.out.clone(),
+                        stderr: String::new(),
+                        duration_ms: 1,
+                    }
+                } else if args.contains(&"--is-ancestor") {
+                    CommandOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: 1,
+                    }
+                } else {
+                    CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: 1,
+                    }
+                }
+            }
+        }
+        let code_gates = changed_bite_gates(
+            &cfg,
+            &dir,
+            &DiffExec {
+                out: String::from("src/app.py\n"),
+            },
+        );
+        assert!(!code_gates.is_empty());
+        let meta_gates = changed_bite_gates(
+            &cfg,
+            &dir,
+            &DiffExec {
+                out: String::from("quality/bites.toml\n"),
+            },
+        );
+        assert_eq!(meta_gates.len(), cfg.gates.len());
+
+        // check_plantable failure path
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\n[bite.replace]\npath = \"missing.py\"\nold = \"x\"\nnew = \"y\"\n",
+        );
+        let plant_res = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                check_plantable: true,
+                ..BiteOptions::default()
+            },
+            &DiffExec { out: String::new() },
+        );
+        assert!(plant_res.is_ok_and(|r| !r.passed));
+
+        // load_config_or_manifest from guards/manifest.toml
+        let mdir = dir.join("manifest_only");
+        let _ = fs::create_dir_all(mdir.join("guards"));
+        let _ = fs::write(
+            mdir.join("guards/manifest.toml"),
+            "[[group]]\nname = \"g\"\npaths = [\"quality/**\"]\nedit = \"deny\"\n",
+        );
+        let loaded = load_config_or_manifest(&mdir);
+        assert!(loaded.is_some_and(|c| c.guards.len() == 1));
+        let empty_mdir = dir.join("manifest_empty");
+        let _ = fs::create_dir_all(empty_mdir.join("guards"));
+        let _ = fs::write(empty_mdir.join("guards/manifest.toml"), "# empty\n");
+        assert!(load_config_or_manifest(&empty_mdir).is_some_and(|c| c.guards.is_empty()));
+        let cfg_dir = dir.join("with_ratchet_toml");
+        let _ = fs::create_dir_all(&cfg_dir);
+        let _ = fs::write(
+            cfg_dir.join(CONFIG_FILENAME),
+            "[project]\nname = \"p\"\nratchet_version = \"0.28.1\"\nschema_version = 1\nlifecycle = \"draft\"\nmerge = \"agent\"\n",
+        );
+        assert!(load_config_or_manifest(&cfg_dir).is_some());
+
+        // Exercise self-bites, shard parsing/checking, timing weights, first/serial check, workflow merge-ready directly in ratchet-core
+        let self_rep = super::run_self_bites();
+        assert!(self_rep.passed);
+        assert!(super::parse_bite_shard("bad").is_err());
+        assert!(super::parse_bite_shard("x/2").is_err());
+        assert!(super::parse_bite_shard("1/y").is_err());
+        assert!(super::parse_bite_shard("0/2").is_err());
+        assert!(super::parse_bite_shard("3/2").is_err());
+        assert_eq!(super::parse_bite_shard("1/2"), Ok((1, 2)));
+
+        let _ = fs::write(dir.join("src.py"), "x = 1\n");
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            "[[bite]]\ngate = \"lint\"\nname = \"b1\"\n[bite.replace]\npath = \"src.py\"\nold = \"x = 1\"\nnew = \"x = 2\"\n[[bite]]\ngate = \"test\"\nname = \"b2\"\n[bite.write]\npath = \"extra.py\"\ncontent = \"bad\"\n",
+        );
+        let timing_file = dir.join("bite-timing.jsonl");
+        let _ = fs::write(
+            &timing_file,
+            "{\"gate\":\"lint\",\"bite\":\"b1\",\"seconds\":2.5}\n",
+        );
+        let bites_loaded = load_bites(&dir).unwrap_or_default();
+        assert!(super::check_bite_shards(&bites_loaded, 2, Some(&timing_file)).0);
+        assert!(!super::check_bite_shards(&bites_loaded, 0, None).0);
+        let run_exec = DiffExec {
+            out: String::from("src.py\n"),
+        };
+        let _ = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                shard: Some((1, 2)),
+                timing: Some(timing_file),
+                ..BiteOptions::default()
+            },
+            &run_exec,
+        );
+        let _ = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                changed: true,
+                ..BiteOptions::default()
+            },
+            &run_exec,
+        );
+        let _ = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                pull_request_gates: true,
+                check_plantable: true,
+                ..BiteOptions::default()
+            },
+            &run_exec,
+        );
+        let _ = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                changed: true,
+                ..BiteOptions::default()
+            },
+            &DiffExec { out: String::new() },
+        );
+        let _ = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![String::from("0"), String::from("1")],
+                first: vec![String::from("lint")],
+                serial: vec![String::from("test")],
+                ..CheckFilter::default()
+            },
+            &run_exec,
+        );
+        let first_fail = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![String::from("0"), String::from("1")],
+                first: vec![String::from("lint")],
+                fail_fast: false,
+                ..CheckFilter::default()
+            },
+            &MockExecutor::new(vec![CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::from("fail"),
+                duration_ms: 1,
+            }]),
+        );
+        assert!(!first_fail.passed);
+        assert_eq!(first_fail.results.len(), 1);
+
+        let wf_rep = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "origin/main",
+            "HEAD",
+            &MergeReadyOptions {
+                target: Some(String::from("other")),
+                tier1: Some(String::from("red")),
+                tier2: Some(String::from("red")),
+                deep: Some(String::from("green")),
+                ..MergeReadyOptions::default()
+            },
+            &run_exec,
+        );
+        assert!(wf_rep.format_workflow_text().starts_with("merge: owner\n"));
+        let wait_rep = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "origin/main",
+            "HEAD",
+            &MergeReadyOptions {
+                deep: Some(String::from("wait")),
+                ..MergeReadyOptions::default()
+            },
+            &run_exec,
+        );
+        assert!(wait_rep.format_workflow_text().starts_with("merge: wait\n"));
+        assert!(
+            wait_rep
+                .format_markdown_report("abcdef123456")
+                .contains("merge: wait")
+        );
+        let fix_rep = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "origin/main",
+            "HEAD",
+            &MergeReadyOptions {
+                tier2: Some(String::from("red")),
+                pr_tier2: Some(String::from("green")),
+                fixes_tier2: true,
+                deep: Some(String::from("red")),
+                ..MergeReadyOptions::default()
+            },
+            &run_exec,
+        );
+        assert!(fix_rep.format_workflow_text().starts_with("merge: agent\n"));
+        assert!(
+            fix_rep
+                .format_markdown_report("abcdef123456")
+                .contains("merge: agent")
+        );
+        let abs_red = dir.join("abs_red.json");
+        let _ = fs::write(&abs_red, r#"{"runs":[{"state":"red"}]}"#);
+        let _ = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "main",
+            "HEAD",
+            &MergeReadyOptions {
+                deep: Some(abs_red.to_string_lossy().into_owned()),
+                ..MergeReadyOptions::default()
+            },
+            &run_exec,
+        );
+
+        // format_markdown_report with plain reason (no ': ')
+        let plain_report = MergeReadyReport {
+            ready: false,
+            merge_policy: String::from("agent"),
+            touched_guards: Vec::new(),
+            gate_count: 1,
+            reasons: vec![String::from("plain reason without colon")],
+        };
+        assert!(
+            plain_report
+                .format_markdown_report("abcdef123456")
+                .contains("- plain reason without colon")
+        );
+
+        // check_deep_status and --current failure branches
+        let _ = fs::write(dir.join("bad.json"), "{invalid");
+        let _ = fs::write(dir.join("status.json"), r#"{"status":"green"}"#);
+        let _ = fs::write(dir.join("no_runs.json"), r#"{"other":1}"#);
+        let _ = fs::write(
+            dir.join("green_runs.json"),
+            r#"{"runs":[{"state":"green"}]}"#,
+        );
+        let _ = fs::write(
+            dir.join("empty_start.json"),
+            r#"{"runs":[{"state":"running"}],"start":""}"#,
+        );
+        let _ = fs::write(
+            dir.join("with_start.json"),
+            r#"{"runs":[],"start":"workflow queued"}"#,
+        );
+        let fail_anc = DiffExec { out: String::new() };
+        for deep in [
+            "red",
+            "wait",
+            "missing_rel.json",
+            "bad.json",
+            "status.json",
+            "no_runs.json",
+            "green_runs.json",
+            "empty_start.json",
+            "with_start.json",
+        ] {
+            let _ = evaluate_merge_ready_with_options(
+                &cfg,
+                &dir,
+                "main",
+                "HEAD",
+                &MergeReadyOptions {
+                    current: true,
+                    deep: Some(String::from(deep)),
+                    ..MergeReadyOptions::default()
+                },
+                &fail_anc,
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

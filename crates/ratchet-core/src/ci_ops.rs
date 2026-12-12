@@ -5630,26 +5630,38 @@ fn attempt_with_service(
     attempt_with_service_on(opts, picked, refuse_spec, "127.0.0.1:0")
 }
 
+fn prepare_unoccupied_plan(
+    opts: &WithServiceOptions,
+    picked: bool,
+    refuse_spec: Option<&str>,
+    bind_addr: &str,
+    mut is_busy: impl FnMut(&str) -> bool,
+) -> Result<ExpandedServicePlan, String> {
+    let attempts = if picked { 5 } else { 1 };
+    let mut last_ready = String::new();
+    for _ in 0..attempts {
+        let plan = prepare_service_plan(opts, picked, refuse_spec, bind_addr)?;
+        if !is_busy(&plan.ready) {
+            return Ok(plan);
+        }
+        last_ready = plan.ready;
+    }
+    Err(format!(
+        "{last_ready} already answers before the boot: free the port or use {{port}}"
+    ))
+}
+
 fn attempt_with_service_on(
     opts: &WithServiceOptions,
     picked: bool,
     refuse_spec: Option<&str>,
     bind_addr: &str,
 ) -> (i32, Vec<String>, bool) {
-    let plan = match prepare_service_plan(opts, picked, refuse_spec, bind_addr) {
+    let plan = match prepare_unoccupied_plan(opts, picked, refuse_spec, bind_addr, is_url_listening)
+    {
         Ok(p) => p,
         Err(e) => return (1, vec![e], false),
     };
-    if is_url_listening(&plan.ready) {
-        return (
-            1,
-            vec![format!(
-                "{} already answers before the boot: free the port or use {{port}}",
-                plan.ready
-            )],
-            false,
-        );
-    }
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let log_path = env::temp_dir().join(format!(
         "ratchet-with-service-{}-{seq}.log",
@@ -9333,6 +9345,34 @@ on:
                 &mut budget_out,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn with_service_retries_dynamic_port_when_busy_in_toctou_window() {
+        let dir = TempDir::new("port-toctou");
+        let opts = WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: String::from("echo {port}"),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 2.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            command: Vec::new(),
+        };
+        let mut calls = 0usize;
+        let retried = prepare_unoccupied_plan(&opts, true, None, "127.0.0.1:0", |_| {
+            calls += 1;
+            calls < 2
+        });
+        assert!(retried.is_ok());
+        assert_eq!(calls, 2);
+
+        let exhausted = prepare_unoccupied_plan(&opts, true, None, "127.0.0.1:0", |_| true);
+        assert!(
+            exhausted
+                .err()
+                .is_some_and(|e| e.contains("already answers before the boot"))
         );
     }
 }
