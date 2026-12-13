@@ -3,7 +3,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5331,7 +5331,60 @@ pub struct WithServiceOptions {
     pub timeout_secs: f64,
     pub env_pairs: Vec<(String, String)>,
     pub refuses: Vec<String>,
+    pub graceful_secs: Option<f64>,
+    pub listens: Vec<String>,
     pub command: Vec<String>,
+}
+
+/// Validate a `--listens` spec (IP address, `ip:port`, or `{port}` template).
+///
+/// # Errors
+/// Returns a diagnostic message when the spec is neither an IP address nor a socket address.
+pub fn validate_listen_spec(spec: &str) -> Result<(), String> {
+    let expanded = spec.replace(PORT_TOKEN, "80");
+    if expanded.parse::<SocketAddr>().is_ok() || expanded.parse::<IpAddr>().is_ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid --listens target '{spec}': expected an IP address or ip:port"
+        ))
+    }
+}
+
+fn parse_listen_target(spec: &str, default_port: u16) -> Result<SocketAddr, String> {
+    if let Ok(addr) = spec.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = spec.parse::<IpAddr>() {
+        let connect_ip = if ip.is_unspecified() {
+            match ip {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            }
+        } else {
+            ip
+        };
+        return Ok(SocketAddr::new(connect_ip, default_port));
+    }
+    Err(format!("invalid --listens target '{spec}'"))
+}
+
+fn check_listens_specs(ready_url: &str, listens: &[String]) -> Vec<String> {
+    let default_port = parse_service_url(ready_url).map_or(80, |u| u.port);
+    let mut problems = Vec::new();
+    for spec in listens {
+        match parse_listen_target(spec, default_port) {
+            Ok(addr) => {
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_err() {
+                    problems.push(format!(
+                        "expected listener {spec} ({addr}) did not accept a connection"
+                    ));
+                }
+            }
+            Err(err) => problems.push(err),
+        }
+    }
+    problems
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5342,6 +5395,7 @@ pub struct WithServiceOutcome {
 
 struct ProcessGroupGuard {
     child: Child,
+    reaped: bool,
 }
 
 impl ProcessGroupGuard {
@@ -5349,7 +5403,53 @@ impl ProcessGroupGuard {
         self.stop_group_with_grace(Duration::from_secs(2));
     }
 
+    fn stop_group_graceful(&mut self, grace: Duration) -> Result<(), String> {
+        if let Ok(Some(st)) = self.child.try_wait() {
+            self.reaped = true;
+            return Err(format!(
+                "the service exited with code {} before it was signalled",
+                st.code().unwrap_or(1)
+            ));
+        }
+        let pid = self.child.id();
+        #[cfg(unix)]
+        {
+            let pgid_arg = format!("-{pid}");
+            let _ = Command::new("kill")
+                .args(["-TERM", "--", &pgid_arg])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if let Ok(Some(st)) = self.child.try_wait() {
+                self.reaped = true;
+                if st.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "the service exited with code {} after SIGTERM",
+                    st.code().unwrap_or(1)
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        self.stop_group_with_grace(Duration::ZERO);
+        Err(format!(
+            "the service was still running {}s after SIGTERM",
+            format_compact_f64(grace.as_secs_f64())
+        ))
+    }
+
     fn stop_group_with_grace(&mut self, grace: Duration) {
+        if self.reaped {
+            return;
+        }
         let pid = self.child.id();
         #[cfg(unix)]
         {
@@ -5364,12 +5464,11 @@ impl ProcessGroupGuard {
             };
             let _ = signal_pgroup("-TERM");
             let deadline = Instant::now() + grace;
-            let mut reaped = false;
             while Instant::now() < deadline {
-                if !reaped && matches!(self.child.try_wait(), Ok(Some(_))) {
-                    reaped = true;
+                if !self.reaped && matches!(self.child.try_wait(), Ok(Some(_))) {
+                    self.reaped = true;
                 }
-                if reaped && !signal_pgroup("-0") {
+                if self.reaped && !signal_pgroup("-0") {
                     return;
                 }
                 thread::sleep(Duration::from_millis(25));
@@ -5377,11 +5476,13 @@ impl ProcessGroupGuard {
             let _ = signal_pgroup("-KILL");
             let _ = self.child.kill();
             let _ = self.child.wait();
+            self.reaped = true;
         }
         #[cfg(not(unix))]
         {
             let _ = self.child.kill();
             let _ = self.child.wait();
+            self.reaped = true;
         }
     }
 }
@@ -5418,7 +5519,10 @@ fn spawn_boot_service(
     let child = cmd
         .spawn()
         .map_err(|e| format!("cannot spawn boot command `{boot}`: {e}"))?;
-    Ok(ProcessGroupGuard { child })
+    Ok(ProcessGroupGuard {
+        child,
+        reaped: false,
+    })
 }
 
 fn format_boot_tail(log_path: &Path, exited: bool) -> Vec<String> {
@@ -5569,6 +5673,7 @@ fn evaluate_refusal(
 struct ExpandedServicePlan {
     boot: String,
     ready: String,
+    listens: Vec<String>,
     command: Vec<String>,
     envs: BTreeMap<String, String>,
     refuse: Option<(String, bool)>,
@@ -5612,10 +5717,12 @@ fn prepare_service_plan(
             (spec.to_owned(), false)
         }
     });
+    let listens = opts.listens.iter().map(|s| expand(s)).collect();
     let command = opts.command.iter().map(|w| expand(w)).collect();
     Ok(ExpandedServicePlan {
         boot,
         ready,
+        listens,
         command,
         envs,
         refuse,
@@ -5692,22 +5799,33 @@ fn attempt_with_service_on(
         } else if let Some(err) = poll.not_ready {
             problems.push(err);
             exit_code = 1;
-        } else if let Some((prog, args)) = plan.command.split_first() {
-            match Command::new(prog)
-                .args(args)
-                .current_dir(&opts.root)
-                .env_clear()
-                .envs(&plan.envs)
-                .status()
-            {
-                Ok(st) => exit_code = st.code().unwrap_or(1),
-                Err(e) => {
-                    problems.push(format!("cannot run {prog}: {e}"));
-                    exit_code = 127;
-                }
-            }
         } else {
-            exit_code = 0;
+            problems.extend(check_listens_specs(&plan.ready, &plan.listens));
+            if !problems.is_empty() {
+                exit_code = 1;
+            } else if let Some((prog, args)) = plan.command.split_first() {
+                match Command::new(prog)
+                    .args(args)
+                    .current_dir(&opts.root)
+                    .env_clear()
+                    .envs(&plan.envs)
+                    .status()
+                {
+                    Ok(st) => exit_code = st.code().unwrap_or(1),
+                    Err(e) => {
+                        problems.push(format!("cannot run {prog}: {e}"));
+                        exit_code = 127;
+                    }
+                }
+            } else {
+                exit_code = 0;
+            }
+            if let Some(grace_secs) = opts.graceful_secs
+                && let Err(err) = guard.stop_group_graceful(Duration::from_secs_f64(grace_secs))
+            {
+                problems.push(err);
+                exit_code = 1;
+            }
         }
         guard.stop_group();
     }
@@ -5726,6 +5844,7 @@ fn attempt_with_service_on(
 pub fn run_with_service(opts: &WithServiceOptions) -> WithServiceOutcome {
     let picked = opts.boot.contains(PORT_TOKEN)
         || opts.ready.contains(PORT_TOKEN)
+        || opts.listens.iter().any(|l| l.contains(PORT_TOKEN))
         || opts.command.iter().any(|c| c.contains(PORT_TOKEN))
         || opts.env_pairs.iter().any(|(_, v)| v.contains(PORT_TOKEN));
     if !opts.refuses.is_empty() {
@@ -6526,6 +6645,8 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             timeout_secs: 10.0,
             env_pairs: vec![(String::from("CUSTOM_TOKEN"), String::from("hello-{port}"))],
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: vec![
                 String::from("sh"),
                 String::from("-c"),
@@ -6549,6 +6670,8 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             timeout_secs: 5.0,
             env_pairs: Vec::new(),
             refuses: vec![String::from("SECRET_KEY")],
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         });
         assert_eq!(refuse_ok.exit_code, 0, "problems: {:?}", refuse_ok.problems);
@@ -6560,6 +6683,8 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             timeout_secs: 0.2,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         });
         assert_eq!(timeout_fail.exit_code, 1);
@@ -7494,6 +7619,8 @@ top: true
                     timeout_secs: 1.0,
                     env_pairs: Vec::new(),
                     refuses: Vec::new(),
+                    graceful_secs: None,
+                    listens: Vec::new(),
                     command: Vec::new(),
                 });
                 assert!(
@@ -8504,6 +8631,8 @@ jobs:
             timeout_secs: 1.0,
             env_pairs: Vec::new(),
             refuses: vec![String::from("TOK=bad")],
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         });
         assert_eq!(invalid_url.exit_code, 1);
@@ -8515,6 +8644,8 @@ jobs:
             timeout_secs: 1.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         });
         assert_eq!(empty_boot.exit_code, 1);
@@ -8526,6 +8657,8 @@ jobs:
             timeout_secs: 1.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         });
         assert_eq!(retry_exited.exit_code, 1);
@@ -8541,6 +8674,8 @@ jobs:
             timeout_secs: 5.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         });
         assert_eq!(no_probe_cmd.exit_code, 0);
@@ -8552,6 +8687,8 @@ jobs:
             timeout_secs: 5.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: vec![String::from("__ratchet_no_such_probe_xyz__")],
         });
         assert_eq!(bad_probe.exit_code, 127);
@@ -8567,6 +8704,8 @@ jobs:
             timeout_secs: 5.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: vec![String::from("true")],
         });
         assert_eq!(still_answers.exit_code, 1);
@@ -8786,6 +8925,8 @@ jobs:
             timeout_secs: 1.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         };
         let (bind_code, _, _) =
@@ -8799,6 +8940,8 @@ jobs:
             timeout_secs: 1.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         };
         let (spawn_code, _, _) =
@@ -9157,6 +9300,8 @@ jobs:
             timeout_secs: 1.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: vec![String::from("echo"), String::from("{port}")],
         });
         assert_eq!(port_in_cmd.exit_code, 1);
@@ -9167,9 +9312,23 @@ jobs:
             timeout_secs: 1.0,
             env_pairs: vec![(String::from("P"), String::from("{port}"))],
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         });
         assert_eq!(port_in_env.exit_code, 1);
+        let port_in_listens = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: String::from("true"),
+            ready: String::from("ftp://127.0.0.1:99/"),
+            timeout_secs: 1.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: None,
+            listens: vec![String::from("127.0.0.1:{port}")],
+            command: Vec::new(),
+        });
+        assert_eq!(port_in_listens.exit_code, 1);
     }
 
     #[test]
@@ -9371,6 +9530,8 @@ on:
             timeout_secs: 2.0,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
+            graceful_secs: None,
+            listens: Vec::new(),
             command: Vec::new(),
         };
         let mut calls = 0usize;
@@ -9386,6 +9547,179 @@ on:
             exhausted
                 .err()
                 .is_some_and(|e| e.contains("already answers before the boot"))
+        );
+    }
+
+    #[test]
+    fn with_service_graceful_and_listens_work() {
+        let dir = TempDir::new("graceful-listens");
+        assert!(validate_listen_spec("127.0.0.1").is_ok());
+        assert!(validate_listen_spec("0.0.0.0").is_ok());
+        assert!(validate_listen_spec("::").is_ok());
+        assert!(validate_listen_spec("127.0.0.1:{port}").is_ok());
+        assert!(validate_listen_spec("not-an-ip").is_err());
+        assert_eq!(
+            parse_listen_target("::", 8080),
+            Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080))
+        );
+        assert_eq!(
+            parse_listen_target("0.0.0.0", 8080),
+            Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080))
+        );
+        assert!(parse_listen_target("bad-addr", 8080).is_err());
+
+        // Service that handles SIGTERM cleanly with exit 0
+        let clean_srv = dir.write(
+            "clean_srv.py",
+            "\
+import http.server, signal, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(('127.0.0.1', port), H)
+def stop(*a): sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+s.serve_forever()
+",
+        );
+        let ok = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}}", clean_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(3.0),
+            listens: vec![
+                String::from("127.0.0.1"),
+                String::from("0.0.0.0"),
+                String::from("127.0.0.1:{port}"),
+            ],
+            command: vec![String::from("true")],
+        });
+        assert_eq!(ok.exit_code, 0, "{:?}", ok.problems);
+
+        // Unreachable listen target fails
+        let bad_listen = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}}", clean_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: None,
+            listens: vec![String::from("127.0.0.1:1"), String::from("bad-spec")],
+            command: Vec::new(),
+        });
+        assert_eq!(bad_listen.exit_code, 1);
+        assert!(
+            bad_listen
+                .problems
+                .iter()
+                .any(|p| p.contains("did not accept"))
+        );
+        assert!(
+            bad_listen
+                .problems
+                .iter()
+                .any(|p| p.contains("invalid --listens"))
+        );
+
+        // Service that exits non-zero on SIGTERM fails graceful
+        let nonzero_srv = dir.write(
+            "nonzero_srv.py",
+            "\
+import http.server, signal, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(('127.0.0.1', port), H)
+def stop(*a): sys.exit(7)
+signal.signal(signal.SIGTERM, stop)
+s.serve_forever()
+",
+        );
+        let nz = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}}", nonzero_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(3.0),
+            listens: Vec::new(),
+            command: Vec::new(),
+        });
+        assert_eq!(nz.exit_code, 1);
+        assert!(
+            nz.problems
+                .iter()
+                .any(|p| p.contains("exited with code 7 after SIGTERM"))
+        );
+
+        // Service that ignores SIGTERM times out on graceful
+        let hang_srv = dir.write(
+            "hang_srv.py",
+            "\
+import http.server, signal, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
+",
+        );
+        let hung = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}}", hang_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(0.15),
+            listens: Vec::new(),
+            command: Vec::new(),
+        });
+        assert_eq!(hung.exit_code, 1);
+        assert!(hung.problems.iter().any(|p| p.contains("still running")));
+
+        // Service that exits during probe command before SIGTERM
+        let short_srv = dir.write(
+            "short_srv.py",
+            "\
+import http.server, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(('127.0.0.1', port), H).handle_request()
+sys.exit(0)
+",
+        );
+        let early = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}}", short_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(1.0),
+            listens: Vec::new(),
+            command: vec![String::from("sleep"), String::from("0.1")],
+        });
+        assert_eq!(early.exit_code, 1);
+        assert!(
+            early
+                .problems
+                .iter()
+                .any(|p| p.contains("before it was signalled"))
         );
     }
 }

@@ -12,6 +12,7 @@ use ratchet_core::ci_ops::{
     format_forge_ci_report, format_red_gates, format_speaks, is_hex_commit, judge_already_proven,
     parse_service_url, record_already_proven, run_budget, run_cache_restore, run_changed,
     run_ci_job, run_shared_report, run_with_service, select_already_proven, shape_ci_jobs,
+    validate_listen_spec,
 };
 use ratchet_core::pipeline::gate_cache::{DEFAULT_CACHE_DIR, GateCacheOptions, run_gate_cache};
 
@@ -1135,6 +1136,7 @@ fn run_changed_cmd(
     map_exit(outcome.exit_code)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_with_service_opts(
     args: &[&str],
     cwd: &Path,
@@ -1148,6 +1150,8 @@ fn parse_with_service_opts(
     let mut timeout_secs = 30.0_f64;
     let mut env_pairs: Vec<(String, String)> = Vec::new();
     let mut refuses: Vec<String> = Vec::new();
+    let mut graceful_secs: Option<f64> = None;
+    let mut listens: Vec<String> = Vec::new();
     let mut i = 0;
     while i < flag_args.len() {
         let (flag, inline) = split_opt(flag_args[i]);
@@ -1199,6 +1203,41 @@ fn parse_with_service_opts(
                 }
                 refuses.push(val.to_owned());
             }
+            "--graceful" => {
+                let val: f64 = parse_val(
+                    take_opt(flag_args, &mut i, inline, flag, "with-service", stderr)?,
+                    flag,
+                    "with-service",
+                    stderr,
+                )?;
+                if !val.is_finite() || val <= 0.0 {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet ci with-service: --graceful must be positive"
+                    );
+                    return Err(ExitCode::Usage);
+                }
+                graceful_secs = Some(val);
+            }
+            "--listens" => {
+                let val = take_opt(flag_args, &mut i, inline, flag, "with-service", stderr)?;
+                let mut count = 0usize;
+                for tok in val.split_whitespace() {
+                    if let Err(err) = validate_listen_spec(tok) {
+                        let _ = writeln!(stderr, "ratchet ci with-service: {err}");
+                        return Err(ExitCode::Usage);
+                    }
+                    listens.push(tok.to_owned());
+                    count += 1;
+                }
+                if count == 0 {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet ci with-service: --listens requires at least one address"
+                    );
+                    return Err(ExitCode::Usage);
+                }
+            }
             other => {
                 let _ = writeln!(
                     stderr,
@@ -1208,7 +1247,8 @@ fn parse_with_service_opts(
             }
         }
     }
-    let (boot, ready) = validate_service_flags(boot, ready, &refuses, &command, stderr)?;
+    let (boot, ready) =
+        validate_service_flags(boot, ready, &refuses, graceful_secs, &command, stderr)?;
     Ok(WithServiceOptions {
         root,
         boot,
@@ -1216,6 +1256,8 @@ fn parse_with_service_opts(
         timeout_secs,
         env_pairs,
         refuses,
+        graceful_secs,
+        listens,
         command,
     })
 }
@@ -1224,6 +1266,7 @@ fn validate_service_flags(
     boot: Option<String>,
     ready: Option<String>,
     refuses: &[String],
+    graceful_secs: Option<f64>,
     command: &[String],
     stderr: &mut dyn Write,
 ) -> Result<(String, String), ExitCode> {
@@ -1245,7 +1288,7 @@ fn validate_service_flags(
         let _ = writeln!(stderr, "ratchet ci with-service: {err}");
         return Err(ExitCode::Usage);
     }
-    if !refuses.is_empty() && !command.is_empty() {
+    if !refuses.is_empty() && (!command.is_empty() || graceful_secs.is_some()) {
         let _ = writeln!(
             stderr,
             "ratchet ci with-service: --refuses boots with a setting missing or invalid and runs no command"
@@ -2154,6 +2197,46 @@ mod tests {
             ),
             (&["with-service", "--root"], "", ExitCode::Usage),
             (&["with-service", "--timeout", "bad"], "", ExitCode::Usage),
+            (&["with-service", "--graceful", "0"], "", ExitCode::Usage),
+            (&["with-service", "--graceful", "bad"], "", ExitCode::Usage),
+            (&["with-service", "--listens", " "], "", ExitCode::Usage),
+            (
+                &["with-service", "--listens", "bad-ip"],
+                "",
+                ExitCode::Usage,
+            ),
+            (
+                &[
+                    "with-service",
+                    "--boot",
+                    "a",
+                    "--ready",
+                    "http://127.0.0.1:80/",
+                    "--refuses",
+                    "X",
+                    "--graceful",
+                    "1",
+                ],
+                "",
+                ExitCode::Usage,
+            ),
+            (
+                &[
+                    "with-service",
+                    "--boot",
+                    "false",
+                    "--ready",
+                    "http://127.0.0.1:{port}/",
+                    "--timeout",
+                    "0.2",
+                    "--graceful",
+                    "1",
+                    "--listens",
+                    "127.0.0.1",
+                ],
+                "",
+                ExitCode::Error,
+            ),
             (&["with-service", "--bad"], "", ExitCode::Usage),
             (&["gate-cache"], "", ExitCode::Usage),
             (&["gate-cache", "--key"], "", ExitCode::Usage),

@@ -25,7 +25,10 @@ pub use ops::{
     SnapshotsOptions, run_hooks_install, run_hooks_installed, run_settings, run_snapshots,
 };
 pub use pins::{check_workflow, run_pins};
-pub use prose::{GLOSSARY_FILE, run_comments, run_prose};
+pub use prose::{
+    CommentsRecordsOptions, GLOSSARY_FILE, comments_listed_files, run_comments, run_comments_files,
+    run_comments_records, run_prose,
+};
 
 #[derive(Clone, Copy)]
 pub struct BuiltinGateInfo {
@@ -102,7 +105,7 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
     },
     BuiltinGateInfo {
         name: "comments",
-        usage: "comments [--root <dir>] [--base <ref>] [--staged] [--json]",
-        summary: "Fail on newly added prose comments while honoring tool directives and pins",
+        usage: "comments [--root <dir>] [--base <ref>] [--staged] [--changed] [--files] [--json] [paths...]",
+        summary: "Fail on prose or doc comments while honoring tool directives, pins, and lister stdin",
     },
 ];

@@ -33,11 +33,11 @@ use ratchet_core::packs::{
     update_registry, verify_pack,
 };
 use ratchet_core::runner::{
-    BiteOptions, CheckFilter, CommandExecutor, MergeReadyOptions, SystemExecutor,
-    check_bite_shards, create_dispute, evaluate_merge_ready_with_options, list_disputes,
-    load_bites, load_config_or_manifest, merge_bite_timings, parse_bite_shard, recommend_next,
-    run_audit, run_bites_with_options, run_doctor, run_gates, run_self_bites, run_status,
-    run_watch_ci,
+    BiteOptions, CheckFilter, CommandExecutor, MergeReadyOptions, ParallelRecipeOptions,
+    SystemExecutor, check_bite_shards, create_dispute, evaluate_merge_ready_with_options,
+    list_disputes, load_bites, load_config_or_manifest, merge_bite_timings, parse_bite_shard,
+    recommend_next, run_audit, run_bites_with_options, run_doctor, run_gates, run_parallel_recipes,
+    run_self_bites, run_status, run_watch_ci,
 };
 use ratchet_core::shadow::{
     EnforceOptions, ShadowAdoptOptions, ShadowReportOptions, adopt_shadow, enforce_shadow,
@@ -256,6 +256,16 @@ struct CheckCliArgs {
     gates: Vec<String>,
     first: Vec<String>,
     serial: Vec<String>,
+    serial_groups: Vec<Vec<String>>,
+    alone: Vec<String>,
+    wide: Vec<String>,
+    runner: Option<String>,
+    report: Option<PathBuf>,
+    jobs: Option<usize>,
+    budget: Option<String>,
+    partial: bool,
+    root: Option<PathBuf>,
+    recipes: Option<Vec<String>>,
     fail_fast: bool,
     json_mode: bool,
     daemon_mode: DaemonMode,
@@ -277,6 +287,31 @@ fn parse_csv_flag(val: &str, flag: &str, stderr: &mut dyn Write) -> Option<Vec<S
     }
 }
 
+fn consume_gate_tokens(
+    args: &[&str],
+    i: &mut usize,
+    flag: &str,
+    stderr: &mut dyn Write,
+) -> Option<Vec<String>> {
+    *i += 1;
+    let mut out = Vec::new();
+    while *i < args.len() && !args[*i].starts_with('-') {
+        for part in args[*i].split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+        *i += 1;
+    }
+    if out.is_empty() {
+        let _ = writeln!(stderr, "ratchet check: {flag} requires at least one gate");
+        None
+    } else {
+        Some(out)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_check_args(
     args: &[&str],
@@ -288,6 +323,16 @@ fn parse_check_args(
     let mut gates: Vec<String> = Vec::new();
     let mut first: Vec<String> = Vec::new();
     let mut serial: Vec<String> = Vec::new();
+    let mut serial_groups: Vec<Vec<String>> = Vec::new();
+    let mut alone: Vec<String> = Vec::new();
+    let mut wide: Vec<String> = Vec::new();
+    let mut runner: Option<String> = None;
+    let mut report: Option<PathBuf> = None;
+    let mut jobs: Option<usize> = None;
+    let mut budget: Option<String> = None;
+    let mut partial = false;
+    let mut root: Option<PathBuf> = None;
+    let mut recipes: Option<Vec<String>> = None;
     let mut fail_fast = false;
     let mut json_mode = false;
     let mut daemon_mode = default_daemon_mode(daemon_cli::daemon_auto_enabled());
@@ -295,6 +340,10 @@ fn parse_check_args(
     let mut i = 0;
     while i < args.len() {
         match args[i] {
+            "--" => {
+                recipes = Some(args[i + 1..].iter().map(|s| (*s).to_owned()).collect());
+                break;
+            }
             "--tier" => {
                 let Some(val) = args.get(i + 1) else {
                     let _ = writeln!(stderr, "ratchet check: --tier requires a value");
@@ -324,20 +373,70 @@ fn parse_check_args(
                 i += 2;
             }
             "--first" => {
-                let Some(val) = args.get(i + 1) else {
-                    let _ = writeln!(stderr, "ratchet check: --first requires a CSV list");
-                    return None;
-                };
-                first.extend(parse_csv_flag(val, "--first", stderr)?);
-                i += 2;
+                first.extend(consume_gate_tokens(args, &mut i, "--first", stderr)?);
             }
             "--serial" => {
+                let group = consume_gate_tokens(args, &mut i, "--serial", stderr)?;
+                serial.extend(group.iter().cloned());
+                serial_groups.push(group);
+            }
+            "--alone" => {
+                alone.extend(consume_gate_tokens(args, &mut i, "--alone", stderr)?);
+            }
+            "--wide" => {
+                wide.extend(consume_gate_tokens(args, &mut i, "--wide", stderr)?);
+            }
+            "--runner" => {
                 let Some(val) = args.get(i + 1) else {
-                    let _ = writeln!(stderr, "ratchet check: --serial requires a CSV list");
+                    let _ = writeln!(stderr, "ratchet check: --runner requires a value");
                     return None;
                 };
-                serial.extend(parse_csv_flag(val, "--serial", stderr)?);
+                runner = Some((*val).to_owned());
                 i += 2;
+            }
+            "--report" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --report requires a path");
+                    return None;
+                };
+                report = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--jobs" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --jobs requires a positive integer");
+                    return None;
+                };
+                let Ok(n) = val.parse::<usize>() else {
+                    let _ = writeln!(stderr, "ratchet check: invalid --jobs '{val}'");
+                    return None;
+                };
+                if n == 0 {
+                    let _ = writeln!(stderr, "ratchet check: --jobs must be at least 1");
+                    return None;
+                }
+                jobs = Some(n);
+                i += 2;
+            }
+            "--budget" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --budget requires a value");
+                    return None;
+                };
+                budget = Some((*val).to_owned());
+                i += 2;
+            }
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --root requires a directory");
+                    return None;
+                };
+                root = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--partial" => {
+                partial = true;
+                i += 1;
             }
             "--fail-fast" => {
                 fail_fast = true;
@@ -382,6 +481,16 @@ fn parse_check_args(
         gates,
         first,
         serial,
+        serial_groups,
+        alone,
+        wide,
+        runner,
+        report,
+        jobs,
+        budget,
+        partial,
+        root,
+        recipes,
         fail_fast,
         json_mode,
         daemon_mode,
@@ -400,6 +509,34 @@ fn run_check_command(
     let Some(cli) = parse_check_args(args, default_tiers, stderr) else {
         return ExitCode::Usage;
     };
+    if cli.runner.is_some() || cli.recipes.is_some() {
+        let work_root = cli.root.unwrap_or_else(|| cwd.to_path_buf());
+        let jobs = cli.jobs.unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        });
+        let outcome = run_parallel_recipes(
+            &work_root,
+            &ParallelRecipeOptions {
+                runner: cli.runner.unwrap_or_else(|| String::from("just")),
+                recipes: cli.recipes.unwrap_or_default(),
+                jobs,
+                first: cli.first,
+                serial_groups: cli.serial_groups,
+                alone: cli.alone,
+                wide: cli.wide,
+                fail_fast: cli.fail_fast,
+                partial: cli.partial,
+                budget: cli.budget,
+                report: cli.report,
+            },
+        );
+        let out_status = write_text(stdout, &outcome.stdout);
+        return if out_status != ExitCode::Ok || !outcome.passed {
+            ExitCode::Error
+        } else {
+            ExitCode::Ok
+        };
+    }
     if cli.daemon_mode != DaemonMode::Direct
         && let Some(code) = daemon_cli::try_check_via_daemon(
             cwd,
@@ -2548,7 +2685,7 @@ pub fn run_in_dir(
             run_check_command(rest, &["0", "1"], cwd, executor, stdout, stderr)
         }
         ["check-deep", rest @ ..] => run_check_command(rest, &["2"], cwd, executor, stdout, stderr),
-        ["gate", rest @ ..] => gate_cmd::run_gate_command(rest, cwd, stdout, stderr),
+        ["gate", rest @ ..] => gate_cmd::run_gate_command(rest, cwd, stdin, stdout, stderr),
         ["bite", rest @ ..] => run_bite_command(rest, cwd, executor, stdout, stderr),
         ["merge-ready", rest @ ..] => {
             run_merge_ready_command(rest, cwd, executor, stdin, stdout, stderr)
@@ -5623,6 +5760,64 @@ expect = "ERR"
         );
         assert_eq!(cs_c, ExitCode::Ok);
         assert!(cs_o.contains("g1"));
+
+        // Parallel-recipe runner mode via --runner / --
+        for bad in [
+            &["check", "--runner"][..],
+            &["check", "--report"],
+            &["check", "--jobs"],
+            &["check", "--jobs", "abc"],
+            &["check", "--jobs", "0"],
+            &["check", "--budget"],
+            &["check", "--root"],
+            &["check", "--alone"],
+            &["check", "--wide"],
+        ] {
+            assert_eq!(invoke_dir(bad, &dir, &sys).0, ExitCode::Usage);
+        }
+        let dir_str = dir.display().to_string();
+        let rep_file = dir.join("parallel-cli-timing.jsonl");
+        let rep_str = rep_file.display().to_string();
+        let (pr_c, pr_o, _) = invoke_dir(
+            &[
+                "check",
+                "--root",
+                &dir_str,
+                "--runner",
+                "echo",
+                "--report",
+                &rep_str,
+                "--jobs",
+                "2",
+                "--budget",
+                "loop",
+                "--partial",
+                "--first",
+                "a",
+                "--serial",
+                "b",
+                "c",
+                "--alone",
+                "d",
+                "--wide",
+                "b",
+                "--",
+                "a",
+                "b",
+                "c",
+                "d",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(pr_c, ExitCode::Ok);
+        assert!(pr_o.contains("parallel: green (4 ran)"));
+        assert!(rep_file.is_file());
+
+        let (pr_fail, _, _) = invoke_dir(&["check", "--runner", "false", "--", "a"], &dir, &sys);
+        assert_eq!(pr_fail, ExitCode::Error);
+        let (pr_default, _, _) = invoke_dir(&["check", "--"], &dir, &sys);
+        assert_eq!(pr_default, ExitCode::Ok);
 
         for bad in [
             &["bite", "--root"][..],

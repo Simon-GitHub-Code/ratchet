@@ -1396,6 +1396,41 @@ fn parse_dotted_version(v: &str) -> Option<Vec<u64>> {
 }
 
 #[must_use]
+pub fn resolve_plugin_dir_from(
+    root: &Path,
+    env_plugin: Option<&str>,
+    env_plugin_root: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(p) = env_plugin.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(p) = env_plugin_root.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let common = git_trimmed(root, &["rev-parse", "--git-common-dir"])?;
+    let recorded = fs::read_to_string(root.join(common).join("ratchet-plugin")).ok()?;
+    let trimmed = recorded.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+#[must_use]
+pub fn resolve_plugin_dir(root: &Path) -> Option<PathBuf> {
+    let env_plugin = std::env::var("RATCHET_PLUGIN").ok();
+    let env_plugin_root = std::env::var("RATCHET_PLUGIN_ROOT").ok();
+    resolve_plugin_dir_from(root, env_plugin.as_deref(), env_plugin_root.as_deref())
+}
+
+#[must_use]
+pub fn plugin_commits(plugin: &Path) -> (Option<String>, Option<String>) {
+    let file_commit = fs::read_to_string(plugin.join(".claude-plugin/commit"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.len() == 40);
+    let git_commit = git_trimmed(plugin, &["rev-parse", "HEAD"]).filter(|s| s.len() == 40);
+    (file_commit, git_commit)
+}
+
+#[must_use]
 pub fn run_plugin_pin(root: &Path, plugin: &Path) -> (bool, Vec<String>) {
     if !plugin.exists() {
         return (
@@ -1413,11 +1448,8 @@ pub fn run_plugin_pin(root: &Path, plugin: &Path) -> (bool, Vec<String>) {
                 .and_then(JsonValue::as_str)
                 .map(str::to_owned)
         });
-    let commit = fs::read_to_string(plugin.join(".claude-plugin/commit"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.len() == 40)
-        .or_else(|| git_trimmed(plugin, &["rev-parse", "HEAD"]));
+    let (file_commit, git_commit) = plugin_commits(plugin);
+    let commit = file_commit.clone().or_else(|| git_commit.clone());
     let used_label = match (&version, &commit) {
         (Some(v), Some(c)) => format!("{v} at {c}"),
         (Some(v), None) => v.clone(),
@@ -1435,9 +1467,10 @@ pub fn run_plugin_pin(root: &Path, plugin: &Path) -> (bool, Vec<String>) {
         ));
         return (false, lines);
     };
-    if version.as_deref() == Some(pin.version.as_str())
-        && (commit.is_none() || commit.as_deref() == Some(pin.commit.as_str()))
-    {
+    let commit_matches = commit.is_none()
+        || file_commit.as_deref() == Some(pin.commit.as_str())
+        || git_commit.as_deref() == Some(pin.commit.as_str());
+    if version.as_deref() == Some(pin.version.as_str()) && commit_matches {
         if let Some(ref pinned_tree) = pin.tree {
             let actual_tree = plugin_tree_id(plugin);
             if actual_tree.as_deref() != Some(pinned_tree.as_str()) {
@@ -1449,9 +1482,11 @@ pub fn run_plugin_pin(root: &Path, plugin: &Path) -> (bool, Vec<String>) {
                 return (false, lines);
             }
         }
-        let short = commit.as_deref().map_or(String::new(), |c| {
-            format!(" at {}", c.chars().take(12).collect::<String>())
-        });
+        let short = if commit.is_some() {
+            format!(" at {}", pin.commit.chars().take(12).collect::<String>())
+        } else {
+            String::new()
+        };
         lines.push(format!(
             "plugin-pin: {}{short}, as docs/process/binding.md pins",
             pin.version
@@ -1928,6 +1963,46 @@ mod tests {
         assert!(!run_plugin_pin(&pin_root, &rich_plug).0);
         let _ = fs::remove_file(rich_plug.join(".claude-plugin/commit"));
         assert!(!run_plugin_pin(&pin_root, &rich_plug).0);
+
+        // resolve_plugin_dir_from and git HEAD vs .claude-plugin/commit matching
+        assert_eq!(
+            resolve_plugin_dir_from(&pin_root, Some("/p1"), Some("/p2")),
+            Some(PathBuf::from("/p1"))
+        );
+        assert_eq!(
+            resolve_plugin_dir_from(&pin_root, Some(" "), Some("/p2")),
+            Some(PathBuf::from("/p2"))
+        );
+        assert_eq!(resolve_plugin_dir_from(&pin_root, None, None), None);
+        let git_plug = dir.join("git_plug");
+        let _ = fs::create_dir_all(git_plug.join(".claude-plugin"));
+        git_ok(&git_plug, &["init", "-q", "-b", "main"]);
+        git_ok(&git_plug, &["config", "user.email", "t@t"]);
+        git_ok(&git_plug, &["config", "user.name", "t"]);
+        let _ = fs::write(
+            git_plug.join(".claude-plugin/plugin.json"),
+            "{\"version\":\"1.0.0\"}\n",
+        );
+        let _ = fs::write(git_plug.join(".claude-plugin/commit"), format!("{sha}\n"));
+        git_ok(&git_plug, &["add", "."]);
+        git_ok(&git_plug, &["commit", "-q", "-m", "seed"]);
+        let head_sha = git_trimmed(&git_plug, &["rev-parse", "HEAD"]).unwrap_or_default();
+        let _ = fs::write(
+            pin_root.join("docs/process/binding.md"),
+            format!("- Ratchet plugin: 1.0.0 at {head_sha}\n"),
+        );
+        // Matches git HEAD even when .claude-plugin/commit holds a different 40-hex SHA
+        assert!(run_plugin_pin(&pin_root, &git_plug).0);
+        // Git common-dir ratchet-plugin lookup
+        let _ = fs::write(
+            git_plug.join(".git/ratchet-plugin"),
+            format!("{}\n", git_plug.display()),
+        );
+        assert_eq!(
+            resolve_plugin_dir_from(&git_plug, None, None),
+            Some(git_plug.clone())
+        );
+        let _ = resolve_plugin_dir(&git_plug);
 
         let _ = fs::remove_dir_all(&dir);
     }

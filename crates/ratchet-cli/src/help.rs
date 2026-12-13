@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 pub type Entry = (&'static str, &'static str, &'static str);
 
-const CHECK_FLAGS: &str = "[--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--first <csv>] [--serial <csv>] [--fail-fast] [--daemon|--no-daemon] [--socket <p>] [--json]";
+const CHECK_FLAGS: &str = "[--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--runner <bin>] [--report <p>] [--jobs <n>] [--first <g...>] [--serial <g...>] [--alone <g...>] [--wide <g...>] [--budget <s|loop>] [--partial] [--root <d>] [--fail-fast] [--daemon|--no-daemon] [--socket <p>] [--json] [-- <recipes...>]";
 
 pub const ENTRIES: &[Entry] = &[
     (
@@ -163,7 +163,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "ci with-service",
-        "--boot <cmd> --ready <url> [--timeout <secs>] [--env <k=v>...] [--refuses <name[=val]>...] [--root <dir>] [-- <cmd...>]",
+        "--boot <cmd> --ready <url> [--timeout <secs>] [--graceful <secs>] [--listens <spec>] [--env <k=v>...] [--refuses <name[=val]>...] [--root <dir>] [-- <cmd...>]",
         "Boot a service in its own process group, wait for readiness, run probe, and tear down cleanly",
     ),
     ("next", "", "Recommend the single next repository action"),
@@ -324,13 +324,13 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "quality mutation-survivors",
-        "[--register <p>] [--tool <n>] [--mutants <p>] [--only <t>] [--changed] [--ranges] [--base <r>] [--black-box-prefix <p>] [--min-black-box-kill-rate <f>] [--root <d>] [--json]",
+        "[--register <p>] [--tool <n>] [--mutants <p>] [--only <t...>] [--changed] [--ranges] [--base <r>] [--black-box-prefix <p>] [--min-black-box-kill-rate <f>] [--root <d>] [--json]",
         "Compare mutation survivors against the survivor register",
     ),
     (
         "quality changed-tests",
-        "[all] [--base <r>] [--include-tier1] [--root <d>] [--json]",
-        "List the tests a change touches",
+        "[suites...|all] [--base <r>] [--include-tier1] [--list] [--root <d>] [--json]",
+        "Run or list the tests a change touches across binding Suites",
     ),
     (
         "quality test-counts",

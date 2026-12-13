@@ -1,12 +1,13 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use ratchet_core::gates::{
-    BUILTIN_GATES, ChangeSizeOptions, CommitsOptions, DEFAULT_SNAPSHOT_GROUP, DiffGateOptions,
-    FlagsOptions, GateOutcome, GuardDiffOptions, LoweredOptions, SettingsMode, SimpleDate,
-    SnapshotMode, SnapshotsOptions, run_change_size, run_comments, run_commits, run_flags,
-    run_guard_diff, run_hooks_install, run_hooks_installed, run_markers, run_pins, run_prose,
-    run_ratchet_lowered, run_settings, run_snapshots, run_suppressions,
+    BUILTIN_GATES, ChangeSizeOptions, CommentsRecordsOptions, CommitsOptions,
+    DEFAULT_SNAPSHOT_GROUP, DiffGateOptions, FlagsOptions, GateOutcome, GuardDiffOptions,
+    LoweredOptions, SettingsMode, SimpleDate, SnapshotMode, SnapshotsOptions,
+    comments_listed_files, run_change_size, run_comments, run_comments_files, run_comments_records,
+    run_commits, run_flags, run_guard_diff, run_hooks_install, run_hooks_installed, run_markers,
+    run_pins, run_prose, run_ratchet_lowered, run_settings, run_snapshots, run_suppressions,
 };
 use ratchet_core::{ExitCode, JsonValue};
 
@@ -688,6 +689,7 @@ fn run_hooks_install_cmd(
 fn run_comments_cmd(
     args: &[&str],
     cwd: &Path,
+    stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
@@ -698,6 +700,8 @@ fn run_comments_cmd(
     let mut opts = DiffGateOptions::default();
     let mut json_mode = false;
     let mut list_files = false;
+    let mut changed = false;
+    let mut paths: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -720,6 +724,7 @@ fn run_comments_cmd(
                 i += 1;
             }
             "--changed" => {
+                changed = true;
                 i += 1;
             }
             "--files" => {
@@ -730,28 +735,50 @@ fn run_comments_cmd(
                 json_mode = true;
                 i += 1;
             }
-            other => {
+            other if other.starts_with('-') => {
                 let _ = writeln!(
                     stderr,
                     "ratchet gate comments: unexpected argument '{other}'"
                 );
                 return ExitCode::Usage;
             }
+            pos => {
+                paths.push((*pos).to_owned());
+                i += 1;
+            }
         }
     }
     if list_files {
-        for path in ratchet_core::triggers::list_tracked_files(&root) {
+        for path in comments_listed_files(&root) {
             let _ = write!(stdout, "{path}\0");
         }
         return ExitCode::Ok;
     }
-    emit_outcome(&run_comments(&root, &opts), json_mode, stdout)
+    let mut piped = String::new();
+    let _ = stdin.read_to_string(&mut piped);
+    let outcome = if !piped.trim().is_empty() {
+        run_comments_records(
+            &root,
+            &piped,
+            &CommentsRecordsOptions {
+                base: opts.base,
+                changed,
+                paths,
+            },
+        )
+    } else if !paths.is_empty() {
+        run_comments_files(&root, &paths, opts.base.as_deref())
+    } else {
+        run_comments(&root, &opts)
+    };
+    emit_outcome(&outcome, json_mode, stdout)
 }
 
 #[must_use]
 pub fn run_gate_command(
     args: &[&str],
     cwd: &Path,
+    stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
@@ -801,7 +828,7 @@ pub fn run_gate_command(
             run_hooks_installed,
         ),
         ["hooks-install", rest @ ..] => run_hooks_install_cmd(rest, cwd, stdout, stderr),
-        ["comments", rest @ ..] => run_comments_cmd(rest, cwd, stdout, stderr),
+        ["comments", rest @ ..] => run_comments_cmd(rest, cwd, stdin, stdout, stderr),
         [other, ..] => {
             let _ = writeln!(
                 stderr,
@@ -867,9 +894,14 @@ mod tests {
     }
 
     fn invoke(args: &[&str], cwd: &Path) -> (ExitCode, String, String) {
+        invoke_stdin(args, cwd, "")
+    }
+
+    fn invoke_stdin(args: &[&str], cwd: &Path, input: &str) -> (ExitCode, String, String) {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run_gate_command(args, cwd, &mut out, &mut err);
+        let mut reader = input.as_bytes();
+        let code = run_gate_command(args, cwd, &mut reader, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap_or_default(),
@@ -910,16 +942,23 @@ mod tests {
         let mut broken = BrokenWriter;
         let _ = broken.flush();
         let mut err = Vec::new();
+        let mut empty = &[][..];
         assert_eq!(
-            run_gate_command(&["--help"], &dir, &mut broken, &mut err),
+            run_gate_command(&["--help"], &dir, &mut empty, &mut broken, &mut err),
             ExitCode::Error
         );
         assert_eq!(
-            run_gate_command(&["--list"], &dir, &mut broken, &mut err),
+            run_gate_command(&["--list"], &dir, &mut empty, &mut broken, &mut err),
             ExitCode::Error
         );
         assert_eq!(
-            run_gate_command(&["--list", "--json"], &dir, &mut broken, &mut err),
+            run_gate_command(
+                &["--list", "--json"],
+                &dir,
+                &mut empty,
+                &mut broken,
+                &mut err
+            ),
             ExitCode::Error
         );
         let _ = fs::remove_dir_all(&dir);
@@ -1147,6 +1186,7 @@ mod tests {
             assert_eq!(invoke(case, &dir).0, ExitCode::Usage, "case {case:?}");
         }
         let _ = fs::write(dir.join("tracked.rs"), "fn f() {}\n");
+        let _ = fs::write(dir.join("bad.rs"), "fn f() {} // prose comment\n");
         assert_eq!(
             invoke(
                 &["comments", "--files", "--root", &dir.to_string_lossy()],
@@ -1163,12 +1203,29 @@ mod tests {
             .0,
             ExitCode::Ok
         );
+        assert_eq!(
+            invoke(
+                &["comments", "--root", &dir.to_string_lossy(), "bad.rs"],
+                &dir
+            )
+            .0,
+            ExitCode::Error
+        );
+        let (doc_code, doc_out, _) = invoke_stdin(
+            &["comments", "--root", &dir.to_string_lossy(), "tracked.rs"],
+            &dir,
+            "tracked.rs\t1\tdoc\tmodule doc\n",
+        );
+        assert_eq!(doc_code, ExitCode::Error);
+        assert!(doc_out.contains("doc comment"));
+        assert!(doc_out.contains("comments: red"));
 
         let mut broken = BrokenWriter;
         let _ = broken.flush();
         let mut err = Vec::new();
+        let mut empty = &[][..];
         assert_eq!(
-            run_gate_command(&["pins"], &dir, &mut broken, &mut err),
+            run_gate_command(&["pins"], &dir, &mut empty, &mut broken, &mut err),
             ExitCode::Error
         );
         let _ = fs::remove_dir_all(&dir);

@@ -11,8 +11,8 @@ use ratchet_core::pipeline::parity::{
 };
 use ratchet_core::pipeline::records::{
     DRIFT_DEFAULT_WINDOW, documents_cited, documents_expire, documents_passed,
-    documents_prunable_line, documents_stale, measure_drift, run_adr_renumber, run_plugin_pin,
-    run_quotes_file,
+    documents_prunable_line, documents_stale, measure_drift, resolve_plugin_dir, run_adr_renumber,
+    run_plugin_pin, run_quotes_file,
 };
 use ratchet_core::pipeline::release::{
     release_bump, release_check, release_notes, run_publish_check,
@@ -583,7 +583,7 @@ pub fn run_plugin_pin_command(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let mut root = cwd.to_path_buf();
-    let mut plugin = cwd.to_path_buf();
+    let mut plugin: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -592,7 +592,7 @@ pub fn run_plugin_pin_command(
                 Err(c) => return c,
             },
             "--plugin" => match take_val(args, &mut i, "plugin-pin", "--plugin", stderr) {
-                Ok(v) => plugin = PathBuf::from(v),
+                Ok(v) => plugin = Some(PathBuf::from(v)),
                 Err(c) => return c,
             },
             other => {
@@ -601,7 +601,10 @@ pub fn run_plugin_pin_command(
             }
         }
     }
-    let (ok, lines) = run_plugin_pin(&root, &plugin);
+    let resolved = plugin
+        .or_else(|| resolve_plugin_dir(&root))
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let (ok, lines) = run_plugin_pin(&root, &resolved);
     for l in lines {
         let _ = writeln!(stdout, "{l}");
     }
@@ -1782,6 +1785,10 @@ mod tests {
         }
         assert_eq!(
             call(|o, e| run_plugin_pin_command(&["--root", &ds, "--plugin", &ds], &dir, o, e)).0,
+            ExitCode::Error
+        );
+        assert_eq!(
+            call(|o, e| run_plugin_pin_command(&["--root", &ds], &dir, o, e)).0,
             ExitCode::Error
         );
 
