@@ -1537,20 +1537,214 @@ pub fn compute_owed_triggers(
     owed
 }
 
+fn unix_secs_to_iso_date(secs: u64) -> String {
+    let z = i64::try_from(secs / 86_400).unwrap_or(0) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn is_deployment_file(rel: &str) -> bool {
+    let segments: Vec<&str> = rel.split('/').collect();
+    let has_deploy_dir = segments[..segments.len().saturating_sub(1)]
+        .iter()
+        .any(|seg| matches!(*seg, "deploy" | "k8s" | "helm"));
+    let file_name = segments.last().copied().unwrap_or("");
+    has_deploy_dir
+        || matches!(
+            file_name,
+            "Dockerfile" | "fly.toml" | "docker-compose.yml" | "docker-compose.yaml"
+        )
+}
+
+fn latest_declined_deployed_date(root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(root.join(".ratchet/events.tsv")).ok()?;
+    let mut latest: Option<String> = None;
+    for line in raw.lines() {
+        let cells: Vec<&str> = line.split('\t').collect();
+        if cells.len() >= 4
+            && is_iso_date(cells[0].trim())
+            && matches!(cells[1].trim(), "life:deployed" | "deployed")
+            && cells[3].trim().eq_ignore_ascii_case("declined")
+        {
+            let date = cells[0].trim().to_owned();
+            if latest.as_ref().is_none_or(|prev| date > *prev) {
+                latest = Some(date);
+            }
+        }
+    }
+    latest
+}
+
+fn file_last_modified_date(root: &Path, rel: &str) -> Option<String> {
+    if root.join(".git").exists()
+        && let Ok(output) = Command::new("git")
+            .args([
+                "-C",
+                &root.to_string_lossy(),
+                "log",
+                "-n",
+                "1",
+                "--format=%cs",
+                "--",
+                rel,
+            ])
+            .output()
+        && output.status.success()
+    {
+        let date = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if is_iso_date(&date) {
+            return Some(date);
+        }
+    }
+    let mtime = fs::metadata(root.join(rel)).ok()?.modified().ok()?;
+    let secs = mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(unix_secs_to_iso_date(secs))
+}
+
+fn check_declined_deployed_reevaluation(
+    root: &Path,
+    tracked: &[String],
+    life_events: &BTreeSet<String>,
+    problems: &mut Vec<String>,
+    owed: &mut Vec<OwedTrigger>,
+) {
+    if life_events.contains("deployed") {
+        return;
+    }
+    let Some(declined_date) = latest_declined_deployed_date(root) else {
+        return;
+    };
+    let newer: Vec<String> = tracked
+        .iter()
+        .filter(|rel| is_deployment_file(rel))
+        .filter(|rel| {
+            file_last_modified_date(root, rel).is_some_and(|d| d.as_str() > declined_date.as_str())
+        })
+        .cloned()
+        .collect();
+    if !newer.is_empty() {
+        problems.push(format!(
+            "life:deployed was declined on {declined_date}, but deployment files were added or modified since then ({}); re-evaluate life:deployed",
+            format_listing(&newer)
+        ));
+        owed.push(OwedTrigger {
+            question: String::from("re-evaluate life:deployed"),
+            trigger: String::from("life:deployed"),
+            name: String::from("deployed"),
+            count: newer.len(),
+        });
+    }
+}
+
+fn is_ui_surface_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.starts_with("e2e/")
+        || lower.starts_with("cypress/")
+        || lower.starts_with("playwright/")
+        || lower.contains("/tests/")
+        || lower.contains("/e2e/")
+    {
+        return false;
+    }
+    Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext, "html" | "htm" | "tsx" | "jsx" | "vue" | "svelte"))
+}
+
+fn find_browser_e2e_evidence(root: &Path, tracked: &[String]) -> Vec<String> {
+    let mut hits = Vec::new();
+    for path in tracked {
+        let lower = path.to_ascii_lowercase();
+        let is_e2e_path = lower.starts_with("tests/e2e/")
+            || lower.starts_with("e2e/")
+            || lower.contains("/tests/e2e/")
+            || lower.contains("/e2e/")
+            || lower.contains("playwright")
+            || lower.contains("cypress");
+        if is_e2e_path {
+            hits.push(path.clone());
+            continue;
+        }
+        let file_name = Path::new(&lower)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if matches!(file_name, "package.json" | "pyproject.toml")
+            && let Ok(content) = fs::read_to_string(root.join(path))
+        {
+            let content_lower = content.to_ascii_lowercase();
+            if content_lower.contains("playwright") || content_lower.contains("cypress") {
+                hits.push(path.clone());
+            }
+        }
+    }
+    hits
+}
+
+fn apply_ui_e2e_trigger(root: &Path, tracked: &[String], matches: &mut Vec<TriggerMatch>) {
+    let ui_files: Vec<String> = tracked
+        .iter()
+        .filter(|p| is_ui_surface_file(p))
+        .cloned()
+        .collect();
+    if ui_files.is_empty() {
+        return;
+    }
+    let e2e_files = find_browser_e2e_evidence(root, tracked);
+    if e2e_files.is_empty() {
+        return;
+    }
+    let mut merged = BTreeSet::new();
+    if let Some(existing) = matches.iter_mut().find(|m| m.name == "user-interface") {
+        if !existing.never.is_empty() {
+            return;
+        }
+        merged.extend(existing.instances.iter().cloned());
+        merged.extend(ui_files);
+        merged.extend(e2e_files);
+        existing.instances = merged.into_iter().collect();
+        existing.count = existing.instances.len();
+    } else {
+        merged.extend(ui_files);
+        merged.extend(e2e_files);
+        let instances: Vec<String> = merged.into_iter().collect();
+        let count = instances.len();
+        matches.push(TriggerMatch {
+            name: String::from("user-interface"),
+            count,
+            never: String::new(),
+            instances,
+        });
+    }
+}
+
 #[must_use]
 pub fn scan_repo_triggers(root: &Path) -> TriggersReport {
     let binding_text = fs::read_to_string(root.join(BINDING_REL)).unwrap_or_default();
-    let (parsed_kinds, problems) = parse_triggers_table(&binding_text);
+    let (parsed_kinds, mut problems) = parse_triggers_table(&binding_text);
     let (source, kinds) = if parsed_kinds.is_empty() && problems.is_empty() {
         (String::from("built-in"), default_trigger_kinds())
     } else {
         (String::from(BINDING_REL), parsed_kinds)
     };
     let tracked = list_tracked_files(root);
-    let matches = scan_kinds(root, &kinds, &tracked);
+    let mut matches = scan_kinds(root, &kinds, &tracked);
+    apply_ui_e2e_trigger(root, &tracked, &mut matches);
     let gate_rows = parse_binding_gate_rows(&binding_text);
     let life_events = parse_life_events(&binding_text);
-    let owed = compute_owed_triggers(&gate_rows, &matches, &life_events);
+    let mut owed = compute_owed_triggers(&gate_rows, &matches, &life_events);
+    check_declined_deployed_reevaluation(root, &tracked, &life_events, &mut problems, &mut owed);
     TriggersReport {
         source,
         kinds: matches,
@@ -2170,6 +2364,199 @@ ignored
         let settled_missing =
             super::settled_review_keys(&dir, &[String::from("docs/adr/missing.md")]);
         assert!(settled_missing.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reevaluates_declined_life_deployed_when_deployment_files_change_after_decline() {
+        let dir = temp_dir("deployed-reeval");
+        let _ = fs::create_dir_all(dir.join(".ratchet"));
+        let _ = fs::write(dir.join("Dockerfile"), "FROM scratch\n");
+        let _ = fs::write(
+            dir.join(".ratchet/events.tsv"),
+            "date\tevent\tsign\tstatus\n2099-01-01\tlife:deployed\tDockerfile\tdeclined\n",
+        );
+        let future_decline = scan_repo_triggers(&dir);
+        assert_eq!(future_decline.problems.len(), 0);
+
+        let _ = fs::write(
+            dir.join(".ratchet/events.tsv"),
+            concat!(
+                "date\tevent\tsign\tstatus\n",
+                "2020-01-01\tlife:deployed\tDockerfile\tdeclined\n",
+                "2019-06-01\tlife:deployed\tDockerfile\tdeclined\n",
+                "2021-01-01\tlife:deployed\tDockerfile\tdeclined\n",
+            ),
+        );
+        let stale_decline = scan_repo_triggers(&dir);
+        assert!(
+            stale_decline
+                .problems
+                .iter()
+                .any(|p| p.contains("life:deployed") && p.contains("Dockerfile")),
+            "problems={:?}",
+            stale_decline.problems
+        );
+        assert!(
+            stale_decline
+                .owed
+                .iter()
+                .any(|o| o.trigger == "life:deployed" && o.count >= 1),
+            "owed={:?}",
+            stale_decline.owed
+        );
+
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "# Binding\n\n- Life events: `deployed`\n",
+        );
+        let already_deployed = scan_repo_triggers(&dir);
+        assert_eq!(already_deployed.problems.len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reevaluates_declined_life_deployed_using_git_log_and_mtime_fallback() {
+        let git_dir = temp_dir("deployed-reeval-git");
+        let run_git = |args: &[&str], date: Option<&str>| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(&git_dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+            if let Some(d) = date {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            let _ = cmd.output();
+        };
+        run_git(&["init", "-q", "-b", "main"], None);
+        let _ = fs::create_dir_all(git_dir.join("deploy"));
+        let _ = fs::create_dir_all(git_dir.join(".ratchet"));
+        let _ = fs::write(git_dir.join("deploy/app.yaml"), "kind: Deployment\n");
+        run_git(&["add", "deploy/app.yaml"], None);
+        run_git(
+            &["commit", "-q", "--no-gpg-sign", "-m", "old deploy"],
+            Some("2024-05-01T12:00:00Z"),
+        );
+        let _ = fs::write(
+            git_dir.join(".ratchet/events.tsv"),
+            "date\tevent\tsign\tstatus\n2025-01-01\tdeployed\tdeploy/app.yaml\tdeclined\n",
+        );
+        let before_new = scan_repo_triggers(&git_dir);
+        assert_eq!(before_new.problems.len(), 0);
+
+        let _ = fs::write(git_dir.join("fly.toml"), "app = \"demo\"\n");
+        run_git(&["add", "fly.toml"], None);
+        let staged_uncommitted = scan_repo_triggers(&git_dir);
+        assert!(
+            staged_uncommitted
+                .problems
+                .iter()
+                .any(|p| p.contains("life:deployed") && p.contains("fly.toml")),
+            "problems={:?}",
+            staged_uncommitted.problems
+        );
+        run_git(
+            &["commit", "-q", "--no-gpg-sign", "-m", "new fly"],
+            Some("2026-06-01T12:00:00Z"),
+        );
+        let after_new = scan_repo_triggers(&git_dir);
+        assert!(
+            after_new
+                .problems
+                .iter()
+                .any(|p| p.contains("life:deployed") && p.contains("fly.toml")),
+            "problems={:?}",
+            after_new.problems
+        );
+        let _ = fs::remove_dir_all(&git_dir);
+    }
+
+    #[test]
+    fn fires_user_interface_when_html_ui_file_and_browser_e2e_suite_coexist() {
+        let dir = temp_dir("ui-e2e");
+        let _ = fs::create_dir_all(dir.join("web"));
+        let _ = fs::write(dir.join("web/index.html"), "<html><body>hi</body></html>\n");
+
+        let _ = fs::write(
+            dir.join("package.json"),
+            r#"{"dependencies":{"react":"18"}}"#,
+        );
+        let only_html = scan_repo_triggers(&dir);
+        assert!(!only_html.fired_code_kinds().contains("user-interface"));
+
+        let _ = fs::create_dir_all(dir.join("tests/e2e"));
+        let _ = fs::write(
+            dir.join("tests/e2e/home.spec.ts"),
+            "test('home', () => {});\n",
+        );
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| ui faults | later: code:user-interface | 1 | `none` | `just ui-faults` |\n",
+            ),
+        );
+        let with_e2e = scan_repo_triggers(&dir);
+        assert!(with_e2e.fired_code_kinds().contains("user-interface"));
+        let ui_match = with_e2e.kinds.iter().find(|k| k.name == "user-interface");
+        assert!(
+            ui_match.is_some_and(|m| m.count >= 2),
+            "expected count >= 2, got {ui_match:?}"
+        );
+        assert!(
+            with_e2e
+                .owed
+                .iter()
+                .any(|o| o.question == "ui faults" && o.name == "user-interface")
+        );
+
+        let _ = fs::remove_dir_all(dir.join("tests"));
+        let _ = fs::write(
+            dir.join("package.json"),
+            r#"{"devDependencies":{"@playwright/test":"1.0.0"}}"#,
+        );
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| ui faults | later: code:user-interface | 1 | `none` | `just ui-faults` |\n\n",
+                "## Triggers\n\n",
+                "| Kind | Paths | Pattern |\n",
+                "| --- | --- | --- |\n",
+                "| source | `src/**/*.rs` | |\n",
+            ),
+        );
+        let with_pkg = scan_repo_triggers(&dir);
+        assert!(with_pkg.fired_code_kinds().contains("user-interface"));
+        assert!(
+            with_pkg
+                .owed
+                .iter()
+                .any(|o| o.question == "ui faults" && o.name == "user-interface")
+        );
+
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n## Triggers\n\n",
+                "| Kind | Paths | Pattern |\n",
+                "| --- | --- | --- |\n",
+                "| user-interface | `none: backend only` | |\n",
+            ),
+        );
+        let never_ui = scan_repo_triggers(&dir);
+        assert!(!never_ui.fired_code_kinds().contains("user-interface"));
 
         let _ = fs::remove_dir_all(&dir);
     }

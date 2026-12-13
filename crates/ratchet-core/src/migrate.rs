@@ -92,6 +92,22 @@ fn parse_markdown_table(lines: &[&str]) -> Vec<Vec<String>> {
     rows
 }
 
+fn has_shell_control_flow(line: &str) -> bool {
+    let trimmed = line.trim();
+    ["if ", "for ", "while ", "case "]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+        || trimmed
+            .split(|c: char| c.is_whitespace() || c == ';')
+            .any(|tok| matches!(tok, "then" | "do" | "fi" | "done" | "esac"))
+}
+
+fn recipe_requires_just_wrapper(lines: &[String]) -> bool {
+    lines.first().is_some_and(|l| l.starts_with("#!"))
+        || lines.iter().any(|l| l.contains("<<") || l.ends_with('\\'))
+        || (lines.len() > 1 && lines.iter().any(|l| has_shell_control_flow(l)))
+}
+
 fn parse_justfile_recipes(text: &str) -> (BTreeMap<String, String>, BTreeMap<String, Vec<String>>) {
     let mut recipes = BTreeMap::new();
     let mut vars = BTreeMap::new();
@@ -102,7 +118,18 @@ fn parse_justfile_recipes(text: &str) -> (BTreeMap<String, String>, BTreeMap<Str
                  recipes: &mut BTreeMap<String, String>| {
         if let Some(n) = name.take() {
             if !body.is_empty() {
-                recipes.insert(n, body.join(" && "));
+                if recipe_requires_just_wrapper(body) {
+                    recipes.insert(n.clone(), format!("just {n}"));
+                } else {
+                    let cmds: Vec<&str> = body
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|l| !l.starts_with('#'))
+                        .collect();
+                    if !cmds.is_empty() {
+                        recipes.insert(n, cmds.join(" && "));
+                    }
+                }
             }
             body.clear();
         }
@@ -1109,5 +1136,97 @@ write = { path = "src/bad.txt", content = "bad" }
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&py_dir);
+    }
+
+    #[test]
+    fn wraps_shebang_heredoc_continuation_and_multiline_control_flow_recipes_with_just() {
+        let dir = temp_fixture("just-wrap");
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| shebang | bash | 0 | config | `just check-shebang` |\n",
+                "| heredoc | python | 0 | config | `just check-heredoc` |\n",
+                "| cont | tool | 0 | config | `just check-cont` |\n",
+                "| branch | bash | 1 | config | `just check-if` |\n",
+                "| loop | bash | 1 | config | `just check-for` |\n",
+                "| comments | tool | 0 | config | `just check-comments` |\n",
+                "| comment-only | tool | 0 | config | `just check-only-comment` |\n",
+            ),
+        );
+        let _ = fs::write(
+            dir.join("justfile"),
+            concat!(
+                "check-shebang:\n",
+                "    #!/usr/bin/env bash\n",
+                "    set -euo pipefail\n",
+                "    echo ok\n\n",
+                "check-heredoc:\n",
+                "    python3 - <<'PY'\n",
+                "    print('ok')\n",
+                "    PY\n\n",
+                "check-cont:\n",
+                "    cargo test \\\n",
+                "        --workspace\n\n",
+                "check-if:\n",
+                "    if [ -f Cargo.toml ]; then\n",
+                "        echo ok\n",
+                "    fi\n\n",
+                "check-for:\n",
+                "    for x in a b; do\n",
+                "        echo \"$x\"\n",
+                "    done\n\n",
+                "check-comments:\n",
+                "    # explain step 1\n",
+                "    @echo step1\n",
+                "    # explain step 2\n",
+                "    echo step2\n\n",
+                "check-only-comment:\n",
+                "    # nothing runnable here\n",
+            ),
+        );
+        let rep = migrate_directory(&dir, false, None);
+        assert!(rep.is_ok(), "{rep:?}");
+        let gates = rep.map_or_default(|r| r.config.gates);
+        let by_name: std::collections::BTreeMap<String, String> =
+            gates.into_iter().map(|g| (g.name, g.command)).collect();
+        for (name, cmd) in &by_name {
+            assert!(
+                !cmd.trim_start().starts_with('#'),
+                "gate {name} emitted comment command: {cmd}"
+            );
+        }
+        assert_eq!(
+            by_name.get("check-shebang").map(String::as_str),
+            Some("just check-shebang")
+        );
+        assert_eq!(
+            by_name.get("check-heredoc").map(String::as_str),
+            Some("just check-heredoc")
+        );
+        assert_eq!(
+            by_name.get("check-cont").map(String::as_str),
+            Some("just check-cont")
+        );
+        assert_eq!(
+            by_name.get("check-if").map(String::as_str),
+            Some("just check-if")
+        );
+        assert_eq!(
+            by_name.get("check-for").map(String::as_str),
+            Some("just check-for")
+        );
+        assert_eq!(
+            by_name.get("check-comments").map(String::as_str),
+            Some("echo step1 && echo step2")
+        );
+        assert_eq!(
+            by_name.get("check-only-comment").map(String::as_str),
+            Some("just check-only-comment")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
