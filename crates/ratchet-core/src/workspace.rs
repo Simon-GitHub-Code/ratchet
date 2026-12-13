@@ -336,6 +336,8 @@ pub fn effective_command_hash(
     if let Some(cfg_digest) = file_cache.hash_file(repo_root, CONFIG_FILENAME) {
         payload.push_str("\ncfg:");
         payload.push_str(&cfg_digest);
+    } else {
+        payload.push_str("\ncfg:none");
     }
     if command_references_just(command) {
         for candidate in JUSTFILE_NAMES {
@@ -1534,6 +1536,10 @@ command = "echo all"
         let h_echo_3 = super::effective_command_hash(&dir, "echo justfile", &mut cache);
         assert_ne!(h_just_2, h_just_3);
         assert_ne!(h_echo_2, h_echo_3);
+
+        let _ = fs::remove_file(dir.join("ratchet.toml"));
+        let h_no_cfg = super::effective_command_hash(&dir, "echo justfile", &mut cache);
+        assert_ne!(h_echo_3, h_no_cfg);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

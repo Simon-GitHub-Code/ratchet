@@ -586,11 +586,10 @@ fn write_ok_marker(root: &Path, write_ok: Option<&Path>) {
         return;
     };
     let target = resolve_under_root(root, path);
-    if let Some(parent) = target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(fs::create_dir_all);
     let _ = fs::write(&target, "ok\n");
 }
 
