@@ -251,11 +251,25 @@ The compiled guard engine (`hooks/ratchet-hook.sh` -> `ratchet hook <event>`) su
 
 ## Upgrading
 
-Update the plugin (marketplace first):
+Update the installed plugin for your harness:
 
 ```bash
+# Antigravity (replaces ~/.gemini/config/plugins/ratchet/ in place):
+agy plugin install https://github.com/Simon-GitHub-Code/ratchet
+
+# Claude Code (marketplace first):
 claude plugin marketplace update ratchet
 claude plugin update ratchet@ratchet
+```
+
+If you also keep a `ratchet` copy on `PATH` (for example `~/.local/bin/ratchet`), refresh it from `hooks/ratchet-hook.sh --resolve`, which downloads and SHA-256 verifies the binary matching the installed plugin into `~/.ratchet/bin/<version>/<target>/ratchet`:
+
+```bash
+# Antigravity:
+install -m 0755 "$("$HOME/.gemini/config/plugins/ratchet/hooks/ratchet-hook.sh" --resolve)" ~/.local/bin/ratchet
+
+# Claude Code (or any plugin checkout / RATCHET_PLUGIN_ROOT):
+install -m 0755 "$("$PLUGIN_DIR/hooks/ratchet-hook.sh" --resolve)" ~/.local/bin/ratchet
 ```
 
 Adopted repositories pin their Ratchet release in `ratchet.toml` (or `docs/process/binding.md`). To upgrade a repository in one non-destructive change:

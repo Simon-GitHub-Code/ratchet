@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.5
+
+Patch release fixing three rollout defects discovered while upgrading `morpheus` and `engram` to `v1.0.4`.
+
+Upgrade from `1.0.4` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Version-checked `PATH` resolution in `hooks/ratchet-hook.sh`.** Compares a `PATH`-discovered `ratchet` binary's `--version` against `.claude-plugin/plugin.json` before accepting it, fetching the matching SHA-256 verified release into `~/.ratchet/bin/<version>/<target>/ratchet` when the `PATH` binary is stale while preserving offline fallback to the `PATH` binary when `RATCHET_OFFLINE=1` or downloads fail.
+- **`justfile` `+` string concatenation and variable expansion in `ratchet conformance` (`crates/ratchet-core/src/conformance.rs`).** Expands quoted segments and variable references across `+` concatenations (such as `tier0_gates := tier0_tree_gates + " secrets-staged markers-staged"`) with depth-bounded cycle protection instead of emitting variable names, `+`, or quotes as missing gates.
+- **Matching plugin commit lookup and stale `tree` eviction in `ratchet upgrade` (`crates/ratchet-core/src/upgrade.rs`).** Resolves the installed plugin directory's commit when `--ref` is omitted and its `plugin.json` version matches the target version (falling back to the old ref only when no matching plugin commit is available), and drops any stale `tree` SHA instead of pairing an old tree with a new commit when no tree can be computed.
+- **Harness-aware upgrade instructions (`README.md`).** Documents Antigravity (`agy plugin install`) and Claude Code plugin updates alongside refreshing `~/.local/bin/ratchet` via `hooks/ratchet-hook.sh --resolve`.
+
 ## 1.0.4
 
 Patch release fixing live fleet reliability, guard, daemon, migration, telemetry, and `ratchet bite` defects surfaced across `factory-new` and `factory-old` `v1.0.x` repositories.

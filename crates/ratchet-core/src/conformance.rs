@@ -2669,8 +2669,47 @@ fn parse_justfile_recipes(justfile: &str) -> BTreeSet<String> {
     recipes
 }
 
+fn split_just_concat(expr: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    for (idx, ch) in expr.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '+' => {
+                parts.push(&expr[start..idx]);
+                start = idx + 1;
+            }
+            Some(_) | None => {}
+        }
+    }
+    parts.push(&expr[start..]);
+    parts
+}
+
+fn eval_just_expr(expr: &str, raw: &BTreeMap<String, String>, depth: usize) -> String {
+    let mut out = String::new();
+    for piece in split_just_concat(expr) {
+        let tok = piece.trim();
+        let is_quoted = tok.len() >= 2
+            && ((tok.starts_with('"') && tok.ends_with('"'))
+                || (tok.starts_with('\'') && tok.ends_with('\'')));
+        if is_quoted {
+            out.push_str(&tok[1..tok.len() - 1]);
+        } else if depth < 8
+            && let Some(val) = raw.get(tok)
+        {
+            out.push_str(&eval_just_expr(val, raw, depth + 1));
+        } else {
+            out.push_str(tok.trim_matches('"').trim_matches('\''));
+        }
+    }
+    out
+}
+
 fn parse_justfile_vars(justfile: &str) -> BTreeMap<String, String> {
-    let mut vars = BTreeMap::new();
+    let mut raw = BTreeMap::new();
     for line in justfile.lines() {
         if line.starts_with([' ', '\t', '#']) {
             continue;
@@ -2678,13 +2717,14 @@ fn parse_justfile_vars(justfile: &str) -> BTreeMap<String, String> {
         let cleaned = line.strip_prefix("export ").unwrap_or(line);
         if let Some((name, rhs)) = cleaned.split_once(":=") {
             let key = name.trim();
-            let val = rhs.trim().trim_matches('"').trim_matches('\'');
             if !key.is_empty() {
-                vars.insert(key.to_owned(), val.to_owned());
+                raw.insert(key.to_owned(), rhs.trim().to_owned());
             }
         }
     }
-    vars
+    raw.iter()
+        .map(|(k, v)| (k.clone(), eval_just_expr(v, &raw, 0)))
+        .collect()
 }
 
 fn extract_justfile_recipe_body(justfile: &str, recipe: &str) -> String {
@@ -3931,6 +3971,92 @@ jobs:
         let clean = run_conformance(&dir);
         assert!(clean.is_green(), "{}", clean.format_text());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conformance_expands_justfile_concatenated_tier_gate_vars() {
+        let vars = super::parse_justfile_vars(concat!(
+            "tier0_tree_gates := \"lint types\"\n",
+            "tier0_gates := tier0_tree_gates + ' pins' + \" extra+literal\"\n",
+            "cycle_a := cycle_b\n",
+            "cycle_b := cycle_a\n",
+        ));
+        assert_eq!(
+            vars.get("tier0_gates").map(String::as_str),
+            Some("lint types pins extra+literal")
+        );
+        assert!(vars.contains_key("cycle_a"));
+
+        let dir = temp_dir("ratchet-toml-concat");
+        write(&dir, "AGENTS.md", "load `ratchet:method`\n");
+        write(
+            &dir,
+            "justfile",
+            concat!(
+                "tier0_tree_gates := \"lint types\"\n",
+                "tier0_gates := tier0_tree_gates + \" pins\"\n",
+                "lint:\n    echo ok\n",
+                "types:\n    echo ok\n",
+                "pins:\n    echo ok\n",
+            ),
+        );
+        write(
+            &dir,
+            "ratchet.toml",
+            concat!(
+                "[project]\nname = \"demo\"\nschema_version = 1\n\n",
+                "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"just lint\"\n",
+                "[[gate]]\nname = \"types\"\ntier = \"0\"\ncommand = \"just types\"\n\n",
+                "[[guard]]\nname = \"g\"\npaths = [\"guards/**\"]\nmode = \"immutable\"\n",
+            ),
+        );
+        write(
+            &dir,
+            "quality/bites.toml",
+            concat!(
+                "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+                "[[bite]]\ngate = \"types\"\nname = \"b2\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+            ),
+        );
+        let missing_pins = run_conformance(&dir);
+        assert!(
+            missing_pins
+                .findings
+                .iter()
+                .any(|f| f.problem.contains("gate 'pins'"))
+        );
+        for bogus in ["tier0_tree_gates", "+", "\""] {
+            assert!(
+                !missing_pins
+                    .findings
+                    .iter()
+                    .any(|f| f.problem.contains(bogus))
+            );
+        }
+
+        write(
+            &dir,
+            "ratchet.toml",
+            concat!(
+                "[project]\nname = \"demo\"\nschema_version = 1\n\n",
+                "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"just lint\"\n",
+                "[[gate]]\nname = \"types\"\ntier = \"0\"\ncommand = \"just types\"\n",
+                "[[gate]]\nname = \"pins\"\ntier = \"0\"\ncommand = \"just pins\"\n\n",
+                "[[guard]]\nname = \"g\"\npaths = [\"guards/**\"]\nmode = \"immutable\"\n",
+            ),
+        );
+        write(
+            &dir,
+            "quality/bites.toml",
+            concat!(
+                "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+                "[[bite]]\ngate = \"types\"\nname = \"b2\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+                "[[bite]]\ngate = \"pins\"\nname = \"b3\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+            ),
+        );
+        let report = run_conformance(&dir);
+        assert!(report.is_green(), "{}", report.format_text());
         let _ = fs::remove_dir_all(&dir);
     }
 }
