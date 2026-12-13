@@ -274,7 +274,9 @@ pub fn run_upgrade(root: &Path, options: &UpgradeOptions) -> Result<UpgradeRepor
     if let Some(text) = &binding_text
         && let Some(target_ref) = &new_ref
     {
-        let updated = rewrite_binding_pin(text, &new_version, target_ref);
+        let tree = computed_plugin_tree(root, target_ref);
+        let updated =
+            rewrite_binding_pin_with_tree(text, &new_version, target_ref, tree.as_deref());
         if updated != *text {
             fixed_pin_paths.push(String::from(BINDING_REL));
             changes.push(UpgradeChange {
@@ -472,15 +474,35 @@ pub fn rewrite_ratchet_toml_version(text: &str, new_version: &str) -> String {
     joined
 }
 
+fn computed_plugin_tree(root: &Path, target_ref: &str) -> Option<String> {
+    let plugin_dir = crate::pipeline::records::resolve_plugin_dir(root)?;
+    let (file_commit, git_commit) = crate::pipeline::records::plugin_commits(&plugin_dir);
+    let matches_ref =
+        file_commit.as_deref() == Some(target_ref) || git_commit.as_deref() == Some(target_ref);
+    matches_ref
+        .then(|| crate::pipeline::records::plugin_tree_id(&plugin_dir))
+        .flatten()
+}
+
 #[must_use]
 pub fn rewrite_binding_pin(text: &str, new_version: &str, new_ref: &str) -> String {
+    rewrite_binding_pin_with_tree(text, new_version, new_ref, None)
+}
+
+#[must_use]
+pub fn rewrite_binding_pin_with_tree(
+    text: &str,
+    new_version: &str,
+    new_ref: &str,
+    computed_tree: Option<&str>,
+) -> String {
     let existing = parse_plugin_pin(text);
-    let new_line = match existing {
-        Some(pin) if pin.commit == new_ref && pin.tree.is_some() => format!(
-            "- Ratchet plugin: {new_version} at {new_ref} tree {}",
-            pin.tree.unwrap_or_default()
-        ),
-        _ => format!("- Ratchet plugin: {new_version} at {new_ref}"),
+    let tree = computed_tree
+        .map(str::to_owned)
+        .or_else(|| existing.and_then(|pin| pin.tree));
+    let new_line = match tree {
+        Some(t) => format!("- Ratchet plugin: {new_version} at {new_ref} tree {t}"),
+        None => format!("- Ratchet plugin: {new_version} at {new_ref}"),
     };
     let mut replaced = false;
     let mut out: Vec<String> = Vec::new();
@@ -1025,5 +1047,44 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn upgrade_preserves_and_computes_plugin_tree() {
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert!(
+            rewrite_binding_pin(
+                &format!("## Runner\n\n- Ratchet plugin: 0.1.0 at {sha} tree {sha}\n"),
+                "0.2.0",
+                sha2
+            )
+            .contains(&format!("0.2.0 at {sha2} tree {sha}"))
+        );
+        assert!(
+            super::rewrite_binding_pin_with_tree(
+                &format!("## Runner\n\n- Ratchet plugin: 0.1.0 at {sha}\n"),
+                "0.2.0",
+                sha2,
+                Some(sha2),
+            )
+            .contains(&format!("0.2.0 at {sha2} tree {sha2}"))
+        );
+        let plug_repo = temp_dir("plug-tree");
+        let plug_src = plug_repo.join("plugin");
+        let _ = fs::create_dir_all(plug_src.join(".claude-plugin"));
+        let _ = fs::write(plug_src.join(".claude-plugin/commit"), format!("{sha2}\n"));
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&plug_repo)
+            .args(["init", "-q", "-b", "main"])
+            .output();
+        let _ = fs::write(
+            plug_repo.join(".git/ratchet-plugin"),
+            format!("{}\n", plug_src.display()),
+        );
+        assert!(super::computed_plugin_tree(&plug_repo, sha2).is_some());
+        assert!(super::computed_plugin_tree(&plug_repo, sha).is_none());
+        let _ = fs::remove_dir_all(&plug_repo);
     }
 }

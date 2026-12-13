@@ -7,11 +7,12 @@ use super::common::{
     GateOutcome, SimpleDate, default_branches, format_json_pretty, glob_match, read_text_file,
 };
 use super::{
-    BUILTIN_GATES, ChangeSizeOptions, CommitsOptions, DiffGateOptions, FlagsOptions,
-    GuardDiffOptions, LoweredOptions, SettingsMode, SnapshotMode, SnapshotsOptions,
-    extract_subject, run_change_size, run_comments, run_commits, run_flags, run_guard_diff,
-    run_hooks_install, run_hooks_installed, run_markers, run_pins, run_prose, run_ratchet_lowered,
-    run_settings, run_snapshots, run_suppressions, subject_faults,
+    BUILTIN_GATES, ChangeSizeOptions, CommentsRecordsOptions, CommitsOptions, DiffGateOptions,
+    FlagsOptions, GuardDiffOptions, LoweredOptions, SettingsMode, SnapshotMode, SnapshotsOptions,
+    comments_listed_files, extract_subject, run_change_size, run_comments, run_comments_files,
+    run_comments_records, run_commits, run_flags, run_guard_diff, run_hooks_install,
+    run_hooks_installed, run_markers, run_pins, run_prose, run_ratchet_lowered, run_settings,
+    run_snapshots, run_suppressions, subject_faults,
 };
 use crate::JsonValue;
 
@@ -1622,5 +1623,206 @@ fn final_edge_cases_for_flags_guard_diff_and_suppressions() {
     );
     write_file(&dir, "Dockerfile", "\nFROM alpine@sha256:abcd\n");
     assert!(!run_pins(&dir).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn comments_files_table_and_lister_records_evaluation() {
+    let dir = temp_repo("comments-lister");
+    init_repo(&dir);
+    let sha = "e".repeat(40);
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "\
+## Gates
+- Application types: `library`
+
+## Architecture
+- Published interface: `src/pub/**`
+
+## Suppressions
+| Kind | Pattern |
+| --- | --- |
+| custom | `MY_CUSTOM_SUPP` |
+
+## Comments
+| Files | Comments |
+| --- | --- |
+| plain-no-backticks | listed |
+| `uv.lock` | none: generated lockfile |
+| `**/*.json` | none: JSON |
+| `src/**/*.py` | listed |
+| `.github/workflows/*.yml` | listed |
+",
+    );
+    write_file(&dir, "uv.lock", "lock = 1\n");
+    write_file(&dir, "data.json", "{}\n");
+    write_file(&dir, "README.md", "# hi\n");
+    write_file(&dir, "docs/features/x/verdict.json", "{}\n");
+    let _ = fs::write(dir.join("src/bin.py"), [0_u8, 1, 2]);
+    write_file(&dir, "src/keep.py", "#!/usr/bin/env python3\nx = 1\n");
+    write_file(&dir, "src/pub/api.py", "\"\"\"public api\"\"\"\n");
+    write_file(
+        &dir,
+        "src/internal.py",
+        "x = 1 # MY_CUSTOM_SUPP\ny = 2 # noqa: E501\nz = 3 # prose comment\n",
+    );
+    write_file(
+        &dir,
+        ".github/workflows/ci.yml",
+        &format!("steps:\n  - uses: actions/checkout@{sha} # v5\n"),
+    );
+    write_file(
+        &dir,
+        "quality/owed.toml",
+        "[[owed]]\nrule = \"comments\"\npath = \"src/internal.py\"\nproblem = \"owed prose\"\nsince = \"1.0.0\"\n",
+    );
+    commit_all(&dir, "feat(core): seed comments");
+
+    // --files honors ## Comments table: includes listed .py and workflow, excludes uv.lock/json/md/binary
+    let listed = comments_listed_files(&dir);
+    assert!(listed.contains(&String::from("src/keep.py")));
+    assert!(listed.contains(&String::from("src/internal.py")));
+    assert!(!listed.contains(&String::from("uv.lock")));
+    assert!(!listed.contains(&String::from("data.json")));
+    assert!(!listed.contains(&String::from("README.md")));
+    assert!(!listed.contains(&String::from("src/bin.py")));
+
+    // Positional files scan directly (including non-existent file skipped cleanly)
+    assert!(
+        !run_comments_files(
+            &dir,
+            &[String::from("src/internal.py"), String::from("missing.py")],
+            None
+        )
+        .passed
+    );
+    assert_eq!(
+        super::prose::parse_grep_matched_lines("a.py\x0012\0x\nmalformed\n").len(),
+        1
+    );
+
+    // Malformed / line-0 / unexpected path refusals
+    assert!(!run_comments_records(&dir, "bad_line\n", &CommentsRecordsOptions::default()).passed);
+    assert!(
+        !run_comments_records(
+            &dir,
+            "src/keep.py\t0\tcomment\tx\n",
+            &CommentsRecordsOptions::default()
+        )
+        .passed
+    );
+    assert!(
+        !run_comments_records(
+            &dir,
+            "src/other.py\t1\tcomment\tx\n",
+            &CommentsRecordsOptions {
+                base: None,
+                changed: false,
+                paths: vec![String::from("src/keep.py")],
+            }
+        )
+        .passed
+    );
+
+    // Allowed records: published doc, shebang, pinned uses, suppression pattern, directive, owed comment
+    let ok_input = "\n\
+src/pub/api.py\t1\tdoc\tpublic api\n\
+src/keep.py\t1\tcomment\t#!/usr/bin/env python3\n\
+.github/workflows/ci.yml\t2\tcomment\tv5\n\
+src/internal.py\t1\tcomment\tMY_CUSTOM_SUPP\n\
+src/internal.py\t2\tcomment\tnoqa: E501\n\
+src/internal.py\t3\tcomment\towed prose\n\
+";
+    assert!(run_comments_records(&dir, ok_input, &CommentsRecordsOptions::default()).passed);
+
+    // Violations: doc outside published interface + prose comment
+    let bad_input = "\
+src/internal.py\t1\tdoc\tinternal docstring\n\
+src/internal.py\t3\tcomment\tprose comment\n\
+";
+    let bad = run_comments_records(&dir, bad_input, &CommentsRecordsOptions::default());
+    assert!(!bad.passed);
+    let bad_txt = bad.format_text();
+    assert!(bad_txt.contains("doc comment outside the published interface"));
+    assert!(bad_txt.contains("a comment no tool reads"));
+    assert!(bad_txt.contains("comments: red"));
+
+    // --changed filters out unchanged files
+    write_file(&dir, "src/untracked_new.py", "a = 1\n");
+    let changed_skip = run_comments_records(
+        &dir,
+        "src/internal.py\t3\tcomment\tprose comment\n",
+        &CommentsRecordsOptions {
+            base: Some(String::from("HEAD")),
+            changed: true,
+            paths: Vec::new(),
+        },
+    );
+    assert!(changed_skip.passed);
+
+    // Non-library binding rejects all doc comments + missing published interface
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Gates\n- Application types: `cli`\n\n## Architecture\n- Published interface: none: not a library\n",
+    );
+    assert!(
+        !run_comments_records(
+            &dir,
+            "src/pub/api.py\t1\tdoc\tpublic api\n",
+            &CommentsRecordsOptions::default()
+        )
+        .passed
+    );
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Gates\n- Application types: `library`\n\n## Architecture\n- Published interface: none: not a library\n",
+    );
+    assert!(
+        !run_comments_records(
+            &dir,
+            "src/pub/api.py\t1\tdoc\tpublic api\n",
+            &CommentsRecordsOptions::default()
+        )
+        .passed
+    );
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Gates\n- Application types: `library`\n\n## Architecture\n\n## Comments\nNo table here.\n\n## Suppressions\nNo table here.\n",
+    );
+    assert_ne!(comments_listed_files(&dir).len(), 0);
+    assert!(
+        !run_comments_records(
+            &dir,
+            "src/pub/api.py\t1\tdoc\tpublic api\n",
+            &CommentsRecordsOptions::default()
+        )
+        .passed
+    );
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n| Kind | Pattern |\n| --- | --- |\n| none | `NEVER_MATCHES_ANYTHING_XYZ` |\n",
+    );
+    assert!(
+        !run_comments_records(
+            &dir,
+            "src/internal.py\t3\tcomment\tprose comment\n",
+            &CommentsRecordsOptions::default()
+        )
+        .passed
+    );
+    let nogit = temp_repo("comments-nogit");
+    write_file(&nogit, "plain.py", "x = 1\n");
+    assert_eq!(
+        comments_listed_files(&nogit),
+        vec![String::from("plain.py")]
+    );
+    let _ = fs::remove_dir_all(&nogit);
+
     let _ = fs::remove_dir_all(&dir);
 }

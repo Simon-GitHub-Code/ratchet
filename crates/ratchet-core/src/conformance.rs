@@ -1623,11 +1623,12 @@ fn check_ci_workflow(text: &str, is_full_binding: bool, findings: &mut Vec<Confo
         ));
     }
     let is_reusable = is_reusable_caller("ci.yml", text);
-    if is_full_binding && !is_reusable && !text.contains("ci_jobs.py") {
+    if is_full_binding && !is_reusable && !text.contains("ci_jobs.py") && !text.contains("ci jobs")
+    {
         findings.push(ConformanceFinding::new(
             "workflows",
             &path,
-            "neither calls reusable-ci.yml nor runs `ci_jobs.py`",
+            "neither calls reusable-ci.yml nor runs `ratchet ci jobs` / `ci_jobs.py`",
         ));
     }
     check_pinned_action_shas(&path, text, findings);
@@ -1636,20 +1637,19 @@ fn check_ci_workflow(text: &str, is_full_binding: bool, findings: &mut Vec<Confo
 fn check_deep_workflow(text: &str, findings: &mut Vec<ConformanceFinding>) {
     let path = format!("{WORKFLOWS_DIR}/deep.yml");
     if !is_reusable_caller("deep.yml", text) {
-        for (marker, why) in [
-            ("ci_jobs.py", "runs `ci_jobs.py` for tier 2 jobs"),
-            (
-                "cancel-in-progress: false",
-                "lets a started deep run finish",
-            ),
-        ] {
-            if !text.contains(marker) {
-                findings.push(ConformanceFinding::new(
-                    "workflows",
-                    &path,
-                    format!("missing `{marker}` ({why})"),
-                ));
-            }
+        if !text.contains("ci_jobs.py") && !text.contains("ci jobs") {
+            findings.push(ConformanceFinding::new(
+                "workflows",
+                &path,
+                "missing `ci jobs` / `ci_jobs.py` (runs `ratchet ci jobs` for tier 2 jobs)",
+            ));
+        }
+        if !text.contains("cancel-in-progress: false") {
+            findings.push(ConformanceFinding::new(
+                "workflows",
+                &path,
+                "missing `cancel-in-progress: false` (lets a started deep run finish)",
+            ));
         }
     }
     check_pinned_action_shas(&path, text, findings);
@@ -1658,36 +1658,40 @@ fn check_deep_workflow(text: &str, findings: &mut Vec<ConformanceFinding>) {
 fn check_merge_workflow(text: &str, findings: &mut Vec<ConformanceFinding>) {
     let path = format!("{WORKFLOWS_DIR}/merge.yml");
     let reusable = is_reusable_caller("merge.yml", text);
-    let required: &[(&str, &str)] = if reusable {
-        &[
-            ("workflow_run:", "runs after ci/deep"),
-            ("workflows: [ci, deep]", "watches both ci and deep"),
-            ("workflow_dispatch:", "allows deep to wake merge"),
-            ("issues: write", "may close linked issues"),
-            ("contents: write", "may merge approved PRs"),
-            ("pull-requests: write", "may comment verdict on PRs"),
-            ("actions: write", "may dispatch deep workflow"),
-        ]
-    } else {
-        &[
-            ("workflow_run:", "runs after ci/deep"),
-            ("workflows: [ci, deep]", "watches both ci and deep"),
-            ("workflow_dispatch:", "allows deep to wake merge"),
-            ("merge_ready.py", "asks the merge judge"),
-            ("forge_runs.py", "identifies counted ci/deep runs"),
-            ("issues: write", "may close linked issues"),
-            ("contents: write", "may merge approved PRs"),
-            ("pull-requests: write", "may comment verdict on PRs"),
-            ("actions: write", "may dispatch deep workflow"),
-        ]
-    };
-    for &(marker, why) in required {
+    let common: &[(&str, &str)] = &[
+        ("workflow_run:", "runs after ci/deep"),
+        ("workflows: [ci, deep]", "watches both ci and deep"),
+        ("workflow_dispatch:", "allows deep to wake merge"),
+        ("issues: write", "may close linked issues"),
+        ("contents: write", "may merge approved PRs"),
+        ("pull-requests: write", "may comment verdict on PRs"),
+        ("actions: write", "may dispatch deep workflow"),
+    ];
+    for &(marker, why) in common {
         if !text.contains(marker) {
             findings.push(ConformanceFinding::new(
                 "merge_workflow",
                 &path,
                 format!("missing `{marker}` ({why})"),
             ));
+        }
+    }
+    if !reusable {
+        for &(primary, legacy, why) in &[
+            ("merge-ready", "merge_ready.py", "asks the merge judge"),
+            (
+                "ci forge-runs",
+                "forge_runs.py",
+                "identifies counted ci/deep runs",
+            ),
+        ] {
+            if !text.contains(primary) && !text.contains(legacy) {
+                findings.push(ConformanceFinding::new(
+                    "merge_workflow",
+                    &path,
+                    format!("missing `{primary}` / `{legacy}` ({why})"),
+                ));
+            }
         }
     }
     check_pinned_action_shas(&path, text, findings);
@@ -2695,7 +2699,11 @@ fn find_unsafe_timeouts(justfile: &str) -> Vec<(String, String)> {
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.contains("timed.py") {
+        if trimmed.starts_with('#')
+            || trimmed.contains("timed.py")
+            || trimmed.contains("ratchet timed")
+            || trimmed.contains(" timed ")
+        {
             continue;
         }
         let has_timeout_cmd = trimmed.split_whitespace().any(|w| w == "timeout");
@@ -3728,5 +3736,32 @@ jobs:
         let vars = super::parse_justfile_vars(":= empty\nfoo := bar\n");
         assert_eq!(vars.get("foo").map(String::as_str), Some("bar"));
         assert_eq!(vars.len(), 1);
+
+        let mut ci_f = Vec::new();
+        super::check_ci_workflow(
+            "concurrency:\npermissions:\nsteps:\n  - run: ratchet ci jobs --tier 1\n",
+            true,
+            &mut ci_f,
+        );
+        assert_eq!(ci_f.len(), 0);
+
+        let mut deep_f = Vec::new();
+        super::check_deep_workflow(
+            "concurrency:\n  cancel-in-progress: false\nsteps:\n  - run: ratchet ci jobs --tier 2\n",
+            &mut deep_f,
+        );
+        assert_eq!(deep_f.len(), 0);
+
+        let mut merge_f = Vec::new();
+        super::check_merge_workflow(
+            "on:\n  workflow_run:\n    workflows: [ci, deep]\n  workflow_dispatch:\npermissions:\n  issues: write\n  contents: write\n  pull-requests: write\n  actions: write\nsteps:\n  - run: ratchet merge-ready\n  - run: ratchet ci forge-runs\n",
+            &mut merge_f,
+        );
+        assert_eq!(merge_f.len(), 0);
+
+        let safe_timeouts = super::find_unsafe_timeouts(
+            "a:\n    ratchet timed 30 -- timeout 5 cmd\nb:\n    $RATCHET_BIN timed 30 -- timeout 5 cmd\n",
+        );
+        assert_eq!(safe_timeouts.len(), 0);
     }
 }

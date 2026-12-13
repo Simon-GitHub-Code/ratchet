@@ -1,12 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 
 use super::common::{
-    GateOutcome, base_commit, changed_paths, git_raw, git_show, glob_match, read_text_file,
+    BINDING_PATH, GateOutcome, base_commit, changed_paths, extract_backticks, git_raw, git_show,
+    glob_match, markdown_bullets, markdown_section, markdown_tables, matches_any, read_text_file,
     split_nul, tracked_paths,
 };
 use super::markers::DiffGateOptions;
 use super::pins::is_pinned_workflow_uses_line;
+use crate::owed;
 
 pub const GLOSSARY_FILE: &str = "GLOSSARY.md";
 const ALLOW_MARKER: &str = "glossary: allow";
@@ -570,5 +574,352 @@ pub fn run_comments(root: &Path, options: &DiffGateOptions) -> GateOutcome {
             }
         }
     }
+    GateOutcome::report("comments", problems, base.as_deref())
+}
+
+const COMMENTS_SECTION: &str = "## Comments";
+const ARCHITECTURE_SECTION: &str = "## Architecture";
+const GATES_SECTION: &str = "## Gates";
+const SUPPRESSIONS_SECTION: &str = "## Suppressions";
+const COMMENTS_SNIFF_BYTES: usize = 8000;
+
+fn is_judgeable_comment_file(root: &Path, path: &str) -> bool {
+    if Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+        || glob_match(path, "docs/features/**/verdict.json")
+    {
+        return false;
+    }
+    fs::File::open(root.join(path))
+        .and_then(|mut file| {
+            let mut buf = [0_u8; COMMENTS_SNIFF_BYTES];
+            file.read(&mut buf).map(|n| !buf[..n].contains(&0))
+        })
+        .unwrap_or(false)
+}
+
+fn parse_comments_table(binding: &str) -> Vec<(Vec<String>, bool)> {
+    let Some(section) = markdown_section(binding, COMMENTS_SECTION) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    if let Some(table) = markdown_tables(&section).into_iter().find(|t| {
+        t.header.len() >= 2
+            && t.header[0].trim().eq_ignore_ascii_case("files")
+            && t.header[1].trim().eq_ignore_ascii_case("comments")
+    }) {
+        for row in table.rows {
+            let globs = extract_backticks(&row[0]);
+            if globs.is_empty() {
+                continue;
+            }
+            let is_listed = row[1].trim().trim_matches('`').trim() == "listed";
+            rows.push((globs, is_listed));
+        }
+    }
+    rows
+}
+
+#[must_use]
+pub fn comments_listed_files(root: &Path) -> Vec<String> {
+    let candidates: Vec<String> = git_raw(
+        root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+            ":/",
+        ],
+    )
+    .map_or_else(
+        || crate::triggers::list_tracked_files(root),
+        |raw| {
+            let set: BTreeSet<String> = split_nul(&raw).into_iter().collect();
+            set.into_iter().collect()
+        },
+    );
+
+    let binding = read_text_file(&root.join(BINDING_PATH)).unwrap_or_default();
+    let table_rows = parse_comments_table(&binding);
+    let mut out = Vec::new();
+    for path in candidates {
+        if !is_judgeable_comment_file(root, &path) {
+            continue;
+        }
+        if table_rows.is_empty() {
+            out.push(path);
+            continue;
+        }
+        if let Some((_, is_listed)) = table_rows
+            .iter()
+            .find(|(globs, _)| matches_any(&path, globs))
+            && *is_listed
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn run_comments_files(
+    root: &Path,
+    paths: &[String],
+    explicit_base: Option<&str>,
+) -> GateOutcome {
+    let base = base_commit(root, explicit_base);
+    let mut problems = Vec::new();
+    for path in paths {
+        if let Some(text) = read_text_file(&root.join(path)) {
+            problems.extend(scan_file_comments(path, &text));
+        }
+    }
+    GateOutcome::report("comments", problems, base.as_deref())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CommentsRecordsOptions {
+    pub base: Option<String>,
+    pub changed: bool,
+    pub paths: Vec<String>,
+}
+
+fn published_interface_globs(binding: &str) -> Vec<String> {
+    let gates_bullets = markdown_section(binding, GATES_SECTION)
+        .map(|s| markdown_bullets(&s))
+        .unwrap_or_default();
+    let is_library = gates_bullets
+        .get("Application types")
+        .is_some_and(|v| extract_backticks(v).iter().any(|t| t == "library"));
+    if !is_library {
+        return Vec::new();
+    }
+    let arch_bullets = markdown_section(binding, ARCHITECTURE_SECTION)
+        .map(|s| markdown_bullets(&s))
+        .unwrap_or_default();
+    let Some(val) = arch_bullets.get("Published interface") else {
+        return Vec::new();
+    };
+    if val.trim().trim_matches('`').trim() == "none: not a library" {
+        return Vec::new();
+    }
+    extract_backticks(val)
+}
+
+fn binding_suppression_patterns(binding: &str) -> Vec<String> {
+    let Some(section) = markdown_section(binding, SUPPRESSIONS_SECTION) else {
+        return Vec::new();
+    };
+    let mut patterns = Vec::new();
+    if let Some(table) = markdown_tables(&section).into_iter().find(|t| {
+        t.header.len() >= 2
+            && t.header[0].trim().eq_ignore_ascii_case("kind")
+            && t.header[1].trim().eq_ignore_ascii_case("pattern")
+    }) {
+        for row in table.rows {
+            for pat in extract_backticks(&row[1]) {
+                patterns.push(pat);
+            }
+        }
+    }
+    patterns
+}
+
+pub(super) fn parse_grep_matched_lines(out: &str) -> BTreeSet<(String, usize)> {
+    let mut matched = BTreeSet::new();
+    for line in out.lines() {
+        let mut parts = line.splitn(3, '\0');
+        if let (Some(p), Some(num)) = (parts.next(), parts.next())
+            && let Ok(n) = num.parse::<usize>()
+        {
+            matched.insert((p.to_owned(), n));
+        }
+    }
+    matched
+}
+
+fn suppression_matched_lines(
+    root: &Path,
+    paths: &[String],
+    patterns: &[String],
+) -> BTreeSet<(String, usize)> {
+    if paths.is_empty() || patterns.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut args: Vec<String> = vec![
+        String::from("grep"),
+        String::from("--no-index"),
+        String::from("-I"),
+        String::from("-n"),
+        String::from("-z"),
+        String::from("-E"),
+    ];
+    for pat in patterns {
+        args.push(String::from("-e"));
+        args.push(pat.clone());
+    }
+    args.push(String::from("--"));
+    args.extend(paths.iter().cloned());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    git_raw(root, &arg_refs).map_or_else(BTreeSet::new, |out| parse_grep_matched_lines(&out))
+}
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn run_comments_records(
+    root: &Path,
+    lister_output: &str,
+    options: &CommentsRecordsOptions,
+) -> GateOutcome {
+    let base = base_commit(root, options.base.as_deref());
+    let explicit_set: BTreeSet<&str> = options.paths.iter().map(String::as_str).collect();
+    let changed_set: Option<BTreeSet<String>> = if options.changed {
+        base.as_deref().map(|rev| {
+            let mut set: BTreeSet<String> = changed_paths(root, rev).into_iter().collect();
+            let untracked = git_raw(
+                root,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "--full-name",
+                    "-z",
+                    ":/",
+                ],
+            )
+            .unwrap_or_default();
+            set.extend(split_nul(&untracked));
+            set
+        })
+    } else {
+        None
+    };
+
+    let mut records: Vec<(String, usize, String, String)> = Vec::new();
+    for raw_line in lister_output.lines() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = raw_line.splitn(4, '\t').collect();
+        if fields.len() != 4
+            || !matches!(fields[2], "comment" | "doc")
+            || fields[1].parse::<usize>().is_err_and(|_| true)
+        {
+            return GateOutcome::report(
+                "comments",
+                vec![format!(
+                    "comments: refused: the lister prints a line that is not a record of path, line, kind and text: '{}'",
+                    raw_line.chars().take(80).collect::<String>()
+                )],
+                base.as_deref(),
+            );
+        }
+        let line_no = fields[1].parse::<usize>().unwrap_or(0);
+        if line_no == 0 {
+            return GateOutcome::report(
+                "comments",
+                vec![format!(
+                    "comments: refused: the lister reports line 0 of {}",
+                    fields[0]
+                )],
+                base.as_deref(),
+            );
+        }
+        let path = fields[0];
+        if !explicit_set.is_empty() && !explicit_set.contains(path) {
+            return GateOutcome::report(
+                "comments",
+                vec![format!(
+                    "comments: refused: the lister reports {path}, a file it was not given"
+                )],
+                base.as_deref(),
+            );
+        }
+        if let Some(ref cset) = changed_set
+            && !cset.contains(path)
+        {
+            continue;
+        }
+        records.push((
+            path.to_owned(),
+            line_no,
+            fields[2].to_owned(),
+            fields[3].to_owned(),
+        ));
+    }
+
+    let binding = read_text_file(&root.join(BINDING_PATH)).unwrap_or_default();
+    let published_globs = published_interface_globs(&binding);
+    let supp_patterns = binding_suppression_patterns(&binding);
+    let unique_paths: Vec<String> = records
+        .iter()
+        .map(|(p, _, _, _)| p.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let supp_lines = suppression_matched_lines(root, &unique_paths, &supp_patterns);
+    let mut file_lines: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut candidates: Vec<(owed::OwedKey, String)> = Vec::new();
+
+    for (path, line_no, kind, text) in records {
+        let trimmed = text.trim();
+        if kind == "doc" {
+            if matches_any(&path, &published_globs) {
+                continue;
+            }
+            let msg = format!(
+                "{path}:{line_no}: a doc comment outside the published interface of a library: '{trimmed}'"
+            );
+            candidates.push((
+                (String::from(owed::COMMENTS_RULE), path, trimmed.to_owned()),
+                msg,
+            ));
+            continue;
+        }
+        if supp_lines.contains(&(path.clone(), line_no)) {
+            continue;
+        }
+        let lines = file_lines.entry(path.clone()).or_insert_with(|| {
+            read_text_file(&root.join(&path))
+                .map(|s| s.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        });
+        let full_line = lines.get(line_no - 1).map_or("", String::as_str);
+        if (line_no == 1 && (trimmed.starts_with("#!") || full_line.starts_with("#!")))
+            || is_pinned_workflow_uses_line(&path, full_line)
+        {
+            continue;
+        }
+        let body = trimmed.trim_start_matches(['#', '/']).trim_start();
+        let lower = body.to_ascii_lowercase();
+        if HASH_DIRECTIVES.iter().any(|d| lower.starts_with(d))
+            || SLASH_DIRECTIVES.iter().any(|d| lower.starts_with(d))
+        {
+            continue;
+        }
+        let msg = format!("{path}:{line_no}: a comment no tool reads: '{trimmed}'");
+        candidates.push((
+            (String::from(owed::COMMENTS_RULE), path, trimmed.to_owned()),
+            msg,
+        ));
+    }
+
+    let ledger = owed::read_ledger(root);
+    let comment_entries: Vec<_> = ledger
+        .entries
+        .into_iter()
+        .filter(|e| e.rule == owed::COMMENTS_RULE)
+        .collect();
+    let keys: Vec<owed::OwedKey> = candidates.iter().map(|(k, _)| k.clone()).collect();
+    let (hits, _) = owed::excuse_keys(&keys, &comment_entries);
+    let problems: Vec<String> = candidates
+        .into_iter()
+        .zip(hits)
+        .filter_map(|((_, msg), excused)| (!excused).then_some(msg))
+        .collect();
     GateOutcome::report("comments", problems, base.as_deref())
 }

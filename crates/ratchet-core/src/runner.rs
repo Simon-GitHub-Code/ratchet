@@ -3,6 +3,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::attest::{
@@ -283,6 +285,331 @@ pub fn run_gates(
         total_ms,
         results,
         ceiling_warnings,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParallelRecipeOptions {
+    pub runner: String,
+    pub recipes: Vec<String>,
+    pub jobs: usize,
+    pub first: Vec<String>,
+    pub serial_groups: Vec<Vec<String>>,
+    pub alone: Vec<String>,
+    pub wide: Vec<String>,
+    pub fail_fast: bool,
+    pub partial: bool,
+    pub budget: Option<String>,
+    pub report: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParallelRecipeOutcome {
+    pub passed: bool,
+    pub stdout: String,
+    pub results: Vec<GateRunResult>,
+}
+
+fn run_one_recipe(
+    root: &Path,
+    runner_words: &[String],
+    recipe: &str,
+    wide_jobs: Option<usize>,
+) -> GateRunResult {
+    let mut parts: Vec<String> = runner_words.to_vec();
+    parts.extend(recipe.split_whitespace().map(str::to_owned));
+    let command_str = parts.join(" ");
+    let start = Instant::now();
+    let Some((prog, args)) = parts.split_first() else {
+        return GateRunResult {
+            name: recipe.to_owned(),
+            tier: String::new(),
+            command: command_str,
+            passed: false,
+            exit_code: 127,
+            duration_ms: 0,
+            over_ceiling: false,
+            stdout: String::new(),
+            stderr: String::from("empty runner command"),
+        };
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(args).current_dir(root);
+    if let Some(j) = wide_jobs {
+        cmd.env("RATCHET_JOBS", j.to_string());
+    }
+    let out = cmd.output();
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match out {
+        Ok(o) => {
+            let exit_code = o.status.code().unwrap_or(1);
+            GateRunResult {
+                name: recipe.to_owned(),
+                tier: String::new(),
+                command: command_str,
+                passed: exit_code == 0,
+                exit_code,
+                duration_ms,
+                over_ceiling: false,
+                stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+            }
+        }
+        Err(err) => GateRunResult {
+            name: recipe.to_owned(),
+            tier: String::new(),
+            command: command_str,
+            passed: false,
+            exit_code: 127,
+            duration_ms,
+            over_ceiling: false,
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
+    }
+}
+
+fn build_phase_units(recipes: &[String], serial_groups: &[Vec<String>]) -> Vec<Vec<String>> {
+    let phase_set: BTreeSet<&str> = recipes.iter().map(String::as_str).collect();
+    let mut group_of: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, group) in serial_groups.iter().enumerate() {
+        for member in group {
+            if phase_set.contains(member.as_str()) {
+                group_of.entry(member.as_str()).or_insert(idx);
+            }
+        }
+    }
+    let mut emitted_groups = BTreeSet::new();
+    let mut units = Vec::new();
+    for recipe in recipes {
+        if let Some(&gidx) = group_of.get(recipe.as_str()) {
+            if emitted_groups.insert(gidx) {
+                let members: Vec<String> = serial_groups[gidx]
+                    .iter()
+                    .filter(|m| phase_set.contains(m.as_str()))
+                    .cloned()
+                    .collect();
+                units.push(members);
+            }
+        } else {
+            units.push(vec![recipe.clone()]);
+        }
+    }
+    units
+}
+
+fn run_phase_units(
+    root: &Path,
+    runner_words: &[String],
+    units: &[Vec<String>],
+    jobs: usize,
+    wide_set: &BTreeSet<&str>,
+    fail_fast: bool,
+) -> Vec<GateRunResult> {
+    if units.is_empty() {
+        return Vec::new();
+    }
+    let wide_count = units
+        .iter()
+        .filter(|u| u.iter().any(|r| wide_set.contains(r.as_str())))
+        .count();
+    let wide_share = if wide_count > 0 {
+        (jobs / wide_count.min(jobs).max(1)).max(1)
+    } else {
+        jobs
+    };
+    let next_idx = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let (next_ref, stopped_ref) = (&next_idx, &stopped);
+    let (tx, rx) = mpsc::channel();
+    let workers = jobs.max(1).min(units.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let worker_tx = tx.clone();
+            scope.spawn(move || {
+                loop {
+                    if fail_fast && stopped_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= units.len() {
+                        break;
+                    }
+                    for recipe in &units[idx] {
+                        if fail_fast && stopped_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let wj = wide_set.contains(recipe.as_str()).then_some(wide_share);
+                        let res = run_one_recipe(root, runner_words, recipe, wj);
+                        if !res.passed {
+                            stopped_ref.store(true, Ordering::Relaxed);
+                        }
+                        let _ = worker_tx.send(res);
+                    }
+                }
+            });
+        }
+    });
+    drop(tx);
+    rx.into_iter().collect()
+}
+
+#[must_use]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> ParallelRecipeOutcome {
+    let wall_start = Instant::now();
+    let runner_words: Vec<String> = opts.runner.split_whitespace().map(str::to_owned).collect();
+    let jobs = opts.jobs.max(1);
+    let first_set: BTreeSet<&str> = opts.first.iter().map(String::as_str).collect();
+    let alone_set: BTreeSet<&str> = opts.alone.iter().map(String::as_str).collect();
+    let wide_set: BTreeSet<&str> = opts.wide.iter().map(String::as_str).collect();
+
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for recipe in &opts.recipes {
+        if seen.insert(recipe.clone()) {
+            ordered.push(recipe.clone());
+        }
+    }
+
+    let mut alone_recipes = Vec::new();
+    let mut first_recipes = Vec::new();
+    let mut rest_recipes = Vec::new();
+    for recipe in &ordered {
+        if alone_set.contains(recipe.as_str()) {
+            alone_recipes.push(recipe.clone());
+        } else if first_set.contains(recipe.as_str()) {
+            first_recipes.push(recipe.clone());
+        } else {
+            rest_recipes.push(recipe.clone());
+        }
+    }
+
+    let mut all_results = Vec::new();
+    let first_units = build_phase_units(&first_recipes, &opts.serial_groups);
+    let first_res = run_phase_units(
+        root,
+        &runner_words,
+        &first_units,
+        jobs,
+        &wide_set,
+        opts.fail_fast,
+    );
+    let first_failed = first_res.iter().any(|r| !r.passed);
+    all_results.extend(first_res);
+
+    if !first_failed {
+        let rest_units = build_phase_units(&rest_recipes, &opts.serial_groups);
+        let rest_res = run_phase_units(
+            root,
+            &runner_words,
+            &rest_units,
+            jobs,
+            &wide_set,
+            opts.fail_fast,
+        );
+        all_results.extend(rest_res);
+    }
+
+    let any_failed_so_far = all_results.iter().any(|r| !r.passed);
+    if !(first_failed || opts.fail_fast && any_failed_so_far) {
+        for recipe in &alone_recipes {
+            let wj = wide_set.contains(recipe.as_str()).then_some(jobs);
+            let res = run_one_recipe(root, &runner_words, recipe, wj);
+            let failed = !res.passed;
+            all_results.push(res);
+            if failed && opts.fail_fast {
+                break;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    let mut failed_names = Vec::new();
+    for res in &all_results {
+        let secs = res.duration_ms as f64 / 1000.0;
+        let _ = writeln!(out, "==> {} <==", res.name);
+        if !res.stdout.is_empty() {
+            out.push_str(&res.stdout);
+            if !res.stdout.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if !res.stderr.is_empty() {
+            out.push_str(&res.stderr);
+            if !res.stderr.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if res.passed {
+            let _ = writeln!(out, "parallel: {}: green in {secs:.1}s", res.name);
+        } else {
+            failed_names.push(res.name.clone());
+            let _ = writeln!(
+                out,
+                "parallel: {}: red (exit {}) in {secs:.1}s",
+                res.name, res.exit_code
+            );
+        }
+        if let Some(ref rep) = opts.report {
+            let status = if res.passed { "green" } else { "failed" };
+            let rec = JsonValue::Object(vec![
+                (String::from("key"), JsonValue::Str(res.name.clone())),
+                (
+                    String::from("seconds"),
+                    JsonValue::Float(format!("{secs:.3}")),
+                ),
+                (String::from("status"), JsonValue::Str(String::from(status))),
+                (
+                    String::from("exit"),
+                    JsonValue::I64(i64::from(res.exit_code)),
+                ),
+            ]);
+            let _ = append_jsonl(&root.join(rep), &rec);
+        }
+    }
+
+    let passed = failed_names.is_empty();
+    let wall_secs = wall_start.elapsed().as_secs_f64();
+    if let Some(ref rep) = opts.report {
+        let mut fields = vec![
+            (
+                String::from("kind"),
+                JsonValue::Str(String::from("parallel")),
+            ),
+            (
+                String::from("seconds"),
+                JsonValue::Float(format!("{wall_secs:.3}")),
+            ),
+            (String::from("exit"), JsonValue::I64(i64::from(!passed))),
+            (String::from("partial"), JsonValue::Bool(opts.partial)),
+            (
+                String::from("gates"),
+                JsonValue::Array(ordered.into_iter().map(JsonValue::Str).collect()),
+            ),
+        ];
+        if let Some(ref budget) = opts.budget {
+            fields.push((String::from("budget"), JsonValue::Str(budget.clone())));
+        }
+        let _ = append_jsonl(&root.join(rep), &JsonValue::Object(fields));
+    }
+
+    if passed {
+        let _ = writeln!(out, "parallel: green ({} ran)", all_results.len());
+    } else {
+        let _ = writeln!(
+            out,
+            "parallel: red ({} failed of {} ran): {}",
+            failed_names.len(),
+            all_results.len(),
+            failed_names.join(", ")
+        );
+    }
+
+    ParallelRecipeOutcome {
+        passed,
+        stdout: out,
+        results: all_results,
     }
 }
 
@@ -3218,6 +3545,146 @@ remove = ["src/never-existed.txt"]
                 &fail_anc,
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parallel_recipes_respects_first_serial_alone_wide_fail_fast_and_report() {
+        let dir = temp_dir("parallel-recipes");
+        let report_path = PathBuf::from(".ratchet/timing.jsonl");
+
+        // All green with first, serial group, alone, wide, budget, partial, report, duplicate recipe
+        let ok = super::run_parallel_recipes(
+            &dir,
+            &super::ParallelRecipeOptions {
+                runner: String::from("sh -c"),
+                recipes: vec![
+                    String::from("echo_a"),
+                    String::from("echo_b"),
+                    String::from("echo_b"),
+                    String::from("echo_c"),
+                    String::from("echo_alone"),
+                ],
+                jobs: 2,
+                first: vec![String::from("echo_a")],
+                serial_groups: vec![vec![String::from("echo_b"), String::from("echo_c")]],
+                alone: vec![String::from("echo_alone")],
+                wide: vec![String::from("echo_b"), String::from("echo_alone")],
+                fail_fast: false,
+                partial: true,
+                budget: Some(String::from("loop")),
+                report: Some(report_path.clone()),
+            },
+        );
+        // `sh -c echo_a` exits 127 because echo_a is not a command -> exercise red output & stderr
+        assert!(!ok.passed);
+        assert!(ok.stdout.contains("parallel: red"));
+        assert!(dir.join(&report_path).is_file());
+
+        // Real passing recipes using `true` and `echo`
+        let pass = super::run_parallel_recipes(
+            &dir,
+            &super::ParallelRecipeOptions {
+                runner: String::from("echo"),
+                recipes: vec![
+                    String::from("first_ok"),
+                    String::from("ser1"),
+                    String::from("ser2"),
+                    String::from("alone_ok"),
+                ],
+                jobs: 2,
+                first: vec![String::from("first_ok")],
+                serial_groups: vec![vec![String::from("ser1"), String::from("ser2")]],
+                alone: vec![String::from("alone_ok")],
+                wide: vec![String::from("ser1"), String::from("alone_ok")],
+                fail_fast: true,
+                partial: false,
+                budget: None,
+                report: Some(report_path.clone()),
+            },
+        );
+        assert!(pass.passed);
+        assert_eq!(pass.results.len(), 4);
+        assert!(pass.stdout.contains("parallel: green (4 ran)"));
+
+        // Non-newline stdout + failing alone with fail_fast + empty runner + missing binary
+        let printf_pass = super::run_parallel_recipes(
+            &dir,
+            &super::ParallelRecipeOptions {
+                runner: String::from("printf"),
+                recipes: vec![String::from("hello")],
+                jobs: 1,
+                first: Vec::new(),
+                serial_groups: Vec::new(),
+                alone: Vec::new(),
+                wide: Vec::new(),
+                fail_fast: false,
+                partial: false,
+                budget: None,
+                report: None,
+            },
+        );
+        assert!(printf_pass.passed);
+        assert!(printf_pass.stdout.contains("hello\n"));
+
+        let empty_runner = super::run_parallel_recipes(
+            &dir,
+            &super::ParallelRecipeOptions {
+                runner: String::new(),
+                recipes: vec![String::new()],
+                jobs: 1,
+                first: Vec::new(),
+                serial_groups: Vec::new(),
+                alone: Vec::new(),
+                wide: Vec::new(),
+                fail_fast: true,
+                partial: false,
+                budget: None,
+                report: None,
+            },
+        );
+        assert!(!empty_runner.passed);
+        assert!(empty_runner.stdout.contains("empty runner command"));
+
+        let missing_bin = super::run_parallel_recipes(
+            &dir,
+            &super::ParallelRecipeOptions {
+                runner: String::from("/nonexistent-ratchet-runner-bin"),
+                recipes: vec![String::from("a"), String::from("b")],
+                jobs: 1,
+                first: Vec::new(),
+                serial_groups: vec![vec![String::from("a"), String::from("b")]],
+                alone: Vec::new(),
+                wide: Vec::new(),
+                fail_fast: true,
+                partial: false,
+                budget: None,
+                report: None,
+            },
+        );
+        assert!(!missing_bin.passed);
+        assert_eq!(missing_bin.results.len(), 1);
+
+        let alone_fail = super::run_parallel_recipes(
+            &dir,
+            &super::ParallelRecipeOptions {
+                runner: String::from("false"),
+                recipes: vec![String::from("a"), String::from("b")],
+                jobs: 1,
+                first: Vec::new(),
+                serial_groups: Vec::new(),
+                alone: vec![String::from("a"), String::from("b")],
+                wide: Vec::new(),
+                fail_fast: true,
+                partial: false,
+                budget: None,
+                report: None,
+            },
+        );
+        assert!(!alone_fail.passed);
+        assert_eq!(alone_fail.results.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

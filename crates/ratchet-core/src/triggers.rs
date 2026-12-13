@@ -102,7 +102,21 @@ impl BindingGateRow {
     #[must_use]
     pub fn is_shipped(&self) -> bool {
         let trimmed = self.tool.trim();
-        trimmed.starts_with("`ratchet` plugin `") && trimmed.ends_with('`')
+        if trimmed.starts_with("`ratchet` plugin `") && trimmed.ends_with('`') {
+            return true;
+        }
+        let mut saw_part = false;
+        for part in trimmed.split(" and ") {
+            let p = part.trim();
+            let Some(inner) = p.strip_prefix('`').and_then(|s| s.strip_suffix('`')) else {
+                return false;
+            };
+            if inner.contains('`') || !is_shipped_cli_command(inner.trim()) {
+                return false;
+            }
+            saw_part = true;
+        }
+        saw_part
     }
 
     #[must_use]
@@ -112,6 +126,23 @@ impl BindingGateRow {
             && self.later_trigger().is_none()
             && !self.is_shipped()
     }
+}
+
+const SHIPPED_CLI_PREFIXES: [&str; 8] = [
+    "ratchet gate ",
+    "ratchet conformance",
+    "ratchet triggers",
+    "ratchet bite",
+    "ratchet plugin-pin",
+    "ratchet documents",
+    "ratchet quality ",
+    "ratchet ci ",
+];
+
+fn is_shipped_cli_command(cmd: &str) -> bool {
+    SHIPPED_CLI_PREFIXES
+        .iter()
+        .any(|prefix| cmd.starts_with(prefix))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1932,6 +1963,45 @@ ignored
         assert_eq!(empty_row.gate(), "");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_shipped_recognizes_pure_cli_commands() {
+        for shipped_tool in [
+            "`ratchet gate flags`",
+            "`ratchet conformance --incidents`",
+            "`ratchet triggers`",
+            "`ratchet bite --self` and `ratchet bite`",
+            "`ratchet plugin-pin`",
+            "`ratchet documents prunable`",
+            "`ratchet quality coverage-groups`",
+            "`ratchet ci jobs`",
+        ] {
+            let row = BindingGateRow {
+                question: String::from("q"),
+                tool: String::from(shipped_tool),
+                tier: String::from("0"),
+                threshold_source: String::new(),
+                command: String::from("just q"),
+            };
+            assert!(row.is_shipped(), "{shipped_tool}");
+            assert!(!row.is_bound(), "{shipped_tool}");
+        }
+        for bound_tool in [
+            "`ratchet gate pins` plus `uv lock --check`",
+            "`ratchet gate comments`, over `tools/comments_list.py`",
+            "`pytest`",
+        ] {
+            let row = BindingGateRow {
+                question: String::from("q"),
+                tool: String::from(bound_tool),
+                tier: String::from("0"),
+                threshold_source: String::new(),
+                command: String::from("just q"),
+            };
+            assert!(!row.is_shipped(), "{bound_tool}");
+            assert!(row.is_bound(), "{bound_tool}");
+        }
     }
 
     #[test]

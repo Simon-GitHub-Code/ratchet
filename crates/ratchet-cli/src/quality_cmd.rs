@@ -331,7 +331,18 @@ fn run_mutation_survivors_cmd(
             "--register" => cur
                 .val("--register")
                 .map(|v| register = Some(PathBuf::from(v))),
-            "--only" => cur.val("--only").map(|v| only.push(v.to_owned())),
+            "--only" => {
+                let items = cur.multi_until_flag(&[]);
+                if items.is_empty() {
+                    Err(format!(
+                        "ratchet quality {}: --only requires a value",
+                        cur.sub
+                    ))
+                } else {
+                    only.extend(items);
+                    Ok(())
+                }
+            }
             "--changed" => {
                 changed = true;
                 Ok(())
@@ -416,23 +427,43 @@ fn run_changed_tests_cmd(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let mut cur = ArgCursor::new(args, "changed-tests");
-    let (mut root_arg, mut base, mut json) = (None, None, false);
+    let (mut root_arg, mut base, mut suites, mut include_tier1, mut list_only, mut json) =
+        (None, None, Vec::new(), false, false, false);
     while let Some(arg) = cur.next() {
         let res: Result<(), String> = match arg {
-            "all" | "--include-tier1" => Ok(()),
+            "--include-tier1" => {
+                include_tier1 = true;
+                Ok(())
+            }
+            "--list" => {
+                list_only = true;
+                Ok(())
+            }
             "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
             "--base" => cur.val("--base").map(|v| base = Some(v.to_owned())),
             "--json" => {
                 json = true;
                 Ok(())
             }
-            other => Err(cur.unexpected(other)),
+            other if other.starts_with('-') => Err(cur.unexpected(other)),
+            suite => {
+                suites.push(suite.to_owned());
+                Ok(())
+            }
         };
         if let Err(msg) = res {
             return usage_err(stderr, &msg);
         }
     }
-    let report = run_changed_tests(&resolve_root(cwd, root_arg), &ChangedTestsOptions { base });
+    let report = run_changed_tests(
+        &resolve_root(cwd, root_arg),
+        &ChangedTestsOptions {
+            base,
+            suites,
+            include_tier1,
+            list_only,
+        },
+    );
     emit_result(
         report.ok,
         &report.format_text(),
@@ -1902,6 +1933,32 @@ mod tests {
             invoke(&cwd, &["quality", "mutation-survivors", "--bad"], "").0,
             ExitCode::Usage
         );
+        assert_eq!(
+            invoke(&cwd, &["quality", "mutation-survivors", "--only"], "").0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "mutation-survivors",
+                    "--root",
+                    &root_s,
+                    "--register",
+                    "reg.toml",
+                    "--tool",
+                    "m",
+                    "--only",
+                    "src/a.rs",
+                    "src/b.rs",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
 
         assert_eq!(
             invoke(
@@ -1911,6 +1968,7 @@ mod tests {
                     "changed-tests",
                     "all",
                     "--include-tier1",
+                    "--list",
                     "--root",
                     &root_s,
                     "--base",

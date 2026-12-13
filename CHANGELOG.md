@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.1
+
+Patch release fixing CLI and conformance parity gaps surfaced during live `v1.0.0` fleet dry-runs against adopted repositories (`morpheus` and `engram`).
+
+Upgrade from `1.0.0` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Pure-CLI workflow, timeout, and shipped-gate recognition (`crates/ratchet-core/src/{conformance,triggers}.rs`).** Accepts `ci jobs`, `merge-ready`, `ci forge-runs`, and `ratchet timed` / ` timed ` in custom workflows and justfiles alongside legacy script names, and recognizes pure-CLI `` `ratchet ...` `` commands in `BindingGateRow::is_shipped()` so `conformance` and `audit` do not emit false missing-bite findings.
+- **Parallel-recipe runner mode in `ratchet check` (`crates/ratchet-cli/src/{lib,help}.rs`, `crates/ratchet-core/src/runner.rs`).** Adds `--runner`, `--report`, `--jobs`, `--alone`, `--wide`, `--budget`, `--partial`, repeatable/multi-arg `--first` and `--serial`, `--fail-fast`, and `-- <recipes...>` while preserving `ratchet.toml` gate-runner mode unchanged.
+- **Graceful shutdown and listener verification in `ratchet ci with-service` (`crates/ratchet-cli/src/{ci_cmd,help}.rs`, `crates/ratchet-core/src/ci_ops.rs`).** Implements `--graceful <secs>` (SIGTERM to the process group, requiring clean exit 0 within budget) and `--listens <spec>` (validating declared listener addresses and ports).
+- **Plugin pin resolution and commit/tag matching (`crates/ratchet-cli/src/pipeline_cmd.rs`, `crates/ratchet-core/src/pipeline/records.rs`).** Resolves `--plugin` automatically via `RATCHET_PLUGIN`, `RATCHET_PLUGIN_ROOT`, `<git-common-dir>/ratchet-plugin`, or `cwd`, and accepts a commit match against either `.claude-plugin/commit` or `git rev-parse HEAD`.
+- **Full lister stdin, `## Comments` `--files`, and positional paths in `ratchet gate comments` (`crates/ratchet-cli/src/gate_cmd.rs`, `crates/ratchet-core/src/gates/prose.rs`).** Filters `--files` by `docs/process/binding.md` `## Comments` `listed` rows with NUL-terminated output, accepts positional file arguments, and evaluates piped lister records (`path\tline\tkind\ttext`) including `doc` comments outside the published interface and `--changed` diff filtering.
+- **Suite execution in `ratchet quality changed-tests` and multi-arg `--only` in `mutation-survivors` (`crates/ratchet-cli/src/{quality_cmd,help}.rs`, `crates/ratchet-core/src/quality_ops.rs`).** Accepts positional suite names (`main`, `e2e`, `all`, etc.), executes each selected suite's `Run files` command from `docs/process/binding.md`, and supports multi-argument `--only <file1> [<file2> ...]` in `mutation-survivors`.
+- **Upgrade `owed.toml` and `tree` pin fidelity (`crates/ratchet-core/src/{owed,upgrade}.rs`).** Excludes `"triggers"` alongside `"comments"` in `owed::is_gate_rule` so `conformance` never reports false stale findings on owed trigger entries, and preserves or computes `tree <40-hex>` on `- Ratchet plugin:` during `ratchet upgrade --apply`.
+
 ## 1.0.0
 
 Ratchet `1.0.0` completes the transition to a single compiled, zero-dependency Rust CLI (`ratchet`) and incremental daemon (`ratchetd`), retiring all legacy Python runtime hooks and gate scripts. Every guard event, built-in gate, conformance check, upgrade pass, release check, and CI orchestration command now runs natively from the compiled binary with 100% Rust line coverage and zero external crate dependencies.

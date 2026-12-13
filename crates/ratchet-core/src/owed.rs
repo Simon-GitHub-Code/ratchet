@@ -9,6 +9,7 @@ use crate::toml::{TomlValue, escape_toml_string, parse_toml};
 pub const LEDGER_REL: &str = "quality/owed.toml";
 pub const OWN_RULE: &str = "owed";
 pub const COMMENTS_RULE: &str = "comments";
+pub const TRIGGERS_RULE: &str = "triggers";
 
 pub const FILL_FIRST_RULES: [&str; 10] = [
     "signs",
@@ -86,7 +87,7 @@ pub fn is_never_excused(rule: &str, path: &str) -> bool {
 
 #[must_use]
 pub fn is_gate_rule(rule: &str) -> bool {
-    rule == COMMENTS_RULE
+    rule == COMMENTS_RULE || rule == TRIGGERS_RULE
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -695,6 +696,7 @@ detail = ""
         assert!(is_never_excused("quality", "quality/thresholds.toml"));
         assert!(!is_never_excused("bites", "quality/bites.toml"));
         assert!(is_gate_rule("comments"));
+        assert!(is_gate_rule("triggers"));
         assert!(!is_gate_rule("bites"));
         assert_eq!(tier_for_rule("signs"), OwedTier::Tier0);
         assert_eq!(

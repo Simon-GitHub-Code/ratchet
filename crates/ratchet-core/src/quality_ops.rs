@@ -2381,9 +2381,12 @@ pub fn evaluate_mutation_survivors(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChangedTestsOptions {
     pub base: Option<String>,
+    pub suites: Vec<String>,
+    pub include_tier1: bool,
+    pub list_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2503,7 +2506,137 @@ pub fn map_changed_files_to_tests(
     impacted.into_iter().collect()
 }
 
+struct BindingSuiteRow {
+    name: String,
+    gate: String,
+    globs: Vec<String>,
+    run_files: Option<String>,
+}
+
+fn parse_binding_suites(binding: &str) -> Vec<BindingSuiteRow> {
+    let rows = markdown_table_rows(&markdown_section(binding, "## Tests"));
+    rows.iter()
+        .filter(|r| r.len() == 4 && !r[0].eq_ignore_ascii_case("suite") && !r[0].starts_with('<'))
+        .filter_map(|r| {
+            let globs = extract_backticked(&r[2]);
+            if globs.is_empty() {
+                return None;
+            }
+            let raw_run = r[3].trim();
+            let run_trimmed = raw_run.trim_matches('`').trim();
+            let run_files = if run_trimmed.is_empty()
+                || run_trimmed.starts_with("none")
+                || run_trimmed.starts_with('<')
+            {
+                None
+            } else {
+                extract_backticked(raw_run)
+                    .into_iter()
+                    .next()
+                    .or_else(|| Some(run_trimmed.to_owned()))
+            };
+            Some(BindingSuiteRow {
+                name: r[0].trim_matches('`').trim().to_owned(),
+                gate: r[1].trim_matches('`').trim().to_owned(),
+                globs,
+                run_files,
+            })
+        })
+        .collect()
+}
+
+fn select_suites<'a>(
+    binding: &str,
+    suites: &'a [BindingSuiteRow],
+    options: &ChangedTestsOptions,
+) -> Result<Vec<&'a BindingSuiteRow>, String> {
+    let named: Vec<&str> = options
+        .suites
+        .iter()
+        .map(String::as_str)
+        .filter(|s| *s != "all")
+        .collect();
+    if !named.is_empty() {
+        let mut selected = Vec::new();
+        for req in named {
+            let Some(found) = suites.iter().find(|s| s.name == req) else {
+                return Err(format!("changed_tests: red: unknown suite '{req}'"));
+            };
+            selected.push(found);
+        }
+        return Ok(selected);
+    }
+    let push_env = std::env::var("RATCHET_CHECK_PUSH").unwrap_or_default();
+    let everything = options.suites.iter().any(|s| s == "all")
+        || options.include_tier1
+        || !push_env.trim().is_empty();
+    if everything {
+        return Ok(suites.iter().collect());
+    }
+    let gate_rows = crate::triggers::parse_binding_gate_rows(binding);
+    let deferred: Vec<&BindingSuiteRow> = suites
+        .iter()
+        .filter(|suite| {
+            gate_rows.iter().any(|row| {
+                row.command.trim() == suite.gate && row.tier.trim() != "0" && row.tier.trim() != "1"
+            })
+        })
+        .collect();
+    if deferred.is_empty() {
+        Ok(suites.iter().collect())
+    } else {
+        Ok(deferred)
+    }
+}
+
+fn execute_suite_files(
+    root: &Path,
+    suite: &BindingSuiteRow,
+    files: &[String],
+    messages: &mut Vec<String>,
+) -> bool {
+    let Some(ref cmd_str) = suite.run_files else {
+        messages.push(format!(
+            "changed_tests: {}: {} file(s) not run (cannot run by file); `{}` runs it whole",
+            suite.name,
+            files.len(),
+            suite.gate
+        ));
+        return true;
+    };
+    messages.push(format!(
+        "changed_tests: {}: running {} file(s) through `{cmd_str}`",
+        suite.name,
+        files.len()
+    ));
+    let mut parts = shlex_split(cmd_str);
+    parts.extend(files.iter().cloned());
+    let prog = &parts[0];
+    let args = &parts[1..];
+    match Command::new(prog).args(args).current_dir(root).output() {
+        Ok(out) => {
+            let stdout_s = String::from_utf8_lossy(&out.stdout);
+            let stderr_s = String::from_utf8_lossy(&out.stderr);
+            if !stdout_s.trim().is_empty() {
+                messages.push(stdout_s.trim_end().to_owned());
+            }
+            if !stderr_s.trim().is_empty() {
+                messages.push(stderr_s.trim_end().to_owned());
+            }
+            out.status.success()
+        }
+        Err(err) => {
+            messages.push(format!(
+                "changed_tests: {}: cannot run {prog}: {err}",
+                suite.name
+            ));
+            false
+        }
+    }
+}
+
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedTestsReport {
     let Some(base_ref) = resolve_base_commit(root, options.base.as_deref()) else {
         return ChangedTestsReport {
@@ -2522,23 +2655,14 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
         .into_iter()
         .collect();
     let mut clashes = Vec::new();
-    if let Ok(binding) = fs::read_to_string(root.join(BINDING_REL)) {
-        let rows = markdown_table_rows(&markdown_section(&binding, "## Tests"));
-        let suites: Vec<(String, Vec<String>)> = rows
-            .iter()
-            .filter(|r| {
-                r.len() == 4 && !r[0].eq_ignore_ascii_case("suite") && !r[0].starts_with('<')
-            })
-            .filter_map(|r| {
-                let globs = extract_backticked(&r[2]);
-                (!globs.is_empty()).then(|| (r[0].trim_matches('`').to_owned(), globs))
-            })
-            .collect();
+    let binding = fs::read_to_string(root.join(BINDING_REL)).unwrap_or_default();
+    let suites = parse_binding_suites(&binding);
+    if !binding.is_empty() {
         for path in &changed {
             let owners: Vec<&str> = suites
                 .iter()
-                .filter(|(_, g)| matches_any_glob(path, g))
-                .map(|(n, _)| n.as_str())
+                .filter(|s| matches_any_glob(path, &s.globs))
+                .map(|s| s.name.as_str())
                 .collect();
             if owners.len() > 1 {
                 clashes.push(format!(
@@ -2547,6 +2671,7 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
                 ));
             }
         }
+        let rows = markdown_table_rows(&markdown_section(&binding, "## Tests"));
         for r in rows
             .iter()
             .filter(|r| r.len() == 3 && !r[0].eq_ignore_ascii_case("sources"))
@@ -2573,21 +2698,79 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
             )],
         };
     }
-    let impacted_vec: Vec<String> = impacted.into_iter().collect();
-    let msg = if impacted_vec.is_empty() {
-        String::from("changed_tests: green: no impacted test files found")
-    } else {
-        format!(
-            "changed_tests: green: {} impacted test file(s)",
-            impacted_vec.len()
-        )
+    if options.list_only || suites.is_empty() {
+        let impacted_vec: Vec<String> = impacted.into_iter().collect();
+        let msg = if impacted_vec.is_empty() {
+            String::from("changed_tests: green: no impacted test files found")
+        } else {
+            format!(
+                "changed_tests: green: {} impacted test file(s)",
+                impacted_vec.len()
+            )
+        };
+        return ChangedTestsReport {
+            ok: true,
+            base: Some(base_ref),
+            changed_files: changed,
+            impacted_tests: impacted_vec,
+            messages: vec![msg],
+        };
+    }
+
+    let scoped = match select_suites(&binding, &suites, options) {
+        Ok(s) => s,
+        Err(msg) => {
+            return ChangedTestsReport {
+                ok: false,
+                base: Some(base_ref),
+                changed_files: changed,
+                impacted_tests: Vec::new(),
+                messages: vec![msg],
+            };
+        }
     };
+
+    let mut messages = Vec::new();
+    let mut ran_suites = 0usize;
+    let mut all_ok = true;
+    let mut scoped_impacted = BTreeSet::new();
+    for suite in &scoped {
+        let mut suite_files = BTreeSet::new();
+        for path in impacted.iter().chain(changed.iter()) {
+            if matches_any_glob(path, &suite.globs) {
+                suite_files.insert(path.clone());
+                scoped_impacted.insert(path.clone());
+            }
+        }
+        if !suite_files.is_empty() {
+            let files_vec: Vec<String> = suite_files.into_iter().collect();
+            if !execute_suite_files(root, suite, &files_vec, &mut messages) {
+                all_ok = false;
+            }
+            ran_suites += 1;
+        }
+    }
+    let impacted_vec: Vec<String> = scoped_impacted.into_iter().collect();
+    if ran_suites == 0 {
+        messages.push(String::from(
+            "changed_tests: green: no impacted test files found",
+        ));
+    } else if all_ok {
+        messages.push(format!(
+            "changed_tests: green: {ran_suites} suite(s) ran ({} impacted test file(s))",
+            impacted_vec.len()
+        ));
+    } else {
+        messages.push(format!(
+            "changed_tests: red: {ran_suites} suite(s) ran with failures"
+        ));
+    }
     ChangedTestsReport {
-        ok: true,
+        ok: all_ok,
         base: Some(base_ref),
         changed_files: changed,
         impacted_tests: impacted_vec,
-        messages: vec![msg],
+        messages,
     }
 }
 
@@ -2869,6 +3052,8 @@ pub fn run_test_stability(root: &Path, options: &TestStabilityOptions) -> TestSt
             root,
             &ChangedTestsOptions {
                 base: options.base.clone(),
+                list_only: true,
+                ..ChangedTestsOptions::default()
             },
         );
         if !rep.ok || rep.impacted_tests.is_empty() {
@@ -7439,7 +7624,7 @@ not-json
     #[test]
     fn changed_tests_counts_stability_and_junit_slice_full_matrix() {
         let root = temp_dir("ct-tc-js");
-        let no_git = run_changed_tests(&root, &ChangedTestsOptions { base: None });
+        let no_git = run_changed_tests(&root, &ChangedTestsOptions::default());
         assert!(no_git.ok);
         assert!(no_git.to_json().contains("\"base\":null"));
 
@@ -7488,6 +7673,8 @@ not-json
             &root,
             &ChangedTestsOptions {
                 base: Some(String::from("HEAD")),
+                list_only: true,
+                ..ChangedTestsOptions::default()
             },
         );
         assert!(ct.ok);
@@ -7498,6 +7685,131 @@ not-json
                 .contains(&String::from("tests/lib_test.rs"))
         );
 
+        // Actual test execution + named suites + deferred suite + none run_files + failing runner + unknown suite
+        write_rel(
+            &root,
+            BINDING_REL,
+            "\
+## Gates
+| Question | Tool | Tier | Threshold source | Entry point |
+| --- | --- | --- | --- | --- |
+| unit | `pytest` | 1 | | `just test` |
+| e2e | `pytest` | 2 | | `just e2e` |
+
+## Tests
+| Suite | Gate | Files | Run files |
+| --- | --- | --- | --- |
+| main | `just test` | `tests/**` | `echo RAN` |
+| e2e | `just e2e` | `e2e/**` | `echo E2E` |
+| unrunnable | `just slow` | `slow/**` | none: full db only |
+| fail_suite | `just fail` | `fail/**` | `sh -c 'echo boom >&2; exit 1' --` |
+| bad_bin | `just bad` | `bad/**` | `/nonexistent-ratchet-test-runner` |
+| empty_globs | `just empty` | no_globs | echo plain |
+| plain_run | `just plain` | `plain/**` | echo plain |
+",
+        );
+        write_rel(&root, "e2e/test_e2e.py", "def test_e(): pass\n");
+        write_rel(&root, "slow/test_s.py", "def test_s(): pass\n");
+        write_rel(&root, "fail/test_f.py", "def test_f(): pass\n");
+        write_rel(&root, "bad/test_b.py", "def test_b(): pass\n");
+
+        // Default scope selects deferred (tier 2) suite `e2e`
+        let ct_def = run_changed_tests(
+            &root,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                ..ChangedTestsOptions::default()
+            },
+        );
+        assert!(ct_def.ok);
+        assert!(ct_def.format_text().contains("E2E"));
+
+        // Named suite `main` executes `echo RAN`
+        let ct_main = run_changed_tests(
+            &root,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                suites: vec![String::from("main")],
+                ..ChangedTestsOptions::default()
+            },
+        );
+        assert!(ct_main.ok);
+        assert!(ct_main.format_text().contains("RAN"));
+
+        // `none:` Run files reports skipped cleanly
+        let ct_unrun = run_changed_tests(
+            &root,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                suites: vec![String::from("unrunnable")],
+                ..ChangedTestsOptions::default()
+            },
+        );
+        assert!(ct_unrun.ok);
+        assert!(ct_unrun.format_text().contains("not run"));
+
+        // Failing runner exits red with stderr
+        let ct_fail = run_changed_tests(
+            &root,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                suites: vec![String::from("fail_suite")],
+                ..ChangedTestsOptions::default()
+            },
+        );
+        assert!(!ct_fail.ok);
+        assert!(ct_fail.format_text().contains("boom"));
+        assert!(ct_fail.format_text().contains("changed_tests: red"));
+
+        // Missing binary runner fails cleanly
+        let ct_bad_bin = run_changed_tests(
+            &root,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                suites: vec![String::from("bad_bin")],
+                ..ChangedTestsOptions::default()
+            },
+        );
+        assert!(!ct_bad_bin.ok);
+        assert!(ct_bad_bin.format_text().contains("cannot run"));
+
+        // Unknown suite name fails cleanly
+        let ct_unk = run_changed_tests(
+            &root,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                suites: vec![String::from("nope")],
+                ..ChangedTestsOptions::default()
+            },
+        );
+        assert!(!ct_unk.ok);
+        assert!(ct_unk.format_text().contains("unknown suite"));
+
+        // `all` and default non-deferred suite (tier 1 only)
+        write_rel(
+            &root,
+            BINDING_REL,
+            "## Tests\n| Suite | Gate | Files | Run files |\n| --- | --- | --- | --- |\n| empty_match | `just x` | `nomatch/**` | `echo x` |\n",
+        );
+        let ct_zero = run_changed_tests(
+            &root,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                ..ChangedTestsOptions::default()
+            },
+        );
+        assert!(ct_zero.ok);
+        assert!(ct_zero.format_text().contains("no impacted test files"));
+        let ct_all_zero = run_changed_tests(
+            &root,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                suites: vec![String::from("all")],
+                ..ChangedTestsOptions::default()
+            },
+        );
+        assert!(ct_all_zero.ok);
+
         write_rel(
             &root,
             BINDING_REL,
@@ -7507,6 +7819,7 @@ not-json
             &root,
             &ChangedTestsOptions {
                 base: Some(String::from("HEAD")),
+                ..ChangedTestsOptions::default()
             },
         );
         assert!(!clash.ok);
@@ -8997,6 +9310,7 @@ def test_self_var():
             &root,
             &ChangedTestsOptions {
                 base: Some(String::from("HEAD")),
+                ..ChangedTestsOptions::default()
             },
         );
         write_rel(
@@ -9176,6 +9490,7 @@ def test_self_var():
             &root,
             &ChangedTestsOptions {
                 base: Some(String::from("HEAD")),
+                ..ChangedTestsOptions::default()
             },
         );
         fs::create_dir_all(root.join("docs/adr/0000-dir.md"))?;
@@ -9250,6 +9565,7 @@ def test_self_var():
             &root,
             &ChangedTestsOptions {
                 base: Some(String::from("HEAD")),
+                ..ChangedTestsOptions::default()
             },
         );
         let _ = fs::remove_file(root.join(BINDING_REL));
@@ -9427,6 +9743,7 @@ def test_self_var():
             &uni_clean,
             &ChangedTestsOptions {
                 base: Some(String::from("HEAD")),
+                ..ChangedTestsOptions::default()
             },
         );
         assert!(ct_none.messages[0].contains("no impacted test files"));
@@ -9436,6 +9753,7 @@ def test_self_var():
             &uni_clean,
             &ChangedTestsOptions {
                 base: Some(String::from("HEAD")),
+                ..ChangedTestsOptions::default()
             },
         );
         let _ = fs::remove_dir_all(&uni_clean);
