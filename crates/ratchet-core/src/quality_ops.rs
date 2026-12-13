@@ -3033,6 +3033,7 @@ pub struct TestStabilityOptions {
     pub runs: usize,
     pub seeds: Vec<u32>,
     pub changed: bool,
+    pub suites: Vec<String>,
     pub base: Option<String>,
     pub command: Vec<String>,
 }
@@ -3052,6 +3053,7 @@ pub fn run_test_stability(root: &Path, options: &TestStabilityOptions) -> TestSt
             root,
             &ChangedTestsOptions {
                 base: options.base.clone(),
+                suites: options.suites.clone(),
                 list_only: true,
                 ..ChangedTestsOptions::default()
             },
@@ -5716,11 +5718,32 @@ impl UniverseReport {
             ),
             (
                 String::from("accounted"),
-                JsonValue::U64(self.accounted.len() as u64),
+                JsonValue::Array(
+                    self.accounted
+                        .iter()
+                        .map(|(path, group)| {
+                            JsonValue::Object(vec![
+                                (String::from("group"), JsonValue::Str(group.clone())),
+                                (String::from("path"), JsonValue::Str(path.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
             ),
             (
                 String::from("excluded"),
-                JsonValue::U64(self.excluded.len() as u64),
+                JsonValue::Array(
+                    self.excluded
+                        .iter()
+                        .map(|(path, reason, source)| {
+                            JsonValue::Object(vec![
+                                (String::from("path"), JsonValue::Str(path.clone())),
+                                (String::from("reason"), JsonValue::Str(reason.clone())),
+                                (String::from("source"), JsonValue::Str(source.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
             ),
             (String::from("unaccounted"), json_strings(&self.unaccounted)),
             (String::from("errors"), json_strings(&self.errors)),
@@ -8059,6 +8082,7 @@ not-json
                 runs: 2,
                 seeds: vec![],
                 changed: true,
+                suites: vec![],
                 base: Some(String::from("HEAD")),
                 command: vec![
                     String::from("sh"),
@@ -8076,6 +8100,7 @@ not-json
                 runs: 1,
                 seeds: vec![],
                 changed: true,
+                suites: vec![],
                 base: Some(String::from("HEAD")),
                 command: vec![
                     String::from("sh"),
@@ -9485,6 +9510,7 @@ def test_self_var():
                     seeds: vec![1],
                     base: Some(String::from("HEAD")),
                     changed: true,
+                    suites: vec![],
                     command: vec![String::from("true")],
                 }
             )
@@ -9755,6 +9781,7 @@ def test_self_var():
                 seeds: vec![1],
                 base: None,
                 changed: false,
+                suites: vec![],
                 command: vec![String::from("false")],
             },
         );
@@ -10485,6 +10512,24 @@ def test_self_var():
         });
         let _ = slow_srv.join();
         assert!(ok_res.ok, "{:?}", ok_res.problems);
+
+        let univ = UniverseReport {
+            ok: true,
+            exit_code: 0,
+            fatal_error: None,
+            product_files: 1,
+            accounted: vec![(String::from("src/a.rs"), String::from("core"))],
+            excluded: vec![(
+                String::from("gen/x.rs"),
+                String::from("generated"),
+                String::from("binding"),
+            )],
+            unaccounted: Vec::new(),
+            errors: Vec::new(),
+        };
+        let univ_json = univ.to_json();
+        assert!(univ_json.contains("\"group\":\"core\""));
+        assert!(univ_json.contains("\"reason\":\"generated\""));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

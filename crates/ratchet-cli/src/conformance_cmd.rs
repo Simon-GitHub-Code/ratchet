@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use ratchet_core::ExitCode;
 use ratchet_core::conformance::{check_incidents, run_conformance};
 use ratchet_core::owed::read_ledger;
-use ratchet_core::triggers::{format_owed_reviews_json, scan_owed_reviews, scan_repo_triggers};
+use ratchet_core::triggers::{
+    format_owed_reviews_json, judge_triggers, scan_owed_reviews, scan_repo_triggers,
+};
 use ratchet_core::upgrade::{UpgradeOptions, run_upgrade};
 
 fn write_out(stdout: &mut dyn Write, text: &str, trailing_newline: bool) -> ExitCode {
@@ -38,6 +40,8 @@ pub fn run_triggers_command(
 ) -> ExitCode {
     let mut json_mode = false;
     let mut reviews_mode = false;
+    let mut count_mode = false;
+    let mut base: Option<String> = None;
     let mut root = cwd.to_path_buf();
     let mut i = 0;
     while i < args.len() {
@@ -51,12 +55,14 @@ pub fn run_triggers_command(
                 i += 1;
             }
             "--count" => {
+                count_mode = true;
                 i += 1;
             }
             "--base" => {
-                if next_flag_value(args, i, "triggers", "--base", stderr).is_none() {
+                let Some(val) = next_flag_value(args, i, "triggers", "--base", stderr) else {
                     return ExitCode::Usage;
-                }
+                };
+                base = Some(val.to_owned());
                 i += 2;
             }
             "--root" => {
@@ -76,11 +82,23 @@ pub fn run_triggers_command(
         let owed = scan_owed_reviews(&root);
         return write_out(stdout, &format_owed_reviews_json(&owed), true);
     }
-    let report = scan_repo_triggers(&root);
+    if count_mode {
+        let report = scan_repo_triggers(&root);
+        return write_out(stdout, &report.format_count_text(), false);
+    }
     if json_mode {
-        write_out(stdout, &report.to_json(), true)
+        let report = scan_repo_triggers(&root);
+        return write_out(stdout, &report.to_json(), true);
+    }
+    let outcome = judge_triggers(&root, base.as_deref());
+    let written = write_out(stdout, &outcome.format_text(), false);
+    if written != ExitCode::Ok {
+        return written;
+    }
+    if outcome.passed {
+        ExitCode::Ok
     } else {
-        write_out(stdout, &report.format_text(), false)
+        ExitCode::Error
     }
 }
 
@@ -544,6 +562,79 @@ mod tests {
         assert!(fail.flush().is_ok());
         assert_eq!(
             run_triggers_command(&[], &dir, &mut fail, &mut err),
+            ExitCode::Error
+        );
+        assert_eq!(
+            run_triggers_command(
+                &["--count", "--root", &dir.to_string_lossy()],
+                &dir,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Ok
+        );
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| wire compat | later: code:entry-point | 1 | `none` | `just wire` |\n\n",
+                "## Triggers\n\n",
+                "| Kind | Paths | Pattern |\n",
+                "| --- | --- | --- |\n",
+                "| entry-point | `routes/**` | |\n",
+            ),
+        );
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output();
+            assert!(out.is_ok_and(|o| o.status.success()), "git {args:?}");
+        };
+        let _ = fs::create_dir_all(dir.join("routes"));
+        let _ = fs::write(
+            dir.join("routes/first.py"),
+            "def first():\n    return 200\n",
+        );
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        run_git(&["checkout", "-q", "-b", "feat/t"]);
+        assert_eq!(
+            run_triggers_command(
+                &["--base", "main", "--root", &dir.to_string_lossy()],
+                &dir,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Ok
+        );
+        let _ = fs::write(
+            dir.join("routes/second.py"),
+            "def second():\n    return 200\n",
+        );
+        run_git(&["add", "routes/second.py"]);
+        assert_eq!(
+            run_triggers_command(&["--base"], &dir, &mut out, &mut err),
+            ExitCode::Usage
+        );
+        out.clear();
+        assert_eq!(
+            run_triggers_command(
+                &["--base", "main", "--root", &dir.to_string_lossy()],
+                &dir,
+                &mut out,
+                &mut err
+            ),
             ExitCode::Error
         );
         assert_eq!(

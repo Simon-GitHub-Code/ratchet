@@ -13,6 +13,7 @@ use crate::ci_ops::{base_commit, markdown_section, markdown_tables};
 use crate::config::glob_matches;
 use crate::json::{JsonValue, parse_json};
 use crate::pipeline::{git_run, git_trimmed, today_iso};
+use crate::triggers::Regex;
 
 const LANE_RULES: &[(&str, &[&str])] = &[
     ("docs/adr/*.md", &[]),
@@ -332,6 +333,15 @@ pub fn run_timed(command: &[String], seconds: f64, grace: f64) -> (i32, Option<S
     let deadline = Instant::now() + limit;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
+            #[cfg(unix)]
+            let code = {
+                use std::os::unix::process::ExitStatusExt;
+                status
+                    .code()
+                    .or_else(|| status.signal().map(|s| 128 + s))
+                    .unwrap_or(1)
+            };
+            #[cfg(not(unix))]
             let code = status.code().unwrap_or(1);
             return (code, None);
         }
@@ -453,9 +463,13 @@ pub fn parse_expect_output_rules(binding: &str) -> Vec<ExpectOutputRule> {
 }
 
 fn line_matches_any_pattern(lines: &[&str], patterns: &[&str]) -> bool {
-    lines
-        .iter()
-        .any(|line| patterns.iter().any(|p| line.contains(p)))
+    let compiled: Vec<Option<Regex>> = patterns.iter().map(|p| Regex::compile(p).ok()).collect();
+    lines.iter().any(|line| {
+        patterns.iter().zip(&compiled).any(|(raw, re)| {
+            re.as_ref()
+                .map_or_else(|| line.contains(raw), |r| r.is_match(line))
+        })
+    })
 }
 
 #[must_use]
@@ -1239,6 +1253,24 @@ except urllib.error.HTTPError as e:
             0.05,
         );
         assert_eq!(kcode, 124);
+        #[cfg(unix)]
+        {
+            let (sig_code, _) = run_timed(
+                &[
+                    String::from("sh"),
+                    String::from("-c"),
+                    String::from("kill -9 $$"),
+                ],
+                2.0,
+                0.1,
+            );
+            assert_eq!(sig_code, 137);
+        }
+        assert!(line_matches_any_pattern(
+            &["foo [unclosed bar"],
+            &["[unclosed"]
+        ));
+        assert!(!line_matches_any_pattern(&["xyz"], &["[unclosed"]));
 
         let empty_repo = temp_dir("expect_empty_rules");
         git_ok(&empty_repo, &["init", "-q"]);

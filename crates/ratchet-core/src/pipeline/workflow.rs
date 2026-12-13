@@ -1,17 +1,20 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::ci_ops::{markdown_section, to_json_pretty};
+use crate::ci_ops::{markdown_section, markdown_tables, shell_split, to_json_pretty};
 use crate::config::CONFIG_FILENAME;
+use crate::gates::run_hooks_installed;
 use crate::json::{JsonValue, parse_json};
 use crate::owed::read_ledger;
+use crate::pipeline::parity::stamp_run_start;
 use crate::pipeline::records::{decline_drift, measure_drift};
 use crate::pipeline::utils::question_proposals;
-use crate::pipeline::{git_run, git_trimmed};
+use crate::pipeline::{git_run, git_trimmed, today_iso};
 use crate::runner::{
     MergeReadyOptions, SystemExecutor, evaluate_merge_ready_with_options, list_disputes,
     load_config_or_manifest,
@@ -193,6 +196,56 @@ fn load_companion_layer(path: &Path, base: &Path, record_missing: bool) -> Compa
     }
 }
 
+fn plugin_has_skill(plugin_root: &Path, skill: &str) -> bool {
+    let skills_dir = plugin_root.join("skills");
+    if skills_dir.join(skill).join("SKILL.md").is_file() {
+        return true;
+    }
+    fs::read_dir(&skills_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.path().join(skill).join("SKILL.md").is_file())
+}
+
+fn is_skill_installed(
+    skill: &str,
+    discovered: &BTreeMap<String, PathBuf>,
+    root: Option<&Path>,
+    home: &Path,
+) -> bool {
+    if let Some((plugin, name)) = skill.split_once(':') {
+        return discovered
+            .get(plugin)
+            .is_some_and(|p| plugin_has_skill(p, name));
+    }
+    if let Some(r) = root
+        && (r
+            .join(".agents/skills")
+            .join(skill)
+            .join("SKILL.md")
+            .is_file()
+            || r.join(".claude/skills")
+                .join(skill)
+                .join("SKILL.md")
+                .is_file())
+    {
+        return true;
+    }
+    for base in [
+        home.join(".agents/skills"),
+        home.join(".claude/skills"),
+        home.join(".gemini/skills"),
+        home.join(".codex/skills"),
+    ] {
+        if base.join(skill).join("SKILL.md").is_file() {
+            return true;
+        }
+    }
+    discovered.values().any(|p| plugin_has_skill(p, skill))
+}
+
 #[must_use]
 pub fn resolve_companion_config(
     root: Option<&Path>,
@@ -227,9 +280,30 @@ pub fn resolve_companion_config(
             preamble_lines.push(line);
         }
     }
-    let mut roles = repo_layer.roles;
+    let mut raw_roles = repo_layer.roles;
     for (k, v) in user_layer.roles {
-        roles.insert(k, v);
+        raw_roles.insert(k, v);
+    }
+    let mut discovered = BTreeMap::new();
+    for &(plugin, market) in OPTIONAL_PLUGINS {
+        if let Some(p) = discover_plugin_root(plugin, market, &resolved_home, overrides) {
+            discovered.insert(plugin.to_owned(), p);
+        }
+    }
+    for (name, p) in overrides {
+        if p.is_dir() {
+            discovered.insert(name.clone(), p.clone());
+        }
+    }
+    let mut roles = BTreeMap::new();
+    for (role, skills) in raw_roles {
+        let kept: Vec<String> = skills
+            .into_iter()
+            .filter(|s| is_skill_installed(s, &discovered, root, &resolved_home))
+            .collect();
+        if !kept.is_empty() {
+            roles.insert(role, kept);
+        }
     }
     let playbooks = root.map_or_else(Vec::new, |r| {
         repo_layer
@@ -240,7 +314,6 @@ pub fn resolve_companion_config(
     });
     let mut warnings = user_layer.warnings;
     warnings.extend(repo_layer.warnings);
-    let _ = overrides;
     CompanionConfig {
         worker_preamble: preamble_lines.join("\n"),
         preamble_lines,
@@ -611,6 +684,7 @@ pub struct PreflightReport {
     pub label: String,
     pub parent: Option<String>,
     pub worker_preamble: String,
+    pub start: Option<JsonValue>,
 }
 
 impl PreflightReport {
@@ -627,7 +701,7 @@ impl PreflightReport {
                 ])
             })
             .collect();
-        let obj = JsonValue::Object(vec![
+        let mut fields = vec![
             (String::from("ref"), JsonValue::Str(self.ticket_ref.clone())),
             (String::from("ok"), JsonValue::Bool(self.ok)),
             (String::from("failures"), JsonValue::Array(fails)),
@@ -650,9 +724,57 @@ impl PreflightReport {
                 String::from("worker_preamble"),
                 JsonValue::Str(self.worker_preamble.clone()),
             ),
-        ]);
-        to_json_pretty(&obj)
+        ];
+        if let Some(ref start) = self.start {
+            fields.push((String::from("start"), start.clone()));
+        }
+        to_json_pretty(&JsonValue::Object(fields))
     }
+}
+
+fn at_a_ticket_path(ticket_ref: &str, root: &Path) -> bool {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let candidate = root.join(ticket_ref);
+    let Ok(canon_file) = fs::canonicalize(&candidate) else {
+        return false;
+    };
+    let Ok(rel) = canon_file.strip_prefix(&canon_root) else {
+        return false;
+    };
+    let parts: Vec<&str> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if parts.len() != 4 || parts[0] != ".scratch" || parts[2] != "issues" || !is_md_path(parts[3]) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(&canon_file).is_ok_and(|m| m.nlink() != 1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn branch_names_number(branch: &str, number: u64) -> bool {
+    let needle = number.to_string();
+    let bytes = branch.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = branch[start..].find(&needle) {
+        let abs = start + pos;
+        let left_digit = abs > 0 && bytes[abs - 1].is_ascii_digit();
+        let right_idx = abs + needle.len();
+        let right_digit = right_idx < bytes.len() && bytes[right_idx].is_ascii_digit();
+        if !left_digit && !right_digit {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 #[must_use]
@@ -678,6 +800,7 @@ pub fn run_feature_preflight(
         label: label.clone(),
         parent: None,
         worker_preamble: comp.worker_preamble,
+        start: None,
     };
     let mut fail = |check: &str, detail: String, produce: &str| {
         report.ok = false;
@@ -688,70 +811,80 @@ pub fn run_feature_preflight(
         });
     };
     if let Some(ticket) = fetch_ticket(root, ticket_ref) {
-        report.number = ticket.number;
-        report.title.clone_from(&ticket.title);
-        report.slug = slug_of(&ticket.title, ticket.number);
-        report.branch = match ticket.number {
-            Some(n) => format!("feature/{n}-{}", report.slug),
-            None => format!("feature/{}", report.slug),
-        };
-        report.parent.clone_from(&ticket.parent);
-        if !ticket.is_open {
+        if root.join(&ticket.ticket_ref).is_file() && !at_a_ticket_path(&ticket.ticket_ref, root) {
             fail(
-                "open",
-                format!("{} is not open", ticket.ticket_ref),
-                "a closed ticket is done or rejected; pick an open one",
-            );
-        }
-        let intent = markdown_section(&ticket.body, "## Intent & Invariants");
-        let conj = markdown_section(&ticket.body, "## Conjecture");
-        let combined_len = intent.trim().len() + conj.trim().len();
-        if combined_len < 40 {
-            fail(
-                "conjecture",
+                "ticket",
                 format!(
-                    "{} lacks `## Intent & Invariants` (or `## Conjecture`) with at least 40 characters",
-                    ticket.ticket_ref
+                    "{ticket_ref}: a local ticket is a file at .scratch/<feature>/issues/<name>.md with no second name (a hard link), the one file the guard asks the owner about before an agent writes the agent-ready label"
                 ),
-                "the owner adds `## Intent & Invariants` to the ticket",
+                "write local tickets under .scratch/<feature>/issues/<name>.md",
             );
-        }
-        if !ticket.labels.iter().any(|l| l == &label) {
-            fail(
-                "label",
-                format!(
-                    "{} does not carry `{label}`; labels: {:?}",
-                    ticket.ticket_ref, ticket.labels
-                ),
-                "the owner applies the ready-for-agent label",
-            );
-        }
-        for blocker_ref in &ticket.blockers {
-            let resolved = if is_md_path(blocker_ref) {
-                Path::new(&ticket.ticket_ref)
-                    .parent()
-                    .map(|d| d.join(blocker_ref))
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                blocker_ref.clone()
+        } else {
+            report.number = ticket.number;
+            report.title.clone_from(&ticket.title);
+            report.slug = slug_of(&ticket.title, ticket.number);
+            report.branch = match ticket.number {
+                Some(n) => format!("feature/{n}-{}", report.slug),
+                None => format!("feature/{}", report.slug),
             };
-            match fetch_ticket(root, &resolved) {
-                None => fail(
-                    "blocked",
-                    format!("{}: blocker {blocker_ref} was not found", ticket.ticket_ref),
-                    "build the blocking tickets first",
-                ),
-                Some(b) if b.is_open => fail(
-                    "blocked",
+            report.parent.clone_from(&ticket.parent);
+            if !ticket.is_open {
+                fail(
+                    "open",
+                    format!("{} is not open", ticket.ticket_ref),
+                    "a closed ticket is done or rejected; pick an open one",
+                );
+            }
+            let intent = markdown_section(&ticket.body, "## Intent & Invariants");
+            let conj = markdown_section(&ticket.body, "## Conjecture");
+            let combined_len = intent.trim().len() + conj.trim().len();
+            if combined_len < 40 {
+                fail(
+                    "conjecture",
                     format!(
-                        "{}: blocker {} is still open",
-                        ticket.ticket_ref, b.ticket_ref
+                        "{} lacks `## Intent & Invariants` (or `## Conjecture`) with at least 40 characters",
+                        ticket.ticket_ref
                     ),
-                    "build the blocking tickets first",
-                ),
-                Some(_) => {}
+                    "the owner adds `## Intent & Invariants` to the ticket",
+                );
+            }
+            if !ticket.labels.iter().any(|l| l == &label) {
+                fail(
+                    "label",
+                    format!(
+                        "{} does not carry `{label}`; labels: {:?}",
+                        ticket.ticket_ref, ticket.labels
+                    ),
+                    "the owner applies the ready-for-agent label",
+                );
+            }
+            for blocker_ref in &ticket.blockers {
+                let resolved = if is_md_path(blocker_ref) {
+                    Path::new(&ticket.ticket_ref)
+                        .parent()
+                        .map(|d| d.join(blocker_ref))
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    blocker_ref.clone()
+                };
+                match fetch_ticket(root, &resolved) {
+                    None => fail(
+                        "blocked",
+                        format!("{}: blocker {blocker_ref} was not found", ticket.ticket_ref),
+                        "build the blocking tickets first",
+                    ),
+                    Some(b) if b.is_open => fail(
+                        "blocked",
+                        format!(
+                            "{}: blocker {} is still open",
+                            ticket.ticket_ref, b.ticket_ref
+                        ),
+                        "build the blocking tickets first",
+                    ),
+                    Some(_) => {}
+                }
             }
         }
     } else {
@@ -789,8 +922,30 @@ pub fn run_feature_preflight(
                         format!("`{expected_branch}` is the base branch"),
                         "`git switch -c <branch> <base>`",
                     );
+                } else if let Some(num) = report.number
+                    && !branch_names_number(expected_branch, num)
+                {
+                    let suggested = format!("git switch -c {} {base}", report.branch);
+                    fail(
+                        "branch",
+                        format!(
+                            "`{expected_branch}` does not name ticket #{num}; refusing to lock another ticket's branch"
+                        ),
+                        &suggested,
+                    );
                 }
             }
+        }
+    }
+    if root.join("docs/process/binding.md").is_file() {
+        let hooks = run_hooks_installed(root);
+        if !hooks.passed {
+            let detail = hooks
+                .lines
+                .first()
+                .map_or("git hooks are not installed", String::as_str)
+                .to_owned();
+            fail("hooks", detail, "ratchet gate hooks-install");
         }
     }
     let ledger = read_ledger(root);
@@ -803,6 +958,47 @@ pub fn run_feature_preflight(
             ),
             "/ratchet:fill",
         );
+    }
+    if let Some(expected_branch) = branch
+        && report.ok
+        && let Some(head_sha) = git_trimmed(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{expected_branch}"),
+            ],
+        )
+    {
+        let forge = if git_run(root, &["remote", "get-url", "origin"]).is_some() {
+            let ref_name = format!("refs/heads/{expected_branch}");
+            let remote = git_run(root, &["ls-remote", "origin", &ref_name]).and_then(|listed| {
+                listed
+                    .lines()
+                    .filter_map(|l| l.split_once('\t'))
+                    .find(|&(_, n)| n == ref_name)
+                    .map(|(s, _)| s.to_owned())
+            });
+            JsonValue::Object(vec![
+                (
+                    String::from("remote"),
+                    remote.map_or(JsonValue::Null, JsonValue::Str),
+                ),
+                (String::from("pull_requests"), JsonValue::Array(Vec::new())),
+            ])
+        } else {
+            JsonValue::Null
+        };
+        report.start = Some(JsonValue::Object(vec![
+            (
+                String::from("branch"),
+                JsonValue::Str(expected_branch.to_owned()),
+            ),
+            (String::from("head"), JsonValue::Str(head_sha)),
+            (String::from("forge"), forge),
+        ]));
+        stamp_run_start(root, Some(expected_branch));
     }
     report
 }
@@ -1353,6 +1549,174 @@ fn add_detach_worktree(top: &Path, commit: &str, label: &str) -> Option<PathBuf>
     Some(tree_dir)
 }
 
+fn git_common_dir(root: &Path) -> PathBuf {
+    git_trimmed(root, &["rev-parse", "--git-common-dir"]).map_or_else(
+        || root.join(".git"),
+        |shown| {
+            let p = PathBuf::from(&shown);
+            if p.is_absolute() { p } else { root.join(p) }
+        },
+    )
+}
+
+fn unwrap_md_cell(cell: &str) -> String {
+    let t = cell.trim();
+    t.strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(t)
+        .trim()
+        .to_owned()
+}
+
+fn binding_entry_point(tree: &Path, name: &str) -> Option<String> {
+    let raw = fs::read_to_string(tree.join("docs/process/binding.md")).ok()?;
+    let sec = markdown_section(&raw, "## Entry points");
+    for table in markdown_tables(&sec) {
+        for row in table.rows {
+            if let (Some(first), Some(second)) = (row.first(), row.get(1))
+                && unwrap_md_cell(first) == name
+            {
+                let cmd = unwrap_md_cell(second);
+                if !cmd.is_empty() && !cmd.starts_with('<') {
+                    return Some(cmd);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_shell_entry(tree: &Path, command: &str) -> Result<i32, String> {
+    let parts = shell_split(command);
+    let Some((prog, args)) = parts.split_first() else {
+        return Err(format!("`{command}` is empty"));
+    };
+    let status = Command::new(prog)
+        .args(args)
+        .current_dir(tree)
+        .status()
+        .map_err(|err| format!("`{command}` could not run: {err}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+#[derive(Debug, Clone)]
+struct DeepRecord {
+    commit: String,
+    status: String,
+}
+
+fn parse_deep_records(path: &Path) -> Result<Vec<DeepRecord>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut records = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = parse_json(trimmed).map_err(|e| e.to_string())?;
+        let commit = val
+            .get("commit")
+            .and_then(JsonValue::as_str)
+            .filter(|s| {
+                (s.len() == 40 || s.len() == 64)
+                    && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .ok_or_else(|| String::from("invalid commit in ratchet-deep.jsonl"))?;
+        let status = val
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .filter(|s| matches!(*s, "green" | "red" | "unrun"))
+            .ok_or_else(|| String::from("invalid status in ratchet-deep.jsonl"))?;
+        records.push(DeepRecord {
+            commit: commit.to_owned(),
+            status: status.to_owned(),
+        });
+    }
+    Ok(records)
+}
+
+fn latest_deep_red_on_default(top: &Path, default: &str) -> Result<Option<String>, String> {
+    let path = git_common_dir(top).join("ratchet-deep.jsonl");
+    let records = parse_deep_records(&path)?;
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let chain: BTreeSet<String> = git_run(
+        top,
+        &[
+            "rev-list",
+            "--first-parent",
+            &format!("refs/heads/{default}"),
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_owned)
+    .collect();
+    let latest_finished = records
+        .iter()
+        .rev()
+        .find(|r| r.status != "unrun" && chain.contains(&r.commit));
+    if let Some(rec) = latest_finished
+        && rec.status == "red"
+    {
+        return Ok(Some(rec.commit.clone()));
+    }
+    Ok(None)
+}
+
+fn dirty_porcelain_paths(top: &Path) -> Vec<String> {
+    let raw = git_run(top, &["status", "--porcelain=v1", "-z", "-uall"]).unwrap_or_default();
+    let entries: Vec<&str> = raw.split('\0').collect();
+    let mut paths = BTreeSet::new();
+    let mut idx = 0;
+    while idx < entries.len() {
+        let item = entries[idx];
+        idx += 1;
+        if item.len() < 4 {
+            continue;
+        }
+        let xy = &item[..2];
+        paths.insert(item[3..].to_owned());
+        if (xy.contains('R') || xy.contains('C')) && idx < entries.len() {
+            paths.insert(entries[idx].to_owned());
+            idx += 1;
+        }
+    }
+    paths.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+fn is_allowed_record_path(path: &str) -> bool {
+    if matches!(path, "GLOSSARY.md" | "docs/design-brief.md") {
+        return true;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        ["docs", "adr", file] => {
+            file.len() > 8
+                && is_md_path(file)
+                && file.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+                && file.as_bytes()[4] == b'-'
+        }
+        ["docs", "features", slug, "spec.md"] | [".scratch", slug, "spec.md"] => !slug.is_empty(),
+        [".scratch", "changes", file] => file.len() > 3 && is_md_path(file),
+        [".scratch", slug, "issues", file] => {
+            let digits = file.bytes().take_while(u8::is_ascii_digit).count();
+            !slug.is_empty()
+                && digits > 0
+                && is_md_path(file)
+                && file.as_bytes().get(digits) == Some(&b'-')
+                && file.len() > digits + 4
+        }
+        _ => false,
+    }
+}
+
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn run_local_merge(
@@ -1387,8 +1751,20 @@ pub fn run_local_merge(
         );
     };
     if deep {
+        let rec_path = git_common_dir(&top).join("ratchet-deep.jsonl");
+        if parse_deep_records(&rec_path).is_err() {
+            return (
+                2,
+                vec![format!(
+                    "merge: {} does not parse; the owner removes it, then runs `merge --deep` again",
+                    rec_path.display()
+                )],
+            );
+        }
         let commit =
             git_trimmed(&top, &["rev-parse", &format!("refs/heads/{default}")]).unwrap_or_default();
+        let tree_sha =
+            git_trimmed(&top, &["rev-parse", &format!("{commit}^{{tree}}")]).unwrap_or_default();
         let short: String = commit.chars().take(12).collect();
         let start = Instant::now();
         let Some(tree_dir) = add_detach_worktree(&top, &commit, "deep") else {
@@ -1399,18 +1775,71 @@ pub fn run_local_merge(
                 )],
             );
         };
+        let (status, exit_opt, entry, why) =
+            if let Some(cmd) = binding_entry_point(&tree_dir, "check-deep") {
+                match run_shell_entry(&tree_dir, &cmd) {
+                    Ok(0) => ("green", Some(0i64), cmd, String::new()),
+                    Ok(code) => (
+                        "red",
+                        Some(i64::from(code)),
+                        cmd.clone(),
+                        format!("`{cmd}` exited {code}"),
+                    ),
+                    Err(err) => ("unrun", None, cmd, err),
+                }
+            } else if tree_dir.join("docs/process/binding.md").is_file() {
+                (
+                    "unrun",
+                    None,
+                    String::new(),
+                    String::from("the binding names no `check-deep` entry point"),
+                )
+            } else {
+                ("green", Some(0i64), String::new(), String::new())
+            };
         let secs = start.elapsed().as_secs_f64();
         let _ = git_run(
             &top,
             &["worktree", "remove", "--force", &tree_dir.to_string_lossy()],
         );
         let _ = fs::remove_dir_all(&tree_dir);
-        return (
-            0,
-            vec![format!(
-                "deep: green on `{default}` at {short} in {secs:.1}s"
-            )],
-        );
+        let record = JsonValue::Object(vec![
+            (String::from("schema"), JsonValue::U64(1)),
+            (String::from("commit"), JsonValue::Str(commit)),
+            (String::from("tree"), JsonValue::Str(tree_sha)),
+            (String::from("status"), JsonValue::Str(status.to_owned())),
+            (
+                String::from("exit"),
+                exit_opt.map_or(JsonValue::Null, JsonValue::I64),
+            ),
+            (
+                String::from("seconds"),
+                JsonValue::Float(format!("{secs:.1}")),
+            ),
+            (
+                String::from("at"),
+                JsonValue::Str(format!("{}T00:00:00Z", today_iso())),
+            ),
+            (String::from("entry"), JsonValue::Str(entry)),
+            (String::from("speaks_for"), JsonValue::Array(Vec::new())),
+            (String::from("why"), JsonValue::Str(why.clone())),
+        ]);
+        let _ = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&rec_path)
+            .and_then(|mut f| writeln!(f, "{}", record.to_json()));
+        let code = match status {
+            "green" => 0,
+            "red" => 1,
+            _ => 2,
+        };
+        let said = if why.is_empty() {
+            format!("deep: {status} on `{default}` at {short} in {secs:.1}s")
+        } else {
+            format!("deep: {status} on `{default}` at {short} in {secs:.1}s: {why}")
+        };
+        return (code, vec![said]);
     }
     if records {
         let cur =
@@ -1423,8 +1852,8 @@ pub fn run_local_merge(
                 )],
             );
         }
-        let status = git_run(&top, &["status", "--porcelain"]).unwrap_or_default();
-        if status.trim().is_empty() {
+        let paths = dirty_porcelain_paths(&top);
+        if paths.is_empty() {
             return (
                 2,
                 vec![String::from(
@@ -1432,7 +1861,25 @@ pub fn run_local_merge(
                 )],
             );
         }
-        let _ = git_run(&top, &["add", "-A"]);
+        let strangers: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !is_allowed_record_path(p))
+            .collect();
+        if !strangers.is_empty() {
+            return (
+                2,
+                vec![format!(
+                    "merge: --records lands records alone, and the work tree holds {}; a change goes on a branch of its own and through `merge <branch>`",
+                    strangers.join(", ")
+                )],
+            );
+        }
+        let mut add_args = vec!["add", "--"];
+        for p in &paths {
+            add_args.push(p.as_str());
+        }
+        let _ = git_run(&top, &add_args);
         let _ = Command::new("git")
             .arg("-C")
             .arg(&top)
@@ -1479,6 +1926,30 @@ pub fn run_local_merge(
                 "merge: `{target_branch}` is not a local branch to merge into a local default branch"
             )],
         );
+    }
+    match latest_deep_red_on_default(&top, &default) {
+        Err(err) => {
+            return (
+                1,
+                vec![
+                    String::from("merge: owner"),
+                    format!("tier2: ratchet-deep.jsonl does not parse ({err})"),
+                ],
+            );
+        }
+        Ok(Some(red_commit)) => {
+            let short: String = red_commit.chars().take(12).collect();
+            return (
+                1,
+                vec![
+                    String::from("merge: owner"),
+                    format!(
+                        "tier2: `{default}` at {short} failed `check-deep`; fix tier 2 before merging `{target_branch}`"
+                    ),
+                ],
+            );
+        }
+        Ok(None) => {}
     }
     if let Some(cfg) = load_config_or_manifest(&top) {
         let exec = SystemExecutor;
@@ -1533,6 +2004,25 @@ pub fn run_local_merge(
     } else {
         None
     };
+    let gate_err = if new_sha.is_some() && tree_dir.join("docs/process/binding.md").is_file() {
+        if let Some(cmd) = binding_entry_point(&tree_dir, "check") {
+            match run_shell_entry(&tree_dir, &cmd) {
+                Ok(0) => None,
+                Ok(code) => Some(format!(
+                    "gates: `{cmd}` is red on the merge result (exit {code})"
+                )),
+                Err(err) => Some(format!(
+                    "gates: `{cmd}` could not run on the merge result: {err}"
+                )),
+            }
+        } else {
+            Some(String::from(
+                "gates: the binding names no `check` entry point, so no gate ran",
+            ))
+        }
+    } else {
+        None
+    };
     let _ = git_run(
         &top,
         &["worktree", "remove", "--force", &tree_dir.to_string_lossy()],
@@ -1547,6 +2037,9 @@ pub fn run_local_merge(
             ],
         );
     };
+    if let Some(reason) = gate_err {
+        return (1, vec![String::from("merge: owner"), reason]);
+    }
     let on_default = git_trimmed(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"]).as_deref()
         == Some(default.as_str());
     let landed = if on_default {
@@ -1601,6 +2094,71 @@ pub struct DrainOptions {
 
 fn queue_dir(root: &Path) -> PathBuf {
     root.join(".ratchet/queue")
+}
+
+fn queue_note_path(top: &Path, slug: &str) -> PathBuf {
+    git_common_dir(top)
+        .join("ratchet-queue")
+        .join(format!("{slug}.json"))
+}
+
+fn kept_patch_path(top: &Path, branch: &str) -> PathBuf {
+    let safe = branch.replace('/', "__");
+    git_common_dir(top)
+        .join("ratchet-kept")
+        .join(format!("{safe}.patch"))
+}
+
+struct QueueNote {
+    branch: String,
+    base: String,
+    worktree: PathBuf,
+    start_head: String,
+}
+
+fn read_queue_note(top: &Path, slug: &str) -> Option<QueueNote> {
+    let raw = fs::read_to_string(queue_note_path(top, slug)).ok()?;
+    let val = parse_json(&raw).ok()?;
+    let branch = val.get("branch")?.as_str()?.to_owned();
+    let base = val.get("base")?.as_str()?.to_owned();
+    let worktree = PathBuf::from(val.get("worktree")?.as_str()?);
+    let start_head = val
+        .get("start")
+        .and_then(|s| s.get("head"))
+        .and_then(JsonValue::as_str)?
+        .to_owned();
+    Some(QueueNote {
+        branch,
+        base,
+        worktree,
+        start_head,
+    })
+}
+
+fn write_queue_note(top: &Path, slug: &str, tref: &str, note: &QueueNote) {
+    let path = queue_note_path(top, slug);
+    let _ = path.parent().map(fs::create_dir_all);
+    let obj = JsonValue::Object(vec![
+        (String::from("ref"), JsonValue::Str(tref.to_owned())),
+        (String::from("branch"), JsonValue::Str(note.branch.clone())),
+        (String::from("base"), JsonValue::Str(note.base.clone())),
+        (
+            String::from("worktree"),
+            JsonValue::Str(note.worktree.display().to_string()),
+        ),
+        (
+            String::from("start"),
+            JsonValue::Object(vec![
+                (String::from("branch"), JsonValue::Str(note.branch.clone())),
+                (
+                    String::from("head"),
+                    JsonValue::Str(note.start_head.clone()),
+                ),
+                (String::from("forge"), JsonValue::Null),
+            ]),
+        ),
+    ]);
+    let _ = fs::write(path, format!("{}\n", to_json_pretty(&obj)));
 }
 
 fn read_quarantine(root: &Path) -> BTreeMap<String, String> {
@@ -1703,6 +2261,14 @@ pub fn run_drain(root: &Path, opts: &DrainOptions) -> (i32, String) {
                     base,
                 ],
             );
+            let start_head = git_trimmed(&wt, &["rev-parse", "HEAD"]).unwrap_or_default();
+            let note = QueueNote {
+                branch: pre.branch.clone(),
+                base: base.to_owned(),
+                worktree: wt.clone(),
+                start_head,
+            };
+            write_queue_note(&top, &pre.slug, tref, &note);
             let obj = JsonValue::Object(vec![
                 (String::from("ref"), JsonValue::Str(pre.ticket_ref)),
                 (String::from("branch"), JsonValue::Str(pre.branch)),
@@ -1756,13 +2322,26 @@ pub fn run_drain(root: &Path, opts: &DrainOptions) -> (i32, String) {
             };
             if let Some(ticket) = fetch_ticket(&top, tref) {
                 let slug = slug_of(&ticket.title, ticket.number);
-                let wt = top.join(".ratchet/worktrees").join(slug);
+                let note = read_queue_note(&top, &slug);
+                let wt = note.as_ref().map_or_else(
+                    || top.join(".ratchet/worktrees").join(&slug),
+                    |n| n.worktree.clone(),
+                );
                 if wt.exists() {
+                    if let Some(ref n) = note
+                        && let Some(patch) = git_run(&wt, &["diff", "HEAD"])
+                        && !patch.trim().is_empty()
+                    {
+                        let kept = kept_patch_path(&top, &n.branch);
+                        let _ = kept.parent().map(fs::create_dir_all);
+                        let _ = fs::write(kept, patch);
+                    }
                     let _ = git_run(
                         &top,
                         &["worktree", "remove", "--force", &wt.to_string_lossy()],
                     );
                 }
+                let _ = fs::remove_file(queue_note_path(&top, &slug));
             }
             let outcome = if opts.outcome.is_empty() {
                 "waits"
@@ -1800,6 +2379,7 @@ pub fn run_drain(root: &Path, opts: &DrainOptions) -> (i32, String) {
                     );
                 }
             }
+            let _ = fs::remove_dir_all(git_common_dir(&top).join("ratchet-queue"));
             if opts.everything {
                 let _ = fs::remove_file(queue_dir(&top).join("quarantine.json"));
             }
@@ -1818,19 +2398,124 @@ pub fn run_drain(root: &Path, opts: &DrainOptions) -> (i32, String) {
                 format!("drain report: ready={ready_count} quarantined={q_count}\n"),
             )
         }
-        "update" | "check" | "land" => {
+        "check" => {
             let Some(ref tref) = opts.ticket_ref else {
-                return (2, format!("drain: {} requires a ticket ref\n", opts.action));
+                return (2, String::from("drain: check requires a ticket ref\n"));
             };
-            if opts.action == "land" {
-                let (code, lines) = run_local_merge(&top, Some(tref), false, false);
-                return (code, format!("{}\n", lines.join("\n")));
+            let Some(ticket) = fetch_ticket(&top, tref) else {
+                return (2, format!("check: {tref} was not found\n"));
+            };
+            let slug = slug_of(&ticket.title, ticket.number);
+            let Some(note) = read_queue_note(&top, &slug) else {
+                return (
+                    2,
+                    format!("check: {tref} has no start to check against: `open` records it\n"),
+                );
+            };
+            if !note.worktree.is_dir() {
+                return (3, format!("check: {tref} has no queue work tree\n"));
+            }
+            let cur_branch = git_trimmed(&note.worktree, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap_or_default();
+            let cur_head = git_trimmed(&note.worktree, &["rev-parse", "HEAD"]).unwrap_or_default();
+            if cur_branch != note.branch || cur_head != note.start_head {
+                return (
+                    1,
+                    format!(
+                        "publish check: `{}` moved since `open`; a role published\n",
+                        note.branch
+                    ),
+                );
             }
             let tag = if opts.final_check { " (final)" } else { "" };
-            (0, format!("drain: {} ok for {tref}{tag}\n", opts.action))
+            (0, format!("drain: check ok for {tref}{tag}\n"))
+        }
+        "update" => {
+            let Some(ref tref) = opts.ticket_ref else {
+                return (2, String::from("drain: update requires a ticket ref\n"));
+            };
+            let Some(ticket) = fetch_ticket(&top, tref) else {
+                return (
+                    1,
+                    format!("update: {tref} is not rebased: ticket not found\n"),
+                );
+            };
+            let slug = slug_of(&ticket.title, ticket.number);
+            let Some(mut note) = read_queue_note(&top, &slug) else {
+                let branch = match ticket.number {
+                    Some(n) => format!("feature/{n}-{slug}"),
+                    None => format!("feature/{slug}"),
+                };
+                return (
+                    1,
+                    format!("update: {tref} is not rebased: `{branch}` has no queue work tree\n"),
+                );
+            };
+            if !note.worktree.is_dir() {
+                return (
+                    1,
+                    format!(
+                        "update: {tref} is not rebased: `{}` has no queue work tree\n",
+                        note.branch
+                    ),
+                );
+            }
+            if git_run(
+                &note.worktree,
+                &["merge-base", "--is-ancestor", &note.base, "HEAD"],
+            )
+            .is_some()
+            {
+                let obj = JsonValue::Object(vec![
+                    (String::from("moved"), JsonValue::Bool(false)),
+                    (String::from("conflicts"), JsonValue::Array(Vec::new())),
+                ]);
+                return (0, format!("{}\n", to_json_pretty(&obj)));
+            }
+            let rebased = git_run(&note.worktree, &["rebase", "--quiet", &note.base]).is_some();
+            if rebased {
+                let new_head =
+                    git_trimmed(&note.worktree, &["rev-parse", "HEAD"]).unwrap_or_default();
+                note.start_head = new_head;
+                write_queue_note(&top, &slug, tref, &note);
+                let obj = JsonValue::Object(vec![
+                    (String::from("moved"), JsonValue::Bool(true)),
+                    (String::from("conflicts"), JsonValue::Array(Vec::new())),
+                ]);
+                return (0, format!("{}\n", to_json_pretty(&obj)));
+            }
+            let conflicts: Vec<JsonValue> =
+                git_run(&note.worktree, &["diff", "--name-only", "--diff-filter=U"])
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| JsonValue::Str(l.trim().to_owned()))
+                    .collect();
+            let _ = git_run(&note.worktree, &["rebase", "--abort"]);
+            let obj = JsonValue::Object(vec![
+                (String::from("moved"), JsonValue::Bool(false)),
+                (String::from("conflicts"), JsonValue::Array(conflicts)),
+            ]);
+            (2, format!("{}\n", to_json_pretty(&obj)))
+        }
+        "land" => {
+            let Some(ref tref) = opts.ticket_ref else {
+                return (2, String::from("drain: land requires a ticket ref\n"));
+            };
+            let (code, lines) = run_local_merge(&top, Some(tref), false, false);
+            (code, format!("{}\n", lines.join("\n")))
         }
         "restore" => {
             let branch = opts.ticket_ref.as_deref().unwrap_or("");
+            let kept = kept_patch_path(&top, branch);
+            if kept.is_file() {
+                let dirty =
+                    git_run(&top, &["status", "--porcelain"]).is_some_and(|s| !s.trim().is_empty());
+                if !dirty && git_run(&top, &["apply", &kept.to_string_lossy()]).is_some() {
+                    let _ = fs::remove_file(&kept);
+                    return (0, format!("restored: `{branch}`\n"));
+                }
+            }
             (1, format!("restore: nothing of `{branch}` is set aside\n"))
         }
         other => (2, format!("drain: unknown action '{other}'\n")),
@@ -1873,6 +2558,7 @@ mod tests {
         let home = dir.join("home");
         let plug = dir.join("pstack");
         assert!(fs::create_dir_all(plug.join("skills/tdd")).is_ok());
+        assert!(fs::write(plug.join("skills/tdd/SKILL.md"), "---\nname: tdd\n---\n").is_ok());
         assert!(fs::create_dir_all(&home).is_ok());
         assert!(fs::write(dir.join("worker.md"), "hello\n").is_ok());
         assert!(fs::write(
@@ -1881,6 +2567,7 @@ mod tests {
         ).is_ok());
         let mut overrides = BTreeMap::new();
         overrides.insert(String::from("pstack"), plug);
+        overrides.insert(String::from("missing"), dir.join("no_such_plugin"));
 
         let base_opts = CompanionsOptions {
             home: Some(home),
@@ -1950,7 +2637,32 @@ mod tests {
 
         assert!(fs::create_dir_all(dir.join("docs/process")).is_ok());
         assert!(fs::create_dir_all(dir.join(".scratch/demo/issues")).is_ok());
-        assert!(fs::write(dir.join("docs/process/binding.md"), "# Binding\n").is_ok());
+        assert!(
+            fs::write(
+                dir.join("docs/process/binding.md"),
+                "# Binding\n\n## Entry points\n\n| Name | Command |\n| --- | --- |\n| check | `true` |\n| check-deep | `true` |\n",
+            )
+            .is_ok()
+        );
+        let hooks_dir = dir.join(".git/hooks");
+        assert!(fs::create_dir_all(&hooks_dir).is_ok());
+        for hook in ["pre-commit", "commit-msg"] {
+            let hp = hooks_dir.join(hook);
+            assert!(
+                fs::write(
+                    &hp,
+                    format!(
+                        "#!/bin/sh\nif [ -n \"${{RATCHET_HOOK_PROBE:-}}\" ]; then printf \"%s\\n\" \"{hook}\" > \"$RATCHET_HOOK_PROBE\"; exit 0; fi\nexit 0\n"
+                    ),
+                )
+                .is_ok()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert!(fs::set_permissions(&hp, fs::Permissions::from_mode(0o755)).is_ok());
+            }
+        }
         let ticket_rel = ".scratch/demo/issues/01-add-feature.md";
         assert!(fs::write(
             dir.join(ticket_rel),
@@ -2186,7 +2898,7 @@ mod tests {
         assert_eq!(mc, 0, "{mo:?}");
         let (dc, do_lines) = run_local_merge(&dir, None, false, true);
         assert_eq!(dc, 0, "{do_lines:?}");
-        assert!(fs::write(dir.join("rec.md"), "# rec\n").is_ok());
+        assert!(fs::write(dir.join("GLOSSARY.md"), "# Glossary\n").is_ok());
         let (rec_c, _) = run_local_merge(&dir, None, true, false);
         assert_eq!(rec_c, 0);
         let _ = fs::remove_dir_all(&dir);
@@ -2298,8 +3010,15 @@ mod tests {
                 abs_pre.display()
             ),
         );
-        let cc = resolve_companion_config(None, Some(&home), &BTreeMap::new());
+        let user_plug = dir.join("user_plug");
+        let _ = fs::create_dir_all(user_plug.join("skills/write"));
+        let _ = fs::write(user_plug.join("skills/write/SKILL.md"), "---\n---\n");
+        let mut user_overrides = BTreeMap::new();
+        user_overrides.insert(String::from("user"), user_plug);
+        let cc = resolve_companion_config(None, Some(&home), &user_overrides);
         assert!(cc.roles.contains_key("write"));
+        let cc_uninstalled = resolve_companion_config(None, Some(&home), &BTreeMap::new());
+        assert!(!cc_uninstalled.roles.contains_key("write"));
         assert_ne!(cc.warnings.len(), 0);
         assert_ne!(cc.preamble_lines.len(), 0);
         assert_eq!(
@@ -2868,7 +3587,7 @@ mod tests {
             .0,
             2
         );
-        // Drain update & land
+        // Drain update on unopened ticket refuses (exit 1) & land unknown branch (exit 2)
         assert_eq!(
             run_drain(
                 &d_repo,
@@ -2879,7 +3598,7 @@ mod tests {
                 }
             )
             .0,
-            0
+            1
         );
         assert_eq!(
             run_drain(
@@ -2893,6 +3612,447 @@ mod tests {
             .0,
             2
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parity_merge_deep_records_drain_preflight_and_companions_edges() {
+        let dir = temp_dir("wf-parity");
+        let home = dir.join("home");
+        let repo = dir.join("repo");
+        let _ = fs::create_dir_all(home.join(".claude/skills/bare-home"));
+        let _ = fs::write(home.join(".claude/skills/bare-home/SKILL.md"), "---\n---\n");
+        let _ = fs::create_dir_all(repo.join(".agents/skills/bare-repo"));
+        let _ = fs::write(repo.join(".agents/skills/bare-repo/SKILL.md"), "---\n---\n");
+        let plug = dir.join("plug");
+        let _ = fs::create_dir_all(plug.join("skills/nested/deep-skill"));
+        let _ = fs::write(plug.join("skills/nested/deep-skill/SKILL.md"), "---\n---\n");
+        let mut disc = BTreeMap::new();
+        disc.insert(String::from("plug"), plug);
+        assert!(is_skill_installed("bare-repo", &disc, Some(&repo), &home));
+        assert!(is_skill_installed("bare-home", &disc, Some(&repo), &home));
+        assert!(is_skill_installed("deep-skill", &disc, Some(&repo), &home));
+        assert!(!is_skill_installed(
+            "missing-skill",
+            &disc,
+            Some(&repo),
+            &home
+        ));
+
+        let _ = fs::create_dir_all(repo.join("docs/process"));
+        let _ = fs::create_dir_all(repo.join(".scratch/w/issues"));
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(
+            repo.join("docs/process/binding.md"),
+            "# B\n\n## Entry points\n\n| Name | Command |\n| --- | --- |\n| check | `sh -c true` |\n| check-deep | `sh -c false` |\n",
+        );
+        let tref = ".scratch/w/issues/01-widget.md";
+        let ticket_body = "# Widget\n\n**Status:** `ready-for-agent`\n\n## Intent & Invariants\n\nBuild the widget cleanly with deterministic results and zero side effects.\n";
+        let _ = fs::write(repo.join(tref), ticket_body);
+        let _ = fs::write(repo.join("evil.md"), ticket_body);
+        let hooks_dir = repo.join(".git/hooks");
+        let _ = fs::create_dir_all(&hooks_dir);
+        for hook in ["pre-commit", "commit-msg"] {
+            let hp = hooks_dir.join(hook);
+            let _ = fs::write(
+                &hp,
+                format!(
+                    "#!/bin/sh\nif [ -n \"${{RATCHET_HOOK_PROBE:-}}\" ]; then printf \"%s\\n\" \"{hook}\" > \"$RATCHET_HOOK_PROBE\"; exit 0; fi\nexit 0\n"
+                ),
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&hp, fs::Permissions::from_mode(0o755));
+            }
+        }
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-q", "-m", "init"]);
+
+        assert!(!at_a_ticket_path(
+            "missing.md",
+            &dir.join("nonexistent-root")
+        ));
+        assert!(!at_a_ticket_path("missing.md", &repo));
+        let outside = dir.join("outside.md");
+        let _ = fs::write(&outside, "# Outside\n");
+        assert!(!at_a_ticket_path("../outside.md", &repo));
+        let hard_link_ticket = repo.join(".scratch/w/issues/02-link.md");
+        let _ = fs::hard_link(repo.join(tref), &hard_link_ticket);
+        assert!(!at_a_ticket_path(".scratch/w/issues/02-link.md", &repo));
+        let _ = fs::remove_file(&hard_link_ticket);
+        assert!(!at_a_ticket_path("evil.md", &repo));
+        assert!(at_a_ticket_path(tref, &repo));
+        assert!(!branch_names_number("feature/10-x", 1));
+        assert!(branch_names_number("feature/1-x", 1));
+
+        // Non-git common dir, binding_entry_point short row/placeholder, run_shell_entry empty, parse_deep_records blank line
+        let nogit_dir = dir.join("nogit_common");
+        let _ = fs::create_dir_all(&nogit_dir);
+        assert_eq!(git_common_dir(&nogit_dir), nogit_dir.join(".git"));
+        let _ = fs::create_dir_all(nogit_dir.join("docs/process"));
+        let _ = fs::write(
+            nogit_dir.join("docs/process/binding.md"),
+            "## Entry points\n\n| Name | Command |\n| --- | --- |\n| check | `<cmd>` |\n",
+        );
+        assert_eq!(binding_entry_point(&nogit_dir, "check"), None);
+        assert!(run_shell_entry(&nogit_dir, "").is_err());
+        assert!(parse_deep_records(&nogit_dir).is_err());
+        let bad_commit_p = nogit_dir.join("bad_commit.jsonl");
+        let _ = fs::write(&bad_commit_p, "{\"commit\":\"bad\",\"status\":\"green\"}\n");
+        assert!(parse_deep_records(&bad_commit_p).is_err());
+        let bad_status_p = nogit_dir.join("bad_status.jsonl");
+        let _ = fs::write(
+            &bad_status_p,
+            "{\"commit\":\"0000000000000000000000000000000000000000\",\"status\":\"bogus\"}\n",
+        );
+        assert!(parse_deep_records(&bad_status_p).is_err());
+
+        // Repo without binding.md for merge --deep green fallback
+        let nobind = dir.join("nobind_repo");
+        let _ = fs::create_dir_all(&nobind);
+        git_ok(&nobind, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(nobind.join("a.txt"), "hi\n");
+        git_ok(&nobind, &["add", "."]);
+        git_ok(&nobind, &["commit", "-q", "-m", "init"]);
+        let linked_wt = dir.join("nobind_linked_wt");
+        git_ok(
+            &nobind,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &linked_wt.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+        assert!(git_common_dir(&linked_wt).is_absolute());
+        git_ok(
+            &nobind,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &linked_wt.to_string_lossy(),
+            ],
+        );
+        assert_eq!(run_local_merge(&nobind, None, false, true).0, 0);
+        // Append blank line to ratchet-deep.jsonl and check latest_deep_red_on_default returns Ok(None) on green
+        let _ = OpenOptions::new()
+            .append(true)
+            .open(nobind.join(".git/ratchet-deep.jsonl"))
+            .and_then(|mut f| writeln!(f));
+        assert_eq!(latest_deep_red_on_default(&nobind, "main"), Ok(None));
+        // Staged rename for dirty_porcelain_paths
+        git_ok(&nobind, &["mv", "a.txt", "b.txt"]);
+        let renamed = dirty_porcelain_paths(&nobind);
+        assert!(renamed.contains(&String::from("b.txt")));
+        assert!(renamed.contains(&String::from("a.txt")));
+
+        let bad_path_pf = run_feature_preflight(&repo, "evil.md", Some("main"), None);
+        assert!(!bad_path_pf.ok);
+        git_ok(&repo, &["checkout", "-q", "-b", "feature/99-wrong"]);
+        let wrong_b = run_feature_preflight(&repo, tref, Some("main"), Some("feature/99-wrong"));
+        assert!(!wrong_b.ok);
+        git_ok(&repo, &["checkout", "-q", "-b", "feature/1-widget"]);
+        let armed = run_feature_preflight(&repo, tref, Some("main"), Some("feature/1-widget"));
+        assert!(armed.ok, "{:?}", armed.failures);
+        assert!(armed.start.is_some());
+        assert!(armed.to_json_pretty().contains("\"start\""));
+
+        // Armed preflight with origin remote present (hits forge branch in run_feature_preflight)
+        let bare_pf = dir.join("bare_pf.git");
+        let _ = fs::create_dir_all(&bare_pf);
+        git_ok(&bare_pf, &["init", "--bare", "-q", "-b", "main"]);
+        git_ok(
+            &repo,
+            &["remote", "add", "origin", &bare_pf.to_string_lossy()],
+        );
+        git_ok(&repo, &["push", "-q", "origin", "feature/1-widget"]);
+        let _ = fs::remove_dir_all(repo.join(".ratchet"));
+        let armed_forge =
+            run_feature_preflight(&repo, tref, Some("main"), Some("feature/1-widget"));
+        assert!(armed_forge.ok, "{:?}", armed_forge.failures);
+        let _ = fs::remove_dir_all(repo.join(".ratchet"));
+        git_ok(&repo, &["remote", "remove", "origin"]);
+
+        git_ok(&repo, &["checkout", "-q", "main"]);
+        assert!(is_allowed_record_path("docs/adr/0001-a.md"));
+        assert!(is_allowed_record_path("docs/features/x/spec.md"));
+        assert!(is_allowed_record_path(".scratch/x/spec.md"));
+        assert!(is_allowed_record_path(".scratch/changes/c.md"));
+        assert!(is_allowed_record_path(".scratch/x/issues/01-a.md"));
+        assert!(!is_allowed_record_path("src/evil.py"));
+
+        let (dc, dlines) = run_local_merge(&repo, None, false, true);
+        assert_eq!(dc, 1, "{dlines:?}");
+
+        let (held_c, held_l) = run_local_merge(&repo, Some("feature/1-widget"), false, false);
+        assert_eq!(held_c, 1, "{held_l:?}");
+        assert!(held_l.iter().any(|l| l.contains("tier2:")));
+
+        let deep_jsonl = repo.join(".git/ratchet-deep.jsonl");
+        let _ = fs::write(&deep_jsonl, "not-json\n");
+        assert_eq!(run_local_merge(&repo, None, false, true).0, 2);
+        assert_eq!(
+            run_local_merge(&repo, Some("feature/1-widget"), false, false).0,
+            1
+        );
+        let _ = fs::remove_file(&deep_jsonl);
+
+        let _ = fs::write(
+            repo.join("docs/process/binding.md"),
+            "# B\n\n## Entry points\n\n| Name | Command |\n| --- | --- |\n| check | `sh -c false` |\n| check-deep | `/nonexistent-ratchet-cmd-xyz` |\n",
+        );
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-q", "-m", "chore: red check"]);
+        assert_eq!(run_local_merge(&repo, None, false, true).0, 2);
+        let _ = fs::remove_file(&deep_jsonl);
+        let (fail_g, fail_gl) = run_local_merge(&repo, Some("feature/1-widget"), false, false);
+        assert_eq!(fail_g, 1, "{fail_gl:?}");
+        assert!(fail_gl.iter().any(|l| l.contains("gates:")));
+
+        // Unrunnable check command + missing check entry point + missing check-deep
+        let _ = fs::write(
+            repo.join("docs/process/binding.md"),
+            "# B\n\n## Entry points\n\n| Name | Command |\n| --- | --- |\n| check | `/nonexistent-ratchet-cmd-xyz` |\n",
+        );
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-q", "-m", "chore: bad check bin"]);
+        assert_eq!(run_local_merge(&repo, None, false, true).0, 2);
+        let _ = fs::remove_file(&deep_jsonl);
+        assert_eq!(
+            run_local_merge(&repo, Some("feature/1-widget"), false, false).0,
+            1
+        );
+
+        let _ = fs::write(repo.join("docs/process/binding.md"), "# B\n");
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-q", "-m", "chore: no check entry"]);
+        assert_eq!(
+            run_local_merge(&repo, Some("feature/1-widget"), false, false).0,
+            1
+        );
+
+        let _ = fs::create_dir_all(repo.join("src"));
+        let _ = fs::write(repo.join("src/evil.py"), "x = 1\n");
+        let (rec_bad, rec_bl) = run_local_merge(&repo, None, true, false);
+        assert_eq!(rec_bad, 2, "{rec_bl:?}");
+        assert!(rec_bl[0].contains("src/evil.py"));
+        let _ = fs::remove_file(repo.join("src/evil.py"));
+
+        let (op_c, _) = run_drain(
+            &repo,
+            &DrainOptions {
+                action: String::from("open"),
+                ticket_ref: Some(String::from(tref)),
+                ..DrainOptions::default()
+            },
+        );
+        assert_eq!(op_c, 0);
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("check"),
+                    ticket_ref: Some(String::from("#999")),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            2
+        );
+        let (u0, u0o) = run_drain(
+            &repo,
+            &DrainOptions {
+                action: String::from("update"),
+                ticket_ref: Some(String::from(tref)),
+                ..DrainOptions::default()
+            },
+        );
+        assert_eq!(u0, 0, "{u0o}");
+        assert!(u0o.contains("\"moved\": false"));
+
+        let _ = fs::write(repo.join("main_only.txt"), "m\n");
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-q", "-m", "chore: advance main"]);
+        let (u1, u1o) = run_drain(
+            &repo,
+            &DrainOptions {
+                action: String::from("update"),
+                ticket_ref: Some(String::from(tref)),
+                ..DrainOptions::default()
+            },
+        );
+        assert_eq!(u1, 0, "{u1o}");
+        assert!(u1o.contains("\"moved\": true"));
+
+        let wt = repo.join(".ratchet/worktrees/widget");
+        let _ = fs::write(wt.join("main_only.txt"), "conflict-wt\n");
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-q", "-m", "role committed"]);
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("check"),
+                    ticket_ref: Some(String::from(tref)),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            1
+        );
+
+        let _ = fs::write(repo.join("main_only.txt"), "conflict-main\n");
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-q", "-m", "main conflict"]);
+        let (u2, u2o) = run_drain(
+            &repo,
+            &DrainOptions {
+                action: String::from("update"),
+                ticket_ref: Some(String::from(tref)),
+                ..DrainOptions::default()
+            },
+        );
+        assert_eq!(u2, 2, "{u2o}");
+        assert!(u2o.contains("main_only.txt"));
+
+        let _ = fs::write(wt.join("main_only.txt"), "dirty-kept\n");
+        let _ = fs::write(repo.join("main_only.txt"), "conflict-wt\n");
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-q", "-m", "align for apply"]);
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("close"),
+                    ticket_ref: Some(String::from(tref)),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("check"),
+                    ticket_ref: Some(String::from(tref)),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            2
+        );
+        // Missing ticket ref on check/update/land + missing ticket on update + unnumbered ticket update
+        for act in ["check", "update", "land"] {
+            assert_eq!(
+                run_drain(
+                    &repo,
+                    &DrainOptions {
+                        action: String::from(act),
+                        ticket_ref: None,
+                        ..DrainOptions::default()
+                    }
+                )
+                .0,
+                2
+            );
+        }
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("update"),
+                    ticket_ref: Some(String::from("#999")),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            1
+        );
+        let unnum = ".scratch/w/issues/unnumbered.md";
+        let _ = fs::write(repo.join(unnum), ticket_body);
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("update"),
+                    ticket_ref: Some(String::from(unnum)),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            1
+        );
+        let _ = fs::remove_file(repo.join(unnum));
+
+        // Missing worktree directory while queue note still exists -> check exit 3, update exit 1
+        let ghost_note = QueueNote {
+            branch: String::from("feature/1-widget"),
+            base: String::from("main"),
+            worktree: dir.join("missing_wt_dir"),
+            start_head: String::from("0000000000000000000000000000000000000000"),
+        };
+        write_queue_note(&repo, "widget", tref, &ghost_note);
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("check"),
+                    ticket_ref: Some(String::from(tref)),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            3
+        );
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("update"),
+                    ticket_ref: Some(String::from(tref)),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            1
+        );
+        let _ = fs::remove_file(queue_note_path(&repo, "widget"));
+
+        // Restore refused when dirty checkout holds a kept patch
+        let kept_dirty = kept_patch_path(&repo, "feature/1-widget");
+        assert!(kept_dirty.is_file());
+        assert_eq!(
+            run_drain(
+                &repo,
+                &DrainOptions {
+                    action: String::from("restore"),
+                    ticket_ref: Some(String::from("feature/1-widget")),
+                    ..DrainOptions::default()
+                }
+            )
+            .0,
+            1
+        );
+        let _ = fs::remove_dir_all(repo.join(".ratchet"));
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(&repo, &["commit", "-q", "-m", "clean before restore"]);
+        let (rc_res, rc_out) = run_drain(
+            &repo,
+            &DrainOptions {
+                action: String::from("restore"),
+                ticket_ref: Some(String::from("feature/1-widget")),
+                ..DrainOptions::default()
+            },
+        );
+        assert_eq!(rc_res, 0, "out={rc_out}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

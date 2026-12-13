@@ -538,8 +538,8 @@ fn run_test_stability_cmd(
 ) -> ExitCode {
     let split = args.iter().position(|&a| a == "--").unwrap_or(args.len());
     let mut cur = ArgCursor::new(&args[..split], "test-stability");
-    let (mut root_arg, mut base, mut runs, mut seeds, mut changed) =
-        (None, None, 3usize, Vec::new(), false);
+    let (mut root_arg, mut base, mut runs, mut seeds, mut changed, mut suites) =
+        (None, None, 3usize, Vec::new(), false, Vec::new());
     while let Some(arg) = cur.next() {
         let res: Result<(), String> = match arg {
             "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
@@ -554,6 +554,7 @@ fn run_test_stability_cmd(
                 changed = true;
                 Ok(())
             }
+            "--suite" => cur.val("--suite").map(|v| suites.push(v.to_owned())),
             other => Err(cur.unexpected(other)),
         };
         if let Err(msg) = res {
@@ -572,12 +573,19 @@ fn run_test_stability_cmd(
             "ratchet quality test-stability: provide -- <command with {seed}>",
         );
     }
+    if !suites.is_empty() && !changed {
+        return usage_err(
+            stderr,
+            "ratchet quality test-stability: --suite requires --changed",
+        );
+    }
     let report = run_test_stability(
         &resolve_root(cwd, root_arg),
         &TestStabilityOptions {
             runs,
             seeds,
             changed,
+            suites,
             base,
             command,
         },
@@ -3005,6 +3013,23 @@ mod tests {
         assert_eq!(ho_code, ExitCode::Error);
         assert!(ho_out.contains("load-smoke: health only:"));
 
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "test-stability",
+                    "--suite",
+                    "unit",
+                    "--",
+                    "echo",
+                    "{seed}",
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Usage
+        );
         let _ = fs::remove_dir_all(&cwd);
         Ok(())
     }

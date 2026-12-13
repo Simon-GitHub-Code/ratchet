@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,6 +6,7 @@ use std::process::Command;
 use crate::crypto::sha256_hex;
 use crate::json::{JsonValue, parse_json};
 use crate::pipeline::records::{QuoteDocument, check_quotes, load_record_files};
+use crate::pipeline::workflow::parse_local_ticket;
 use crate::pipeline::{git_run, git_trimmed, git_with_stdin};
 
 const PLUGIN_MANIFEST: &str = ".claude-plugin/plugin.json";
@@ -369,6 +370,7 @@ struct PublishStart {
     head: String,
     has_forge: bool,
     forge_remote: Option<String>,
+    forge_prs: Vec<u64>,
     rebase_base: Option<String>,
     rebase_commits: Vec<RebaseCommit>,
 }
@@ -402,8 +404,8 @@ fn parse_publish_start(path: &Path) -> Result<PublishStart, String> {
     let forge_val = start
         .get("forge")
         .ok_or_else(|| String::from("`start.forge` is missing"))?;
-    let (has_forge, forge_remote) = match forge_val {
-        JsonValue::Null => (false, None),
+    let (has_forge, forge_remote, forge_prs) = match forge_val {
+        JsonValue::Null => (false, None, Vec::new()),
         JsonValue::Object(_) => {
             let remote = match forge_val.get("remote") {
                 Some(JsonValue::Null) => None,
@@ -414,7 +416,24 @@ fn parse_publish_start(path: &Path) -> Result<PublishStart, String> {
                     ));
                 }
             };
-            (true, remote)
+            let pr_arr = forge_val
+                .get("pull_requests")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| {
+                    String::from(
+                        "`start.forge.pull_requests` is not a list of pull request numbers",
+                    )
+                })?;
+            let mut prs = BTreeSet::new();
+            for item in pr_arr {
+                let Some(n) = item.as_u64().filter(|&n| n > 0) else {
+                    return Err(String::from(
+                        "`start.forge.pull_requests` is not a list of pull request numbers",
+                    ));
+                };
+                prs.insert(n);
+            }
+            (true, remote, prs.into_iter().collect())
         }
         _ => return Err(String::from("`start.forge` is neither null nor an object")),
     };
@@ -456,9 +475,88 @@ fn parse_publish_start(path: &Path) -> Result<PublishStart, String> {
         head,
         has_forge,
         forge_remote,
+        forge_prs,
         rebase_base,
         rebase_commits,
     })
+}
+
+fn load_ticket_quote_doc(root: &Path, ticket_ref: &str) -> Option<Vec<QuoteDocument>> {
+    let direct = root.join(ticket_ref);
+    if direct.is_file() {
+        let body = fs::read_to_string(&direct).ok()?;
+        return Some(vec![QuoteDocument {
+            text: body,
+            markdown: true,
+        }]);
+    }
+    let stripped = ticket_ref.trim_start_matches('#');
+    let num = stripped.parse::<u64>().ok()?;
+    let scratch = root.join(".scratch");
+    for feat in fs::read_dir(&scratch).ok()?.flatten() {
+        let issues = feat.path().join("issues");
+        let candidates = fs::read_dir(&issues)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "md"));
+        for p in candidates {
+            if let (Ok(body), Ok(rel)) = (fs::read_to_string(&p), p.strip_prefix(root))
+                && parse_local_ticket(&rel.to_string_lossy(), &body).number == Some(num)
+            {
+                return Some(vec![QuoteDocument {
+                    text: body,
+                    markdown: true,
+                }]);
+            }
+        }
+    }
+    None
+}
+
+fn parse_open_pr_numbers(output: &str) -> Option<Vec<u64>> {
+    let val = parse_json(output).ok()?;
+    let arr = val.as_array()?;
+    let mut nums = BTreeSet::new();
+    for item in arr {
+        let n = item.get("number")?.as_u64()?;
+        nums.insert(n);
+    }
+    Some(nums.into_iter().collect())
+}
+
+fn query_open_prs_with(root: &Path, branch: &str, gh_bin: &str) -> Option<Vec<u64>> {
+    let out = Command::new(gh_bin)
+        .args([
+            "pr", "list", "--head", branch, "--state", "open", "--json", "number",
+        ])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_open_pr_numbers(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn diff_open_prs(branch: &str, start_prs: &[u64], prs_now: &[u64]) -> Vec<String> {
+    let mut out = Vec::new();
+    for &num in prs_now {
+        if !start_prs.contains(&num) {
+            out.push(format!(
+                "pull request #{num} is open for `{branch}` and was not when the run started: a role opened it"
+            ));
+        }
+    }
+    for &num in start_prs {
+        if !prs_now.contains(&num) {
+            out.push(format!(
+                "pull request #{num} for `{branch}` was open when the run started and is not now: a role closed or merged it"
+            ));
+        }
+    }
+    out
 }
 
 fn commits_ahead(root: &Path, base: &str, head: &str) -> Option<Vec<RebaseCommit>> {
@@ -539,6 +637,19 @@ fn check_result_quotes(start_path: &Path, root: &Path) -> Result<Vec<String>, St
         String::from("spec.md"),
         spec.and_then(|s| load_record_files(root, s)),
     );
+    let needs_ticket = blocking.iter().any(|f| {
+        f.get("breaks")
+            .and_then(|b| b.get("record"))
+            .and_then(JsonValue::as_str)
+            == Some("ticket")
+    });
+    if needs_ticket {
+        let ticket_ref = val.get("ref").and_then(JsonValue::as_str);
+        given.insert(
+            String::from("ticket"),
+            ticket_ref.and_then(|r| load_ticket_quote_doc(root, r)),
+        );
+    }
     let verdict = check_quotes(&blocking, root, &given);
     Ok(verdict
         .not_found
@@ -556,11 +667,21 @@ fn check_result_quotes(start_path: &Path, root: &Path) -> Result<Vec<String>, St
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_publish_check(
     start_path: &Path,
     root: &Path,
     before_resume: bool,
+) -> (i32, Vec<String>) {
+    run_publish_check_with_gh(start_path, root, before_resume, "gh")
+}
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+fn run_publish_check_with_gh(
+    start_path: &Path,
+    root: &Path,
+    before_resume: bool,
+    gh_bin: &str,
 ) -> (i32, Vec<String>) {
     let start = match parse_publish_start(start_path) {
         Ok(s) => s,
@@ -671,6 +792,7 @@ pub fn run_publish_check(
         }
         Some(_) => {}
     }
+    let mut unread: Option<String> = None;
     if start.has_forge {
         let ref_name = format!("refs/heads/{}", start.branch);
         if let Some(listed) = git_run(root, &["ls-remote", "origin", &ref_name]) {
@@ -679,12 +801,44 @@ pub fn run_publish_check(
                 .filter_map(|l| l.split_once('\t'))
                 .find(|&(_, n)| n == ref_name)
                 .map(|(s, _)| s.to_owned());
-            if remote_now != start.forge_remote {
-                moves.push(format!(
-                    "the forge's branch `{}` moved from {:?} to {:?}: a role pushed",
-                    start.branch, start.forge_remote, remote_now
+            match (&start.forge_remote, &remote_now) {
+                (None, Some(new_sha)) => {
+                    let s: String = new_sha.chars().take(12).collect();
+                    moves.push(format!(
+                        "the forge gained the branch `{}` at {s}: a role pushed",
+                        start.branch
+                    ));
+                }
+                (Some(old_sha), None) => {
+                    let s: String = old_sha.chars().take(12).collect();
+                    moves.push(format!(
+                        "the forge's branch `{}` is gone; it was at {s}: a role deleted it",
+                        start.branch
+                    ));
+                }
+                (Some(old_sha), Some(new_sha)) if old_sha != new_sha => {
+                    let os: String = old_sha.chars().take(12).collect();
+                    let ns: String = new_sha.chars().take(12).collect();
+                    moves.push(format!(
+                        "the forge's branch `{}` moved from {os} to {ns}: a role pushed",
+                        start.branch
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(prs_now) = query_open_prs_with(root, &start.branch, gh_bin) {
+                moves.extend(diff_open_prs(&start.branch, &start.forge_prs, &prs_now));
+            } else {
+                unread = Some(format!(
+                    "`gh` did not list the open pull requests for `{}`",
+                    start.branch
                 ));
             }
+        } else {
+            unread = Some(format!(
+                "`git ls-remote origin` failed, so the forge's branch `{}` cannot be read",
+                start.branch
+            ));
         }
     }
     let mut lines = Vec::new();
@@ -694,6 +848,13 @@ pub fn run_publish_check(
     if halted {
         lines.push(String::from(
             "publish check: a rebase is under way in the checkout and was not finished; that is never a pass",
+        ));
+    }
+    if !moves.is_empty()
+        && let Some(ref why) = unread
+    {
+        lines.push(format!(
+            "publish check: the forge cannot be read either: {why}"
         ));
     }
     if !moves.is_empty() {
@@ -714,6 +875,17 @@ pub fn run_publish_check(
             ));
         }
         return (1, lines);
+    }
+    if let Some(why) = unread {
+        lines.push(format!(
+            "publish check: the present state cannot be read: {why}; that is never a pass"
+        ));
+        if before_resume {
+            lines.push(String::from(
+                "publish check: nothing may be published on this check; it authorises a resume and nothing else",
+            ));
+        }
+        return (3, lines);
     }
     if halted {
         return (3, lines);
@@ -1059,15 +1231,15 @@ mod tests {
         );
         assert_eq!(run_publish_check(&sf, &repo, false).0, 0);
         let _ = fs::remove_file(&rf);
-        // has_forge=true on repo with no origin remote
+        // has_forge=true on repo with no origin remote fails closed (exit 3)
         let alpha_head = git_ok(&alpha_repo, &["rev-parse", "HEAD"]);
         let _ = fs::write(
             &sf,
             format!(
-                "{{\"start\":{{\"branch\":\"main\",\"head\":\"{alpha_head}\",\"forge\":{{\"remote\":null}}}}}}"
+                "{{\"start\":{{\"branch\":\"main\",\"head\":\"{alpha_head}\",\"forge\":{{\"remote\":null,\"pull_requests\":[]}}}}}}"
             ),
         );
-        assert_eq!(run_publish_check(&sf, &alpha_repo, true).0, 0);
+        assert_eq!(run_publish_check(&sf, &alpha_repo, true).0, 3);
         let _ = fs::write(
             &sf,
             format!("{{\"start\":{{\"branch\":\"main\",\"head\":\"{main_tip}\",\"forge\":null}}}}"),
@@ -1094,13 +1266,19 @@ mod tests {
         let expected_commits = commits_ahead(&repo, &base_sha, &main_tip).unwrap_or_default();
         assert_eq!(expected_commits.len(), 1);
         let c0 = &expected_commits[0];
+        let reb_start_local = format!(
+            "{{\"start\":{{\"branch\":\"main\",\"head\":\"{side_base}\",\"forge\":null,\"rebase\":{{\"base\":\"{base_sha}\",\"commits\":[{{\"author_date\":\"{}\",\"message_sha256\":\"{}\"}}]}}}}}}",
+            c0.author_date, c0.message_sha256
+        );
+        let _ = fs::write(&sf, &reb_start_local);
+        assert_eq!(run_publish_check(&sf, &repo, true).0, 0);
+
         let reb_start = format!(
-            "{{\"start\":{{\"branch\":\"main\",\"head\":\"{side_base}\",\"forge\":{{\"remote\":\"{base_sha}\"}},\"rebase\":{{\"base\":\"{base_sha}\",\"commits\":[{{\"author_date\":\"{}\",\"message_sha256\":\"{}\"}}]}}}}}}",
+            "{{\"start\":{{\"branch\":\"main\",\"head\":\"{side_base}\",\"forge\":{{\"remote\":\"{base_sha}\",\"pull_requests\":[]}},\"rebase\":{{\"base\":\"{base_sha}\",\"commits\":[{{\"author_date\":\"{}\",\"message_sha256\":\"{}\"}}]}}}}}}",
             c0.author_date, c0.message_sha256
         );
         let _ = fs::write(&sf, &reb_start);
-        // main_tip matches rebase commits, and forge remote matches base_sha -> exit 0!
-        assert_eq!(run_publish_check(&sf, &repo, true).0, 0);
+        assert_eq!(run_publish_check(&sf, &repo, true).0, 3);
 
         // Forge remote moved (push main_tip to origin) -> exit 1!
         git_ok(&repo, &["push", "-q", "origin", "main"]);
@@ -1108,7 +1286,7 @@ mod tests {
 
         // Mismatched rebase commit list -> exit 1
         let bad_reb = format!(
-            "{{\"start\":{{\"branch\":\"main\",\"head\":\"{side_base}\",\"forge\":{{\"remote\":null}},\"rebase\":{{\"base\":\"{base_sha}\",\"commits\":[]}}}}}}"
+            "{{\"start\":{{\"branch\":\"main\",\"head\":\"{side_base}\",\"forge\":{{\"remote\":null,\"pull_requests\":[]}},\"rebase\":{{\"base\":\"{base_sha}\",\"commits\":[]}}}}}}"
         );
         let _ = fs::write(&sf, bad_reb);
         assert_eq!(run_publish_check(&sf, &repo, true).0, 1);
@@ -1129,6 +1307,130 @@ mod tests {
         let _ = fs::write(&sf, halt_start);
         assert_eq!(run_publish_check(&sf, &repo, true).0, 3);
         let _ = fs::remove_dir_all(&reb_dir);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn publish_check_ticket_quotes_and_forge_helpers() {
+        let dir = temp_dir("pub-parity");
+        let repo = dir.join("repo");
+        let bare = dir.join("bare.git");
+        let _ = fs::create_dir_all(repo.join(".scratch/feat/issues"));
+        let _ = fs::create_dir_all(&bare);
+        git_ok(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        let tref = ".scratch/feat/issues/01-widget.md";
+        let _ = fs::write(
+            repo.join(tref),
+            "# Widget\n\n- [ ] Widget parses valid inputs cleanly\n",
+        );
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-q", "-m", "init"]);
+        let head = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Non-matching files in .scratch/feat/issues before lookup to cover filter & loop miss branches
+        let _ = fs::write(repo.join(".scratch/feat/issues/02-other.md"), "# Other\n");
+        let _ = fs::write(repo.join(".scratch/feat/issues/notes.txt"), "ignore\n");
+        assert!(load_ticket_quote_doc(&repo, tref).is_some());
+        assert!(load_ticket_quote_doc(&repo, "#1").is_some());
+        assert!(load_ticket_quote_doc(&repo, "#99").is_none());
+
+        let sf = dir.join("start.json");
+        let rf = dir.join("start.json.result.json");
+        let _ = fs::write(
+            &sf,
+            format!("{{\"start\":{{\"branch\":\"main\",\"head\":\"{head}\",\"forge\":null}}}}"),
+        );
+        let _ = fs::write(
+            &rf,
+            format!(
+                r#"{{"ref":"{tref}","criticFindingsByRound":[{{"findings":[{{"severity":"blocker","title":"t","breaks":{{"record":"ticket","quote":"Widget parses valid inputs cleanly"}}}}]}}],"reviewIssuesByRound":[],"unresolvedBlockingFindings":[],"reviewIssues":[]}}"#
+            ),
+        );
+        assert_eq!(run_publish_check(&sf, &repo, false).0, 0);
+
+        // Invalid pull_requests in start.forge (non-array & 0)
+        for bad_prs in [
+            format!(
+                "{{\"start\":{{\"branch\":\"main\",\"head\":\"{head}\",\"forge\":{{\"remote\":null,\"pull_requests\":\"bad\"}}}}}}"
+            ),
+            format!(
+                "{{\"start\":{{\"branch\":\"main\",\"head\":\"{head}\",\"forge\":{{\"remote\":null,\"pull_requests\":[0]}}}}}}"
+            ),
+            format!(
+                "{{\"start\":{{\"branch\":\"main\",\"head\":\"{head}\",\"forge\":{{\"remote\":null,\"pull_requests\":[1]}}}}}}"
+            ),
+        ] {
+            let _ = fs::write(&sf, &bad_prs);
+            let _ = parse_publish_start(&sf);
+        }
+
+        // parse_open_pr_numbers + query_open_prs_with + diff_open_prs helpers
+        assert_eq!(
+            parse_open_pr_numbers("[{\"number\":3},{\"number\":1}]"),
+            Some(vec![1, 3])
+        );
+        assert_eq!(parse_open_pr_numbers("not json"), None);
+        assert_eq!(parse_open_pr_numbers("[{\"number\":\"x\"}]"), None);
+        let fake_gh = dir.join("fake-gh.sh");
+        let _ = fs::write(&fake_gh, "#!/bin/sh\nprintf '[{\"number\":7}]'\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755));
+        }
+        assert_eq!(
+            query_open_prs_with(&repo, "main", &fake_gh.to_string_lossy()),
+            Some(vec![7])
+        );
+        let pr_moves = diff_open_prs("feat/x", &[1, 2], &[2, 3]);
+        assert_eq!(pr_moves.len(), 2);
+        assert!(pr_moves[0].contains("#3"));
+        assert!(pr_moves[1].contains("#1"));
+
+        // Forge gained branch, PR opened via fake_gh, & deleted branch against local bare remote
+        git_ok(&repo, &["checkout", "-q", "-b", "feat/pub"]);
+        git_ok(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        git_ok(&repo, &["push", "-q", "origin", "feat/pub"]);
+        let _ = fs::write(
+            &sf,
+            format!(
+                "{{\"start\":{{\"branch\":\"feat/pub\",\"head\":\"{head}\",\"forge\":{{\"remote\":\"{head}\",\"pull_requests\":[]}}}}}}"
+            ),
+        );
+        // With fake_gh returning PR #7 when start had [] -> exit 1 (role opened PR #7)!
+        let (pr_code, pr_lines) =
+            run_publish_check_with_gh(&sf, &repo, false, &fake_gh.to_string_lossy());
+        assert_eq!(pr_code, 1, "{pr_lines:?}");
+        assert!(pr_lines.iter().any(|l| l.contains("#7")));
+
+        // Unreadable forge with before_resume=false hits exit 3 without before_resume note
+        let _ = fs::write(
+            &sf,
+            format!(
+                "{{\"start\":{{\"branch\":\"feat/pub\",\"head\":\"{head}\",\"forge\":{{\"remote\":\"{head}\",\"pull_requests\":[]}}}}}}"
+            ),
+        );
+        assert_eq!(run_publish_check(&sf, &repo, false).0, 3);
+
+        let _ = fs::write(
+            &sf,
+            format!(
+                "{{\"start\":{{\"branch\":\"feat/pub\",\"head\":\"{head}\",\"forge\":{{\"remote\":null,\"pull_requests\":[]}}}}}}"
+            ),
+        );
+        assert_eq!(run_publish_check(&sf, &repo, false).0, 1);
+
+        git_ok(&repo, &["push", "-q", "origin", "--delete", "feat/pub"]);
+        let _ = fs::write(
+            &sf,
+            format!(
+                "{{\"start\":{{\"branch\":\"feat/pub\",\"head\":\"{head}\",\"forge\":{{\"remote\":\"{head}\",\"pull_requests\":[]}}}}}}"
+            ),
+        );
+        assert_eq!(run_publish_check(&sf, &repo, false).0, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

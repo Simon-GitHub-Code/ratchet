@@ -5482,6 +5482,7 @@ pub struct WithServiceOptions {
     pub refuses: Vec<String>,
     pub graceful_secs: Option<f64>,
     pub signal_after_secs: f64,
+    pub loopback_only: bool,
     pub listens: Vec<String>,
     pub command: Vec<String>,
 }
@@ -5517,6 +5518,193 @@ fn parse_listen_target(spec: &str, default_port: u16) -> Result<SocketAddr, Stri
         return Ok(SocketAddr::new(connect_ip, default_port));
     }
     Err(format!("invalid --listens target '{spec}'"))
+}
+
+fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for idx in (0..hex.len()).step_by(2) {
+        let byte = u8::from_str_radix(&hex[idx..idx + 2], 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+fn decode_proc_hex_addr(field: &str) -> Option<(IpAddr, u16)> {
+    let (hex_ip, hex_port) = field.rsplit_once(':')?;
+    let port = u16::from_str_radix(hex_port, 16).ok()?;
+    let raw = decode_hex_bytes(hex_ip)?;
+    if raw.len() == 4 {
+        let word = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let be = word.to_be_bytes();
+        return Some((IpAddr::V4(Ipv4Addr::from(be)), port));
+    }
+    if raw.len() == 16 {
+        let mut octets = [0u8; 16];
+        for chunk_idx in 0..4 {
+            let off = chunk_idx * 4;
+            let word = u32::from_ne_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+            octets[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        return Some((unmap_ip(IpAddr::V6(Ipv6Addr::from(octets))), port));
+    }
+    None
+}
+
+fn parse_proc_tcp_listeners(content: &str) -> BTreeMap<String, (IpAddr, u16)> {
+    let mut found = BTreeMap::new();
+    for line in content.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(3) == Some(&"0A")
+            && let Some(local) = fields.get(1)
+            && let Some(inode) = fields.get(9)
+            && let Some(endpoint) = decode_proc_hex_addr(local)
+        {
+            found.insert(format!("socket:[{inode}]"), endpoint);
+        }
+    }
+    found
+}
+
+fn read_proc_tcp_table_at(proc_root: &Path, pid: u32) -> BTreeMap<String, (IpAddr, u16)> {
+    let mut table = BTreeMap::new();
+    for kind in ["tcp", "tcp6"] {
+        let path = proc_root.join(pid.to_string()).join("net").join(kind);
+        if let Ok(text) = fs::read_to_string(path) {
+            table.extend(parse_proc_tcp_listeners(&text));
+        }
+    }
+    table
+}
+
+fn parse_proc_stat_entry(stat: &str) -> Option<(u32, u32)> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X") {
+        return None;
+    }
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    Some((ppid, pgrp))
+}
+
+fn collect_service_sockets_at(proc_root: &Path, group_pid: u32) -> BTreeSet<String> {
+    let mut procs: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return BTreeSet::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if let Ok(stat) = fs::read_to_string(entry.path().join("stat"))
+            && let Some(info) = parse_proc_stat_entry(&stat)
+        {
+            procs.insert(pid, info);
+        }
+    }
+    let mut ours = BTreeSet::new();
+    ours.insert(group_pid);
+    for (&pid, &(_, pgrp)) in &procs {
+        if pgrp == group_pid {
+            ours.insert(pid);
+        }
+    }
+    loop {
+        let mut added = false;
+        for (&pid, &(ppid, _)) in &procs {
+            if ours.contains(&ppid) && ours.insert(pid) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let mut sockets = BTreeSet::new();
+    for pid in ours {
+        let Ok(fds) = fs::read_dir(proc_root.join(pid.to_string()).join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = fs::read_link(fd.path())
+                && let Some(link) = target.to_str()
+                && link.starts_with("socket:[")
+            {
+                sockets.insert(link.to_owned());
+            }
+        }
+    }
+    sockets
+}
+
+fn judge_loopback_listeners(
+    table: &BTreeMap<String, (IpAddr, u16)>,
+    service_sockets: &BTreeSet<String>,
+    ready_port: u16,
+    declared_specs: &[String],
+) -> Vec<String> {
+    let declared: BTreeSet<IpAddr> = declared_specs
+        .iter()
+        .filter_map(|spec| {
+            spec.parse::<SocketAddr>()
+                .map(|s| unmap_ip(s.ip()))
+                .or_else(|_| spec.parse::<IpAddr>().map(unmap_ip))
+                .ok()
+        })
+        .collect();
+    let mut endpoints: Vec<(IpAddr, u16)> = service_sockets
+        .iter()
+        .filter_map(|link| table.get(link).copied())
+        .collect();
+    if !endpoints.iter().any(|&(_, p)| p == ready_port) {
+        for &(ip, port) in table.values() {
+            if port == ready_port && !endpoints.contains(&(ip, port)) {
+                endpoints.push((ip, port));
+            }
+        }
+    }
+    let mut refused = Vec::new();
+    for (ip, port) in endpoints {
+        if !ip.is_loopback() && !declared.contains(&ip) {
+            let scope = if ip.is_unspecified() {
+                "every interface"
+            } else {
+                "not a loopback address"
+            };
+            refused.push(format!(
+                "the product listened on {ip}:{port}, {scope}, when it first answered, so the network could reach it around the command after --; pass {HOST_TOKEN}, which stands for the ready URL's host, in the boot line where the product takes its address, or declare the address with --listens"
+            ));
+        }
+    }
+    refused
+}
+
+fn check_loopback_only(
+    group_pid: u32,
+    ready_url: &str,
+    declared_specs: &[String],
+    loopback_only: bool,
+) -> Vec<String> {
+    if !loopback_only {
+        return Vec::new();
+    }
+    let proc_root = Path::new("/proc");
+    let ready_port = parse_service_url(ready_url).map_or(80, |u| u.port);
+    let table = read_proc_tcp_table_at(proc_root, std::process::id());
+    let sockets = collect_service_sockets_at(proc_root, group_pid);
+    judge_loopback_listeners(&table, &sockets, ready_port, declared_specs)
 }
 
 fn check_listens_specs(ready_url: &str, listens: &[String]) -> Vec<String> {
@@ -6162,6 +6350,12 @@ fn attempt_with_service_on(
             exit_code = 1;
         } else {
             problems.extend(check_listens_specs(&plan.ready, &plan.listens));
+            problems.extend(check_loopback_only(
+                guard.child.id(),
+                &plan.ready,
+                &plan.listens,
+                opts.loopback_only,
+            ));
             if !problems.is_empty() {
                 exit_code = 1;
             } else if let Some(grace_secs) = opts.graceful_secs {
@@ -7011,6 +7205,7 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![
                 String::from("sh"),
@@ -7037,6 +7232,7 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             refuses: vec![String::from("SECRET_KEY")],
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -7051,6 +7247,7 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -7988,6 +8185,7 @@ top: true
                     refuses: Vec::new(),
                     graceful_secs: None,
                     signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+                    loopback_only: false,
                     listens: Vec::new(),
                     command: Vec::new(),
                 });
@@ -9004,6 +9202,7 @@ jobs:
             refuses: vec![String::from("TOK=bad")],
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -9018,6 +9217,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -9032,6 +9232,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -9050,6 +9251,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -9064,6 +9266,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![String::from("__ratchet_no_such_probe_xyz__")],
         });
@@ -9082,6 +9285,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![String::from("true")],
         });
@@ -9304,6 +9508,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         };
@@ -9320,6 +9525,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         };
@@ -9681,6 +9887,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![String::from("echo"), String::from("{port}")],
         });
@@ -9694,6 +9901,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -9707,6 +9915,7 @@ jobs:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: vec![String::from("127.0.0.1:{port}")],
             command: Vec::new(),
         });
@@ -9914,6 +10123,7 @@ on:
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         };
@@ -9976,6 +10186,7 @@ s.serve_forever()
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: vec![
                 String::from("127.0.0.1"),
                 String::from("0.0.0.0"),
@@ -9995,6 +10206,7 @@ s.serve_forever()
             refuses: Vec::new(),
             graceful_secs: None,
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: vec![String::from("127.0.0.1:1"), String::from("bad-spec")],
             command: Vec::new(),
         });
@@ -10037,6 +10249,7 @@ s.serve_forever()
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -10070,6 +10283,7 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
             refuses: Vec::new(),
             graceful_secs: Some(0.15),
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -10099,6 +10313,7 @@ sys.exit(0)
             refuses: Vec::new(),
             graceful_secs: Some(1.0),
             signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![String::from("sleep"), String::from("0.1")],
         });
@@ -10186,6 +10401,7 @@ if sys.argv[2] == 'wait':
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
             signal_after_secs: 0.05,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![
                 String::from("python3"),
@@ -10206,6 +10422,7 @@ if sys.argv[2] == 'wait':
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
             signal_after_secs: 0.05,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![
                 String::from("python3"),
@@ -10227,6 +10444,7 @@ if sys.argv[2] == 'wait':
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
             signal_after_secs: 0.05,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![
                 String::from("python3"),
@@ -10248,6 +10466,7 @@ if sys.argv[2] == 'wait':
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
             signal_after_secs: 0.5,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![
                 String::from("python3"),
@@ -10268,6 +10487,7 @@ if sys.argv[2] == 'wait':
             refuses: Vec::new(),
             graceful_secs: Some(2.0),
             signal_after_secs: 0.05,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![String::from("sleep"), String::from("2")],
         });
@@ -10289,6 +10509,7 @@ if sys.argv[2] == 'wait':
             refuses: Vec::new(),
             graceful_secs: Some(2.0),
             signal_after_secs: 0.05,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![String::from("/nonexistent-ratchet-graceful-cmd")],
         });
@@ -10304,6 +10525,7 @@ if sys.argv[2] == 'wait':
             refuses: Vec::new(),
             graceful_secs: Some(2.0),
             signal_after_secs: 0.1,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![
                 String::from("python3"),
@@ -10330,6 +10552,7 @@ if sys.argv[2] == 'wait':
             refuses: Vec::new(),
             graceful_secs: Some(2.0),
             signal_after_secs: 0.05,
+            loopback_only: false,
             listens: Vec::new(),
             command: vec![
                 String::from("python3"),
@@ -10527,5 +10750,112 @@ if sys.argv[2] == 'wait':
         assert!(try_reclaim_stale_lock(&contended, Duration::ZERO));
         assert!(!contended.exists());
         assert!(!reclaim_file.exists());
+    }
+
+    #[test]
+    fn with_service_loopback_only_proc_parsers_and_judgement() {
+        assert_eq!(
+            decode_proc_hex_addr("0100007F:1F90"),
+            Some((IpAddr::V4(Ipv4Addr::LOCALHOST), 8080))
+        );
+        assert_eq!(
+            decode_proc_hex_addr("00000000:1F91"),
+            Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8081))
+        );
+        assert_eq!(
+            decode_proc_hex_addr("00000000000000000000000001000000:1F92"),
+            Some((IpAddr::V6(Ipv6Addr::LOCALHOST), 8082))
+        );
+        assert_eq!(
+            decode_proc_hex_addr("00000000000000000000000000000000:1F93"),
+            Some((IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8083))
+        );
+        assert_eq!(
+            decode_proc_hex_addr("0000000000000000FFFF00000100007F:1F94"),
+            Some((IpAddr::V4(Ipv4Addr::LOCALHOST), 8084))
+        );
+        assert_eq!(decode_proc_hex_addr("ABC:1F90"), None);
+        assert_eq!(decode_proc_hex_addr("ZZZZZZZZ:1F90"), None);
+        assert_eq!(decode_proc_hex_addr("0102030405:1F90"), None);
+        assert_eq!(decode_proc_hex_addr("no-colon"), None);
+
+        let tcp_table = concat!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+            "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345\n",
+            "   1: 00000000:1F91 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 67890\n",
+            "   2: 0A000001:1F95 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 22222\n",
+            "   3: 0100007F:1F92 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 99999\n",
+            "   short line\n",
+            "   4: BADADDR:1F93 00000000:0000 0A 0 0 0 0 0 0 11111\n",
+        );
+        let listeners = parse_proc_tcp_listeners(tcp_table);
+        assert_eq!(listeners.len(), 3);
+        assert_eq!(
+            listeners.get("socket:[12345]"),
+            Some(&(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080))
+        );
+        assert_eq!(
+            listeners.get("socket:[67890]"),
+            Some(&(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8081))
+        );
+
+        assert_eq!(
+            parse_proc_stat_entry("100 (my (proc)) S 1 100 100"),
+            Some((1, 100))
+        );
+        assert_eq!(parse_proc_stat_entry("100 (z) Z 1 100 100"), None);
+        assert_eq!(parse_proc_stat_entry("bad"), None);
+
+        let fake_proc = TempDir::new("fake-proc");
+        assert!(collect_service_sockets_at(&fake_proc.path().join("missing"), 100).is_empty());
+        fake_proc.write("non-pid/stat", "x");
+        fake_proc.write("100/stat", "100 (srv) S 1 100 100\n");
+        fake_proc.write("101/stat", "101 (child) S 100 200 100\n");
+        fake_proc.write("102/stat", "102 (pgrp) S 1 100 100\n");
+        fake_proc.write("103/stat", "103 (z) Z 1 100 100\n");
+        fake_proc.write("200/stat", "200 (other) S 1 200 200\n");
+        fake_proc.write("100/net/tcp", tcp_table);
+        let fd_dir = fake_proc.path().join("101/fd");
+        let _ = fs::create_dir_all(&fd_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let _ = symlink("socket:[12345]", fd_dir.join("3"));
+            let _ = symlink("socket:[67890]", fd_dir.join("4"));
+            let _ = symlink("/dev/null", fd_dir.join("5"));
+        }
+        let sockets = collect_service_sockets_at(fake_proc.path(), 100);
+        #[cfg(unix)]
+        {
+            assert!(sockets.contains("socket:[12345]"));
+            assert!(sockets.contains("socket:[67890]"));
+        }
+        let table = read_proc_tcp_table_at(fake_proc.path(), 100);
+        assert_eq!(table.len(), 3);
+
+        let mut bad_only = BTreeSet::new();
+        bad_only.insert(String::from("socket:[67890]"));
+        bad_only.insert(String::from("socket:[22222]"));
+        let errs = judge_loopback_listeners(&table, &bad_only, 8080, &[]);
+        assert_eq!(errs.len(), 2);
+        assert!(errs.iter().any(|e| e.contains("every interface")));
+        assert!(errs.iter().any(|e| e.contains("not a loopback address")));
+
+        let allowed = judge_loopback_listeners(
+            &table,
+            &bad_only,
+            8081,
+            &[String::from("0.0.0.0:8081"), String::from("1.0.0.10")],
+        );
+        assert!(allowed.is_empty(), "{allowed:?}");
+
+        let fallback_errs = judge_loopback_listeners(&table, &BTreeSet::new(), 8081, &[]);
+        assert_eq!(fallback_errs.len(), 1);
+
+        assert_eq!(
+            check_loopback_only(std::process::id(), "http://127.0.0.1:1/", &[], false),
+            Vec::<String>::new()
+        );
+        let _ = check_loopback_only(std::process::id(), "http://127.0.0.1:1/", &[], true);
     }
 }

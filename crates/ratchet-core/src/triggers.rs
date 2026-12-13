@@ -227,7 +227,7 @@ impl TriggersReport {
     }
 
     #[must_use]
-    pub fn format_text(&self) -> String {
+    pub fn format_count_text(&self) -> String {
         let mut out = String::new();
         for problem in &self.problems {
             let _ = writeln!(out, "triggers: {problem}");
@@ -247,6 +247,12 @@ impl TriggersReport {
                 );
             }
         }
+        out
+    }
+
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut out = self.format_count_text();
         for owed in &self.owed {
             let _ = writeln!(
                 out,
@@ -1729,6 +1735,254 @@ fn apply_ui_e2e_trigger(root: &Path, tracked: &[String], matches: &mut Vec<Trigg
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerJudgeOutcome {
+    pub passed: bool,
+    pub lines: Vec<String>,
+}
+
+impl TriggerJudgeOutcome {
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        for line in &self.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn git_raw_triggers(root: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn tracked_files_at_ref(root: &Path, rev: &str) -> Vec<String> {
+    let raw =
+        git_raw_triggers(root, &["ls-tree", "-r", "--name-only", "-z", rev]).unwrap_or_default();
+    let mut files: Vec<String> = raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    files.sort();
+    files
+}
+
+fn scan_kinds_at_ref(root: &Path, kinds: &[TriggerKind], rev: &str) -> Vec<TriggerMatch> {
+    let tracked = tracked_files_at_ref(root, rev);
+    let mut file_cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut results = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        if !kind.never.is_empty() {
+            results.push(TriggerMatch {
+                name: kind.name.clone(),
+                count: 0,
+                never: kind.never.clone(),
+                instances: Vec::new(),
+            });
+            continue;
+        }
+        let matched: Vec<String> = tracked
+            .iter()
+            .filter(|path| kind.matches_path(path))
+            .cloned()
+            .collect();
+        let instances = match &kind.pattern {
+            None => matched,
+            Some(pat) => match Regex::compile(pat) {
+                Err(_) => Vec::new(),
+                Ok(regex) => {
+                    let mut hits = Vec::new();
+                    for path in matched {
+                        let content = file_cache.entry(path.clone()).or_insert_with(|| {
+                            let spec = format!("{rev}:{path}");
+                            git_raw_triggers(root, &["show", &spec]).unwrap_or_default()
+                        });
+                        for (idx, line) in content.lines().enumerate() {
+                            if regex.is_match(line) {
+                                hits.push(format!("{path}:{}", idx + 1));
+                            }
+                        }
+                    }
+                    hits
+                }
+            },
+        };
+        let count = instances.len();
+        results.push(TriggerMatch {
+            name: kind.name.clone(),
+            count,
+            never: String::new(),
+            instances,
+        });
+    }
+    results
+}
+
+fn held_before(root: &Path, base: &str, kind: &TriggerKind) -> Option<String> {
+    let raw = git_raw_triggers(
+        root,
+        &[
+            "log",
+            "-m",
+            "--first-parent",
+            "--no-renames",
+            "--name-only",
+            "--format=%x00%H",
+            base,
+        ],
+    )?;
+    for (commit, names_text) in raw
+        .split('\0')
+        .skip(1)
+        .filter_map(|block| block.split_once('\n'))
+    {
+        let touches_kind = names_text
+            .lines()
+            .filter(|p| !p.is_empty())
+            .any(|p| kind.matches_path(p));
+        if touches_kind {
+            let found = scan_kinds_at_ref(root, std::slice::from_ref(kind), commit);
+            if found.first().is_some_and(|m| m.count > 0) {
+                return Some(commit.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn judge_triggers(root: &Path, explicit_base: Option<&str>) -> TriggerJudgeOutcome {
+    let Some(base) = crate::gates::base_commit(root, explicit_base) else {
+        return TriggerJudgeOutcome {
+            passed: true,
+            lines: vec![String::from(
+                "triggers: green: there is no commit to compare the tree with; nothing is judged",
+            )],
+        };
+    };
+    let spec = format!("{base}:{BINDING_REL}");
+    let Some(before_binding) = git_raw_triggers(root, &["show", &spec]) else {
+        let short: String = base.chars().take(9).collect();
+        return TriggerJudgeOutcome {
+            passed: true,
+            lines: vec![format!(
+                "triggers: green: the base {short} holds no {BINDING_REL}, so this change is the adoption and nothing is judged; the route lists what is owed"
+            )],
+        };
+    };
+    let (kinds, _) = parse_triggers_table(&before_binding);
+    let head_binding = fs::read_to_string(root.join(BINDING_REL)).unwrap_or_default();
+    let bound_at_head: BTreeSet<String> = parse_binding_gate_rows(&head_binding)
+        .into_iter()
+        .filter(|row| row.later_trigger().is_none())
+        .map(|row| row.question)
+        .collect();
+    let at_base = scan_kinds_at_ref(root, &kinds, &base);
+    let at_head = scan_kinds(root, &kinds, &list_tracked_files(root));
+    let before_rows = parse_binding_gate_rows(&before_binding);
+    let before_events = parse_life_events(&before_binding);
+    let owing: Vec<OwedTrigger> = compute_owed_triggers(&before_rows, &at_head, &before_events)
+        .into_iter()
+        .filter(|row| !bound_at_head.contains(&row.question))
+        .collect();
+
+    let mut notes = Vec::new();
+    let mut problems = Vec::new();
+    for (idx, kind) in kinds.iter().enumerate() {
+        let rows: Vec<&OwedTrigger> = owing.iter().filter(|r| r.name == kind.name).collect();
+        let before_inst = &at_base[idx].instances;
+        let head_inst = &at_head[idx].instances;
+        if rows.is_empty() || head_inst.len() <= before_inst.len() {
+            continue;
+        }
+        let names = rows
+            .iter()
+            .map(|r| r.question.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let earlier = if before_inst.is_empty() {
+            held_before(root, &base, kind)
+        } else {
+            None
+        };
+        if before_inst.is_empty() && earlier.is_none() {
+            notes.push(format!(
+                "triggers: note: '{}' has arrived ({}) and owes {names}; the change that brings a kind is free. Run /ratchet:safeguard next to bind them before another is added (ADR 0030)",
+                kind.name,
+                format_listing(head_inst)
+            ));
+            continue;
+        }
+        let before_set: BTreeSet<&str> = before_inst.iter().map(String::as_str).collect();
+        let added: Vec<String> = head_inst
+            .iter()
+            .filter(|label| !before_set.contains(label.as_str()))
+            .cloned()
+            .collect();
+        let (held, adr) = match earlier {
+            None => (
+                format!("the base already held {}", before_inst.len()),
+                "0028",
+            ),
+            Some(ref commit) => {
+                let short: String = commit.chars().take(9).collect();
+                (
+                    format!(
+                        "the base holds none but {short} did, so it is returning, not arriving,"
+                    ),
+                    "0048",
+                )
+            }
+        };
+        problems.push(format!(
+            "triggers: '{}' gained {} instance(s) ({}) while {held} and these rows are still `later:`: {names}. Run /ratchet:safeguard to bind them before adding more (ADR {adr})",
+            kind.name,
+            added.len(),
+            format_listing(&added)
+        ));
+    }
+
+    let life_only_events: BTreeSet<String> = owing
+        .iter()
+        .filter(|row| {
+            parse_trigger_expr(&row.trigger).is_ok_and(|expr| trigger_code_kinds(&expr).is_empty())
+        })
+        .map(|row| row.name.clone())
+        .collect();
+    for event in life_only_events {
+        let target = format!("life:{event}");
+        let names = owing
+            .iter()
+            .filter(|r| r.trigger == target)
+            .map(|r| r.question.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        notes.push(format!(
+            "triggers: note: life event '{event}' is declared and owes {names}; run /ratchet:safeguard to bind them (ADR 0028)"
+        ));
+    }
+
+    let passed = problems.is_empty();
+    let short_base: String = base.chars().take(12).collect();
+    let verdict = if passed { "green" } else { "red" };
+    let mut lines = notes;
+    lines.extend(problems);
+    lines.push(format!("triggers: {verdict} against {short_base}"));
+    TriggerJudgeOutcome { passed, lines }
+}
+
 #[must_use]
 pub fn scan_repo_triggers(root: &Path) -> TriggersReport {
     let binding_text = fs::read_to_string(root.join(BINDING_REL)).unwrap_or_default();
@@ -1916,13 +2170,14 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
         BindingGateRow, KNOWN_CODE_KINDS, Regex, TriggerExpr, TriggerKind, compute_owed_triggers,
-        default_trigger_kinds, eval_trigger_expr, format_listing, parse_binding_gate_rows,
-        parse_life_events, parse_trigger_expr, parse_triggers_table, scan_kinds,
-        scan_repo_triggers, trigger_code_kinds, unwrap_cell,
+        default_trigger_kinds, eval_trigger_expr, format_listing, held_before, judge_triggers,
+        parse_binding_gate_rows, parse_life_events, parse_trigger_expr, parse_triggers_table,
+        scan_kinds, scan_kinds_at_ref, scan_repo_triggers, trigger_code_kinds, unwrap_cell,
     };
     use crate::json::parse_json;
 
@@ -2559,5 +2814,195 @@ ignored
         assert!(!never_ui.fired_code_kinds().contains("user-interface"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn judge_triggers_and_format_count_text_cover_base_owed_settled_and_declined() {
+        let dir = temp_dir("judge-trig");
+        let run_git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n- Application types: `service`\n- Life events: `deployed`\n\n",
+                "## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| wire compat | later: code:entry-point | 1 | `none` | `just wire` |\n",
+                "| deployed gate | later: life:deployed | 1 | `none` | `just dep` |\n\n",
+                "## Triggers\n\n",
+                "| Kind | Paths | Pattern |\n",
+                "| --- | --- | --- |\n",
+                "| entry-point | `routes/**` | |\n",
+                "| listener | `srv/**` | |\n",
+            ),
+        );
+        let _ = fs::write(dir.join("src/lib.rs"), "pub fn f() {}\nlet x = 1;\n");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        run_git(&["checkout", "-q", "-b", "feat/t"]);
+
+        // Clean base: count text & judge green (except life:deployed which is not code-kind -> held in base)
+        let rep0 = scan_repo_triggers(&dir);
+        let count_txt = rep0.format_count_text();
+        assert!(count_txt.contains("entry-point: 0"));
+
+        let _ = fs::create_dir_all(dir.join("routes"));
+        let _ = fs::write(
+            dir.join("routes/api.py"),
+            "def handler():\n    return 200\n",
+        );
+        run_git(&["add", "routes/api.py"]);
+        let rep1 = scan_repo_triggers(&dir);
+        assert!(rep1.format_count_text().contains("entry-point: 1"));
+
+        let judged_arrive = judge_triggers(&dir, Some("main"));
+        assert!(judged_arrive.passed, "{}", judged_arrive.format_text());
+        assert!(judged_arrive.format_text().contains("has arrived"));
+        assert!(
+            judged_arrive
+                .format_text()
+                .contains("life event 'deployed'")
+        );
+
+        run_git(&["commit", "-q", "-m", "feat: add route"]);
+        let _ = fs::write(
+            dir.join("routes/second.py"),
+            "def second():\n    return 200\n",
+        );
+        run_git(&["add", "routes/second.py"]);
+        let judged_held = judge_triggers(&dir, Some("HEAD"));
+        assert!(!judged_held.passed);
+        assert!(judged_held.format_text().contains("base already held 1"));
+
+        let _ = fs::remove_dir_all(dir.join("routes"));
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "chore: drop routes"]);
+        let _ = fs::create_dir_all(dir.join("routes"));
+        let _ = fs::write(dir.join("routes/back.py"), "def back():\n    return 200\n");
+        run_git(&["add", "routes/back.py"]);
+        let judged_return = judge_triggers(&dir, Some("HEAD"));
+        assert!(!judged_return.passed);
+        assert!(judged_return.format_text().contains("returning"));
+
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n- Application types: `service`\n- Life events: `deployed`\n\n",
+                "## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| wire compat | `just wire` | 1 | `none` | `just wire` |\n",
+                "| deployed gate | `just dep` | 1 | `none` | `just dep` |\n\n",
+                "## Triggers\n\n",
+                "| Kind | Paths | Pattern |\n",
+                "| --- | --- | --- |\n",
+                "| entry-point | `routes/**` | |\n",
+                "| listener | `srv/**` | |\n",
+            ),
+        );
+        let judged_ok = judge_triggers(&dir, Some("HEAD"));
+        assert!(judged_ok.passed, "{}", judged_ok.format_text());
+        assert!(judged_ok.format_text().contains("triggers: green"));
+
+        let adopt_dir = temp_dir("judge-adopt");
+        let run_adopt_git = |args: &[&str]| {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&adopt_dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output();
+        };
+        run_adopt_git(&["init", "-q", "-b", "main"]);
+        let _ = fs::write(adopt_dir.join("a.txt"), "hi\n");
+        run_adopt_git(&["add", "."]);
+        run_adopt_git(&["commit", "-q", "-m", "init"]);
+        run_adopt_git(&["checkout", "-q", "-b", "feat/adopt"]);
+        let adopt_out = judge_triggers(&adopt_dir, Some("main"));
+        assert!(adopt_out.passed);
+        assert!(adopt_out.format_text().contains("adoption"));
+        let _ = fs::remove_dir_all(&adopt_dir);
+
+        // Non-git dir fallback (base = None)
+        let nogit = temp_dir("judge-nogit");
+        let _ = fs::create_dir_all(nogit.join("docs/process"));
+        let _ = fs::write(
+            nogit.join("docs/process/binding.md"),
+            "# Binding\n\n## Gates\n\n| Question | Tool | Tier | Threshold source | Entry point |\n| --- | --- | --- | --- | --- |\n| g | `true` | 0 | `none` | `true` |\n",
+        );
+        let ng_out = judge_triggers(&nogit, None);
+        assert!(ng_out.passed);
+        assert!(
+            held_before(
+                &nogit,
+                "HEAD",
+                &TriggerKind {
+                    name: String::from("entry-point"),
+                    paths: vec![String::from("routes/**")],
+                    pattern: None,
+                    never: String::new(),
+                }
+            )
+            .is_none()
+        );
+
+        // Exercise scan_kinds_at_ref with never kind, valid pattern, invalid regex pattern, and held_before with empty commit
+        run_git(&["commit", "--allow-empty", "-q", "-m", "chore: empty"]);
+        let _ = held_before(
+            &dir,
+            "HEAD",
+            &TriggerKind {
+                name: String::from("listener"),
+                paths: vec![String::from("srv/**")],
+                pattern: None,
+                never: String::new(),
+            },
+        );
+        let kinds_mixed = vec![
+            TriggerKind {
+                name: String::from("never-kind"),
+                paths: Vec::new(),
+                pattern: None,
+                never: String::from("not applicable"),
+            },
+            TriggerKind {
+                name: String::from("pat-hit"),
+                paths: vec![String::from("src/**")],
+                pattern: Some(String::from("pub fn")),
+                never: String::new(),
+            },
+            TriggerKind {
+                name: String::from("pat-bad"),
+                paths: vec![String::from("src/**")],
+                pattern: Some(String::from("[unclosed")),
+                never: String::new(),
+            },
+        ];
+        let scanned_ref = scan_kinds_at_ref(&dir, &kinds_mixed, "HEAD");
+        assert_eq!(scanned_ref.len(), 3);
+        assert_eq!(scanned_ref[0].count, 0);
+        assert_eq!(scanned_ref[1].count, 1);
+        assert_eq!(scanned_ref[2].count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&nogit);
     }
 }
