@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(unix)]
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -824,7 +826,8 @@ fn posix_shell_quote(value: &str) -> String {
 }
 
 fn build_bite_shell_command(root: &Path, gate_command: &str, args: &[String]) -> String {
-    let mut cmd = String::from("export RATCHET_BITING=1; ");
+    let mut cmd =
+        String::from("export RATCHET_BITING=1; export npm_config_verify_deps_before_run=false; ");
     let target_dir = root.join("target");
     if target_dir.is_dir() {
         let abs_target = fs::canonicalize(&target_dir).unwrap_or(target_dir);
@@ -893,15 +896,197 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+fn copy_isolated_bin_dir(src_dir: &Path, dst_dir: &Path) {
+    let _ = fs::create_dir_all(dst_dir);
+    for entry in fs::read_dir(src_dir).into_iter().flatten().flatten() {
+        let from = src_dir.join(entry.file_name());
+        let to = dst_dir.join(entry.file_name());
+        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+            let _ =
+                fs::read_link(&from).and_then(|target| std::os::unix::fs::symlink(&target, &to));
+        } else {
+            let _ = fs::copy(&from, &to);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn isolate_pnpm_dir(src_dir: &Path, dst_dir: &Path) {
+    let _ = fs::create_dir_all(dst_dir);
+    for entry in fs::read_dir(src_dir).into_iter().flatten().flatten() {
+        let file_name = entry.file_name();
+        let from = src_dir.join(&file_name);
+        let to = dst_dir.join(&file_name);
+        let ft = entry.file_type().ok();
+        if file_name == "node_modules" && ft.is_some_and(|t| t.is_dir()) {
+            link_dir_entries(from, &to, true);
+        } else if ft.is_some_and(|t| t.is_file()) {
+            let _ = fs::copy(&from, &to);
+        } else {
+            let _ = std::os::unix::fs::symlink(&from, &to);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn link_dir_entries(src_dir: PathBuf, dst_dir: &Path, recurse_scoped: bool) {
     let abs_src = fs::canonicalize(&src_dir).unwrap_or(src_dir);
     let _ = fs::create_dir_all(dst_dir);
     for entry in fs::read_dir(&abs_src).into_iter().flatten().flatten() {
         let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
         let from = abs_src.join(&file_name);
         let to = dst_dir.join(&file_name);
-        if recurse_scoped && file_name.to_string_lossy().starts_with('@') && from.is_dir() {
+        let ft = entry.file_type().ok();
+        if recurse_scoped && name == ".bin" && ft.is_some_and(|t| t.is_dir()) {
+            copy_isolated_bin_dir(&from, &to);
+        } else if recurse_scoped && name == ".pnpm" && ft.is_some_and(|t| t.is_dir()) {
+            isolate_pnpm_dir(&from, &to);
+        } else if recurse_scoped && name.starts_with('.') && ft.is_some_and(|t| t.is_file()) {
+            let _ = fs::copy(&from, &to);
+        } else if recurse_scoped && name.starts_with('@') && ft.is_some_and(|t| t.is_dir()) {
             link_dir_entries(from, &to, false);
+        } else {
+            let _ = std::os::unix::fs::symlink(&from, &to);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn file_starts_with_shebang(path: &Path) -> bool {
+    let mut buf = [0u8; 2];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok_and(|()| buf == *b"#!")
+}
+
+#[cfg(unix)]
+fn rewrite_venv_shebang(
+    bytes: &[u8],
+    src_raw: &str,
+    src_abs: &str,
+    dst_abs: &str,
+) -> Option<Vec<u8>> {
+    if !bytes.starts_with(b"#!") {
+        return None;
+    }
+    let split = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(bytes.len());
+    let first_line = std::str::from_utf8(&bytes[..split]).ok()?;
+    let rewritten = if first_line.contains(src_abs) {
+        first_line.replacen(src_abs, dst_abs, 1)
+    } else if first_line.contains(src_raw) {
+        first_line.replacen(src_raw, dst_abs, 1)
+    } else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(rewritten.len() + bytes.len() - split);
+    out.extend_from_slice(rewritten.as_bytes());
+    out.extend_from_slice(&bytes[split..]);
+    Some(out)
+}
+
+#[cfg(unix)]
+fn copy_venv_bin_file(from: &Path, to: &Path, src_raw: &str, src_abs: &str, dst_abs: &str) {
+    let _ = fs::copy(from, to);
+    if file_starts_with_shebang(from) {
+        let rewritten = fs::read(from)
+            .ok()
+            .and_then(|bytes| rewrite_venv_shebang(&bytes, src_raw, src_abs, dst_abs));
+        if let Some(updated) = rewritten {
+            let _ = fs::write(to, updated);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn isolate_venv_bin(src_bin: &Path, dst_bin: &Path, src_raw: &str, src_abs: &str, dst_abs: &str) {
+    let _ = fs::create_dir_all(dst_bin);
+    for entry in fs::read_dir(src_bin).into_iter().flatten().flatten() {
+        let from = src_bin.join(entry.file_name());
+        let to = dst_bin.join(entry.file_name());
+        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+            let _ =
+                fs::read_link(&from).and_then(|target| std::os::unix::fs::symlink(&target, &to));
+        } else {
+            copy_venv_bin_file(&from, &to, src_raw, src_abs, dst_abs);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn isolate_site_packages(src_sp: &Path, dst_sp: &Path) {
+    let _ = fs::create_dir_all(dst_sp);
+    for entry in fs::read_dir(src_sp).into_iter().flatten().flatten() {
+        let file_name = entry.file_name();
+        let from = src_sp.join(&file_name);
+        let to = dst_sp.join(&file_name);
+        let ft = entry.file_type().ok();
+        if ft.is_some_and(|t| t.is_file()) {
+            let _ = fs::copy(&from, &to);
+        } else if ft.is_some_and(|t| t.is_dir())
+            && file_name.to_string_lossy().ends_with(".dist-info")
+            && from.join("direct_url.json").is_file()
+        {
+            let _ = copy_tree(&from, &to);
+        } else {
+            let _ = std::os::unix::fs::symlink(&from, &to);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn isolate_venv_lib(src_lib: &Path, dst_lib: &Path) {
+    let _ = fs::create_dir_all(dst_lib);
+    for entry in fs::read_dir(src_lib).into_iter().flatten().flatten() {
+        let file_name = entry.file_name();
+        let from = src_lib.join(&file_name);
+        let to = dst_lib.join(&file_name);
+        let is_py_dir =
+            entry.file_type().is_ok_and(|ft| ft.is_dir()) && from.join("site-packages").is_dir();
+        if is_py_dir {
+            let _ = fs::create_dir_all(&to);
+            for child in fs::read_dir(&from).into_iter().flatten().flatten() {
+                let cname = child.file_name();
+                let cfrom = from.join(&cname);
+                let cto = to.join(&cname);
+                if cname == "site-packages" && child.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    isolate_site_packages(&cfrom, &cto);
+                } else {
+                    let _ = std::os::unix::fs::symlink(&cfrom, &cto);
+                }
+            }
+        } else {
+            let _ = std::os::unix::fs::symlink(&from, &to);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn isolate_sandbox_venv(src_venv: PathBuf, dst_venv: PathBuf) {
+    let src_raw = src_venv.to_string_lossy().into_owned();
+    let abs_src = fs::canonicalize(&src_venv).unwrap_or(src_venv);
+    let _ = fs::create_dir_all(&dst_venv);
+    let abs_dst = fs::canonicalize(&dst_venv).unwrap_or(dst_venv);
+    let src_abs = abs_src.to_string_lossy();
+    let dst_abs = abs_dst.to_string_lossy();
+    for entry in fs::read_dir(&abs_src).into_iter().flatten().flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let from = abs_src.join(&file_name);
+        let to = abs_dst.join(&file_name);
+        let ft = entry.file_type().ok();
+        if ft.is_some_and(|t| t.is_symlink()) {
+            let _ =
+                fs::read_link(&from).and_then(|target| std::os::unix::fs::symlink(&target, &to));
+        } else if ft.is_some_and(|t| t.is_file()) {
+            let _ = fs::copy(&from, &to);
+        } else if matches!(name.as_ref(), "bin" | "Scripts") && ft.is_some_and(|t| t.is_dir()) {
+            isolate_venv_bin(&from, &to, &src_raw, &src_abs, &dst_abs);
+        } else if matches!(name.as_ref(), "lib" | "lib64") && ft.is_some_and(|t| t.is_dir()) {
+            isolate_venv_lib(&from, &to);
         } else {
             let _ = std::os::unix::fs::symlink(&from, &to);
         }
@@ -918,8 +1103,7 @@ fn link_sandbox_env_dirs(root: &Path, sandbox: &Path) {
         for dir_name in [".venv", "venv"] {
             let src = root.join(dir_name);
             if src.is_dir() {
-                let abs_src = fs::canonicalize(&src).unwrap_or(src);
-                let _ = std::os::unix::fs::symlink(&abs_src, sandbox.join(dir_name));
+                isolate_sandbox_venv(src, sandbox.join(dir_name));
             }
         }
     }
@@ -1096,10 +1280,28 @@ fn collect_sandbox_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
     Ok(())
 }
 
-fn prune_empty_parents(sandbox: &Path, file: &Path) {
+fn protected_remove_dirs(sandbox: &Path, patterns: &[String]) -> BTreeSet<PathBuf> {
+    let mut protected = BTreeSet::new();
+    for pat in patterns {
+        let norm = pat.trim_start_matches("./").trim_end_matches('/');
+        let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        let prefix_len = parts
+            .iter()
+            .position(|part| part.contains(['*', '?', '[']))
+            .unwrap_or_else(|| parts.len().saturating_sub(1));
+        let mut cur = sandbox.to_path_buf();
+        for part in &parts[..prefix_len] {
+            cur.push(part);
+            protected.insert(cur.clone());
+        }
+    }
+    protected
+}
+
+fn prune_empty_parents(sandbox: &Path, file: &Path, protected: &BTreeSet<PathBuf>) {
     let mut cur = file.parent();
     while let Some(dir) = cur {
-        if dir == sandbox || fs::remove_dir(dir).is_err() {
+        if dir == sandbox || protected.contains(dir) || fs::remove_dir(dir).is_err() {
             break;
         }
         cur = dir.parent();
@@ -1149,9 +1351,10 @@ fn apply_fault(sandbox: &Path, fault: &BiteFault) -> Result<(), String> {
             if matched.is_empty() {
                 return Err(format!("no file matches {}", paths.join(", ")));
             }
+            let protected = protected_remove_dirs(sandbox, paths);
             for file in matched {
                 fs::remove_file(&file).map_err(io_err)?;
-                prune_empty_parents(sandbox, &file);
+                prune_empty_parents(sandbox, &file, &protected);
             }
             Ok(())
         }
@@ -5590,7 +5793,7 @@ command = "true"
             "printf 'CACHED=%s\\n' \"$(git diff --cached --name-only | tr '\\n' ',')\"; ",
             "printf 'COMMITDIFF=%s\\n' \"$(git diff --name-only main..HEAD | tr '\\n' ',')\"; ",
             "printf 'SUBJ=%s\\n' \"$(git log -1 --format=%s)\"; ",
-            "printf 'E2E_GONE=%s\\n' \"$(test ! -e tests/e2e && test ! -e tests && echo yes || echo no)\"; ",
+            "printf 'E2E_EMPTY=%s\\n' \"$(test -d tests/e2e && test ! -e tests/e2e/a.spec.ts && test ! -e tests/e2e/nested && test -z \"$(ls -A tests/e2e)\" && echo yes || echo no)\"; ",
             "printf 'NM_REAL=%s\\n' \"$(test -d node_modules && test ! -L node_modules && test -d node_modules/@scope && test ! -L node_modules/@scope && echo yes || echo no)\"; ",
             "printf 'NM_TRACKED=%s\\n' \"$(git ls-files node_modules venv | wc -l | tr -d ' ')\"; ",
             "printf 'VENV_OK=%s\\n' \"$(test -f venv/bin/py && echo yes || echo no)\"; ",
@@ -5609,7 +5812,7 @@ command = "true"
                 "[[bite]]\n",
                 "gate = \"lint\"\n",
                 "name = \"glob-remove\"\n",
-                "expect = [\"E2E_GONE=yes\", \"NM_REAL=yes\", \"NM_TRACKED=0\", \"VENV_OK=yes\"]\n",
+                "expect = [\"E2E_EMPTY=yes\", \"NM_REAL=yes\", \"NM_TRACKED=0\", \"VENV_OK=yes\"]\n",
                 "remove = [\"tests/e2e/**\"]\n\n",
                 "[[bite]]\n",
                 "gate = \"lint\"\n",
@@ -5840,5 +6043,246 @@ paths = ["src/**"]
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&marker_dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bite_sandbox_isolates_node_modules_venv_and_preserves_remove_root() {
+        let dir = temp_dir("bite-v107-isolation");
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::create_dir_all(dir.join("src/engram"));
+        let _ = fs::create_dir_all(dir.join("tests/oracle/nested"));
+        let _ = fs::create_dir_all(dir.join("tests/a"));
+        let _ = fs::create_dir_all(dir.join("scratch/deep"));
+        let _ = fs::create_dir_all(dir.join("node_modules/.bin"));
+        let _ = fs::create_dir_all(dir.join("node_modules/.pnpm/vite@6.0.0"));
+        let _ = fs::create_dir_all(dir.join("node_modules/.pnpm/node_modules/hoisted"));
+        let _ = fs::create_dir_all(dir.join("node_modules/pkg"));
+        let _ = fs::create_dir_all(dir.join(".venv/bin"));
+        let _ = fs::create_dir_all(dir.join(".venv/include"));
+        let _ = fs::create_dir_all(dir.join(".venv/lib/pkgconfig"));
+        let _ = fs::create_dir_all(dir.join(".venv/lib/python3.12/other"));
+        let _ = fs::create_dir_all(
+            dir.join(".venv/lib/python3.12/site-packages/engram-0.1.0.dist-info"),
+        );
+        let _ = fs::create_dir_all(dir.join(".venv/lib/python3.12/site-packages/vendor"));
+
+        let _ = fs::write(dir.join("src/engram/core.py"), "x = 1\n");
+        let _ = fs::write(dir.join("tests/oracle/a_test.py"), "def test_a(): pass\n");
+        let _ = fs::write(
+            dir.join("tests/oracle/nested/b_test.py"),
+            "def test_b(): pass\n",
+        );
+        let _ = fs::write(dir.join("tests/a/b.py"), "def test_ab(): pass\n");
+        let _ = fs::write(dir.join("scratch/deep/temp.tmp"), "tmp\n");
+
+        let _ = fs::write(dir.join("node_modules/.bin/knip"), "#!/bin/sh\necho orig\n");
+        let _ = fs::write(dir.join("node_modules/pkg/tsc.js"), "orig-tsc\n");
+        let _ = fs::write(dir.join("node_modules/.modules.yaml"), "orig-modules\n");
+        let _ = fs::write(
+            dir.join("node_modules/.pnpm-workspace-state-v1.json"),
+            "{\"orig\":true}\n",
+        );
+        let _ = fs::write(dir.join("node_modules/.pnpm/lock.yaml"), "orig-lock\n");
+        let _ = fs::write(
+            dir.join("node_modules/.pnpm/vite@6.0.0/index.js"),
+            "orig-vite\n",
+        );
+        let _ = fs::write(
+            dir.join("node_modules/.pnpm/node_modules/hoisted/index.js"),
+            "orig-hoisted\n",
+        );
+
+        let venv_dir = dir.join(".venv");
+        let abs_venv = fs::canonicalize(&venv_dir).unwrap_or(venv_dir);
+        let abs_venv_str = abs_venv.to_string_lossy().into_owned();
+        let _ = fs::write(dir.join(".venv/pyvenv.cfg"), "home = /usr/bin\n");
+        let _ = fs::write(dir.join(".venv/.lock"), "");
+        let _ = fs::write(dir.join(".venv/include/hdr.h"), "// hdr\n");
+        let _ = fs::write(dir.join(".venv/lib/pkgconfig/a.pc"), "Name: a\n");
+        let _ = fs::write(dir.join(".venv/lib/python3.12/other/note.txt"), "note\n");
+        let _ = fs::write(
+            dir.join(".venv/bin/pytest"),
+            format!("#!{abs_venv_str}/bin/python\nimport sys\n"),
+        );
+        let _ = fs::write(dir.join(".venv/bin/sh-tool"), "#!/bin/sh\necho tool\n");
+        let _ = fs::write(dir.join(".venv/bin/activate"), "export VIRTUAL_ENV=1\n");
+        let _ = fs::write(
+            dir.join(".venv/lib/python3.12/site-packages/_engram.pth"),
+            format!("{}/src\n", dir.to_string_lossy()),
+        );
+        let _ = fs::write(
+            dir.join(".venv/lib/python3.12/site-packages/engram-0.1.0.dist-info/direct_url.json"),
+            "{\"url\":\"file:///orig\"}\n",
+        );
+        let _ = fs::write(
+            dir.join(".venv/lib/python3.12/site-packages/vendor/mod.py"),
+            "V = 1\n",
+        );
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink("../pkg/tsc.js", dir.join("node_modules/.bin/tsc"));
+            let _ = std::os::unix::fs::symlink("/usr/bin/env", dir.join(".venv/bin/python"));
+            let _ = std::os::unix::fs::symlink("lib", dir.join(".venv/lib64"));
+
+            assert_eq!(
+                super::rewrite_venv_shebang(b"plain text\n", "/raw", "/abs", "/dst"),
+                None
+            );
+            assert_eq!(
+                super::rewrite_venv_shebang(&[b'#', b'!', 0xff, b'\n'], "/raw", "/abs", "/dst"),
+                None
+            );
+            assert_eq!(
+                super::rewrite_venv_shebang(b"#!/bin/sh\necho ok\n", "/raw", "/abs", "/dst"),
+                None
+            );
+            assert_eq!(
+                super::rewrite_venv_shebang(
+                    b"#!/abs/bin/python\nimport sys\n",
+                    "/raw",
+                    "/abs",
+                    "/dst"
+                ),
+                Some(b"#!/dst/bin/python\nimport sys\n".to_vec())
+            );
+            assert_eq!(
+                super::rewrite_venv_shebang(
+                    b"#!/raw/bin/python3\nprint(1)\n",
+                    "/raw",
+                    "/abs",
+                    "/dst"
+                ),
+                Some(b"#!/dst/bin/python3\nprint(1)\n".to_vec())
+            );
+        }
+
+        let cmd = super::build_bite_shell_command(&dir, "pnpm exec knip", &[]);
+        assert!(cmd.contains("npm_config_verify_deps_before_run=false"));
+
+        let protected = super::protected_remove_dirs(
+            &dir,
+            &[
+                String::from("tests/oracle/**"),
+                String::from("src/engram/**"),
+                String::from("tests/a/b.py"),
+                String::from("root.py"),
+                String::from("*.tmp"),
+            ],
+        );
+        assert!(protected.contains(&dir.join("tests/oracle")));
+        assert!(protected.contains(&dir.join("tests")));
+        assert!(protected.contains(&dir.join("src/engram")));
+        assert!(protected.contains(&dir.join("src")));
+        assert!(protected.contains(&dir.join("tests/a")));
+        assert!(!protected.contains(&dir.join("tests/a/b.py")));
+
+        let probe_script = concat!(
+            "case_name=\"$1\"; ",
+            "printf 'VERIFY_DEPS=%s\\n' \"${npm_config_verify_deps_before_run:-}\"; ",
+            "printf 'BIN_REAL=%s\\n' \"$(test -d node_modules/.bin && test ! -L node_modules/.bin && test -L node_modules/.bin/tsc && echo yes || echo no)\"; ",
+            "printf 'PNPM_REAL=%s\\n' \"$(test -d node_modules/.pnpm && test ! -L node_modules/.pnpm && test -d node_modules/.pnpm/node_modules && test ! -L node_modules/.pnpm/node_modules && echo yes || echo no)\"; ",
+            "printf 'VENV_REAL=%s\\n' \"$(test -d .venv && test ! -L .venv && test -d .venv/bin && test ! -L .venv/bin && test -L .venv/bin/python && test -L .venv/lib64 && echo yes || echo no)\"; ",
+            "sb_abs=\"$(pwd -P)\"; ",
+            "shebang=\"$(head -n 1 .venv/bin/pytest)\"; ",
+            "if [ \"$shebang\" = \"#!${sb_abs}/.venv/bin/python\" ]; then echo 'SHEBANG=ok'; else echo \"SHEBANG=bad:${shebang}\"; fi; ",
+            "printf 'mutated-knip\\n' > node_modules/.bin/knip; ",
+            "printf 'mutated-modules\\n' > node_modules/.modules.yaml; ",
+            "printf 'mutated-lock\\n' > node_modules/.pnpm/lock.yaml; ",
+            "rm -f node_modules/.bin/tsc && printf 'replaced-tsc\\n' > node_modules/.bin/tsc; ",
+            "printf 'mutated-pth\\n' > .venv/lib/python3.12/site-packages/_engram.pth; ",
+            "printf '{\"url\":\"mutated\"}\\n' > .venv/lib/python3.12/site-packages/engram-0.1.0.dist-info/direct_url.json; ",
+            "printf 'mutated-cfg\\n' > .venv/pyvenv.cfg; ",
+            "case \"$case_name\" in ",
+            "  oracle) test -d tests/oracle && test ! -e tests/oracle/a_test.py && test ! -e tests/oracle/nested && test -z \"$(ls -A tests/oracle)\" && echo 'ORACLE_EMPTY=yes' ;; ",
+            "  engram) test -d src && test -d src/engram && test -z \"$(ls -A src/engram)\" && echo 'ENGRAM_EMPTY=yes' ;; ",
+            "  exact) test -d tests/a && test ! -e tests/a/b.py && echo 'EXACT_KEPT_PARENT=yes' ;; ",
+            "  prune) test ! -e scratch && echo 'PRUNED_TO_ROOT=yes' ;; ",
+            "esac; ",
+            "exit 1"
+        );
+        let mut cfg = sample_config();
+        cfg.gates[0].command = format!("bash -c {} _", super::posix_shell_quote(probe_script));
+
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"remove-oracle\"\n",
+                "args = [\"oracle\"]\n",
+                "expect = [\"VERIFY_DEPS=false\", \"BIN_REAL=yes\", \"PNPM_REAL=yes\", \"VENV_REAL=yes\", \"SHEBANG=ok\", \"ORACLE_EMPTY=yes\"]\n",
+                "remove = [\"tests/oracle/**\"]\n\n",
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"remove-engram\"\n",
+                "args = [\"engram\"]\n",
+                "expect = [\"SHEBANG=ok\", \"ENGRAM_EMPTY=yes\"]\n",
+                "remove = [\"src/engram/**\"]\n\n",
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"remove-exact\"\n",
+                "args = [\"exact\"]\n",
+                "expect = [\"EXACT_KEPT_PARENT=yes\"]\n",
+                "remove = [\"tests/a/b.py\"]\n\n",
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"remove-prune-root\"\n",
+                "args = [\"prune\"]\n",
+                "expect = [\"PRUNED_TO_ROOT=yes\"]\n",
+                "remove = [\"**/*.tmp\"]\n",
+            ),
+        );
+
+        let report = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                gates: vec![String::from("lint")],
+                jobs: Some(2),
+                ..BiteOptions::default()
+            },
+            &SystemExecutor,
+        );
+        assert!(report.is_ok());
+        let rep = report.ok();
+        assert_eq!(rep.as_ref().map(|r| r.passed), Some(true), "{rep:?}");
+
+        assert_eq!(
+            fs::read_to_string(dir.join("node_modules/.bin/knip")).ok(),
+            Some(String::from("#!/bin/sh\necho orig\n"))
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("node_modules/.modules.yaml")).ok(),
+            Some(String::from("orig-modules\n"))
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("node_modules/.pnpm/lock.yaml")).ok(),
+            Some(String::from("orig-lock\n"))
+        );
+        assert!(
+            fs::symlink_metadata(dir.join("node_modules/.bin/tsc"))
+                .is_ok_and(|m| m.file_type().is_symlink())
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".venv/lib/python3.12/site-packages/_engram.pth")).ok(),
+            Some(format!("{}/src\n", dir.to_string_lossy()))
+        );
+        assert_eq!(
+            fs::read_to_string(
+                dir.join(
+                    ".venv/lib/python3.12/site-packages/engram-0.1.0.dist-info/direct_url.json"
+                )
+            )
+            .ok(),
+            Some(String::from("{\"url\":\"file:///orig\"}\n"))
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".venv/pyvenv.cfg")).ok(),
+            Some(String::from("home = /usr/bin\n"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

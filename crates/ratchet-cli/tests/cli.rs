@@ -702,3 +702,177 @@ fn bite_changed_args_env_and_live_unix_socket() -> Result<(), Box<dyn std::error
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bite_changed_parallel_polyglot_sandbox_isolation_and_remove_root()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_repo("bite-polyglot-v107");
+    git_ok(&dir, &["init", "-q", "-b", "main"])?;
+
+    write_file(&dir, "src/app.py", "CLEAN = True\n");
+    write_file(&dir, "tests/suite/test_a.py", "def test_a(): pass\n");
+    write_file(&dir, "tests/suite/sub/test_b.py", "def test_b(): pass\n");
+
+    write_file(
+        &dir,
+        "node_modules/.bin/knip",
+        "#!/bin/sh\necho host-knip\n",
+    );
+    write_file(&dir, "node_modules/pkg/tsc.js", "host-tsc\n");
+    write_file(&dir, "node_modules/.modules.yaml", "host-modules\n");
+    write_file(
+        &dir,
+        "node_modules/.pnpm-workspace-state-v1.json",
+        "{\"host\":true}\n",
+    );
+    write_file(&dir, "node_modules/.pnpm/lock.yaml", "host-lock\n");
+    write_file(
+        &dir,
+        "node_modules/.pnpm/vite@6.0.0/index.js",
+        "host-vite\n",
+    );
+    write_file(
+        &dir,
+        "node_modules/.pnpm/node_modules/hoisted/index.js",
+        "host-hoisted\n",
+    );
+
+    let abs_dir = fs::canonicalize(&dir)?;
+    let abs_venv = abs_dir.join(".venv");
+    write_file(&dir, ".venv/pyvenv.cfg", "home = /usr/bin\n");
+    write_file(&dir, ".venv/.lock", "");
+    write_file(
+        &dir,
+        ".venv/bin/pytest",
+        &format!("#!{}/bin/python\nimport sys\n", abs_venv.to_string_lossy()),
+    );
+    write_file(
+        &dir,
+        ".venv/lib/python3.12/site-packages/_pkg.pth",
+        &format!("{}/src\n", abs_dir.to_string_lossy()),
+    );
+    write_file(
+        &dir,
+        ".venv/lib/python3.12/site-packages/pkg-0.1.0.dist-info/direct_url.json",
+        "{\"url\":\"file:///host\"}\n",
+    );
+    write_file(
+        &dir,
+        ".venv/lib/python3.12/site-packages/vendor/mod.py",
+        "V = 1\n",
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../pkg/tsc.js", dir.join("node_modules/.bin/tsc"))?;
+        std::os::unix::fs::symlink("/usr/bin/env", dir.join(".venv/bin/python"))?;
+        std::os::unix::fs::symlink("lib", dir.join(".venv/lib64"))?;
+    }
+
+    write_file(
+        &dir,
+        "scripts/gate-node.sh",
+        concat!(
+            "#!/bin/sh\nset -eu\n",
+            "[ \"${npm_config_verify_deps_before_run:-}\" = \"false\" ] || exit 0\n",
+            "[ -d node_modules/.bin ] && [ ! -L node_modules/.bin ] || exit 0\n",
+            "printf 'sandbox-knip\\n' > node_modules/.bin/knip\n",
+            "printf 'sandbox-modules\\n' > node_modules/.modules.yaml\n",
+            "printf 'sandbox-lock\\n' > node_modules/.pnpm/lock.yaml\n",
+            "if grep -q 'NODE_FAULT' src/app.py; then echo 'NODE_BIT'; exit 1; fi\n",
+            "exit 0\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "scripts/gate-py.sh",
+        concat!(
+            "#!/bin/sh\nset -eu\n",
+            "sb_abs=\"$(pwd -P)\"\n",
+            "shebang=\"$(head -n 1 .venv/bin/pytest)\"\n",
+            "[ \"$shebang\" = \"#!${sb_abs}/.venv/bin/python\" ] || exit 0\n",
+            "printf 'sandbox-pth\\n' > .venv/lib/python3.12/site-packages/_pkg.pth\n",
+            "printf '{\"url\":\"sandbox\"}\\n' > .venv/lib/python3.12/site-packages/pkg-0.1.0.dist-info/direct_url.json\n",
+            "if grep -q 'PY_FAULT' src/app.py; then echo 'PY_BIT'; exit 1; fi\n",
+            "exit 0\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "scripts/gate-suite.sh",
+        concat!(
+            "#!/bin/sh\nset -eu\n",
+            "if [ -d tests/suite ] && [ ! -e tests/suite/test_a.py ] && [ ! -e tests/suite/sub ] && [ -z \"$(ls -A tests/suite)\" ]; then\n",
+            "  echo 'SUITE_EMPTY'\n",
+            "  exit 1\n",
+            "fi\n",
+            "exit 0\n",
+        ),
+    );
+    write_file(&dir, ".gitignore", "node_modules/\n.venv/\n");
+    write_file(
+        &dir,
+        "ratchet.toml",
+        concat!(
+            "[project]\nname = \"polyglot-canary\"\nschema_version = 1\n\n",
+            "[[gate]]\nname = \"node-gate\"\ntier = \"0\"\ncommand = \"sh scripts/gate-node.sh\"\npaths = [\"src/**\"]\n\n",
+            "[[gate]]\nname = \"py-gate\"\ntier = \"0\"\ncommand = \"sh scripts/gate-py.sh\"\npaths = [\"src/**\"]\n\n",
+            "[[gate]]\nname = \"suite-gate\"\ntier = \"1\"\ncommand = \"sh scripts/gate-suite.sh\"\npaths = [\"src/**\", \"tests/**\"]\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "quality/bites.toml",
+        concat!(
+            "[[bite]]\ngate = \"node-gate\"\nname = \"node-1\"\nexpect = \"NODE_BIT\"\nwrite = { path = \"src/app.py\", content = \"NODE_FAULT=1\\n\" }\n\n",
+            "[[bite]]\ngate = \"node-gate\"\nname = \"node-2\"\nexpect = \"NODE_BIT\"\nwrite = { path = \"src/app.py\", content = \"NODE_FAULT=2\\n\" }\n\n",
+            "[[bite]]\ngate = \"py-gate\"\nname = \"py-1\"\nexpect = \"PY_BIT\"\nwrite = { path = \"src/app.py\", content = \"PY_FAULT=1\\n\" }\n\n",
+            "[[bite]]\ngate = \"suite-gate\"\nname = \"suite-remove\"\nexpect = \"SUITE_EMPTY\"\nremove = [\"tests/suite/**\"]\n",
+        ),
+    );
+
+    git_ok(&dir, &["add", "-A"])?;
+    git_ok(&dir, &["commit", "-q", "-m", "init polyglot"])?;
+    write_file(&dir, "src/app.py", "CLEAN = True\nCHANGED = 1\n");
+
+    let run = Command::new(bin())
+        .current_dir(&dir)
+        .args(["bite", "--changed", "--jobs", "4"])
+        .output()?;
+    let stdout = String::from_utf8(run.stdout)?;
+    let stderr = String::from_utf8(run.stderr)?;
+    assert!(
+        run.status.success(),
+        "polyglot bite failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("ratchet bite: ok (4 bites)"),
+        "expected 4 bites ok, got: {stdout}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(dir.join("node_modules/.bin/knip"))?,
+        "#!/bin/sh\necho host-knip\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("node_modules/.modules.yaml"))?,
+        "host-modules\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("node_modules/.pnpm/lock.yaml"))?,
+        "host-lock\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(".venv/lib/python3.12/site-packages/_pkg.pth"))?,
+        format!("{}/src\n", abs_dir.to_string_lossy())
+    );
+    assert_eq!(
+        fs::read_to_string(
+            dir.join(".venv/lib/python3.12/site-packages/pkg-0.1.0.dist-info/direct_url.json")
+        )?,
+        "{\"url\":\"file:///host\"}\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
