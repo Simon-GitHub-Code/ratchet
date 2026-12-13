@@ -8,7 +8,7 @@ use crate::conformance::{
     ConformanceFinding, WORKFLOWS_DIR, extract_ratchet_workflow_refs, is_hex40, parse_plugin_pin,
     run_conformance,
 };
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 use crate::owed::{
     self, LEDGER_REL, OwedEntry, OwedKey, is_never_excused, read_ledger, reconcile_entries,
     render_ledger,
@@ -254,7 +254,11 @@ pub fn run_upgrade(root: &Path, options: &UpgradeOptions) -> Result<UpgradeRepor
         .as_ref()
         .map(|p| p.commit.clone())
         .or_else(|| first_workflow_ref(root));
-    let new_ref = options.git_ref.clone().or_else(|| old_ref.clone());
+    let new_ref = options
+        .git_ref
+        .clone()
+        .or_else(|| matching_plugin_commit(root, &new_version))
+        .or_else(|| old_ref.clone());
 
     let mut changes = Vec::new();
     let mut fixed_pin_paths = Vec::new();
@@ -474,6 +478,18 @@ pub fn rewrite_ratchet_toml_version(text: &str, new_version: &str) -> String {
     joined
 }
 
+fn matching_plugin_commit(root: &Path, target_version: &str) -> Option<String> {
+    let plugin_dir = crate::pipeline::records::resolve_plugin_dir(root)?;
+    let plugin_json = fs::read_to_string(plugin_dir.join(".claude-plugin/plugin.json")).ok()?;
+    let parsed = parse_json(&plugin_json).ok()?;
+    let ver = parsed.get("version").and_then(JsonValue::as_str)?;
+    if ver != target_version {
+        return None;
+    }
+    let (file_commit, git_commit) = crate::pipeline::records::plugin_commits(&plugin_dir);
+    file_commit.or(git_commit).filter(|s| is_hex40(s))
+}
+
 fn computed_plugin_tree(root: &Path, target_ref: &str) -> Option<String> {
     let plugin_dir = crate::pipeline::records::resolve_plugin_dir(root)?;
     let (file_commit, git_commit) = crate::pipeline::records::plugin_commits(&plugin_dir);
@@ -497,9 +513,11 @@ pub fn rewrite_binding_pin_with_tree(
     computed_tree: Option<&str>,
 ) -> String {
     let existing = parse_plugin_pin(text);
-    let tree = computed_tree
-        .map(str::to_owned)
-        .or_else(|| existing.and_then(|pin| pin.tree));
+    let tree = computed_tree.map(str::to_owned).or_else(|| {
+        existing
+            .filter(|pin| pin.commit == new_ref)
+            .and_then(|pin| pin.tree)
+    });
     let new_line = match tree {
         Some(t) => format!("- Ratchet plugin: {new_version} at {new_ref} tree {t}"),
         None => format!("- Ratchet plugin: {new_version} at {new_ref}"),
@@ -962,7 +980,12 @@ mod tests {
         write(&dir3, "AGENTS.md", "load ratchet:method\n");
         write(&dir3, "docs/process/binding.md", "## Gates\n");
         write(&dir3, ".github/workflows/plain.yml", "name: plain\n");
-        let rep3 = run_upgrade(&dir3, &UpgradeOptions::default())?;
+        let opts3 = UpgradeOptions {
+            apply: false,
+            version: Some(String::from("0.30.0")),
+            git_ref: None,
+        };
+        let rep3 = run_upgrade(&dir3, &opts3)?;
         assert!(rep3.new_ref.is_none());
 
         let _ = fs::remove_dir_all(&dir2);
@@ -1050,17 +1073,25 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_preserves_and_computes_plugin_tree() {
+    fn upgrade_preserves_and_computes_plugin_tree() -> Result<(), String> {
         let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        assert!(
-            rewrite_binding_pin(
-                &format!("## Runner\n\n- Ratchet plugin: 0.1.0 at {sha} tree {sha}\n"),
-                "0.2.0",
-                sha2
-            )
-            .contains(&format!("0.2.0 at {sha2} tree {sha}"))
+        let tree_old = "cccccccccccccccccccccccccccccccccccccccc";
+        let rewritten_diff_ref = rewrite_binding_pin(
+            &format!("## Runner\n\n- Ratchet plugin: 0.1.0 at {sha} tree {tree_old}\n"),
+            "0.2.0",
+            sha2,
         );
+        assert!(rewritten_diff_ref.contains(&format!("- Ratchet plugin: 0.2.0 at {sha2}\n")));
+        assert!(!rewritten_diff_ref.contains("tree"));
+
+        let rewritten_same_ref = rewrite_binding_pin(
+            &format!("## Runner\n\n- Ratchet plugin: 0.1.0 at {sha} tree {tree_old}\n"),
+            "0.2.0",
+            sha,
+        );
+        assert!(rewritten_same_ref.contains(&format!("0.2.0 at {sha} tree {tree_old}")));
+
         assert!(
             super::rewrite_binding_pin_with_tree(
                 &format!("## Runner\n\n- Ratchet plugin: 0.1.0 at {sha}\n"),
@@ -1070,9 +1101,14 @@ mod tests {
             )
             .contains(&format!("0.2.0 at {sha2} tree {sha2}"))
         );
+
         let plug_repo = temp_dir("plug-tree");
         let plug_src = plug_repo.join("plugin");
         let _ = fs::create_dir_all(plug_src.join(".claude-plugin"));
+        let _ = fs::write(
+            plug_src.join(".claude-plugin/plugin.json"),
+            "{\"version\":\"1.0.5\"}\n",
+        );
         let _ = fs::write(plug_src.join(".claude-plugin/commit"), format!("{sha2}\n"));
         let _ = std::process::Command::new("git")
             .arg("-C")
@@ -1083,8 +1119,60 @@ mod tests {
             plug_repo.join(".git/ratchet-plugin"),
             format!("{}\n", plug_src.display()),
         );
-        assert!(super::computed_plugin_tree(&plug_repo, sha2).is_some());
+        let expected_tree = super::computed_plugin_tree(&plug_repo, sha2);
+        assert!(expected_tree.is_some());
         assert!(super::computed_plugin_tree(&plug_repo, sha).is_none());
+
+        write(&plug_repo, "AGENTS.md", "load `ratchet:method`\n");
+        write(
+            &plug_repo,
+            "ratchet.toml",
+            "[project]\nname = \"demo\"\nratchet_version = \"1.0.3\"\nschema_version = 1\napplication_types = [\"cli\"]\nlifecycle = \"draft\"\nmerge = \"agent\"\ndefault_branch = \"main\"\n",
+        );
+        write(
+            &plug_repo,
+            "docs/process/binding.md",
+            &format!(
+                "# Binding\n\n## Runner\n\n- Ratchet plugin: 1.0.3 at {sha} tree {tree_old}\n\n## Gates\n"
+            ),
+        );
+
+        let mismatch_opts = UpgradeOptions {
+            apply: false,
+            version: Some(String::from("1.0.6")),
+            git_ref: None,
+        };
+        let mismatch_rep = run_upgrade(&plug_repo, &mismatch_opts)?;
+        assert_eq!(mismatch_rep.new_ref.as_deref(), Some(sha));
+
+        let auto_opts = UpgradeOptions {
+            apply: true,
+            version: Some(String::from("1.0.5")),
+            git_ref: None,
+        };
+        let auto_rep = run_upgrade(&plug_repo, &auto_opts)?;
+        assert_eq!(auto_rep.new_ref.as_deref(), Some(sha2));
+        let updated_binding =
+            fs::read_to_string(plug_repo.join("docs/process/binding.md")).unwrap_or_default();
+        assert!(updated_binding.contains(&format!(
+            "- Ratchet plugin: 1.0.5 at {sha2} tree {}",
+            expected_tree.as_deref().unwrap_or("")
+        )));
+
+        let sha3 = "dddddddddddddddddddddddddddddddddddddddd";
+        let drop_tree_opts = UpgradeOptions {
+            apply: true,
+            version: Some(String::from("1.0.6")),
+            git_ref: Some(String::from(sha3)),
+        };
+        let drop_tree_rep = run_upgrade(&plug_repo, &drop_tree_opts)?;
+        assert_eq!(drop_tree_rep.new_ref.as_deref(), Some(sha3));
+        let dropped_binding =
+            fs::read_to_string(plug_repo.join("docs/process/binding.md")).unwrap_or_default();
+        assert!(dropped_binding.contains(&format!("- Ratchet plugin: 1.0.6 at {sha3}\n")));
+        assert!(!dropped_binding.contains("tree"));
+
         let _ = fs::remove_dir_all(&plug_repo);
+        Ok(())
     }
 }

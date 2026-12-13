@@ -25,6 +25,7 @@ if [ -n "$cache_root" ] && [ -n "$ver" ] && [ -n "$target" ]; then
 fi
 
 bin=""
+fallback_bin=""
 if [ -n "${RATCHET_BIN:-}" ] && [ -f "$RATCHET_BIN" ] && [ -x "$RATCHET_BIN" ]; then
   bin="$RATCHET_BIN"
 elif [ -n "$cache_bin" ] && [ -f "$cache_bin" ] && [ -x "$cache_bin" ]; then
@@ -32,7 +33,12 @@ elif [ -n "$cache_bin" ] && [ -f "$cache_bin" ] && [ -x "$cache_bin" ]; then
 else
   found="$(command -v ratchet 2>/dev/null || true)"
   if [ -n "$found" ] && [ -f "$found" ] && [ -x "$found" ]; then
-    bin="$found"
+    found_ver="$("$found" --version 2>/dev/null | awk '{print $2}' 2>/dev/null || true)"
+    if [ -z "$ver" ] || [ "$found_ver" = "$ver" ]; then
+      bin="$found"
+    else
+      fallback_bin="$found"
+    fi
   fi
 fi
 
@@ -87,6 +93,10 @@ if [ -z "$bin" ] && [ "${RATCHET_OFFLINE:-0}" != "1" ] && [ "${RATCHET_NO_DOWNLO
     rm -rf "$tmp_dir"
     trap - EXIT INT TERM
   fi
+fi
+
+if [ -z "$bin" ] && [ -n "$fallback_bin" ]; then
+  bin="$fallback_bin"
 fi
 
 if [ "$event" = "--resolve" ]; then

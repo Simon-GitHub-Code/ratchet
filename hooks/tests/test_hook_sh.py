@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import hashlib
 import http.server
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import tarfile
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -179,15 +181,14 @@ def _stage_clean_path(tmp_path: Path) -> Path:
     return clean_path
 
 
-def test_on_demand_download_verifies_sha256_and_caches_binary(
-    ratchet_bin: Path, tmp_path: Path
-) -> None:
-    target = _current_target()
-    if target is None or shutil.which("curl") is None:
-        pytest.skip("unsupported platform or curl absent")
-    version = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))[
-        "version"
-    ]
+@contextlib.contextmanager
+def _serve_release_tarball(
+    tmp_path: Path,
+    ratchet_bin: Path,
+    *,
+    version: str,
+    target: str,
+) -> Iterator[str]:
     asset = f"ratchet-{version}-{target}.tar.gz"
     release_dir = tmp_path / "www" / f"v{version}"
     release_dir.mkdir(parents=True)
@@ -206,14 +207,30 @@ def test_on_demand_download_verifies_sha256_and_caches_binary(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        port = server.server_address[1]
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_on_demand_download_verifies_sha256_and_caches_binary(
+    ratchet_bin: Path, tmp_path: Path
+) -> None:
+    target = _current_target()
+    if target is None or shutil.which("curl") is None:
+        pytest.skip("unsupported platform or curl absent")
+    version = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))[
+        "version"
+    ]
+    with _serve_release_tarball(tmp_path, ratchet_bin, version=version, target=target) as base_url:
         cache_dir = tmp_path / "cache"
         env = _clean_env(
             {
                 "PATH": str(_stage_clean_path(tmp_path)),
                 "RATCHET_BIN": "",
                 "RATCHET_BIN_CACHE_DIR": str(cache_dir),
-                "RATCHET_RELEASE_BASE_URL": f"http://127.0.0.1:{port}",
+                "RATCHET_RELEASE_BASE_URL": base_url,
             }
         )
         res = _run_hook(["--resolve"], env=env)
@@ -228,10 +245,57 @@ def test_on_demand_download_verifies_sha256_and_caches_binary(
             check=True,
         )
         assert json.loads(ver.stdout)["version"] == version
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+
+
+def test_stale_path_binary_downloads_matching_version_and_falls_back_offline(
+    ratchet_bin: Path, tmp_path: Path
+) -> None:
+    target = _current_target()
+    if target is None or shutil.which("curl") is None:
+        pytest.skip("unsupported platform or curl absent")
+    version = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))[
+        "version"
+    ]
+    clean_path = _stage_clean_path(tmp_path)
+    stale_bin = clean_path / "ratchet"
+    stale_bin.write_text("#!/bin/sh\necho 'ratchet 1.0.3 (linux-x86_64)'\n", encoding="utf-8")
+    stale_bin.chmod(0o700)
+
+    with _serve_release_tarball(tmp_path, ratchet_bin, version=version, target=target) as base_url:
+        cache_dir = tmp_path / "cache"
+        env = _clean_env(
+            {
+                "PATH": str(clean_path),
+                "RATCHET_BIN": "",
+                "RATCHET_BIN_CACHE_DIR": str(cache_dir),
+                "RATCHET_RELEASE_BASE_URL": base_url,
+            }
+        )
+        res = _run_hook(["--resolve"], env=env)
+        assert res.returncode == 0, res.stderr
+        resolved = Path(res.stdout.strip())
+        assert resolved == cache_dir / version / target / "ratchet"
+        assert resolved != stale_bin
+        ver = subprocess.run(  # noqa: S603 # -- verified downloaded binary
+            [str(resolved), "version", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(ver.stdout)["version"] == version
+
+        offline_env = _clean_env(
+            {
+                "PATH": str(clean_path),
+                "RATCHET_BIN": "",
+                "RATCHET_BIN_CACHE_DIR": str(tmp_path / "offline-cache"),
+                "RATCHET_RELEASE_BASE_URL": base_url,
+                "RATCHET_OFFLINE": "1",
+            }
+        )
+        offline_res = _run_hook(["--resolve"], env=offline_env)
+        assert offline_res.returncode == 0, offline_res.stderr
+        assert Path(offline_res.stdout.strip()) == stale_bin
 
 
 def test_hook_sh_passes_shellcheck_when_installed() -> None:
