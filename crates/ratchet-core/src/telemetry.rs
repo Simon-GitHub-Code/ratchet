@@ -958,6 +958,43 @@ pub fn ingest_telemetry_jsonl(path: &Path) -> Vec<TelemetryEvent> {
     read_events_file(path)
 }
 
+fn parse_bite_timing_row(val: &JsonValue, repo_name: &str, ts: u64) -> Option<TelemetryEvent> {
+    let gate = val
+        .get("gate")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())?;
+    let bite = val
+        .get("bite")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())?;
+    let duration_s = val
+        .get("seconds")
+        .or_else(|| val.get("duration_s"))
+        .and_then(JsonValue::as_f64)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .unwrap_or(0.0);
+    let passed = val
+        .get("passed")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or_else(|| {
+            !matches!(
+                val.get("status").and_then(JsonValue::as_str),
+                Some("red" | "fail" | "failed")
+            )
+        });
+    Some(TelemetryEvent {
+        version: TELEMETRY_SCHEMA_VERSION,
+        ts,
+        payload: TelemetryPayload::BiteRun {
+            repo: repo_name.to_owned(),
+            gate: gate.to_owned(),
+            bite: bite.to_owned(),
+            passed,
+            duration_s,
+        },
+    })
+}
+
 #[must_use]
 pub fn ingest_timing_jsonl(path: &Path, repo_name: &str) -> Vec<TelemetryEvent> {
     let Ok(text) = fs::read_to_string(path) else {
@@ -972,35 +1009,18 @@ pub fn ingest_timing_jsonl(path: &Path, repo_name: &str) -> Vec<TelemetryEvent> 
         let Ok(val) = parse_json(trimmed) else {
             continue;
         };
-        let ts = val
-            .get("at")
-            .and_then(JsonValue::as_str)
-            .and_then(parse_timestamp_str)
+        let ts = ["at", "ts"]
+            .into_iter()
+            .find_map(|key| match val.get(key)? {
+                JsonValue::Str(s) => parse_timestamp_str(s),
+                other => other.as_u64(),
+            })
             .unwrap_or(0);
         let kind = val.get("kind").and_then(JsonValue::as_str);
-        if kind == Some("fault") {
-            let Some(gate) = val.get("gate").and_then(JsonValue::as_str) else {
-                continue;
-            };
-            let Some(bite) = val.get("bite").and_then(JsonValue::as_str) else {
-                continue;
-            };
-            let duration_s = val
-                .get("seconds")
-                .and_then(JsonValue::as_f64)
-                .filter(|n| n.is_finite() && *n >= 0.0)
-                .unwrap_or(0.0);
-            out.push(TelemetryEvent {
-                version: TELEMETRY_SCHEMA_VERSION,
-                ts,
-                payload: TelemetryPayload::BiteRun {
-                    repo: repo_name.to_owned(),
-                    gate: gate.to_owned(),
-                    bite: bite.to_owned(),
-                    passed: true,
-                    duration_s,
-                },
-            });
+        if kind == Some("fault") || val.get("bite").is_some() {
+            if let Some(ev) = parse_bite_timing_row(&val, repo_name, ts) {
+                out.push(ev);
+            }
             continue;
         }
         let Some(gate) = val
@@ -1161,6 +1181,10 @@ pub fn ingest_formal_cache(path: &Path, repo_name: &str) -> Vec<TelemetryEvent> 
 #[must_use]
 pub fn ingest_repo_local(repo_root: &Path, repo_name: &str) -> Vec<TelemetryEvent> {
     let mut out = ingest_timing_jsonl(&repo_root.join(".ratchet/timing.jsonl"), repo_name);
+    out.extend(ingest_timing_jsonl(
+        &repo_root.join(".ratchet/bite-timing.jsonl"),
+        repo_name,
+    ));
     out.extend(ingest_telemetry_jsonl(&repo_root.join(REPO_TELEMETRY_REL)));
     out.extend(ingest_events_tsv(
         &repo_root.join(".ratchet/events.tsv"),
@@ -1990,5 +2014,68 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn ingests_bite_timing_jsonl_and_preserves_stamped_rows_across_since_days() {
+        let dir = temp_dir("bite-timing");
+        let state = dir.join(".ratchet");
+        let _ = fs::create_dir_all(&state);
+        let _ = fs::write(
+            state.join("bite-timing.jsonl"),
+            concat!(
+                "{\"kind\":\"fault\",\"gate\":\"lint\",\"bite\":\"b1\",\"seconds\":1.25,\"at\":\"2026-03-10T12:00:00Z\"}\n",
+                "{\"key\":\"bite:test/b2\",\"gate\":\"test\",\"bite\":\"b2\",\"duration_s\":2.5,\"status\":\"green\",\"exit\":1,\"ts\":1773144060}\n",
+                "{\"key\":\"bite:test/b3\",\"gate\":\"test\",\"bite\":\"b3\",\"seconds\":0.75,\"status\":\"red\",\"exit\":0,\"at\":\"2026-03-10T12:02:00Z\"}\n"
+            ),
+        );
+        let _ = fs::write(
+            state.join("timing.jsonl"),
+            concat!(
+                "{\"key\":\"lint\",\"seconds\":1.5,\"exit\":0,\"at\":\"2026-03-10T12:05:00Z\"}\n",
+                "{\"key\":\"unstamped\",\"seconds\":1.0,\"exit\":0}\n"
+            ),
+        );
+
+        let events = ingest_repo_local(&dir, "demo");
+        let bite_durations: Vec<(String, bool, f64)> = events
+            .iter()
+            .filter_map(|ev| match &ev.payload {
+                TelemetryPayload::BiteRun {
+                    bite,
+                    passed,
+                    duration_s,
+                    ..
+                } => Some((bite.clone(), *passed, *duration_s)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bite_durations,
+            vec![
+                (String::from("b1"), true, 1.25),
+                (String::from("b2"), true, 2.5),
+                (String::from("b3"), false, 0.75),
+            ]
+        );
+
+        let now = parse_timestamp_str("2026-03-12T00:00:00Z").unwrap_or(0);
+        let summary = compute_stats(&events, Some("demo"), Some(7), now);
+        assert_eq!(summary.bite_runs_total, 3);
+        assert_eq!(summary.gate_runs_total, 1);
+        assert!(
+            summary
+                .per_gate_efficiency
+                .iter()
+                .any(|g| g.gate == "lint" && g.runs == 1 && g.bite_catches == 1)
+        );
+        assert!(
+            summary
+                .per_gate_efficiency
+                .iter()
+                .any(|g| g.gate == "test" && g.bite_catches == 1)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
