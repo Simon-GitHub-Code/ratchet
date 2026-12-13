@@ -5133,4 +5133,14 @@ jobs:
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn check_workflows_ignores_missing_files_without_full_binding() {
+        let dir = temp_dir("workflows-no-full-binding");
+        let _ = fs::create_dir_all(dir.join(".github/workflows"));
+        let mut findings = Vec::new();
+        super::check_workflows(&dir, None, false, &mut findings);
+        assert_eq!(findings, Vec::new());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
