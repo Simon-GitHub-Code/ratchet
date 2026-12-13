@@ -17,6 +17,7 @@ pub use daemon_cli::run_daemon_main;
 use ratchet_core::adopt::{
     AdoptOptions, SafeguardOptions, adopt_instant_floor, materialize_safeguards,
 };
+use ratchet_core::ci_ops::{append_jsonl, run_stamp};
 use ratchet_core::dst::{DstOptions, run_dst_suite, write_failing_trace};
 use ratchet_core::fleet::{
     FleetScanOptions, SshHostConfig, default_fleet_config_path, default_versions_dir,
@@ -33,11 +34,12 @@ use ratchet_core::packs::{
     update_registry, verify_pack,
 };
 use ratchet_core::runner::{
-    BiteOptions, CheckFilter, CommandExecutor, MergeReadyOptions, ParallelRecipeOptions,
-    SystemExecutor, check_bite_shards, create_dispute, evaluate_merge_ready_with_options,
-    list_disputes, load_bites, load_config_or_manifest, merge_bite_timings, parse_bite_shard,
-    recommend_next, run_audit, run_bites_with_options, run_doctor, run_gates, run_parallel_recipes,
-    run_self_bites, run_status, run_watch_ci,
+    BiteOptions, CheckFilter, CheckReport, CommandExecutor, DoctorOptions, MergeReadyOptions,
+    ParallelRecipeOptions, SystemExecutor, check_bite_shards, create_dispute,
+    evaluate_merge_ready_with_options, list_disputes, load_bites, load_config_or_manifest,
+    merge_bite_timings, parse_bite_shard, recommend_next, run_audit, run_bites_with_options,
+    run_doctor_with_options, run_gates, run_parallel_recipes, run_self_bites, run_status,
+    run_watch_ci,
 };
 use ratchet_core::shadow::{
     EnforceOptions, ShadowAdoptOptions, ShadowReportOptions, adopt_shadow, enforce_shadow,
@@ -72,7 +74,7 @@ Commands:
   triggers [--count] [--reviews] [--json]  Scan repository code:* capability triggers or owed architecture reviews
   owed [--fill-first] [--comments] [--json]  Inspect and prioritize quality/owed.toml ledger
   upgrade [--apply] [--version <v>] [--ref <sha>] [--json]  Upgrade Ratchet pins, workflows, and owed ledger
-  doctor [--json]                          Check environment and configuration health
+  doctor [--root <d>] [--repair-pins] [--prune-pins] [--json]  Check environment and configuration health
   status [--json]                          Show concise repository ratchet status
   dispute [--list | --new <s> --reason <t>]  List or create dispute records
   docs [--write]                           Render read-only binding.md from ratchet.toml
@@ -468,7 +470,7 @@ fn parse_check_args(
             }
         }
     }
-    if !first.is_empty() || !serial.is_empty() {
+    if !first.is_empty() || !serial.is_empty() || report.is_some() {
         daemon_mode = DaemonMode::Direct;
     }
     let tiers: Vec<String> = tier_override.map_or_else(
@@ -498,6 +500,29 @@ fn parse_check_args(
     })
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn write_check_report(root: &Path, report_path: &Path, report: &CheckReport) {
+    let target = root.join(report_path);
+    for res in &report.results {
+        let secs = (res.duration_ms as f64) / 1000.0;
+        let status = if res.passed { "green" } else { "failed" };
+        let mut fields = vec![
+            (String::from("key"), JsonValue::Str(res.name.clone())),
+            (
+                String::from("seconds"),
+                JsonValue::Float(format!("{secs:.3}")),
+            ),
+            (String::from("status"), JsonValue::Str(String::from(status))),
+            (
+                String::from("exit"),
+                JsonValue::I64(i64::from(res.exit_code)),
+            ),
+        ];
+        fields.extend(run_stamp(root, None));
+        let _ = append_jsonl(&target, &JsonValue::Object(fields));
+    }
+}
+
 fn run_check_command(
     args: &[&str],
     default_tiers: &[&str],
@@ -509,8 +534,8 @@ fn run_check_command(
     let Some(cli) = parse_check_args(args, default_tiers, stderr) else {
         return ExitCode::Usage;
     };
+    let work_root = cli.root.unwrap_or_else(|| cwd.to_path_buf());
     if cli.runner.is_some() || cli.recipes.is_some() {
-        let work_root = cli.root.unwrap_or_else(|| cwd.to_path_buf());
         let jobs = cli.jobs.unwrap_or_else(|| {
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
         });
@@ -539,7 +564,7 @@ fn run_check_command(
     }
     if cli.daemon_mode != DaemonMode::Direct
         && let Some(code) = daemon_cli::try_check_via_daemon(
-            cwd,
+            &work_root,
             &cli.tiers,
             cli.gate.as_deref(),
             &cli.gates,
@@ -552,12 +577,12 @@ fn run_check_command(
     {
         return code;
     }
-    let Some(cfg) = load_config_or_err(cwd, stderr) else {
+    let Some(cfg) = load_config_or_err(&work_root, stderr) else {
         return ExitCode::Error;
     };
     let report = run_gates(
         &cfg,
-        cwd,
+        &work_root,
         &CheckFilter {
             tiers: cli.tiers,
             gate: cli.gate,
@@ -568,6 +593,9 @@ fn run_check_command(
         },
         executor,
     );
+    if let Some(ref rep) = cli.report {
+        write_check_report(&work_root, rep, &report);
+    }
     let out_status = if cli.json_mode {
         write_line(stdout, &report.to_json())
     } else {
@@ -1143,10 +1171,56 @@ fn run_doctor_command(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let Some(json_mode) = parse_json_flag_only("doctor", args, stderr) else {
-        return ExitCode::Usage;
-    };
-    let report = run_doctor(cwd, executor);
+    run_doctor_command_with(
+        args,
+        cwd,
+        executor,
+        DoctorOptions::default(),
+        stdout,
+        stderr,
+    )
+}
+
+fn run_doctor_command_with(
+    args: &[&str],
+    cwd: &Path,
+    executor: &dyn CommandExecutor,
+    mut opts: DoctorOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut target_root = cwd.to_path_buf();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet doctor: --root requires a directory");
+                    return ExitCode::Usage;
+                };
+                target_root = PathBuf::from(val);
+                i += 2;
+            }
+            "--repair-pins" => {
+                opts.repair_pins = true;
+                i += 1;
+            }
+            "--prune-pins" => {
+                opts.prune_pins = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet doctor: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let report = run_doctor_with_options(&target_root, executor, &opts);
     if json_mode {
         let _ = write_line(stdout, &report.to_json());
     } else {
@@ -6210,5 +6284,138 @@ expect = "ERR"
         let _ = fs::remove_dir_all(&rec_repo);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_flags_root_repair_and_prune_pins() {
+        let parent = temp_workspace("doc-flags");
+        let repo = parent.join("repo");
+        let versions = parent.join("versions");
+        let bin_cache = parent.join("bin");
+        let _ = fs::create_dir_all(versions.join(VERSION));
+        let _ = fs::create_dir_all(versions.join("0.1.0"));
+        let _ = fs::create_dir_all(&bin_cache);
+        let _ = fs::create_dir_all(&repo);
+        let repo_str = repo.to_string_lossy().into_owned();
+        let _ = std::process::Command::new("git")
+            .args(["-C", &repo_str, "init", "-q", "-b", "main"])
+            .status();
+        let _ = fs::write(
+            repo.join("ratchet.toml"),
+            format!(
+                "[project]\nname = \"doc-flags\"\nschema_version = 1\nratchet_version = \"{VERSION}\"\n\n[[guard]]\nname = \"g\"\npaths = [\"ratchet.toml\"]\n\n[[gate]]\nname = \"pass-gate\"\ntier = \"0\"\ncommand = \"echo ok\"\n"
+            ),
+        );
+        let _ = fs::write(repo.join(".git/ratchet-plugin"), "/nonexistent/plugin\n");
+
+        let pass_exec = StubExec {
+            code: 0,
+            out: String::from("git version 2.40.0"),
+        };
+        let (bad_root_code, _, bad_root_err) =
+            invoke_dir(&["doctor", "--root"], &parent, &pass_exec);
+        assert_eq!(bad_root_code, ExitCode::Usage);
+        assert!(bad_root_err.contains("--root requires a directory"));
+
+        let (bad_flag_code, _, bad_flag_err) =
+            invoke_dir(&["doctor", "--nope"], &parent, &pass_exec);
+        assert_eq!(bad_flag_code, ExitCode::Usage);
+        assert!(bad_flag_err.contains("unexpected argument '--nope'"));
+
+        let (root_only_code, root_only_out, _) = invoke_dir(
+            &["doctor", "--root", &repo_str, "--json"],
+            &parent,
+            &pass_exec,
+        );
+        assert_eq!(root_only_code, ExitCode::Ok, "{root_only_out}");
+        assert!(root_only_out.contains("\"ok\":true"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = super::run_doctor_command_with(
+            &[
+                "--root",
+                &repo_str,
+                "--repair-pins",
+                "--prune-pins",
+                "--json",
+            ],
+            &parent,
+            &pass_exec,
+            super::DoctorOptions {
+                versions_dir: Some(versions.clone()),
+                bin_cache_dir: Some(bin_cache),
+                ..super::DoctorOptions::default()
+            },
+            &mut out,
+            &mut err,
+        );
+        let doc_json = String::from_utf8_lossy(&out);
+        assert_eq!(code, ExitCode::Ok, "{doc_json}");
+        assert!(doc_json.contains("\"name\":\"repair-pins\",\"ok\":true"));
+        assert!(doc_json.contains("\"name\":\"prune-pins\",\"ok\":true"));
+        assert!(!versions.join("0.1.0").exists());
+        assert!(versions.join(VERSION).is_dir());
+
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn direct_check_writes_stamped_report_jsonl() {
+        let parent = temp_workspace("chk-rep");
+        let repo = parent.join("repo");
+        let _ = fs::create_dir_all(&repo);
+        let repo_str = repo.to_string_lossy().into_owned();
+        let _ = fs::write(
+            repo.join("ratchet.toml"),
+            "[project]\nname = \"chk-rep\"\nschema_version = 1\n\n[[gate]]\nname = \"pass-gate\"\ntier = \"0\"\ncommand = \"echo ok\"\n\n[[gate]]\nname = \"fail-gate\"\ntier = \"0\"\ncommand = \"false\"\n",
+        );
+
+        let rep_rel = ".ratchet/timing.jsonl";
+        let (ok_c, _, _) = invoke_dir(
+            &[
+                "check",
+                "--root",
+                &repo_str,
+                "--gate",
+                "pass-gate",
+                "--report",
+                rep_rel,
+            ],
+            &parent,
+            &SystemExecutor,
+        );
+        assert_eq!(ok_c, ExitCode::Ok);
+        let (fail_c, _, _) = invoke_dir(
+            &[
+                "check",
+                "--root",
+                &repo_str,
+                "--gate",
+                "fail-gate",
+                "--report",
+                rep_rel,
+            ],
+            &parent,
+            &SystemExecutor,
+        );
+        assert_eq!(fail_c, ExitCode::Error);
+
+        let lines: Vec<String> = fs::read_to_string(repo.join(rep_rel))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"key\":\"pass-gate\""));
+        assert!(lines[0].contains("\"status\":\"green\""));
+        assert!(lines[0].contains("\"exit\":0"));
+        assert!(lines[0].contains("\"at\":\""));
+        assert!(lines[1].contains("\"key\":\"fail-gate\""));
+        assert!(lines[1].contains("\"status\":\"failed\""));
+        assert!(lines[1].contains("\"exit\":1"));
+        assert!(lines[1].contains("\"at\":\""));
+
+        let _ = fs::remove_dir_all(&parent);
     }
 }
