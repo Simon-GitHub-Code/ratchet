@@ -143,7 +143,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "ci gate-cache",
-        "--key <k> [--root <dir>] [--cache-dir <dir>] [--report <jsonl>] [--input <spec>...] [--env <var>...] [--version-cmd <cmd>...] -- <cmd...>",
+        "--key <k> [--root <dir>] [--cache-dir <dir>] [--report <jsonl>] [--input <spec>...] [--env <var>...] [--version-cmd <cmd>...] [--tool <spec>...] [--required-output <p>...] [--write-ok <p>] -- <cmd...>",
         "Cache green gate outputs by input file digests, env vars, and tool versions",
     ),
     (
@@ -194,7 +194,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "doctor",
-        "[--json]",
+        "[--root <d>] [--repair-pins] [--prune-pins] [--json]",
         "Check environment and configuration health",
     ),
     (
