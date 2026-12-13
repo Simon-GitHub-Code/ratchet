@@ -10,6 +10,7 @@ use crate::ci_ops::{
 use crate::config::glob_matches;
 use crate::crypto::encode_hex;
 use crate::json::{JsonValue, parse_json};
+use crate::pipeline::workflow::parse_local_ticket;
 use crate::pipeline::{git_run, git_trimmed, sha1, today_iso};
 
 #[derive(Debug, Clone)]
@@ -1095,7 +1096,66 @@ fn doc_kind_of<'a>(path: &str, kinds: &'a [DocKind]) -> Option<&'a DocKind> {
         .find(|k| k.paths.iter().any(|p| glob_matches(p, path)))
 }
 
-fn extract_citations(text: &str) -> Vec<(String, Option<String>)> {
+fn posix_normpath(folder: &str, target: &str) -> String {
+    let combined = if target.starts_with('/') || folder.is_empty() {
+        target.to_owned()
+    } else {
+        format!("{folder}/{target}")
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for part in combined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if stack.last().is_some_and(|&p| p != "..") {
+                    stack.pop();
+                } else {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.join("/")
+}
+
+fn extract_markdown_links(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b']' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j + 1 < bytes.len() && bytes[j] == b']' && bytes[j + 1] == b'(' {
+                let start = j + 2;
+                let mut k = start;
+                while k < bytes.len()
+                    && bytes[k] != b')'
+                    && bytes[k] != b'\n'
+                    && !bytes[k].is_ascii_whitespace()
+                {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b')' && k > start {
+                    let raw = &text[start..k];
+                    let target = raw.split('#').next().unwrap_or("");
+                    if !target.is_empty() {
+                        out.push(target.to_owned());
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_citations(text: &str, page: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for item in markdown_ticked(text) {
@@ -1111,7 +1171,40 @@ fn extract_citations(text: &str) -> Vec<(String, Option<String>)> {
             out.push((path_part.to_owned(), sym));
         }
     }
+    let folder = page.rsplit_once('/').map_or("", |(dir, _)| dir);
+    for target in extract_markdown_links(text) {
+        if target.contains(':') {
+            continue;
+        }
+        let norm = posix_normpath(folder, &target);
+        let first = norm.split('/').next().unwrap_or("");
+        if !matches!(first, "" | "." | "..") && seen.insert((norm.clone(), None)) {
+            out.push((norm, None));
+        }
+    }
     out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn holds_whole_word(text: &str, symbol: &str) -> bool {
+    if symbol.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(symbol) {
+        let pos = start + rel;
+        let end = pos + symbol.len();
+        let left_ok = !text[..pos].chars().next_back().is_some_and(is_word_char);
+        let right_ok = !text[end..].chars().next().is_some_and(is_word_char);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + symbol.chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 #[must_use]
@@ -1125,7 +1218,7 @@ pub fn documents_cited(root: &Path, pages: &[String]) -> Vec<String> {
     let mut findings = Vec::new();
     for page in pages {
         let text = fs::read_to_string(root.join(page)).unwrap_or_default();
-        for (cited_path, sym) in extract_citations(&text) {
+        for (cited_path, sym) in extract_citations(&text, page) {
             let exists = tracked.contains(&cited_path)
                 || tracked
                     .iter()
@@ -1135,7 +1228,7 @@ pub fn documents_cited(root: &Path, pages: &[String]) -> Vec<String> {
                 findings.push(format!("cited: {page}: `{cited_path}` is not in the tree"));
             } else if let Some(symbol) = sym {
                 let target = fs::read_to_string(root.join(&cited_path)).unwrap_or_default();
-                if !target.contains(&symbol) {
+                if !holds_whole_word(&target, &symbol) {
                     findings.push(format!(
                         "cited: {page}: `{cited_path}` does not hold `{symbol}` as a whole word"
                     ));
@@ -1206,7 +1299,7 @@ pub fn documents_stale(root: &Path) -> Vec<(String, String)> {
         let Some(last) = git_trimmed(root, &["log", "-1", "--format=%H", "--", page]) else {
             continue;
         };
-        for (cited_path, _) in extract_citations(&text) {
+        for (cited_path, _) in extract_citations(&text, page) {
             if tracked.contains(&cited_path)
                 && seen_pairs.insert((page.clone(), cited_path.clone()))
                 && let Some(cnt) = git_trimmed(
@@ -1242,38 +1335,186 @@ pub fn documents_passed(root: &Path) -> Result<String, String> {
     Ok(format!("passed: merges are counted from {short}"))
 }
 
+fn is_steering_doc(path: &str) -> bool {
+    glob_matches(".scratch/**/*.md", path) || glob_matches("docs/features/*/spec.md", path)
+}
+
+fn is_steering_ticket(path: &str) -> bool {
+    let parent = path.rsplit_once('/').map_or("", |(d, _)| d);
+    is_steering_doc(path) && parent.rsplit_once('/').map_or(parent, |(_, last)| last) == "issues"
+}
+
+fn steering_unit_of(path: &str) -> String {
+    let folder = path.rsplit_once('/').map_or("", |(d, _)| d);
+    if folder.rsplit_once('/').map_or(folder, |(_, last)| last) == "issues" {
+        folder.rsplit_once('/').map_or("", |(d, _)| d).to_owned()
+    } else {
+        folder.to_owned()
+    }
+}
+
+fn parse_answer_line(line: &str) -> (Option<String>, String) {
+    let trimmed = line.trim();
+    let text = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+    if let Some((head, rest)) = text.split_once(": ") {
+        let b = head.as_bytes();
+        if b.len() == 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[..4].iter().all(u8::is_ascii_digit)
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return (Some(head.to_owned()), rest.trim().to_owned());
+        }
+    }
+    (None, text.to_owned())
+}
+
+fn insert_owners_words(brief: &str, new_lines: &[String]) -> Option<String> {
+    let rows: Vec<&str> = brief.split('\n').collect();
+    let start = rows
+        .iter()
+        .position(|r| r.trim() == "## In the owner's words")?;
+    let end = rows
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, r)| r.starts_with("## "))
+        .map_or(rows.len(), |(idx, _)| idx);
+    let last = rows[start + 1..end]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, r)| !r.trim().is_empty())
+        .map_or(start, |(offset, _)| start + 1 + offset);
+    let tail = &rows[last + 1..];
+    let empty = last == start;
+    let mut out: Vec<String> = rows[..=last].iter().map(|s| (*s).to_owned()).collect();
+    if empty {
+        out.push(String::new());
+    }
+    out.extend(new_lines.iter().cloned());
+    if empty && tail.first().is_some_and(|s| !s.trim().is_empty()) {
+        out.push(String::new());
+    }
+    out.extend(tail.iter().map(|s| (*s).to_owned()));
+    Some(out.join("\n"))
+}
+
+fn prune_empty_parents(root: &Path, path: &Path) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == root {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn documents_expire(root: &Path) -> (bool, Vec<String>) {
-    let mut deleted = Vec::new();
-    let features = root.join("docs/features");
-    if let Ok(entries) = fs::read_dir(&features) {
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        for dir in dirs {
-            let spec = dir.join("spec.md");
-            let verdict = dir.join("verdict.json");
-            if spec.is_file() && verdict.is_file() {
-                let rel = spec
-                    .strip_prefix(root)
-                    .unwrap_or(&spec)
-                    .to_string_lossy()
-                    .into_owned();
-                deleted.extend(
-                    fs::remove_file(&spec)
-                        .ok()
-                        .map(|()| format!("expire: deleted {rel}")),
-                );
+    let tracked: Vec<String> = git_run(root, &["ls-files", "-z"])
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut tree: BTreeMap<String, String> = BTreeMap::new();
+    for path in tracked {
+        let is_verdict = path.rsplit_once('/').map_or(path.as_str(), |(_, f)| f) == "verdict.json";
+        if (is_steering_doc(&path) || is_verdict)
+            && let Ok(text) = fs::read_to_string(root.join(&path))
+        {
+            tree.insert(path, text);
+        }
+    }
+    let mut units: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in tree.keys() {
+        if is_steering_doc(path) {
+            units
+                .entry(steering_unit_of(path))
+                .or_default()
+                .push(path.clone());
+        }
+    }
+    let mut open_tickets: BTreeSet<String> = BTreeSet::new();
+    for (path, text) in &tree {
+        if is_steering_ticket(path) && parse_local_ticket(path, text).is_open {
+            open_tickets.insert(path.clone());
+        }
+    }
+    let mut expired_files: Vec<String> = Vec::new();
+    for (unit, files) in &units {
+        let mine: Vec<&String> = files.iter().filter(|p| is_steering_ticket(p)).collect();
+        let shut = !mine.is_empty() && mine.iter().all(|p| !open_tickets.contains(*p));
+        let has_verdict = mine.is_empty() && tree.contains_key(&format!("{unit}/verdict.json"));
+        if shut || has_verdict {
+            expired_files.extend(files.iter().cloned());
+        }
+    }
+    expired_files.sort();
+    expired_files.dedup();
+
+    let brief_path = root.join("docs/design-brief.md");
+    let brief_opt = fs::read_to_string(&brief_path).ok();
+    let mut held: BTreeSet<String> = brief_opt
+        .as_deref()
+        .map(|b| {
+            markdown_section(b, "## In the owner's words")
+                .lines()
+                .map(|row| parse_answer_line(row).1)
+                .filter(|body| !body.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let today = today_iso();
+    let mut fresh_lines: Vec<String> = Vec::new();
+    for text in expired_files.iter().filter_map(|p| tree.get(p)) {
+        for line in markdown_section(text, "## Answers")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            let (date, body) = parse_answer_line(line);
+            if !body.is_empty() && held.insert(body.clone()) {
+                let d = date.as_deref().unwrap_or(&today);
+                fresh_lines.push(format!("- {d}: {body}"));
             }
         }
     }
-    if deleted.is_empty() {
-        deleted.push(String::from("expire: nothing has expired"));
+    if !fresh_lines.is_empty() {
+        let Some(updated) = brief_opt
+            .as_deref()
+            .and_then(|b| insert_owners_words(b, &fresh_lines))
+        else {
+            return (
+                false,
+                vec![String::from(
+                    "expire: docs/design-brief.md has no `## In the owner's words` section, so nothing expired was deleted: add the heading, then run `documents.py expire` again",
+                )],
+            );
+        };
+        let _ = fs::write(&brief_path, updated);
     }
-    (true, deleted)
+    let mut out = Vec::new();
+    for path in &expired_files {
+        let full = root.join(path);
+        let _ = fs::remove_file(&full);
+        prune_empty_parents(root, &full);
+        out.push(format!("expire: deleted {path}"));
+    }
+    for line in &fresh_lines {
+        out.push(format!("expire: carried {line} to docs/design-brief.md"));
+    }
+    if expired_files.is_empty() {
+        out.push(String::from("expire: nothing has expired"));
+    }
+    (true, out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2003,6 +2244,100 @@ mod tests {
             Some(git_plug.clone())
         );
         let _ = resolve_plugin_dir(&git_plug);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn documents_cited_links_whole_word_and_expire_scratch_answers() {
+        let dir = temp_dir("docs-parity");
+        git_ok(&dir, &["init", "-q", "-b", "main"]);
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("docs"));
+        let _ = fs::create_dir_all(dir.join(".scratch/done/issues"));
+        let _ = fs::create_dir_all(dir.join(".scratch/open/issues"));
+        let _ = fs::write(
+            dir.join("src/math.py"),
+            "def addition_helper():\n    return 1\n",
+        );
+        let _ = fs::write(
+            dir.join("docs/guide.md"),
+            concat!(
+                "# Guide\n",
+                "See `src/math.py:add`, `src/math.py:addition_helper`, ",
+                "[missing](docs/nope.md), [url](https://example.com), ",
+                "[up](../../outside.md), [ok](../src/math.py#top), ",
+                "[empty](#frag), [blank](), [unclosed\n](x.md).\n",
+            ),
+        );
+        let _ = fs::write(
+            dir.join(".scratch/done/spec.md"),
+            "# Done Spec\n\n## Answers\n\n- 2026-02-01: keep option B\n- undated answer\n",
+        );
+        let _ = fs::write(
+            dir.join(".scratch/done/issues/01-done.md"),
+            "# Done\n\n**Status:** `closed`\n",
+        );
+        let _ = fs::write(dir.join(".scratch/open/spec.md"), "# Open Spec\n");
+        let _ = fs::write(
+            dir.join(".scratch/open/issues/01-open.md"),
+            "# Open\n\n**Status:** `ready-for-agent`\n",
+        );
+        git_ok(&dir, &["add", "."]);
+        git_ok(&dir, &["commit", "-q", "-m", "init"]);
+
+        assert!(!holds_whole_word("addition_helper", ""));
+        assert!(!holds_whole_word("addition_helper", "add"));
+        assert!(holds_whole_word("def add():", "add"));
+        assert_eq!(posix_normpath("", "a/./b/../c"), "a/c");
+        assert_eq!(posix_normpath("a", "../../c"), "../c");
+        assert_eq!(
+            parse_answer_line("- not-a-date: plain body"),
+            (None, String::from("not-a-date: plain body"))
+        );
+        prune_empty_parents(&dir, &dir.join("top.md"));
+
+        let cited = documents_cited(&dir, &[String::from("docs/guide.md")]);
+        assert!(cited.iter().any(|l| l.contains("does not hold `add`")));
+        assert!(cited.iter().any(|l| l.contains("docs/docs/nope.md")));
+        assert!(!cited.iter().any(|l| l.contains("addition_helper")));
+
+        // Without design-brief.md -> expire refuses to delete when answers exist
+        let (ok_no_brief, lines_nb) = documents_expire(&dir);
+        assert!(!ok_no_brief);
+        assert!(lines_nb[0].contains("In the owner's words"));
+        assert!(dir.join(".scratch/done/spec.md").is_file());
+
+        // With empty ## In the owner's words followed by another heading -> carries answers and deletes expired .scratch/done
+        let _ = fs::write(
+            dir.join("docs/design-brief.md"),
+            "# Brief\n\n## In the owner's words\n## Next\n\nTail.\n",
+        );
+        let (ok_exp, lines_exp) = documents_expire(&dir);
+        assert!(ok_exp, "{lines_exp:?}");
+        assert!(!dir.join(".scratch/done/spec.md").exists());
+        assert!(dir.join(".scratch/open/spec.md").exists());
+        let brief = fs::read_to_string(dir.join("docs/design-brief.md")).unwrap_or_default();
+        assert!(brief.contains("keep option B"));
+        assert!(brief.contains("undated answer"));
+        assert!(lines_exp.iter().any(|l| l.contains("carried")));
+
+        // Second expire with non-empty ## In the owner's words and duplicate + fresh answers
+        let _ = fs::create_dir_all(dir.join(".scratch/done2/issues"));
+        let _ = fs::write(
+            dir.join(".scratch/done2/spec.md"),
+            "# Done2\n\n## Answers\n\n- 2026-02-01: keep option B\n- 2026-02-02: fresh C\n",
+        );
+        let _ = fs::write(
+            dir.join(".scratch/done2/issues/01-d2.md"),
+            "# D2\n\n**Status:** `closed`\n",
+        );
+        git_ok(&dir, &["add", ".scratch/done2"]);
+        git_ok(&dir, &["commit", "-q", "-m", "add done2"]);
+        let (ok_exp2, _) = documents_expire(&dir);
+        assert!(ok_exp2);
+        let brief2 = fs::read_to_string(dir.join("docs/design-brief.md")).unwrap_or_default();
+        assert!(brief2.contains("fresh C"));
 
         let _ = fs::remove_dir_all(&dir);
     }

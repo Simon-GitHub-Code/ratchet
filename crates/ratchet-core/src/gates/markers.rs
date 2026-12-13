@@ -6,21 +6,10 @@ use super::common::{
     markdown_section, markdown_tables, matches_any, read_text_file, split_nul,
 };
 
-pub const MARKERS: [&str; 5] = ["TODO", "FIXME", "HACK", "XXX", "NOTE"];
-const MARKER_PATTERN: &str = "TODO|FIXME|HACK|XXX|NOTE";
+pub const MARKERS: [&str; 4] = ["TODO", "FIXME", "HACK", "XXX"];
+const MARKER_PATTERN: &str = "TODO|FIXME|HACK|XXX";
 const SUPPRESSIONS_SECTION: &str = "## Suppressions";
 const CHUNK_SIZE: usize = 200;
-
-const DEFAULT_SUPPRESSIONS: [(&str, &str); 8] = [
-    ("noqa", "#[[:space:]]*noqa"),
-    ("type-ignore", "type:[[:space:]]*ignore"),
-    ("eslint-disable", "eslint-disable"),
-    ("rust-allow", "#\\[allow\\("),
-    ("ts-expect-error", "@ts-expect-error"),
-    ("ts-ignore", "@ts-ignore"),
-    ("biome-ignore", "biome-ignore"),
-    ("pragma-no-cover", "pragma:[[:space:]]*no[[:space:]]+cover"),
-];
 
 #[derive(Default)]
 pub struct DiffGateOptions {
@@ -263,17 +252,6 @@ struct SuppressionSpec {
     excludes: Vec<String>,
 }
 
-fn default_suppression_kinds() -> Vec<SuppressionKind> {
-    DEFAULT_SUPPRESSIONS
-        .iter()
-        .map(|(name, pattern)| SuppressionKind {
-            name: String::from(*name),
-            pattern: String::from(*pattern),
-            rule: SuppressionRule::Rises,
-        })
-        .collect()
-}
-
 fn parse_suppression_spec(binding: &str) -> Option<SuppressionSpec> {
     let section = markdown_section(binding, SUPPRESSIONS_SECTION)?;
     let kind_table = markdown_tables(&section).into_iter().find(|t| {
@@ -410,6 +388,7 @@ fn check_never_kinds(
 }
 
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn run_suppressions(root: &Path, options: &DiffGateOptions) -> GateOutcome {
     let base = base_commit(root, options.base.as_deref());
     let now_binding = if options.staged {
@@ -423,58 +402,75 @@ pub fn run_suppressions(root: &Path, options: &DiffGateOptions) -> GateOutcome {
     let now_spec = now_binding.as_deref().and_then(parse_suppression_spec);
     let then_spec = then_binding.as_deref().and_then(parse_suppression_spec);
 
-    let excludes = then_spec
-        .as_ref()
-        .or(now_spec.as_ref())
-        .map_or_else(Vec::new, |s| s.excludes.clone());
+    let excludes = then_spec.as_ref().map_or_else(
+        || {
+            if base.is_none() {
+                now_spec
+                    .as_ref()
+                    .map_or_else(Vec::new, |s| s.excludes.clone())
+            } else {
+                Vec::new()
+            }
+        },
+        |s| s.excludes.clone(),
+    );
 
-    let active_kinds: Vec<SuppressionKind> = then_spec
-        .as_ref()
-        .or(now_spec.as_ref())
-        .filter(|s| !s.kinds.is_empty())
-        .map_or_else(default_suppression_kinds, |s| s.kinds.clone());
+    let mut never_map: BTreeMap<String, SuppressionKind> = BTreeMap::new();
+    for spec in [&then_spec, &now_spec].into_iter().flatten() {
+        for kind in &spec.kinds {
+            if kind.rule == SuppressionRule::Never {
+                never_map.insert(kind.name.clone(), kind.clone());
+            }
+        }
+    }
+    let never_kinds: Vec<SuppressionKind> = never_map.into_values().collect();
 
-    let (base_paths, after_paths) = match (&base, options.staged) {
-        (Some(rev), true) => (
-            filter_excluded(
-                diff_paths_staged(root, rev, false, Some(BINDING_PATH)),
-                &excludes,
-            ),
-            filter_excluded(
-                diff_paths_staged(root, rev, true, Some(BINDING_PATH)),
-                &excludes,
-            ),
-        ),
-        (Some(rev), false) => (
-            filter_excluded(
-                diff_paths_worktree(root, rev, false, Some(BINDING_PATH)),
-                &excludes,
-            ),
-            filter_excluded(
-                diff_paths_worktree(root, rev, true, Some(BINDING_PATH)),
-                &excludes,
-            ),
-        ),
-        (None, true) => (
-            Vec::new(),
-            filter_excluded(staged_all_paths(root, Some(BINDING_PATH)), &excludes),
-        ),
-        (None, false) => (
-            Vec::new(),
-            filter_excluded(
-                super::common::tracked_paths(root)
-                    .into_iter()
-                    .filter(|p| p != BINDING_PATH)
-                    .collect(),
-                &excludes,
-            ),
-        ),
+    let staged_index_paths = if options.staged {
+        let raw = base.as_deref().map_or_else(
+            || staged_all_paths(root, Some(BINDING_PATH)),
+            |rev| diff_paths_staged(root, rev, true, Some(BINDING_PATH)),
+        );
+        filter_excluded(raw, &excludes)
+    } else {
+        Vec::new()
     };
 
-    let mut problems = check_never_kinds(root, &active_kinds, &after_paths, options.staged);
+    let mut problems = if options.staged {
+        check_never_kinds(root, &never_kinds, &staged_index_paths, true)
+    } else {
+        let all_paths = filter_excluded(
+            super::common::tracked_paths(root)
+                .into_iter()
+                .filter(|p| p != BINDING_PATH)
+                .collect(),
+            &excludes,
+        );
+        check_never_kinds(root, &never_kinds, &all_paths, false)
+    };
 
-    if let Some(ref rev) = base {
-        for kind in active_kinds
+    if let (Some(rev), Some(then_s)) = (&base, &then_spec) {
+        let (base_paths, after_paths) = if options.staged {
+            (
+                filter_excluded(
+                    diff_paths_staged(root, rev, false, Some(BINDING_PATH)),
+                    &excludes,
+                ),
+                staged_index_paths,
+            )
+        } else {
+            (
+                filter_excluded(
+                    diff_paths_worktree(root, rev, false, Some(BINDING_PATH)),
+                    &excludes,
+                ),
+                filter_excluded(
+                    diff_paths_worktree(root, rev, true, Some(BINDING_PATH)),
+                    &excludes,
+                ),
+            )
+        };
+        for kind in then_s
+            .kinds
             .iter()
             .filter(|k| k.rule == SuppressionRule::Rises)
         {
@@ -493,5 +489,15 @@ pub fn run_suppressions(root: &Path, options: &DiffGateOptions) -> GateOutcome {
             }
         }
     }
-    GateOutcome::report("suppressions", problems, base.as_deref())
+
+    let mut outcome = GateOutcome::report("suppressions", problems, base.as_deref());
+    if base.is_some() && then_spec.is_none() {
+        outcome.lines.insert(
+            0,
+            String::from(
+                "suppressions: the merge base's binding has no Suppressions section: none counted",
+            ),
+        );
+    }
+    outcome
 }

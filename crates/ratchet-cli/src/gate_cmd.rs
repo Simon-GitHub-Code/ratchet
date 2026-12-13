@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use ratchet_core::gates::{
     BUILTIN_GATES, ChangeSizeOptions, CommentsRecordsOptions, CommitsOptions,
     DEFAULT_SNAPSHOT_GROUP, DiffGateOptions, FlagsOptions, GateOutcome, GuardDiffOptions,
-    LoweredOptions, SettingsMode, SimpleDate, SnapshotMode, SnapshotsOptions,
-    comments_listed_files, run_change_size, run_comments, run_comments_files, run_comments_records,
-    run_commits, run_flags, run_guard_diff, run_hooks_install, run_hooks_installed, run_markers,
-    run_pins, run_prose, run_ratchet_lowered, run_settings, run_snapshots, run_suppressions,
+    LoweredOptions, SetCeilingsOptions, SettingsMode, SimpleDate, SnapshotMode, SnapshotsOptions,
+    comments_listed_files, run_change_size, run_change_size_set, run_comments, run_comments_files,
+    run_comments_records, run_commits, run_flags, run_guard_diff, run_hooks_install,
+    run_hooks_installed, run_markers, run_pins, run_prose, run_ratchet_lowered, run_settings,
+    run_snapshots, run_suppressions,
 };
 use ratchet_core::{ExitCode, JsonValue};
 
@@ -445,6 +446,10 @@ fn run_guard_diff_cmd(
                 opts.fail_if_present = true;
                 i += 1;
             }
+            "--fail-unless-additive" => {
+                opts.fail_unless_additive = true;
+                i += 1;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -461,6 +466,26 @@ fn run_guard_diff_cmd(
     emit_outcome(&run_guard_diff(&root, &opts), json_mode, stdout)
 }
 
+fn take_usize_val(
+    args: &[&str],
+    idx: usize,
+    flag: &str,
+    gate: &str,
+    stderr: &mut dyn Write,
+) -> Option<usize> {
+    let val = take_val(args, idx, flag, gate, stderr)?;
+    if let Ok(n) = val.parse::<usize>() {
+        Some(n)
+    } else {
+        let _ = writeln!(
+            stderr,
+            "ratchet gate {gate}: invalid {flag} value '{val}' (expected non-negative integer)"
+        );
+        None
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_change_size_cmd(
     args: &[&str],
     cwd: &Path,
@@ -472,6 +497,8 @@ fn run_change_size_cmd(
     }
     let mut root = cwd.to_path_buf();
     let mut opts = ChangeSizeOptions::default();
+    let mut set_mode = false;
+    let mut set_opts = SetCeilingsOptions::default();
     let mut json_mode = false;
     let mut i = 0;
     while i < args.len() {
@@ -488,6 +515,68 @@ fn run_change_size_cmd(
                     return ExitCode::Usage;
                 };
                 opts.base = Some(val.to_owned());
+                i += 2;
+            }
+            "--set" => {
+                set_mode = true;
+                i += 1;
+            }
+            "--decision-points" => {
+                let Some(n) = take_usize_val(args, i, "--decision-points", "change-size", stderr)
+                else {
+                    return ExitCode::Usage;
+                };
+                set_opts.decision_points = Some(n);
+                i += 2;
+            }
+            "--architecture-parts" => {
+                let Some(n) =
+                    take_usize_val(args, i, "--architecture-parts", "change-size", stderr)
+                else {
+                    return ExitCode::Usage;
+                };
+                set_opts.architecture_parts = Some(n);
+                i += 2;
+            }
+            "--product-files" => {
+                let Some(n) = take_usize_val(args, i, "--product-files", "change-size", stderr)
+                else {
+                    return ExitCode::Usage;
+                };
+                set_opts.product_files = Some(n);
+                i += 2;
+            }
+            "--product-files-hard" => {
+                let Some(n) =
+                    take_usize_val(args, i, "--product-files-hard", "change-size", stderr)
+                else {
+                    return ExitCode::Usage;
+                };
+                set_opts.product_files_hard = Some(n);
+                i += 2;
+            }
+            "--product-lines" => {
+                let Some(n) = take_usize_val(args, i, "--product-lines", "change-size", stderr)
+                else {
+                    return ExitCode::Usage;
+                };
+                set_opts.product_lines = Some(n);
+                i += 2;
+            }
+            "--product-lines-hard" => {
+                let Some(n) =
+                    take_usize_val(args, i, "--product-lines-hard", "change-size", stderr)
+                else {
+                    return ExitCode::Usage;
+                };
+                set_opts.product_lines_hard = Some(n);
+                i += 2;
+            }
+            "--test-lines" => {
+                let Some(n) = take_usize_val(args, i, "--test-lines", "change-size", stderr) else {
+                    return ExitCode::Usage;
+                };
+                set_opts.test_lines = Some(n);
                 i += 2;
             }
             "--enforce-pre-deployed" => {
@@ -510,6 +599,15 @@ fn run_change_size_cmd(
                 return ExitCode::Usage;
             }
         }
+    }
+    if set_mode {
+        return match run_change_size_set(&root, &set_opts) {
+            Ok(outcome) => emit_outcome(&outcome, json_mode, stdout),
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet gate change-size: {err}");
+                ExitCode::Usage
+            }
+        };
     }
     emit_outcome(&run_change_size(&root, &opts), json_mode, stdout)
 }
@@ -701,6 +799,7 @@ fn run_comments_cmd(
     let mut json_mode = false;
     let mut list_files = false;
     let mut changed = false;
+    let mut record = false;
     let mut paths: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -725,6 +824,10 @@ fn run_comments_cmd(
             }
             "--changed" => {
                 changed = true;
+                i += 1;
+            }
+            "--record" => {
+                record = true;
                 i += 1;
             }
             "--files" => {
@@ -756,13 +859,14 @@ fn run_comments_cmd(
     }
     let mut piped = String::new();
     let _ = stdin.read_to_string(&mut piped);
-    let outcome = if !piped.trim().is_empty() {
+    let outcome = if !piped.trim().is_empty() || record {
         run_comments_records(
             &root,
             &piped,
             &CommentsRecordsOptions {
                 base: opts.base,
                 changed,
+                record,
                 paths,
             },
         )
@@ -1136,9 +1240,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn gate_cli_reports_usage_and_write_errors() {
         let dir = temp_repo("usage");
-        let usage_cases: [&[&str]; 42] = [
+        let usage_cases: [&[&str]; 51] = [
             &["commits", "--root"],
             &["commits", "--base"],
             &["commits", "--message-file"],
@@ -1167,6 +1272,15 @@ mod tests {
             &["guard-diff", "--bad"],
             &["change-size", "--root"],
             &["change-size", "--base"],
+            &["change-size", "--decision-points"],
+            &["change-size", "--decision-points", "abc"],
+            &["change-size", "--architecture-parts", "abc"],
+            &["change-size", "--product-files", "abc"],
+            &["change-size", "--product-files-hard", "abc"],
+            &["change-size", "--product-lines", "abc"],
+            &["change-size", "--product-lines-hard", "abc"],
+            &["change-size", "--test-lines", "abc"],
+            &["change-size", "--set"],
             &["change-size", "--bad"],
             &["snapshots", "--write", "--check"],
             &["settings", "--write", "--check"],
@@ -1220,6 +1334,60 @@ mod tests {
         assert!(doc_out.contains("doc comment"));
         assert!(doc_out.contains("comments: red"));
 
+        assert_eq!(
+            invoke(
+                &[
+                    "guard-diff",
+                    "--fail-unless-additive",
+                    "--root",
+                    &dir.to_string_lossy()
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &[
+                    "change-size",
+                    "--set",
+                    "--decision-points",
+                    "10",
+                    "--architecture-parts",
+                    "2",
+                    "--product-files",
+                    "5",
+                    "--product-files-hard",
+                    "10",
+                    "--product-lines",
+                    "100",
+                    "--product-lines-hard",
+                    "200",
+                    "--test-lines",
+                    "300",
+                    "--root",
+                    &dir.to_string_lossy(),
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &[
+                    "comments",
+                    "--changed",
+                    "--record",
+                    "--root",
+                    &dir.to_string_lossy()
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Error
+        );
         let mut broken = BrokenWriter;
         let _ = broken.flush();
         let mut err = Vec::new();

@@ -1152,6 +1152,7 @@ fn parse_with_service_opts(
     let mut refuses: Vec<String> = Vec::new();
     let mut graceful_secs: Option<f64> = None;
     let mut signal_after_secs = DEFAULT_SIGNAL_AFTER_SECS;
+    let mut loopback_only = false;
     let mut listens: Vec<String> = Vec::new();
     let mut i = 0;
     while i < flag_args.len() {
@@ -1236,6 +1237,10 @@ fn parse_with_service_opts(
                 }
                 signal_after_secs = val;
             }
+            "--loopback-only" => {
+                loopback_only = true;
+                i += 1;
+            }
             "--listens" => {
                 let val = take_opt(flag_args, &mut i, inline, flag, "with-service", stderr)?;
                 let mut count = 0usize;
@@ -1275,6 +1280,7 @@ fn parse_with_service_opts(
         refuses,
         graceful_secs,
         signal_after_secs,
+        loopback_only,
         listens,
         command,
     })
@@ -2360,6 +2366,23 @@ mod tests {
             fs::read_to_string(dir.join("done/ok.stamp")).unwrap_or_default(),
             "ok\n"
         );
+        let (lb_code, _, _) = run_ci(
+            &[
+                "with-service",
+                "--loopback-only",
+                "--boot",
+                "true",
+                "--ready",
+                "http://127.0.0.1:1/health",
+                "--timeout",
+                "0.05",
+                "--",
+                "true",
+            ],
+            &dir,
+            "",
+        );
+        assert_eq!(lb_code, ExitCode::Error);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -685,7 +685,24 @@ pub fn run_comments_files(
 pub struct CommentsRecordsOptions {
     pub base: Option<String>,
     pub changed: bool,
+    pub record: bool,
     pub paths: Vec<String>,
+}
+
+fn binding_plugin_version(binding: &str) -> Option<String> {
+    for line in binding.lines() {
+        if let Some(rest) = line.trim().strip_prefix("- Ratchet plugin:") {
+            let token = rest.split_whitespace().next()?.trim_matches('`');
+            if !token.is_empty() && !token.starts_with('<') {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn comments_bound_in(binding: Option<&str>) -> bool {
+    binding.is_some_and(|b| !parse_comments_table(b).is_empty())
 }
 
 fn published_interface_globs(binding: &str) -> Vec<String> {
@@ -776,8 +793,24 @@ pub fn run_comments_records(
     options: &CommentsRecordsOptions,
 ) -> GateOutcome {
     let base = base_commit(root, options.base.as_deref());
+    let binding_now = read_text_file(&root.join(BINDING_PATH));
+    let binding_then = base
+        .as_deref()
+        .and_then(|rev| git_show(root, rev, BINDING_PATH));
+    let whole_scope = options.changed
+        && comments_bound_in(binding_now.as_deref())
+        && (base.is_none() || !comments_bound_in(binding_then.as_deref()));
+    if options.record && !whole_scope {
+        return GateOutcome::report(
+            "comments",
+            vec![String::from(
+                "comments: refused: only the adoption and the change that first fills the lister record what the gate finds; a later comment is red until it is gone",
+            )],
+            base.as_deref(),
+        );
+    }
     let explicit_set: BTreeSet<&str> = options.paths.iter().map(String::as_str).collect();
-    let changed_set: Option<BTreeSet<String>> = if options.changed {
+    let changed_set: Option<BTreeSet<String>> = if options.changed && !whole_scope {
         base.as_deref().map(|rev| {
             let mut set: BTreeSet<String> = changed_paths(root, rev).into_iter().collect();
             let untracked = git_raw(
@@ -911,11 +944,46 @@ pub fn run_comments_records(
     let ledger = owed::read_ledger(root);
     let comment_entries: Vec<_> = ledger
         .entries
-        .into_iter()
+        .iter()
         .filter(|e| e.rule == owed::COMMENTS_RULE)
+        .cloned()
         .collect();
     let keys: Vec<owed::OwedKey> = candidates.iter().map(|(k, _)| k.clone()).collect();
     let (hits, _) = owed::excuse_keys(&keys, &comment_entries);
+    if options.record {
+        let Some(version) = binding_now.as_deref().and_then(binding_plugin_version) else {
+            return GateOutcome::report(
+                "comments",
+                vec![String::from(
+                    "comments: refused: the binding pins no plugin version for an entry to be owed since",
+                )],
+                base.as_deref(),
+            );
+        };
+        let mut new_entries = ledger.entries;
+        let mut added = 0_usize;
+        for (((_, path, text), _), excused) in candidates.into_iter().zip(hits) {
+            if !excused && !text.is_empty() {
+                new_entries.push(owed::OwedEntry::new(
+                    owed::COMMENTS_RULE,
+                    path,
+                    text,
+                    version.clone(),
+                ));
+                added += 1;
+            }
+        }
+        if added > 0
+            && let Err(err) = owed::write_ledger(root, &new_entries)
+        {
+            return GateOutcome::report("comments", vec![err], base.as_deref());
+        }
+        let mut outcome = GateOutcome::report("comments", Vec::new(), base.as_deref());
+        outcome.lines.push(format!(
+            "comments: recorded {added} owed since {version} in quality/owed.toml"
+        ));
+        return outcome;
+    }
     let problems: Vec<String> = candidates
         .into_iter()
         .zip(hits)

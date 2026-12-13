@@ -17,6 +17,7 @@ pub struct GuardDiffOptions {
     pub base: Option<String>,
     pub annotate: bool,
     pub fail_if_present: bool,
+    pub fail_unless_additive: bool,
     pub summary: Option<PathBuf>,
 }
 
@@ -24,6 +25,7 @@ struct GuardEntry {
     name: String,
     paths: Vec<String>,
     exclude: Vec<String>,
+    additive: bool,
 }
 
 fn parse_guard_sections(text: &str, sections: &[&str]) -> Vec<GuardEntry> {
@@ -46,15 +48,161 @@ fn parse_guard_sections(text: &str, sections: &[&str]) -> Vec<GuardEntry> {
                         .get("exclude")
                         .and_then(TomlValue::as_string_list)
                         .unwrap_or_default();
+                    let additive = tbl.get("edit").and_then(TomlValue::as_str) == Some("append")
+                        || tbl.get("mode").and_then(TomlValue::as_str) == Some("additive");
                     (!paths.is_empty()).then(|| GuardEntry {
                         name: name.to_owned(),
                         paths,
                         exclude,
+                        additive,
                     })
                 }),
         );
     }
     entries
+}
+
+fn parse_adr_filename(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".md")?;
+    let (digits, slug) = stem.split_once('-')?;
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if slug.is_empty()
+        || slug.starts_with('-')
+        || slug.ends_with('-')
+        || slug.contains("--")
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn highest_adr_number_at_base(root: &Path, merge_base: &str) -> u32 {
+    let raw = git_raw(
+        root,
+        &[
+            "ls-tree",
+            "--full-tree",
+            "-z",
+            "--name-only",
+            merge_base,
+            "docs/adr/",
+        ],
+    )
+    .unwrap_or_default();
+    split_nul(&raw)
+        .into_iter()
+        .filter_map(|p| {
+            let fname = p.rsplit('/').next()?;
+            let lead: String = fname.chars().take_while(char::is_ascii_digit).collect();
+            lead.parse::<u32>().ok()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn additive_record_note(root: &Path, merge_base: &str, path: &str) -> String {
+    let Some(after) = read_text_file(&root.join(path)) else {
+        return String::from("not additive: it is deleted");
+    };
+    let before = git_show(root, merge_base, path);
+    if let Some(name) = path.strip_prefix("docs/adr/")
+        && !name.contains('/')
+    {
+        if before.is_some() {
+            return String::from(
+                "not additive: it changes a decision record the default branch already holds",
+            );
+        }
+        let Some(number) = parse_adr_filename(name) else {
+            return format!("not additive: {name} is not named NNNN-<slug>.md");
+        };
+        let highest = highest_adr_number_at_base(root, merge_base);
+        if number <= highest {
+            return format!(
+                "not additive: its number {number:04} is not above {highest:04}, the highest at the merge base"
+            );
+        }
+        let lower = after.to_ascii_lowercase();
+        if lower.contains("relaxes:") {
+            return String::from(
+                "not additive: it carries a Relaxes: line, and relaxing a ratchet is the owner's",
+            );
+        }
+        if lower.contains("supersed") || lower.contains("superced") {
+            return String::from(
+                "not additive: it speaks of superseding, and superseding a decision record is the owner's",
+            );
+        }
+        let Some(title) = after
+            .lines()
+            .find_map(|l| l.strip_prefix("# ").map(str::trim))
+            .filter(|t| !t.is_empty())
+        else {
+            return String::from("not additive: it has no '# ' title");
+        };
+        return format!("additions: ADR {number:04} {title}");
+    }
+    if path == "GLOSSARY.md" {
+        let Some(old) = before else {
+            return String::from(
+                "not additive: it creates a glossary, and a new vocabulary is the owner's",
+            );
+        };
+        let old_lines: Vec<&str> = old.lines().filter(|l| !l.trim().is_empty()).collect();
+        let new_lines: Vec<&str> = after.lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut kept = 0;
+        for line in &new_lines {
+            if kept < old_lines.len() && *line == old_lines[kept] {
+                kept += 1;
+            }
+        }
+        if kept < old_lines.len() {
+            return String::from("not additive: it changes or drops existing glossary lines");
+        }
+        return String::from("additions: glossary");
+    }
+    if path.starts_with("tests/ground-truth/") {
+        if before.is_some() {
+            return String::from(
+                "not additive: ground-truth fixtures are immutable once committed",
+            );
+        }
+        return format!("additions: ground-truth fixture {path}");
+    }
+    if path.starts_with("tests/contracts/")
+        || path.starts_with("tests/regressions/")
+        || path.starts_with("tests/acceptance/")
+    {
+        let Some(old) = before else {
+            return format!("additions: contract test {path}");
+        };
+        let old_lines: Vec<&str> = old.lines().filter(|l| !l.trim().is_empty()).collect();
+        let new_lines: Vec<&str> = after.lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut kept = 0;
+        for line in &new_lines {
+            if kept < old_lines.len() && *line == old_lines[kept] {
+                kept += 1;
+            }
+        }
+        if kept < old_lines.len() {
+            return String::from("not additive: modifies or removes existing contract test lines");
+        }
+        let added = new_lines.len().saturating_sub(old_lines.len());
+        return if added == 0 {
+            String::from("additions: none")
+        } else {
+            format!("additions: {added} line(s) added to {path}")
+        };
+    }
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    format!(
+        "not additive: {file_name} is neither a GLOSSARY.md nor a record under docs/adr/ nor a test contract"
+    )
 }
 
 fn resolve_default_base_ref(root: &Path, explicit: Option<&str>) -> String {
@@ -129,18 +277,30 @@ pub fn run_guard_diff(root: &Path, options: &GuardDiffOptions) -> GateOutcome {
     }
 
     let changed = changed_paths(root, &merge_base);
-    let mut matches: Vec<(String, String)> = Vec::new();
+    let mut matches: Vec<(String, String, bool)> = Vec::new();
     for path in changed {
         if let Some(entry) = entries.iter().find(|e| {
             matches_any(&path, &e.paths)
                 && (e.exclude.is_empty() || !matches_any(&path, &e.exclude))
         }) {
-            matches.push((path, entry.name.clone()));
+            matches.push((path, entry.name.clone(), entry.additive));
         }
     }
 
+    let mut notes: BTreeMap<String, String> = BTreeMap::new();
+    for (path, _, is_additive) in &matches {
+        if *is_additive {
+            notes.insert(path.clone(), additive_record_note(root, &merge_base, path));
+        }
+    }
+
+    let plain_matches: Vec<(String, String)> = matches
+        .iter()
+        .map(|(p, g, _)| (p.clone(), g.clone()))
+        .collect();
+
     if let Some(summary_path) = &options.summary {
-        let md = render_guard_summary_md(&matches, &base_ref);
+        let md = render_guard_summary_md(&plain_matches, &base_ref);
         let _ = summary_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -153,11 +313,14 @@ pub fn run_guard_diff(root: &Path, options: &GuardDiffOptions) -> GateOutcome {
     }
 
     let mut lines = Vec::new();
-    for (path, group) in &matches {
+    for (path, group, _) in &matches {
         lines.push(format!("{group}\t{path}"));
+        if let Some(note) = notes.get(path) {
+            lines.push(format!("  {note}"));
+        }
     }
     if options.annotate {
-        for (path, group) in &matches {
+        for (path, group, _) in &matches {
             lines.push(format!(
                 "::error title=Guard path changed ({group})::{}",
                 escape_annotation(path)
@@ -171,7 +334,11 @@ pub fn run_guard_diff(root: &Path, options: &GuardDiffOptions) -> GateOutcome {
     } else {
         None
     };
-    let passed = !options.fail_if_present || matches.is_empty();
+    let non_additive_present = matches
+        .iter()
+        .any(|(path, _, _)| !notes.get(path).is_some_and(|n| n.starts_with("additions:")));
+    let passed = !((options.fail_if_present && !matches.is_empty())
+        || (options.fail_unless_additive && non_additive_present));
     GateOutcome {
         gate: String::from("guard-diff"),
         passed,
@@ -196,6 +363,140 @@ pub struct ChangeSizeOptions {
     pub base: Option<String>,
     pub enforce_pre_deployed: bool,
     pub strict: bool,
+}
+
+#[derive(Default)]
+pub struct SetCeilingsOptions {
+    pub decision_points: Option<usize>,
+    pub architecture_parts: Option<usize>,
+    pub product_files: Option<usize>,
+    pub product_files_hard: Option<usize>,
+    pub product_lines: Option<usize>,
+    pub product_lines_hard: Option<usize>,
+    pub test_lines: Option<usize>,
+}
+
+fn replace_ceilings_change_section(text: &str, body: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut replaced = false;
+    let mut in_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[ceilings.change]" && !replaced {
+            in_section = true;
+            out.push(body.trim_end_matches('\n').to_owned());
+            replaced = true;
+            continue;
+        }
+        if in_section {
+            if trimmed.starts_with('[') {
+                in_section = false;
+                out.push(String::new());
+                out.push(line.to_owned());
+            }
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    if replaced {
+        let mut rendered = out.join("\n");
+        while rendered.ends_with('\n') {
+            rendered.pop();
+        }
+        rendered.push('\n');
+        rendered
+    } else if text.trim().is_empty() {
+        body.to_owned()
+    } else {
+        format!("{}\n\n{body}", text.trim_end_matches('\n'))
+    }
+}
+
+/// Record `[ceilings.change]` values into `quality/thresholds.toml`.
+///
+/// # Errors
+/// Returns a usage error string if no ceiling is provided or hard ceilings are below autonomous
+/// ceilings, or an I/O error if writing `quality/thresholds.toml` fails.
+pub fn run_change_size_set(root: &Path, opts: &SetCeilingsOptions) -> Result<GateOutcome, String> {
+    if opts.decision_points.is_none()
+        && opts.architecture_parts.is_none()
+        && opts.product_files.is_none()
+        && opts.product_lines.is_none()
+        && opts.test_lines.is_none()
+    {
+        return Err(String::from(
+            "--set needs at least one ceiling (e.g. --decision-points N --architecture-parts N)",
+        ));
+    }
+    let files_bad = opts
+        .product_files_hard
+        .is_some_and(|hard| opts.product_files.is_none_or(|soft| hard < soft));
+    let lines_bad = opts
+        .product_lines_hard
+        .is_some_and(|hard| opts.product_lines.is_none_or(|soft| hard < soft));
+    if files_bad || lines_bad {
+        return Err(String::from(
+            "hard ceilings cannot be below autonomous ceilings",
+        ));
+    }
+
+    let pairs = [
+        ("decision_points", opts.decision_points),
+        ("architecture_parts", opts.architecture_parts),
+        ("product_files", opts.product_files),
+        ("product_files_hard", opts.product_files_hard),
+        ("product_lines", opts.product_lines),
+        ("product_lines_hard", opts.product_lines_hard),
+        ("test_lines", opts.test_lines),
+    ];
+    let mut rows = vec![String::from("[ceilings.change]")];
+    for (key, value) in pairs {
+        if let Some(v) = value {
+            rows.push(format!("{key} = {v}"));
+        }
+    }
+    let mut body = rows.join("\n");
+    body.push('\n');
+
+    let path = root.join(THRESHOLDS_PATH);
+    path.parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .map_err(|e| format!("failed to create dir: {e}"))?;
+    let current = read_text_file(&path).unwrap_or_default();
+    let updated = replace_ceilings_change_section(&current, &body);
+    fs::write(&path, updated).map_err(|e| format!("failed to write {THRESHOLDS_PATH}: {e}"))?;
+
+    let mut items = Vec::new();
+    if let Some(v) = opts.decision_points {
+        items.push(format!("{v} decision points"));
+    }
+    if let Some(v) = opts.architecture_parts {
+        items.push(format!("{v} architecture parts"));
+    }
+    if let Some(v) = opts.product_files {
+        let hard_note = opts
+            .product_files_hard
+            .map_or_else(String::new, |h| format!(" (hard {h})"));
+        items.push(format!("{v} product files{hard_note}"));
+    }
+    if let Some(v) = opts.product_lines {
+        let hard_note = opts
+            .product_lines_hard
+            .map_or_else(String::new, |h| format!(" (hard {h})"));
+        items.push(format!("{v} product lines{hard_note}"));
+    }
+    if let Some(v) = opts.test_lines {
+        items.push(format!("{v} test lines"));
+    }
+    Ok(GateOutcome {
+        gate: String::from("change-size"),
+        passed: true,
+        lines: Vec::new(),
+        summary: Some(format!(
+            "change-size: ceilings recorded, {}",
+            items.join(", ")
+        )),
+    })
 }
 
 #[derive(Default)]
@@ -460,8 +761,7 @@ fn parse_architecture_parts(root: &Path, binding: Option<&str>) -> Vec<Vec<Strin
 
 fn binding_is_deployed(root: &Path, binding: Option<&str>) -> bool {
     if let Some(doc) = binding
-        && doc.contains("deployed")
-        && markdown_section(doc, "## Application").is_some_and(|s| s.contains("deployed"))
+        && crate::triggers::parse_life_events(doc).contains("deployed")
     {
         return true;
     }
@@ -652,32 +952,7 @@ fn evaluate_change_ceilings(
     base: &str,
     mut lines: Vec<String>,
 ) -> GateOutcome {
-    let mut hard_problems = Vec::new();
-    if let Some(hard) = limits.product_files_hard
-        && size.product_files > hard
-    {
-        hard_problems.push(format!(
-            "product files: {} changed, over hard ceiling {hard}",
-            size.product_files
-        ));
-    }
-    if let Some(hard) = limits.product_lines_hard
-        && size.product_lines > hard
-    {
-        hard_problems.push(format!(
-            "product lines: {} added, over hard ceiling {hard}",
-            size.product_lines
-        ));
-    }
-    if let Some(cap) = limits.test_lines
-        && size.test_lines > cap
-    {
-        hard_problems.push(format!(
-            "test lines: {} added, over ceiling {cap}",
-            size.test_lines
-        ));
-    }
-    if !deployed && hard_problems.is_empty() {
+    if !deployed {
         lines.push(String::from(
             "change-size: pre-deployed (no life:deployed in binding); size reported only",
         ));
@@ -688,6 +963,7 @@ fn evaluate_change_ceilings(
             summary: None,
         };
     }
+    let mut hard_problems = Vec::new();
     let checks = [
         (
             "decision points",

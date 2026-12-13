@@ -17,7 +17,10 @@ pub use common::{
     BINDING_PATH, GateOutcome, MANIFEST_PATH, SimpleDate, THRESHOLDS_PATH, base_commit, glob_match,
 };
 pub use flags::{FLAGS_FILE, FlagsOptions, run_flags};
-pub use guard_diff::{ChangeSizeOptions, GuardDiffOptions, run_change_size, run_guard_diff};
+pub use guard_diff::{
+    ChangeSizeOptions, GuardDiffOptions, SetCeilingsOptions, run_change_size, run_change_size_set,
+    run_guard_diff,
+};
 pub use lowered::{LoweredOptions, run_ratchet_lowered};
 pub use markers::{DiffGateOptions, MARKERS, run_markers, run_suppressions};
 pub use ops::{
@@ -56,7 +59,7 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
     BuiltinGateInfo {
         name: "markers",
         usage: "markers [--root <dir>] [--base <ref>] [--staged] [--json]",
-        summary: "Fail if TODO/FIXME/HACK/XXX/NOTE count rose against merge base",
+        summary: "Fail if TODO/FIXME/HACK/XXX count rose against merge base",
     },
     BuiltinGateInfo {
         name: "suppressions",
@@ -75,12 +78,12 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
     },
     BuiltinGateInfo {
         name: "guard-diff",
-        usage: "guard-diff [--root <dir>] [--base <ref>] [--fail-if-present] [--annotate] [--summary <path>] [--json]",
+        usage: "guard-diff [--root <dir>] [--base <ref>] [--fail-if-present] [--fail-unless-additive] [--annotate] [--summary <path>] [--json]",
         summary: "List changed files matching guards/manifest.toml or ratchet.toml guards",
     },
     BuiltinGateInfo {
         name: "change-size",
-        usage: "change-size [--root <dir>] [--base <ref>] [--enforce-pre-deployed] [--strict] [--json]",
+        usage: "change-size [--root <dir>] [--base <ref>] [--set ...] [--enforce-pre-deployed] [--strict] [--json]",
         summary: "Measure changed product/test files, lines, decision points, and parts against ceilings",
     },
     BuiltinGateInfo {
@@ -105,7 +108,7 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
     },
     BuiltinGateInfo {
         name: "comments",
-        usage: "comments [--root <dir>] [--base <ref>] [--staged] [--changed] [--files] [--json] [paths...]",
+        usage: "comments [--root <dir>] [--base <ref>] [--staged] [--changed] [--record] [--files] [--json] [paths...]",
         summary: "Fail on prose or doc comments while honoring tool directives, pins, and lister stdin",
     },
 ];

@@ -61,23 +61,29 @@ pub fn format_target(os: &str, arch: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum ExitCode {
-    Ok = 0,
-    Error = 1,
-    Usage = 2,
-    Unjudged = 3,
+    Ok,
+    Error,
+    Usage,
+    Unjudged,
+    Custom(u8),
 }
 
 impl ExitCode {
     #[must_use]
     pub const fn as_u8(self) -> u8 {
-        self as u8
+        match self {
+            Self::Ok => 0,
+            Self::Error => 1,
+            Self::Usage => 2,
+            Self::Unjudged => 3,
+            Self::Custom(code) => code,
+        }
     }
 
     #[must_use]
     pub const fn as_i32(self) -> i32 {
-        self as i32
+        self.as_u8() as i32
     }
 }
 
@@ -110,15 +116,18 @@ mod tests {
             ExitCode::Error,
             ExitCode::Usage,
             ExitCode::Unjudged,
+            ExitCode::Custom(124),
         ];
         assert_eq!(codes[0].as_u8(), 0);
         assert_eq!(codes[1].as_u8(), 1);
         assert_eq!(codes[2].as_u8(), 2);
         assert_eq!(codes[3].as_u8(), 3);
+        assert_eq!(codes[4].as_u8(), 124);
         assert_eq!(codes[0].as_i32(), 0);
         assert_eq!(codes[1].as_i32(), 1);
         assert_eq!(codes[2].as_i32(), 2);
         assert_eq!(codes[3].as_i32(), 3);
+        assert_eq!(codes[4].as_i32(), 124);
         let cloned = codes[1];
         assert_eq!(cloned, ExitCode::Error);
         assert_ne!(cloned, ExitCode::Ok);

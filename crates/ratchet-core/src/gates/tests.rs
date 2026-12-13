@@ -8,11 +8,11 @@ use super::common::{
 };
 use super::{
     BUILTIN_GATES, ChangeSizeOptions, CommentsRecordsOptions, CommitsOptions, DiffGateOptions,
-    FlagsOptions, GuardDiffOptions, LoweredOptions, SettingsMode, SnapshotMode, SnapshotsOptions,
-    comments_listed_files, extract_subject, run_change_size, run_comments, run_comments_files,
-    run_comments_records, run_commits, run_flags, run_guard_diff, run_hooks_install,
-    run_hooks_installed, run_markers, run_pins, run_prose, run_ratchet_lowered, run_settings,
-    run_snapshots, run_suppressions, subject_faults,
+    FlagsOptions, GuardDiffOptions, LoweredOptions, SetCeilingsOptions, SettingsMode, SnapshotMode,
+    SnapshotsOptions, comments_listed_files, extract_subject, run_change_size, run_change_size_set,
+    run_comments, run_comments_files, run_comments_records, run_commits, run_flags, run_guard_diff,
+    run_hooks_install, run_hooks_installed, run_markers, run_pins, run_prose, run_ratchet_lowered,
+    run_settings, run_snapshots, run_suppressions, subject_faults,
 };
 use crate::JsonValue;
 
@@ -569,7 +569,12 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
         .passed
     );
 
-    write_file(&dir, "src/lib.rs", "pub fn ok() { let noted = 1; }\n");
+    write_file(&dir, "src/lib.rs", "pub fn ok() { let myTODOitem = 1; }\n");
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| rust-allow | `#\\[allow\\(` | rises |\n",
+    );
     commit_all(&dir, "feat(core): add clean lib");
     git(&dir, &["checkout", "-q", "-b", "feat/work"]);
 
@@ -579,12 +584,12 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
     write_file(
         &dir,
         "src/lib.rs",
-        "#[allow(dead_code)]\npub fn ok() { /* TODO: fix NOTE */ }\n",
+        "#[allow(dead_code)]\npub fn ok() { let myTODOitem = 1; /* TODO: fix NOTE */ }\n",
     );
     let m_bad = run_markers(&dir, &DiffGateOptions::default());
     assert!(!m_bad.passed);
     assert!(m_bad.format_text().contains("TODO: rose from 0 to 1"));
-    assert!(m_bad.format_text().contains("NOTE: rose from 0 to 1"));
+    assert!(!m_bad.format_text().contains("NOTE:"));
 
     let s_bad = run_suppressions(&dir, &DiffGateOptions::default());
     assert!(!s_bad.passed);
@@ -638,9 +643,20 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
         "docs/process/binding.md",
         "## Suppressions\n\n- Exclude: `tests/**`\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| `skip-test` | `SKIP_ME` | `never` |\n| `allow-lint` | `#\\[allow\\(` | `rises` |\n| `kept-ok` | `KEPT_OK` | `kept` |\n",
     );
+    git(&dir, &["add", "docs/process/binding.md"]);
+    git(
+        &dir,
+        &["commit", "-q", "-m", "chore: bind never and exclude"],
+    );
     write_file(&dir, "tests/ignored.rs", "SKIP_ME\n");
     write_file(&dir, "src/bad.rs", "SKIP_ME\n");
-    let custom_bad = run_suppressions(&dir, &DiffGateOptions::default());
+    let custom_bad = run_suppressions(
+        &dir,
+        &DiffGateOptions {
+            base: Some(String::from("HEAD")),
+            staged: false,
+        },
+    );
     assert!(!custom_bad.passed);
     assert!(custom_bad.format_text().contains("skip-test at src/bad.rs"));
     assert!(!custom_bad.format_text().contains("tests/ignored.rs"));
@@ -840,7 +856,7 @@ fn guard_diff_and_change_size_gates_cover_manifest_config_and_ceilings() {
     write_file(
         &dir,
         "docs/process/binding.md",
-        "## Application\n- Life: `deployed`\n\n## Test paths\n- Tests: `tests/**`\n- Generated: `gen/**`\n\n## Architecture\n\n| Part | Paths |\n| --- | --- |\n| core | `src/**` |\n",
+        "## Application type\n- Life events: deployed\n\n## Test paths\n- Tests: `tests/**`\n- Generated: `gen/**`\n\n## Architecture\n\n| Part | Paths |\n| --- | --- |\n| core | `src/**` |\n",
     );
     write_file(
         &dir,
@@ -869,6 +885,7 @@ fn guard_diff_and_change_size_gates_cover_manifest_config_and_ceilings() {
             base: None,
             annotate: true,
             fail_if_present: true,
+            fail_unless_additive: false,
             summary: Some(summary_path.clone()),
         },
     );
@@ -889,12 +906,8 @@ fn guard_diff_and_change_size_gates_cover_manifest_config_and_ceilings() {
         "fn f() {\n if a && b || c { for i in 0..1 { while x { let y = z?; } } }\n /* ignored if */ // ignored if\n let s = \"if else\";\n}\n",
     );
     let cs_hard = run_change_size(&dir, &ChangeSizeOptions::default());
-    assert!(!cs_hard.passed);
-    assert!(
-        cs_hard
-            .format_text()
-            .contains("test lines: 5 added, over ceiling 4")
-    );
+    assert!(cs_hard.passed);
+    assert!(cs_hard.format_text().contains("5 test lines added"));
     assert!(cs_hard.format_text().contains("product files:"));
     assert!(cs_hard.format_text().contains("over autonomous ceiling"));
 
@@ -1583,6 +1596,7 @@ fn final_edge_cases_for_flags_guard_diff_and_suppressions() {
                 base: Some(String::from("main")),
                 annotate: false,
                 fail_if_present: false,
+                fail_unless_additive: false,
                 summary: Some(empty_summary),
             }
         )
@@ -1720,6 +1734,7 @@ fn comments_files_table_and_lister_records_evaluation() {
             &CommentsRecordsOptions {
                 base: None,
                 changed: false,
+                record: false,
                 paths: vec![String::from("src/keep.py")],
             }
         )
@@ -1757,6 +1772,7 @@ src/internal.py\t3\tcomment\tprose comment\n\
         &CommentsRecordsOptions {
             base: Some(String::from("HEAD")),
             changed: true,
+            record: false,
             paths: Vec::new(),
         },
     );
@@ -1823,6 +1839,401 @@ src/internal.py\t3\tcomment\tprose comment\n\
         vec![String::from("plain.py")]
     );
     let _ = fs::remove_dir_all(&nogit);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn parity_guard_diff_additive_change_size_set_and_comments_record() {
+    let dir = temp_repo("parity-gd-cs-cm");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "guards/manifest.toml",
+        concat!(
+            "[[group]]\nname = \"records\"\nedit = \"append\"\npaths = [\"docs/adr/**\", \"GLOSSARY.md\", \"tests/ground-truth/**\", \"tests/contracts/**\", \"custom/**\"]\n",
+            "[[group]]\nname = \"locked\"\npaths = [\"guards/**\"]\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "docs/adr/0001-first.md",
+        "# ADR 0001: First\n\nBody.\n",
+    );
+    write_file(&dir, "GLOSSARY.md", "# Glossary\n\n## Alpha\n\nDef.\n");
+    write_file(&dir, "tests/ground-truth/sample.json", "{}\n");
+    write_file(
+        &dir,
+        "tests/contracts/test_c.py",
+        "def test_one():\n    assert True\n",
+    );
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        concat!(
+            "# Binding\n\n- Ratchet plugin: 0.29.0 at 0000000000000000000000000000000000000000\n",
+            "- Application types: `library`\n",
+            "- Life events: none (not yet deployed)\n\n",
+            "## Comments\n\n- Scope: whole\n",
+        ),
+    );
+    write_file(&dir, "quality/thresholds.toml", "[floors]\nline = 80\n");
+    write_file(
+        &dir,
+        "src/app.py",
+        "def add(a, b):\n    # prose\n    return a + b\n",
+    );
+    commit_all(&dir, "chore: seed parity repo");
+
+    // 1. guard-diff --fail-unless-additive: additive ADR, glossary append, new ground-truth, contract append
+    git(&dir, &["checkout", "-q", "-b", "feat/add"]);
+    write_file(
+        &dir,
+        "docs/adr/0002-second.md",
+        "# ADR 0002: Second\n\nDecision.\n",
+    );
+    write_file(
+        &dir,
+        "GLOSSARY.md",
+        "# Glossary\n\n## Alpha\n\nDef.\n\n## Beta\n\nNew term.\n",
+    );
+    write_file(&dir, "tests/ground-truth/new.json", "{\"ok\":true}\n");
+    write_file(
+        &dir,
+        "tests/contracts/test_c.py",
+        "def test_one():\n    assert True\n\ndef test_two():\n    assert 2 == 2\n",
+    );
+    let add_ok = run_guard_diff(
+        &dir,
+        &GuardDiffOptions {
+            base: Some(String::from("main")),
+            annotate: false,
+            fail_if_present: false,
+            fail_unless_additive: true,
+            summary: None,
+        },
+    );
+    assert!(add_ok.passed, "{}", add_ok.format_text());
+    let add_txt = add_ok.format_text();
+    assert!(add_txt.contains("additions: ADR 0002"), "{add_txt}");
+    assert!(add_txt.contains("additions: glossary"), "{add_txt}");
+    assert!(
+        add_txt.contains("additions: ground-truth fixture"),
+        "{add_txt}"
+    );
+    assert!(add_txt.contains("additions: 2 line(s) added"), "{add_txt}");
+
+    // Non-additive cases: bad ADR filename, short digits, bad slug, deleted file, edited existing ADR, duplicate ADR number, ADR relaxes/supersedes, deleted glossary line, edited ground-truth, deleted contract line, new contract file, whitespace-only contract edit, non-record append file, non-append group
+    write_file(&dir, "docs/adr/badname.md", "# Bad\n");
+    write_file(&dir, "docs/adr/12-short.md", "# Short\n");
+    write_file(&dir, "docs/adr/0009-Bad_Slug.md", "# Bad slug\n");
+    let _ = fs::remove_file(dir.join("docs/adr/0001-first.md"));
+    write_file(&dir, "docs/adr/0001-dup.md", "# ADR 0001: Dup\n");
+    write_file(
+        &dir,
+        "docs/adr/0003-relax.md",
+        "# ADR 0003: Relax\n\nRelaxes: coverage\n",
+    );
+    write_file(
+        &dir,
+        "docs/adr/0004-super.md",
+        "# ADR 0004: Super\n\nSupersedes: 0001\n",
+    );
+    write_file(&dir, "docs/adr/0005-notitle.md", "No heading here.\n");
+    write_file(&dir, "GLOSSARY.md", "# Glossary\n");
+    write_file(&dir, "tests/ground-truth/sample.json", "{\"edited\":1}\n");
+    write_file(
+        &dir,
+        "tests/contracts/test_c.py",
+        "def test_one():\n    assert True\n\n",
+    );
+    write_file(
+        &dir,
+        "tests/contracts/test_new.py",
+        "def test_new():\n    assert True\n",
+    );
+    write_file(&dir, "custom/other.txt", "hi\n");
+    write_file(&dir, "guards/extra.toml", "x = 1\n");
+    let non_add = run_guard_diff(
+        &dir,
+        &GuardDiffOptions {
+            base: Some(String::from("main")),
+            annotate: false,
+            fail_if_present: false,
+            fail_unless_additive: true,
+            summary: None,
+        },
+    );
+    assert!(!non_add.passed);
+    let na_txt = non_add.format_text();
+    assert!(na_txt.contains("not additive:"));
+    assert!(na_txt.contains("additions: none"));
+    assert!(na_txt.contains("additions: contract test"));
+
+    // Modified existing ADR + deleted contract line + newly created GLOSSARY.md
+    write_file(&dir, "docs/adr/0001-first.md", "# ADR 0001: Edited\n");
+    write_file(
+        &dir,
+        "tests/contracts/test_c.py",
+        "def test_one():\n    pass\n",
+    );
+    let non_add2 = run_guard_diff(
+        &dir,
+        &GuardDiffOptions {
+            base: Some(String::from("main")),
+            annotate: false,
+            fail_if_present: false,
+            fail_unless_additive: true,
+            summary: None,
+        },
+    );
+    assert!(!non_add2.passed);
+    let new_gloss_dir = temp_repo("new-gloss");
+    init_repo(&new_gloss_dir);
+    write_file(
+        &new_gloss_dir,
+        "guards/manifest.toml",
+        "[[group]]\nname = \"g\"\nedit = \"append\"\npaths = [\"GLOSSARY.md\"]\n",
+    );
+    commit_all(&new_gloss_dir, "init");
+    git(&new_gloss_dir, &["checkout", "-q", "-b", "feat/g"]);
+    write_file(&new_gloss_dir, "GLOSSARY.md", "# Glossary\n");
+    let ng_gd = run_guard_diff(
+        &new_gloss_dir,
+        &GuardDiffOptions {
+            base: Some(String::from("main")),
+            annotate: false,
+            fail_if_present: false,
+            fail_unless_additive: true,
+            summary: None,
+        },
+    );
+    assert!(!ng_gd.passed);
+    let _ = fs::remove_dir_all(&new_gloss_dir);
+
+    // 2. change-size --set: empty refusal, bad hard < soft, write into existing thresholds + new thresholds
+    assert!(run_change_size_set(&dir, &SetCeilingsOptions::default()).is_err());
+    assert!(
+        run_change_size_set(
+            &dir,
+            &SetCeilingsOptions {
+                product_files: Some(10),
+                product_files_hard: Some(5),
+                ..SetCeilingsOptions::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        run_change_size_set(
+            &dir,
+            &SetCeilingsOptions {
+                product_lines: Some(200),
+                product_lines_hard: Some(100),
+                ..SetCeilingsOptions::default()
+            }
+        )
+        .is_err()
+    );
+    let set_ok = run_change_size_set(
+        &dir,
+        &SetCeilingsOptions {
+            decision_points: Some(12),
+            architecture_parts: Some(2),
+            product_files: Some(5),
+            product_files_hard: Some(10),
+            product_lines: Some(100),
+            product_lines_hard: Some(200),
+            test_lines: Some(300),
+        },
+    );
+    assert!(set_ok.is_ok());
+    // Replace existing [ceilings.change] section followed by another section and trailing newlines
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\nproduct_files = 5\n\n[other]\nx = 1\n\n\n",
+    );
+    let set_again = run_change_size_set(
+        &dir,
+        &SetCeilingsOptions {
+            product_files: Some(6),
+            ..SetCeilingsOptions::default()
+        },
+    );
+    assert!(set_again.is_ok());
+    let set_dp_only = run_change_size_set(
+        &dir,
+        &SetCeilingsOptions {
+            decision_points: Some(8),
+            ..SetCeilingsOptions::default()
+        },
+    );
+    assert!(set_dp_only.is_ok());
+    let thr = fs::read_to_string(dir.join("quality/thresholds.toml")).unwrap_or_default();
+    assert!(thr.contains("decision_points = 8"));
+    assert!(thr.contains("[other]"));
+
+    // Error paths for run_change_size_set: quality is a file (create_dir_all err) and thresholds.toml is a dir (write err)
+    let bad_dir = temp_repo("cs-set-err");
+    write_file(&bad_dir, "quality", "not-a-dir\n");
+    assert!(
+        run_change_size_set(
+            &bad_dir,
+            &SetCeilingsOptions {
+                product_files: Some(1),
+                ..SetCeilingsOptions::default()
+            }
+        )
+        .is_err()
+    );
+    let _ = fs::remove_file(bad_dir.join("quality"));
+    let _ = fs::create_dir_all(bad_dir.join("quality/thresholds.toml"));
+    assert!(
+        run_change_size_set(
+            &bad_dir,
+            &SetCeilingsOptions {
+                product_files: Some(1),
+                ..SetCeilingsOptions::default()
+            }
+        )
+        .is_err()
+    );
+    let _ = fs::remove_dir_all(&bad_dir);
+
+    // Suppressions with no commits (base = None) and Exclude in worktree (covers now_spec.excludes fallback)
+    let supp_now = temp_repo("supp-now-excl");
+    init_repo(&supp_now);
+    write_file(
+        &supp_now,
+        "docs/process/binding.md",
+        "## Suppressions\n\n- Exclude: `tests/**`, `docs/**`\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| `skip` | `SKIP_ME` | `never` |\n",
+    );
+    write_file(&supp_now, "tests/t.rs", "SKIP_ME\n");
+    assert!(run_suppressions(&supp_now, &DiffGateOptions::default()).passed);
+    let _ = fs::remove_dir_all(&supp_now);
+
+    // Pre-deployed exemption when binding says "none (not yet deployed)"
+    let pre_dep = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(pre_dep.passed);
+    assert!(pre_dep.format_text().contains("pre-deployed"));
+
+    // 3. comments --record: refused on non-whole scope, refused without binding plugin pin, records owed on whole scope
+    let refused_scope = run_comments_records(
+        &dir,
+        "src/app.py\t2\tline\t# bad\n",
+        &CommentsRecordsOptions {
+            base: Some(String::from("main")),
+            changed: false,
+            record: true,
+            paths: Vec::new(),
+        },
+    );
+    assert!(!refused_scope.passed);
+    assert!(refused_scope.format_text().contains("comments: refused:"));
+
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        concat!(
+            "# Binding\n\n- Ratchet plugin: 0.29.0 at 0000000000000000000000000000000000000000\n",
+            "## Comments\n\n| Files | Comments |\n| --- | --- |\n| `src/**/*.py` | listed |\n",
+        ),
+    );
+    let rec_ok = run_comments_records(
+        &dir,
+        "src/app.py\t2\tcomment\t# prose\n",
+        &CommentsRecordsOptions {
+            base: Some(String::from("main")),
+            changed: true,
+            record: true,
+            paths: Vec::new(),
+        },
+    );
+    assert!(rec_ok.passed, "{}", rec_ok.format_text());
+    assert!(dir.join("quality/owed.toml").is_file());
+    // Re-running with already-excused entry exercises !excused == false branch
+    let rec_dup = run_comments_records(
+        &dir,
+        "src/app.py\t2\tcomment\t# prose\n",
+        &CommentsRecordsOptions {
+            base: Some(String::from("main")),
+            changed: true,
+            record: true,
+            paths: Vec::new(),
+        },
+    );
+    assert!(rec_dup.passed);
+
+    let rec_none = run_comments_records(
+        &dir,
+        "",
+        &CommentsRecordsOptions {
+            base: Some(String::from("main")),
+            changed: true,
+            record: true,
+            paths: Vec::new(),
+        },
+    );
+    assert!(rec_none.passed);
+
+    // Placeholder plugin pin refuses --record
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "# Binding\n\n- Ratchet plugin: <version>\n\n## Comments\n\n| Files | Comments |\n| --- | --- |\n| `src/**/*.py` | listed |\n",
+    );
+    let no_pin = run_comments_records(
+        &dir,
+        "src/app.py\t2\tcomment\t# prose\n",
+        &CommentsRecordsOptions {
+            base: Some(String::from("main")),
+            changed: true,
+            record: true,
+            paths: Vec::new(),
+        },
+    );
+    assert!(!no_pin.passed);
+    assert!(no_pin.format_text().contains("plugin version"));
+
+    // Ledger write error when quality/owed.toml is a directory
+    let _ = fs::remove_file(dir.join("quality/owed.toml"));
+    let _ = fs::create_dir_all(dir.join("quality/owed.toml"));
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "# Binding\n\n- Ratchet plugin: 0.29.0 at 0000000000000000000000000000000000000000\n\n## Comments\n\n| Files | Comments |\n| --- | --- |\n| `src/**/*.py` | listed |\n",
+    );
+    let write_err = run_comments_records(
+        &dir,
+        "src/app.py\t2\tcomment\t# prose\n",
+        &CommentsRecordsOptions {
+            base: Some(String::from("main")),
+            changed: true,
+            record: true,
+            paths: Vec::new(),
+        },
+    );
+    assert!(!write_err.passed);
+    let _ = fs::remove_dir_all(dir.join("quality/owed.toml"));
+
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "# Binding\n\n- Ratchet plugin: 0.29.0 at 0000000000000000000000000000000000000000\n",
+    );
+    let no_sec = run_comments_records(
+        &dir,
+        "src/app.py\t2\tcomment\t# prose\n",
+        &CommentsRecordsOptions {
+            base: Some(String::from("main")),
+            changed: true,
+            record: true,
+            paths: Vec::new(),
+        },
+    );
+    assert!(!no_sec.passed);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -35,6 +35,16 @@ const fn map_exit(code: i32) -> ExitCode {
     }
 }
 
+fn map_timed_exit(code: i32) -> ExitCode {
+    match code {
+        0 => ExitCode::Ok,
+        1 => ExitCode::Error,
+        2 => ExitCode::Usage,
+        3 => ExitCode::Unjudged,
+        n => u8::try_from(n).map_or(ExitCode::Error, ExitCode::Custom),
+    }
+}
+
 fn take_val<'a>(
     args: &[&'a str],
     i: &mut usize,
@@ -211,7 +221,7 @@ pub fn run_timed_command(args: &[&str], stderr: &mut dyn Write) -> ExitCode {
     if let Some(m) = msg {
         let _ = writeln!(stderr, "{m}");
     }
-    map_exit(code)
+    map_timed_exit(code)
 }
 
 pub fn run_expect_outputs_command(
@@ -1576,9 +1586,15 @@ mod tests {
             call(|_, e| run_timed_command(&["2", "true"], e)).0,
             ExitCode::Ok
         );
+        assert_eq!(map_timed_exit(0), ExitCode::Ok);
+        assert_eq!(map_timed_exit(1), ExitCode::Error);
+        assert_eq!(map_timed_exit(2), ExitCode::Usage);
+        assert_eq!(map_timed_exit(3), ExitCode::Unjudged);
+        assert_eq!(map_timed_exit(42), ExitCode::Custom(42));
+        assert_eq!(map_timed_exit(-1), ExitCode::Error);
         assert_eq!(
             call(|_, e| run_timed_command(&["0.05", "--grace", "0.05", "--", "sleep", "5"], e)).0,
-            ExitCode::Error
+            ExitCode::Custom(124)
         );
 
         for bad in [&["--root"][..], &["--base"], &["--bad"]] {
@@ -1881,7 +1897,32 @@ mod tests {
         git_ok(&dir, &["init", "-q", "-b", "main"]);
         assert!(fs::create_dir_all(dir.join("docs/process")).is_ok());
         assert!(fs::create_dir_all(dir.join(".scratch/demo/issues")).is_ok());
-        assert!(fs::write(dir.join("docs/process/binding.md"), "# B\n").is_ok());
+        assert!(
+            fs::write(
+                dir.join("docs/process/binding.md"),
+                "# B\n\n## Entry points\n\n| Name | Command |\n| --- | --- |\n| check | `true` |\n| check-deep | `true` |\n",
+            )
+            .is_ok()
+        );
+        let hooks_dir = dir.join(".git/hooks");
+        assert!(fs::create_dir_all(&hooks_dir).is_ok());
+        for hook in ["pre-commit", "commit-msg"] {
+            let hp = hooks_dir.join(hook);
+            assert!(
+                fs::write(
+                    &hp,
+                    format!(
+                        "#!/bin/sh\nif [ -n \"${{RATCHET_HOOK_PROBE:-}}\" ]; then printf \"%s\\n\" \"{hook}\" > \"$RATCHET_HOOK_PROBE\"; exit 0; fi\nexit 0\n"
+                    ),
+                )
+                .is_ok()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert!(fs::set_permissions(&hp, fs::Permissions::from_mode(0o755)).is_ok());
+            }
+        }
         let tref = ".scratch/demo/issues/01-demo.md";
         assert!(fs::write(
             dir.join(tref),
