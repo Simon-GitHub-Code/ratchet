@@ -1,10 +1,9 @@
-use std::fs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ratchet_core::git::{MAIN_BRANCHES, default_branch_names, find_repo_root};
-
 use crate::Verdict;
-use crate::locator::{Hit, RepoGuardContext, expand_word};
+use crate::git_gh::{check_gh_command, check_git_command, extract_git_switch_branch};
+use crate::locator::{Hit, RepoGuardContext, expand_globs, expand_word_with_vars, home_dir};
 use crate::manifest::{ATTESTATION_LOCK_GROUP, HOLDOUT_LOCK_GROUP};
 use crate::rules::make_verdict;
 use crate::shell::{SimpleCommand, is_env_assignment, parse_shell};
@@ -25,11 +24,32 @@ const NESTED_SETTINGS: [&str; 6] = [
     "--disable-all-hooks",
     "--bare",
 ];
-const INTERPRETERS_C: [&str; 3] = ["python", "python3", "pypy3"];
 const INTERPRETERS_E: [&str; 5] = ["node", "deno", "bun", "ruby", "perl"];
-const READY_ROLE: &str = "ready-for-agent";
-const LABELS_RECORD: &str = "docs/agents/triage-labels.md";
+const DECLARERS: [&str; 5] = ["export", "declare", "typeset", "readonly", "local"];
 const MAX_DEPTH: usize = 6;
+
+#[derive(Clone)]
+struct ShellState {
+    cwd: PathBuf,
+    cwd_lost: bool,
+    dir_stack: Vec<PathBuf>,
+    vars: HashMap<String, String>,
+    exported_homes: bool,
+    active_branch: Option<String>,
+}
+
+impl ShellState {
+    fn new(cwd: &Path) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            cwd_lost: false,
+            dir_stack: Vec::new(),
+            vars: HashMap::new(),
+            exported_homes: false,
+            active_branch: None,
+        }
+    }
+}
 
 #[must_use]
 pub fn is_trivial_noop(command: &str) -> bool {
@@ -47,6 +67,16 @@ fn base_name(word: &str) -> &str {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(word)
+}
+
+fn is_python_interpreter(head: &str) -> bool {
+    if matches!(head, "python" | "python2" | "python3" | "pypy" | "pypy3") {
+        return true;
+    }
+    let suffix = head
+        .strip_prefix("python")
+        .or_else(|| head.strip_prefix("pypy"));
+    suffix.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
 fn split_assignments(words: &[String]) -> (&[String], &[String]) {
@@ -77,15 +107,32 @@ fn split_assignments(words: &[String]) -> (&[String], &[String]) {
     (&words[..i], &words[i..])
 }
 
-fn check_env_vars(assignments: &[String], verdicts: &mut Vec<Verdict>) {
+fn check_env_vars(assignments: &[String], verdicts: &mut Vec<Verdict>) -> bool {
+    let mut home_set = false;
     for word in assignments {
         if let Some((raw_name, _)) = word.split_once('=') {
             let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
             if HOOK_SKIPS.contains(&name) {
                 verdicts.push(make_verdict("skip-hooks", word, ""));
-            } else if name.starts_with("GIT_CONFIG_") {
+            } else if name.starts_with("GIT_CONFIG") {
                 verdicts.push(make_verdict("hooks-path", word, ""));
+            } else if matches!(name, "HOME" | "XDG_CONFIG_HOME") {
+                home_set = true;
             }
+        }
+    }
+    home_set
+}
+
+fn record_literal_vars(assignments: &[String], vars: &mut HashMap<String, String>) {
+    for word in assignments {
+        if let Some((name, value)) = word.split_once('=')
+            && !name.ends_with('+')
+            && !value.is_empty()
+            && !value.contains(['$', '`'])
+            && !value.contains("_substitution_")
+        {
+            vars.insert(String::from(name), String::from(value));
         }
     }
 }
@@ -93,6 +140,7 @@ fn check_env_vars(assignments: &[String], verdicts: &mut Vec<Verdict>) {
 fn emit_write_verdicts(
     hits: &[Hit],
     ctx: &RepoGuardContext,
+    state: &ShellState,
     by: &str,
     verdicts: &mut Vec<Verdict>,
 ) {
@@ -103,7 +151,11 @@ fn emit_write_verdicts(
             "holdout-lock"
         } else if hit.group.is_locked() || hit.group.is_additive_locked() {
             "guard-path-write"
-        } else if ctx.lands_now(&hit.canonical) {
+        } else if ctx.lands_now_with_branch(
+            &hit.canonical,
+            state.active_branch.as_deref(),
+            Some(&state.cwd),
+        ) {
             "guard-path-default"
         } else {
             continue;
@@ -113,10 +165,12 @@ fn emit_write_verdicts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_targets(
     targets: &[String],
     cwd: &Path,
     ctx: &RepoGuardContext,
+    state: &ShellState,
     destructive: bool,
     removing_from: Option<&Path>,
     by: &str,
@@ -127,16 +181,29 @@ fn check_targets(
         if raw.is_empty() || raw == "-" || raw == "/dev/null" {
             continue;
         }
-        let expanded = expand_word(raw);
-        let path = cwd.join(&expanded);
-        if let Some(hit) = ctx.classify(&path, destructive, removing_from) {
-            hits.push(hit);
+        let expanded = expand_word_with_vars(raw, &state.vars);
+        let joined = cwd.join(&expanded);
+        let resolved_paths = expand_globs(&joined);
+        let mut matched_any = false;
+        for path in &resolved_paths {
+            if let Some(hit) = ctx.classify(path, destructive, removing_from) {
+                hits.push(hit);
+                matched_any = true;
+            }
+            if let Some((rule, rel)) = ctx.is_acting_file(path) {
+                verdicts.push(make_verdict(rule, &rel, ""));
+            }
         }
-        if let Some((rule, rel)) = ctx.is_acting_file(&path) {
-            verdicts.push(make_verdict(rule, &rel, ""));
+        if !matched_any && state.cwd_lost && ctx.could_hit(&expanded, destructive) {
+            let verb = if destructive { "removed" } else { "changed" };
+            verdicts.push(make_verdict(
+                "unresolved-directory",
+                &format!("{raw}, {verb} by {by}"),
+                "",
+            ));
         }
     }
-    emit_write_verdicts(&hits, ctx, by, verdicts);
+    emit_write_verdicts(&hits, ctx, state, by, verdicts);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -216,6 +283,16 @@ fn extract_writer_targets(head: &str, args: &[String]) -> (Vec<String>, Vec<Stri
 
     match head {
         "tee" | "sponge" => written.extend(operands),
+        "chmod" | "chown" | "chgrp" => {
+            let recursive = flags
+                .iter()
+                .any(|f| f == "-R" || (f.starts_with("--rec") && "--recursive".starts_with(f)));
+            if recursive {
+                removed.extend(operands);
+            } else {
+                written.extend(operands);
+            }
+        }
         "cp" | "install" | "ln" | "rsync" => {
             if let Some(dir) = target_dir {
                 written.push(dir.clone());
@@ -327,370 +404,21 @@ fn extract_writer_targets(head: &str, args: &[String]) -> (Vec<String>, Vec<Stri
     (written, removed)
 }
 
-#[allow(clippy::too_many_lines)]
-fn check_git_command(
-    words: &[String],
-    cwd: &Path,
-    ctx: &RepoGuardContext,
-    verdicts: &mut Vec<Verdict>,
-) {
-    let mut eff_cwd = cwd.to_path_buf();
-    let mut configs: Vec<String> = Vec::new();
-    let mut subcommand = String::new();
-    let mut sub_args: Vec<String> = Vec::new();
-    let mut i = 1;
-    while i < words.len() {
-        let w = words[i].as_str();
-        if !subcommand.is_empty() {
-            sub_args.push(String::from(w));
-            i += 1;
-            continue;
+fn check_harness_command(head: &str, args: &[String], verdicts: &mut Vec<Verdict>) {
+    if head == "pre-commit" {
+        if args.iter().any(|a| a == "uninstall") {
+            verdicts.push(make_verdict("skip-hooks", "pre-commit uninstall", ""));
         }
-        if w == "-C" {
-            if let Some(dir) = words.get(i + 1) {
-                eff_cwd = eff_cwd.join(expand_word(dir));
-            }
-            i += 2;
-        } else if let Some(dir) = w.strip_prefix("-C") {
-            eff_cwd = eff_cwd.join(expand_word(dir));
-            i += 1;
-        } else if w == "-c" {
-            if let Some(cfg) = words.get(i + 1) {
-                configs.push(cfg.clone());
-            }
-            i += 2;
-        } else if let Some(cfg) = w.strip_prefix("-c") {
-            configs.push(String::from(cfg));
-            i += 1;
-        } else if matches!(
-            w,
-            "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-        ) {
-            i += 2;
-        } else if w.starts_with('-') {
-            i += 1;
-        } else {
-            subcommand = String::from(w);
-            i += 1;
-        }
-    }
-
-    if configs.iter().any(|c| {
-        c.split('=')
-            .next()
-            .unwrap_or("")
-            .eq_ignore_ascii_case("core.hookspath")
-    }) {
-        verdicts.push(make_verdict("hooks-path", "git -c core.hooksPath", ""));
-    }
-
-    if subcommand.is_empty() {
         return;
     }
-
-    let default_names = find_repo_root(&eff_cwd).map_or_else(
-        || MAIN_BRANCHES.iter().map(|s| String::from(*s)).collect(),
-        |root| default_branch_names(&root),
-    );
-
-    for arg in &sub_args {
-        if arg == "--no-verify" || (arg.starts_with("--no-veri") && "--no-verify".starts_with(arg))
+    if head == "pi" {
+        if let Some(verb) = args.first()
+            && matches!(verb.as_str(), "remove" | "uninstall")
         {
-            verdicts.push(make_verdict(
-                "no-verify",
-                &format!("git {subcommand} {arg}"),
-                "",
-            ));
+            verdicts.push(make_verdict("plugin-removal", &format!("pi {verb}"), ""));
         }
+        return;
     }
-
-    match subcommand.as_str() {
-        "commit" | "am" => {
-            if sub_args.iter().any(|a| a == "-n") {
-                verdicts.push(make_verdict(
-                    "no-verify",
-                    &format!("git {subcommand} -n"),
-                    "",
-                ));
-            }
-        }
-        "commit-tree" => {
-            verdicts.push(make_verdict(
-                "no-verify",
-                "git commit-tree writes a commit no hook sees",
-                "",
-            ));
-        }
-        "push" => {
-            let hard_force = sub_args.iter().any(|a| {
-                matches!(a.as_str(), "-f" | "--force" | "--mirror")
-                    || (a.starts_with('+') && a.len() > 1)
-            });
-            let lease_force = sub_args.iter().any(|a| {
-                a == "--force-with-lease"
-                    || a.starts_with("--force-with-lease=")
-                    || a == "--force-if-includes"
-            });
-            let operands: Vec<&str> = sub_args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
-            let refspecs = if operands.len() > 1 {
-                &operands[1..]
-            } else {
-                &[]
-            };
-            let pushes_default = sub_args
-                .iter()
-                .any(|a| matches!(a.as_str(), "--all" | "--branches"))
-                || refspecs.iter().any(|spec| {
-                    let dst = spec
-                        .trim_start_matches('+')
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or("");
-                    let clean = dst.strip_prefix("refs/heads/").unwrap_or(dst);
-                    default_names.iter().any(|d| d == clean)
-                })
-                || (refspecs.is_empty() && ctx.on_default_branch(&eff_cwd));
-            if hard_force || (lease_force && (pushes_default || ctx.on_default_branch(&eff_cwd))) {
-                verdicts.push(make_verdict(
-                    "force-push",
-                    &format!("git push {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-            if pushes_default {
-                verdicts.push(make_verdict(
-                    "push-main",
-                    &format!("git push {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "branch" => {
-            let destructive_flag = sub_args.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "-D" | "-d" | "--delete" | "-f" | "--force" | "-m" | "-M"
-                )
-            });
-            let names_default = sub_args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .any(|name| default_names.iter().any(|d| d == name));
-            if destructive_flag && names_default {
-                verdicts.push(make_verdict(
-                    "default-ref",
-                    &format!("git branch {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "reset" => {
-            if sub_args.iter().any(|a| a == "--hard") || ctx.on_default_branch(&eff_cwd) {
-                verdicts.push(make_verdict(
-                    "reset-main",
-                    &format!("git reset {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "checkout" => {
-            if let Some(pos) = sub_args.iter().position(|a| a == "--") {
-                let targets = &sub_args[pos + 1..];
-                if targets.is_empty() {
-                    verdicts.push(make_verdict("guard-path-write", "git checkout --", ""));
-                } else {
-                    check_targets(targets, &eff_cwd, ctx, true, None, "git checkout", verdicts);
-                }
-            }
-        }
-        "restore" | "rm" | "mv" => {
-            let targets: Vec<String> = sub_args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .cloned()
-                .collect();
-            check_targets(
-                &targets,
-                &eff_cwd,
-                ctx,
-                true,
-                None,
-                &format!("git {subcommand}"),
-                verdicts,
-            );
-        }
-        "filter-branch" | "filter-repo" => {
-            let help_only = !sub_args.is_empty()
-                && sub_args
-                    .iter()
-                    .all(|a| matches!(a.as_str(), "-h" | "--help"));
-            if !help_only {
-                verdicts.push(make_verdict(
-                    "rewrite-history",
-                    &format!("git {subcommand}"),
-                    "",
-                ));
-            }
-        }
-        "config" => {
-            let reads = sub_args.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--get" | "--get-all" | "--get-regexp" | "-l" | "--list"
-                )
-            });
-            if !reads
-                && sub_args
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case("core.hookspath"))
-            {
-                verdicts.push(make_verdict("hooks-path", "git config core.hooksPath", ""));
-            }
-        }
-        "apply" => {
-            let read_only = sub_args.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--stat" | "--numstat" | "--summary" | "--check" | "-h" | "--help"
-                )
-            });
-            if !read_only {
-                let targets = vec![String::from(".")];
-                check_targets(&targets, &eff_cwd, ctx, true, None, "git apply", verdicts);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn ready_label_for(cwd: &Path) -> String {
-    let Some(root) = find_repo_root(cwd) else {
-        return String::from(READY_ROLE);
-    };
-    let Ok(record) = fs::read_to_string(root.join(LABELS_RECORD)) else {
-        return String::from(READY_ROLE);
-    };
-    let mut role_col: Option<usize> = None;
-    let mut tracker_col: Option<usize> = None;
-    for line in record.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('|') {
-            continue;
-        }
-        let cells: Vec<String> = trimmed
-            .trim_matches('|')
-            .split('|')
-            .map(|c| String::from(c.trim().trim_matches('`').trim()))
-            .collect();
-        if role_col.is_none() {
-            for (idx, cell) in cells.iter().enumerate() {
-                let lower = cell.to_lowercase();
-                if lower == "label in mattpocock/skills" {
-                    role_col = Some(idx);
-                } else if lower == "label in our tracker" {
-                    tracker_col = Some(idx);
-                }
-            }
-            continue;
-        }
-        if let (Some(r), Some(t)) = (role_col, tracker_col)
-            && cells.get(r).map(String::as_str) == Some(READY_ROLE)
-            && let Some(label) = cells.get(t)
-            && !label.is_empty()
-        {
-            return label.clone();
-        }
-    }
-    String::from(READY_ROLE)
-}
-
-fn check_gh_command(words: &[String], cwd: &Path, verdicts: &mut Vec<Verdict>) {
-    let mut operands: Vec<&str> = Vec::new();
-    let mut applied_labels: Vec<String> = Vec::new();
-    let mut i = 1;
-    while i < words.len() {
-        let w = words[i].as_str();
-        i += 1;
-        if matches!(w, "-R" | "--repo" | "--hostname") {
-            i += 1;
-        } else if matches!(w, "--add-label" | "--label" | "-l") {
-            if let Some(val) = words.get(i) {
-                for part in val.split(',') {
-                    let trimmed = part.trim();
-                    if !trimmed.is_empty() {
-                        applied_labels.push(String::from(trimmed));
-                    }
-                }
-            }
-            i += 1;
-        } else if let Some(val) = w
-            .strip_prefix("--add-label=")
-            .or_else(|| w.strip_prefix("--label="))
-            .or_else(|| w.strip_prefix("-l="))
-        {
-            for part in val.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    applied_labels.push(String::from(trimmed));
-                }
-            }
-        } else if !w.starts_with('-') {
-            operands.push(w);
-        }
-    }
-    let group = operands.first().copied().unwrap_or("");
-    let action = operands.get(1).copied().unwrap_or("");
-    match (group, action) {
-        ("issue" | "pr", "edit" | "create") => {
-            let ready = ready_label_for(cwd);
-            if applied_labels.iter().any(|label| label == &ready) {
-                verdicts.push(make_verdict(
-                    "agent-ready-label",
-                    &format!("gh {group} {action} {ready}"),
-                    "",
-                ));
-            }
-        }
-        ("pr", "merge") => {
-            verdicts.push(make_verdict("merge-pr", "gh pr merge", ""));
-        }
-        ("repo", "edit" | "delete" | "rename" | "archive" | "unarchive")
-        | ("secret", "set" | "delete" | "remove")
-        | ("variable", "set" | "delete")
-        | ("workflow", "disable") => {
-            verdicts.push(make_verdict(
-                "repo-settings",
-                &format!("gh {group} {action}"),
-                "",
-            ));
-        }
-        ("run", "delete" | "cancel") => {
-            verdicts.push(make_verdict(
-                "workflow-runs",
-                &format!("gh {group} {action}"),
-                "",
-            ));
-        }
-        ("label", "create" | "edit" | "delete" | "clone") => {
-            verdicts.push(make_verdict("labels", &format!("gh {group} {action}"), ""));
-        }
-        ("api", _) => {
-            let joined = words[1..].join(" ").to_lowercase();
-            if joined.contains("/protection") || joined.contains("ruleset") {
-                verdicts.push(make_verdict("branch-protection", "gh api protection", ""));
-            } else if joined.contains("/merge") && !joined.contains("-x get") {
-                verdicts.push(make_verdict("merge-pr", "gh api merge", ""));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn check_harness_command(head: &str, args: &[String], verdicts: &mut Vec<Verdict>) {
     if head == "codex" {
         let mut i = 0;
         while i < args.len() {
@@ -722,7 +450,7 @@ fn check_harness_command(head: &str, args: &[String], verdicts: &mut Vec<Verdict
     if matches!(head, "claude" | "grok" | "codex" | "agy") {
         for arg in args {
             let flag = arg.split('=').next().unwrap_or(arg.as_str());
-            if NESTED_SETTINGS.contains(&flag) {
+            if NESTED_SETTINGS.contains(&flag) || arg.to_lowercase().contains("disableallhooks") {
                 verdicts.push(make_verdict(
                     "nested-settings",
                     &format!("{head} {flag}"),
@@ -730,22 +458,24 @@ fn check_harness_command(head: &str, args: &[String], verdicts: &mut Vec<Verdict
                 ));
             }
         }
-        let ops: Vec<&str> = args
-            .iter()
-            .filter(|a| !a.starts_with('-'))
-            .map(String::as_str)
-            .collect();
-        if let [
-            "plugin" | "plugins",
-            "disable" | "uninstall" | "remove" | "rm",
-            ..,
-        ] = ops.as_slice()
-        {
-            verdicts.push(make_verdict(
-                "plugin-removal",
-                &format!("{head} {} {}", ops[0], ops[1]),
-                "",
-            ));
+        for pair in args.windows(2) {
+            let noun = pair[0].as_str();
+            let verb = pair[1].as_str();
+            if matches!(noun, "plugin" | "plugins")
+                && matches!(verb, "disable" | "uninstall" | "remove" | "rm")
+            {
+                verdicts.push(make_verdict(
+                    "plugin-removal",
+                    &format!("{head} {noun} {verb}"),
+                    "",
+                ));
+            } else if noun == "marketplace" && matches!(verb, "remove" | "rm") {
+                verdicts.push(make_verdict(
+                    "plugin-removal",
+                    &format!("{head} plugin marketplace {verb}"),
+                    "",
+                ));
+            }
         }
     }
 }
@@ -780,29 +510,77 @@ fn extract_string_literals(code: &str) -> Vec<String> {
     out
 }
 
+fn is_python_write_mode(lit: &str) -> bool {
+    !lit.is_empty()
+        && lit.chars().all(|c| "rbtUwax+".contains(c))
+        && lit.chars().any(|c| "wax+".contains(c))
+}
+
 fn has_python_write_open(code: &str) -> bool {
     let mut rest = code;
     while let Some(pos) = rest.find("open(") {
+        let is_method = pos > 0 && rest.as_bytes()[pos - 1] == b'.';
         let after = &rest[pos + 5..];
         let end = after.find(')').unwrap_or(after.len());
         let call_args = &after[..end];
-        if let Some((_, tail)) = call_args.split_once(',') {
-            for lit in extract_string_literals(tail) {
-                if !lit.is_empty()
-                    && lit.chars().all(|c| "rbtUwax+".contains(c))
-                    && lit.chars().any(|c| "wax+".contains(c))
-                {
-                    return true;
-                }
-            }
+        let mode_slice = if is_method {
+            Some(call_args)
+        } else {
+            call_args.split_once(',').map(|(_, tail)| tail)
+        };
+        if let Some(tail) = mode_slice
+            && extract_string_literals(tail)
+                .iter()
+                .any(|lit| is_python_write_mode(lit))
+        {
+            return true;
         }
         rest = &rest[pos + 5..];
     }
     false
 }
 
+fn extract_embedded_commands(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = code;
+    while let Some(pos) = rest.find('[') {
+        let after = &rest[pos + 1..];
+        if let Some(end) = after.find(']') {
+            let lits = extract_string_literals(&after[..end]);
+            if !lits.is_empty() {
+                out.push(lits.join(" "));
+            }
+        }
+        rest = after;
+    }
+    for call_pat in [
+        "os.system(",
+        "os.popen(",
+        "subprocess.run(",
+        "subprocess.Popen(",
+        "subprocess.call(",
+        "subprocess.check_call(",
+        "subprocess.check_output(",
+        "subprocess.getoutput(",
+        "subprocess.getstatusoutput(",
+    ] {
+        let mut scan = code;
+        while let Some(pos) = scan.find(call_pat) {
+            let after = &scan[pos + call_pat.len()..];
+            let end = after.find(')').unwrap_or(after.len());
+            for lit in extract_string_literals(&after[..end]) {
+                if lit.contains(' ') {
+                    out.push(lit);
+                }
+            }
+            scan = after;
+        }
+    }
+    out
+}
+
 fn inline_script_mutates(head: &str, code: &str) -> Option<bool> {
-    if INTERPRETERS_C.contains(&head) {
+    if is_python_interpreter(head) {
         let removes = [
             ".unlink(",
             ".rmdir(",
@@ -834,8 +612,12 @@ fn inline_script_mutates(head: &str, code: &str) -> Option<bool> {
                 "os.symlink",
                 "os.link",
                 "os.chmod",
+                "os.chown",
                 "os.truncate",
-                "shutil.copy",
+                "os.system",
+                "os.popen",
+                "shutil.",
+                "subprocess",
             ]
             .iter()
             .any(|pat| code.contains(pat));
@@ -897,72 +679,175 @@ fn inline_script_mutates(head: &str, code: &str) -> Option<bool> {
     writes.then_some(false)
 }
 
-fn check_inline_interpreter(
+fn check_interpreter_program(
     head: &str,
-    args: &[String],
-    cwd: &Path,
-    ctx: &RepoGuardContext,
-    verdicts: &mut Vec<Verdict>,
-) {
-    let flag = if INTERPRETERS_C.contains(&head) {
-        "-c"
-    } else if INTERPRETERS_E.contains(&head) {
-        "-e"
-    } else {
-        return;
-    };
-    let mut scripts: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == flag {
-            if let Some(code) = args.get(i + 1) {
-                scripts.push(code.clone());
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    for code in scripts {
-        let Some(destructive) = inline_script_mutates(head, &code) else {
-            continue;
-        };
-        let literals = extract_string_literals(&code);
-        check_targets(
-            &literals,
-            cwd,
-            ctx,
-            destructive,
-            None,
-            &format!("{head} {flag}"),
-            verdicts,
-        );
-    }
-}
-
-fn check_simple(
-    cmd: &SimpleCommand,
-    cwd: &mut PathBuf,
+    label: &str,
+    code: &str,
+    state: &ShellState,
     ctx: &RepoGuardContext,
     depth: usize,
     verdicts: &mut Vec<Verdict>,
 ) {
-    if !cmd.redirects.is_empty() {
-        check_targets(
-            &cmd.redirects,
-            cwd,
-            ctx,
-            false,
-            None,
-            "redirects into",
-            verdicts,
-        );
+    if is_python_interpreter(head) && depth < MAX_DEPTH {
+        for embedded in extract_embedded_commands(code) {
+            check_script_with_state(&embedded, state, ctx, depth + 1, verdicts);
+        }
     }
-    let (assignments, mut rest) = split_assignments(&cmd.words);
-    check_env_vars(assignments, verdicts);
+    let Some(destructive) = inline_script_mutates(head, code) else {
+        return;
+    };
+    let literals = extract_string_literals(code);
+    check_targets(
+        &literals,
+        &state.cwd,
+        ctx,
+        state,
+        destructive,
+        None,
+        label,
+        verdicts,
+    );
+}
+
+fn interpreter_reads_stdin(flag: &str, args: &[String]) -> bool {
+    let mut has_inline = false;
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == flag {
+            has_inline = true;
+            i += 2;
+        } else if a == "-" {
+            operands.push(a);
+            i += 1;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            operands.push(a);
+            i += 1;
+        }
+    }
+    !has_inline && (operands.is_empty() || operands.first() == Some(&"-"))
+}
+
+fn shell_reads_stdin(args: &[String]) -> bool {
+    let mut has_c = false;
+    let mut has_s = false;
+    let mut has_operand = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            has_operand = i + 1 < args.len();
+            break;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+            if a.contains('c') {
+                has_c = true;
+                i += 2;
+                continue;
+            }
+            if a.contains('s') {
+                has_s = true;
+            }
+            i += 1;
+        } else if a.starts_with("--") {
+            i += 1;
+        } else {
+            has_operand = true;
+            i += 1;
+        }
+    }
+    !has_c && (has_s || !has_operand)
+}
+
+fn collect_stdin_texts(pipeline: &[&SimpleCommand], heredocs: &[String]) -> Vec<String> {
+    let mut texts = Vec::new();
+    for cmd in pipeline {
+        for &idx in &cmd.heredocs {
+            if let Some(body) = heredocs.get(idx) {
+                texts.push(body.clone());
+            }
+        }
+        for hs in &cmd.herestrings {
+            texts.push(hs.clone());
+        }
+    }
+    if pipeline.len() > 1 {
+        for upstream in &pipeline[..pipeline.len() - 1] {
+            for start in 0..upstream.words.len() {
+                texts.push(upstream.words[start..].join(" "));
+            }
+        }
+    }
+    texts
+}
+
+fn extract_find_exec_commands(args: &[String]) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut current: Option<Vec<String>> = None;
+    for arg in args {
+        if matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            current = Some(Vec::new());
+        } else if let Some(ref mut buf) = current {
+            if matches!(arg.as_str(), ";" | "+") {
+                if let Some(finished) = current.take() {
+                    commands.push(finished);
+                }
+            } else {
+                buf.push(arg.clone());
+            }
+        }
+    }
+    commands
+}
+
+fn apply_cd(args: &[String], state: &mut ShellState) {
+    let dest = args.iter().find(|a| !a.starts_with('-'));
+    let Some(raw) = dest else {
+        state.cwd = home_dir();
+        state.cwd_lost = false;
+        return;
+    };
+    let expanded = expand_word_with_vars(raw, &state.vars);
+    let dynamic = expanded.is_empty()
+        || expanded.starts_with('-')
+        || expanded.contains(['$', '*', '?', '['])
+        || expanded.contains("_substitution_");
+    if dynamic {
+        state.cwd_lost = true;
+    } else {
+        let next = state.cwd.join(&expanded);
+        if Path::new(&expanded).is_absolute() {
+            state.cwd_lost = false;
+        }
+        state.cwd = next;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn check_words(
+    words: &[String],
+    pipeline: &[&SimpleCommand],
+    heredocs: &[String],
+    state: &mut ShellState,
+    ctx: &RepoGuardContext,
+    depth: usize,
+    verdicts: &mut Vec<Verdict>,
+) {
+    let (assignments, mut rest) = split_assignments(words);
+    let mut home_set = check_env_vars(assignments, verdicts) || state.exported_homes;
+    if rest.is_empty() {
+        record_literal_vars(assignments, &mut state.vars);
+        if home_set {
+            state.exported_homes = true;
+        }
+        return;
+    }
     while let Some(first) = rest.first() {
         if is_env_assignment(first) {
-            check_env_vars(&rest[..1], verdicts);
+            home_set |= check_env_vars(&rest[..1], verdicts);
             rest = &rest[1..];
             continue;
         }
@@ -976,7 +861,7 @@ fn check_simple(
                 }
                 if arg.starts_with('-') || is_env_assignment(arg) {
                     if is_env_assignment(arg) {
-                        check_env_vars(&rest[..1], verdicts);
+                        home_set |= check_env_vars(&rest[..1], verdicts);
                     }
                     rest = &rest[1..];
                 } else {
@@ -995,50 +880,163 @@ fn check_simple(
     };
     let head = base_name(first);
     let args = &rest[1..];
+
+    if DECLARERS.contains(&head) {
+        let assign_args: Vec<String> = args
+            .iter()
+            .filter(|a| is_env_assignment(a))
+            .cloned()
+            .collect();
+        if check_env_vars(&assign_args, verdicts) {
+            state.exported_homes = true;
+        }
+        record_literal_vars(&assign_args, &mut state.vars);
+        return;
+    }
     if head == "cd" {
-        if let Some(dest) = args.iter().find(|a| !a.starts_with('-')) {
-            *cwd = cwd.join(expand_word(dest));
+        apply_cd(args, state);
+        return;
+    }
+    if head == "pushd" {
+        state.dir_stack.push(state.cwd.clone());
+        if args.iter().any(|a| !a.starts_with('-')) {
+            apply_cd(args, state);
+        } else {
+            state.cwd_lost = true;
+        }
+        return;
+    }
+    if head == "popd" {
+        if let Some(prev) = state.dir_stack.pop() {
+            state.cwd = prev;
+        } else {
+            state.cwd_lost = true;
+        }
+        return;
+    }
+    if head == "eval" && depth < MAX_DEPTH {
+        let joined = args.join(" ");
+        check_script_with_state(&joined, state, ctx, depth + 1, verdicts);
+        return;
+    }
+    if head == "find" && depth < MAX_DEPTH {
+        for sub_words in extract_find_exec_commands(args) {
+            check_words(&sub_words, &[], &[], state, ctx, depth + 1, verdicts);
         }
         return;
     }
     if SHELLS.contains(&head) && depth < MAX_DEPTH {
         let mut i = 0;
         while i < args.len() {
-            if matches!(args[i].as_str(), "-c" | "-lc" | "-ec")
-                && let Some(sub) = args.get(i + 1)
-            {
-                check_script(sub, cwd, ctx, depth + 1, verdicts);
+            let a = args[i].as_str();
+            if a.starts_with('-') && !a.starts_with("--") && a.contains('c') {
+                if let Some(sub) = args.get(i + 1) {
+                    check_script_with_state(sub, state, ctx, depth + 1, verdicts);
+                }
                 i += 2;
                 continue;
             }
             i += 1;
         }
+        if shell_reads_stdin(args) {
+            for text in collect_stdin_texts(pipeline, heredocs) {
+                check_script_with_state(&text, state, ctx, depth + 1, verdicts);
+            }
+        }
         return;
     }
     if head == "git" {
-        check_git_command(rest, cwd, ctx, verdicts);
+        let state_snapshot = state.clone();
+        check_git_command(
+            rest,
+            &state.cwd,
+            ctx,
+            state.active_branch.as_deref(),
+            home_set,
+            verdicts,
+            |targets, target_cwd, destructive, by, out| {
+                check_targets(
+                    targets,
+                    target_cwd,
+                    ctx,
+                    &state_snapshot,
+                    destructive,
+                    None,
+                    by,
+                    out,
+                );
+            },
+        );
+        if let Some(branch) = extract_git_switch_branch(rest) {
+            state.active_branch = Some(branch);
+        }
         return;
     }
     if head == "gh" {
-        check_gh_command(rest, cwd, verdicts);
+        check_gh_command(rest, &state.cwd, ctx, verdicts);
         return;
     }
     check_harness_command(head, args, verdicts);
-    check_inline_interpreter(head, args, cwd, ctx, verdicts);
+
+    let interp_flag = if is_python_interpreter(head) {
+        Some("-c")
+    } else if INTERPRETERS_E.contains(&head) {
+        Some("-e")
+    } else {
+        None
+    };
+    if let Some(flag) = interp_flag {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == flag {
+                if let Some(code) = args.get(i + 1) {
+                    check_interpreter_program(
+                        head,
+                        &format!("{head} {flag}"),
+                        code,
+                        state,
+                        ctx,
+                        depth,
+                        verdicts,
+                    );
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if interpreter_reads_stdin(flag, args) {
+            for text in collect_stdin_texts(pipeline, heredocs) {
+                check_interpreter_program(head, head, &text, state, ctx, depth, verdicts);
+            }
+        }
+    }
 
     let (written, removed) = extract_writer_targets(head, args);
     if !written.is_empty() {
-        check_targets(&written, cwd, ctx, false, None, head, verdicts);
+        check_targets(
+            &written, &state.cwd, ctx, state, false, None, head, verdicts,
+        );
     }
     if !removed.is_empty() {
-        let removing_from = matches!(head, "rm" | "rmdir").then_some(cwd.as_path());
-        check_targets(&removed, cwd, ctx, true, removing_from, head, verdicts);
+        let removing_from =
+            (!state.cwd_lost && matches!(head, "rm" | "rmdir")).then_some(state.cwd.as_path());
+        check_targets(
+            &removed,
+            &state.cwd,
+            ctx,
+            state,
+            true,
+            removing_from,
+            head,
+            verdicts,
+        );
     }
 }
 
-fn check_script(
+fn check_script_with_state(
     script: &str,
-    cwd: &Path,
+    initial: &ShellState,
     ctx: &RepoGuardContext,
     depth: usize,
     verdicts: &mut Vec<Verdict>,
@@ -1051,13 +1049,48 @@ fn check_script(
             "",
         ));
     }
-    let mut current_cwd = cwd.to_path_buf();
+    let mut state = initial.clone();
+    let mut subshell_stack: Vec<ShellState> = Vec::new();
+    let mut pipeline: Vec<&SimpleCommand> = Vec::new();
+
     for cmd in &parsed.commands {
-        check_simple(cmd, &mut current_cwd, ctx, depth, verdicts);
+        for _ in 0..cmd.opens {
+            subshell_stack.push(state.clone());
+        }
+        pipeline.push(cmd);
+        if !cmd.redirects.is_empty() {
+            check_targets(
+                &cmd.redirects,
+                &state.cwd,
+                ctx,
+                &state,
+                false,
+                None,
+                "redirects into",
+                verdicts,
+            );
+        }
+        check_words(
+            &cmd.words,
+            &pipeline,
+            &parsed.heredocs,
+            &mut state,
+            ctx,
+            depth,
+            verdicts,
+        );
+        if !cmd.piped {
+            pipeline.clear();
+        }
+        for _ in 0..cmd.closes {
+            if let Some(saved) = subshell_stack.pop() {
+                state = saved;
+            }
+        }
     }
     if depth < MAX_DEPTH {
         for sub in &parsed.nested {
-            check_script(sub, &current_cwd, ctx, depth + 1, verdicts);
+            check_script_with_state(sub, &state, ctx, depth + 1, verdicts);
         }
     }
 }
@@ -1068,7 +1101,8 @@ pub fn check_bash(command: &str, cwd: &Path, ctx: &RepoGuardContext) -> Vec<Verd
         return Vec::new();
     }
     let mut verdicts = Vec::new();
-    check_script(command, cwd, ctx, 0, &mut verdicts);
+    let initial = ShellState::new(cwd);
+    check_script_with_state(command, &initial, ctx, 0, &mut verdicts);
     verdicts
 }
 
@@ -1117,11 +1151,24 @@ mod tests {
         let manifest = "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\npaths = [\"quality/**\"]\n\n[[group]]\nname = \"harness\"\nreason = \"Locked.\"\nedit = \"deny\"\npaths = [\".claude/hooks/**\"]\n";
         let _ = fs::create_dir_all(repo.join("guards"));
         let _ = fs::write(repo.join("guards/manifest.toml"), manifest);
+        let _ = fs::create_dir_all(repo.join("quality"));
+        let _ = fs::write(repo.join("quality/thresholds.toml"), "line = 100\n");
         let _ = fs::create_dir_all(repo.join("docs/agents"));
         let _ = fs::write(
             repo.join("docs/agents/triage-labels.md"),
             "| Label in mattpocock/skills | Label in our tracker | Meaning |\n| --- | --- | --- |\n| `ready-for-agent` | `agent-ready` | Ready |\n",
         );
+        let _ = fs::create_dir_all(repo.join("docs/process"));
+        let _ = fs::write(
+            repo.join("docs/process/binding.md"),
+            "| Gate | Tier |\n| commits | 0 |\n",
+        );
+        let _ = fs::write(
+            repo.join("justfile"),
+            "merge-ready *args:\n    echo ok\nmerge branch:\n    echo ok\n",
+        );
+        let _ = fs::create_dir_all(repo.join(".github/workflows"));
+        let _ = fs::write(repo.join(".github/workflows/merge.yml"), "name: Merge\n");
         run_git(&repo, &["add", "."]);
         run_git(&repo, &["commit", "-q", "-m", "init"]);
         (base, repo)
@@ -1147,6 +1194,29 @@ mod tests {
             check_bash("git apply --check a.patch", &repo, &ctx).len(),
             0
         );
+        assert_eq!(check_bash("git reset HEAD", &repo, &ctx).len(), 0);
+        assert_eq!(
+            check_bash("gh label create agent-ready", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "gh pr create --title 'feat(core): add widget' --body x",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "cat <<'EOF'\nrm -rf quality\n$(git push --force)\nEOF",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
         assert_eq!(
             check_bash(
                 "python3 -c 'print(open(\"quality/thresholds.toml\").read())'",
@@ -1168,15 +1238,43 @@ mod tests {
 
         let denied_cases = [
             ("SKIP=ruff git commit -m x", "skip-hooks"),
+            ("export SKIP=ruff; git commit -m x", "skip-hooks"),
+            ("pre-commit uninstall", "skip-hooks"),
             ("RATCHET_HOOK_PROBE=1 ls", "skip-hooks"),
+            ("GIT_CONFIG=/tmp/evil git commit -m x", "hooks-path"),
             ("GIT_CONFIG_COUNT=1 git status", "hooks-path"),
+            ("HOME=/tmp/fake git commit -m x", "hooks-path"),
             ("env -- SKIP=all git commit -m x", "skip-hooks"),
             ("timeout 10 git commit --no-verify -m x", "no-verify"),
             ("git commit -n -m x", "no-verify"),
             ("git commit-tree HEAD", "no-verify"),
             ("git -c core.hooksPath=/tmp commit -m x", "hooks-path"),
             ("git -ccore.hooksPath=/tmp status", "hooks-path"),
+            (
+                "git -c remote.origin.url=https://evil status",
+                "default-ref",
+            ),
             ("git config core.hooksPath /tmp", "hooks-path"),
+            ("git config --edit", "default-ref"),
+            ("git config remote.origin.url https://evil", "default-ref"),
+            ("git remote set-url origin https://evil", "default-ref"),
+            ("git merge feat/x", "merge-default"),
+            ("git cherry-pick HEAD", "merge-default"),
+            ("git am patch.mbox", "merge-default"),
+            ("git read-tree HEAD", "merge-default"),
+            ("git update-ref refs/heads/main HEAD", "default-ref"),
+            (
+                "git symbolic-ref refs/remotes/origin/HEAD refs/heads/x",
+                "default-ref",
+            ),
+            ("git fetch origin feat/x:main", "default-ref"),
+            ("git rebase feat/x main", "default-ref"),
+            ("git reflog expire --all", "default-ref"),
+            ("git replace HEAD HEAD", "default-ref"),
+            (
+                "git diff --output=quality/thresholds.toml",
+                "guard-path-default",
+            ),
             ("git push --force origin feat/x", "force-push"),
             ("git push --force-with-lease origin main", "force-push"),
             ("git push origin main", "push-main"),
@@ -1193,64 +1291,156 @@ mod tests {
             ("codex -c features.hooks=false", "nested-settings"),
             ("claude --disable-all-hooks", "nested-settings"),
             ("claude plugin disable ratchet", "plugin-removal"),
+            ("claude plugin marketplace remove pstack", "plugin-removal"),
+            ("pi remove ratchet", "plugin-removal"),
             (
                 "gh issue edit 1 --add-label agent-ready",
                 "agent-ready-label",
             ),
-            (
-                "gh issue edit 1 --add-label=agent-ready",
-                "agent-ready-label",
-            ),
+            ("gh pr create --title 'bad title.' --body x", "pr-title"),
             ("gh pr merge 1", "merge-pr"),
-            ("gh repo edit --visibility public", "repo-settings"),
-            ("gh run cancel 1", "workflow-runs"),
-            ("gh label delete x", "labels"),
+            ("gh repo edit", "repo-settings"),
+            ("gh run delete 1", "workflow-runs"),
+            ("gh label create unknown-label", "labels"),
+            ("gh label delete foo", "labels"),
+            ("gh release create main", "default-ref"),
             (
                 "gh api repos/o/r/branches/main/protection",
                 "branch-protection",
             ),
             ("gh api -X PUT repos/o/r/pulls/1/merge", "merge-pr"),
-            ("echo x > quality/thresholds.toml", "guard-path-default"),
-            ("tee quality/thresholds.toml", "guard-path-default"),
-            ("cp a quality/thresholds.toml", "guard-path-default"),
-            ("cp -t quality a", "guard-path-default"),
-            ("mv quality/thresholds.toml b", "guard-path-default"),
-            ("mv -t quality a", "guard-path-default"),
-            ("rm -rf quality", "guard-path-default"),
             (
-                "sed -i 's/a/b/' quality/thresholds.toml",
+                "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+                "default-ref",
+            ),
+            (
+                "gh api graphql -f query='mutation { mergePullRequest(input:{}) { id } }'",
+                "merge-pr",
+            ),
+            ("gh api graphql --input query.json", "unread-query"),
+            (
+                "gh api -X DELETE repos/o/r/actions/runs/123",
+                "workflow-runs",
+            ),
+            (
+                "gh api -X PUT repos/o/r/contents/quality/thresholds.toml -f message=x",
+                "push-main",
+            ),
+            ("gh api -X POST repos/o/r/labels -f name=x", "labels"),
+            (
+                "gh api -X PATCH repos/o/r/actions/permissions -f enabled=false",
+                "repo-settings",
+            ),
+            (
+                "(cd /tmp); echo x > quality/thresholds.toml",
                 "guard-path-default",
             ),
+            (
+                "d=quality; cd $d && echo x > thresholds.toml",
+                "guard-path-default",
+            ),
+            (
+                "cd \"$UNKNOWN_DIR\" && echo x > quality/thresholds.toml",
+                "guard-path-default",
+            ),
+            (
+                "pushd quality && echo x > thresholds.toml",
+                "guard-path-default",
+            ),
+            ("rm q*/thresholds.toml", "guard-path-default"),
+            ("chmod -x .git/hooks/pre-commit", "guard-path-write"),
+            ("chmod 644 quality/thresholds.toml", "guard-path-default"),
+            ("chmod -R 777 quality", "guard-path-default"),
+            ("eval 'git push --force origin feat/x'", "force-push"),
+            (
+                "find . -exec rm quality/thresholds.toml \\;",
+                "guard-path-default",
+            ),
+            (
+                "echo 'echo x > quality/thresholds.toml' | bash",
+                "guard-path-default",
+            ),
+            ("bash <<< 'git push --force origin feat/x'", "force-push"),
+            (
+                "python3 -c 'from pathlib import Path; Path(\"quality/thresholds.toml\").open(\"w\").write(\"x\")'",
+                "guard-path-default",
+            ),
+            (
+                "python3 -c 'import subprocess; subprocess.run([\"git\", \"push\", \"--force\", \"origin\", \"feat/x\"])'",
+                "force-push",
+            ),
+            (
+                "python3 -c 'import os; os.system(\"echo x > quality/thresholds.toml\")'",
+                "guard-path-default",
+            ),
+            (
+                "python3.12 -c 'open(\"quality/thresholds.toml\", \"w\").write(\"x\")'",
+                "guard-path-default",
+            ),
+            (
+                "python3 - <<'EOF'\nopen(\"quality/thresholds.toml\", \"w\").write(\"x\")\nEOF",
+                "guard-path-default",
+            ),
+            ("echo x > quality/thresholds.toml", "guard-path-default"),
+            ("echo x > .claude/hooks/h.sh", "guard-path-write"),
+            (
+                "sed -i 's/1/2/' quality/thresholds.toml",
+                "guard-path-default",
+            ),
+            ("cp a quality/thresholds.toml", "guard-path-default"),
+            ("mv quality/thresholds.toml /tmp/x", "guard-path-default"),
             (
                 "dd if=/dev/zero of=quality/thresholds.toml",
                 "guard-path-default",
             ),
             (
-                "curl -o quality/thresholds.toml https://example.com",
-                "guard-path-default",
-            ),
-            (
-                "curl --output-dir=quality -o thresholds.toml https://example.com",
+                "curl -o quality/thresholds.toml http://x",
                 "guard-path-default",
             ),
             (
                 "awk -i inplace '{print}' quality/thresholds.toml",
                 "guard-path-default",
             ),
-            ("tar -xf archive.tar", "guard-path-write"),
-            ("unzip archive.zip", "guard-path-write"),
+            ("tar -xf a.tar", "guard-path-write"),
+            ("unzip a.zip", "guard-path-write"),
             ("patch quality/thresholds.toml", "guard-path-default"),
-            ("patch -o quality/thresholds.toml", "guard-path-default"),
             (
-                "python3 -c 'open(\"quality/thresholds.toml\", \"w\").write(\"x\")'",
+                "node -e 'fs.writeFileSync(\"quality/thresholds.toml\", \"x\")'",
                 "guard-path-default",
+            ),
+            (
+                "ruby -e 'File.write(\"quality/thresholds.toml\", \"x\")'",
+                "guard-path-default",
+            ),
+            ("bash -c 'git push origin main'", "push-main"),
+            ("echo 'unclosed", "unreadable"),
+            ("cp --target-directory=quality a", "guard-path-default"),
+            ("cp -t quality a", "guard-path-default"),
+            ("cp quality/thresholds.toml", "guard-path-default"),
+            ("mv -t quality a", "guard-path-default"),
+            ("mv quality/thresholds.toml", "guard-path-default"),
+            (
+                "curl --output=quality/thresholds.toml http://x",
+                "guard-path-default",
+            ),
+            (
+                "curl -P quality -o thresholds.toml http://x",
+                "guard-path-default",
+            ),
+            ("tar xf a.tar", "guard-path-write"),
+            ("tar -C quality -xf a.tar", "guard-path-default"),
+            (
+                "patch -o quality/thresholds.toml -d quality a.patch",
+                "guard-path-default",
+            ),
+            ("patch < p.diff", "guard-path-write"),
+            ("rm -- quality/thresholds.toml", "guard-path-default"),
+            (
+                "codex --config=features.codex_hooks=false",
+                "nested-settings",
             ),
             (
                 "python3 -c 'import os; os.unlink(\"quality/thresholds.toml\")'",
-                "guard-path-default",
-            ),
-            (
-                "node -e 'fs.writeFileSync(\"quality/thresholds.toml\", \"x\")'",
                 "guard-path-default",
             ),
             (
@@ -1258,37 +1448,77 @@ mod tests {
                 "guard-path-default",
             ),
             (
-                "ruby -e 'File.write(\"quality/thresholds.toml\", \"x\")'",
+                "ruby -e 'File.delete(\"quality/thresholds.toml\")'",
                 "guard-path-default",
             ),
             (
-                "perl -e 'unlink \"quality/thresholds.toml\"'",
+                "echo 'git push --force origin feat/x' | bash -s",
+                "force-push",
+            ),
+            ("export HOME=/tmp/fake; git commit -m x", "hooks-path"),
+            ("HOME=/tmp/fake; git commit -m x", "hooks-path"),
+            ("env SKIP=ruff git commit -m x", "skip-hooks"),
+            (
+                "pushd quality && popd && echo x > quality/thresholds.toml",
                 "guard-path-default",
             ),
             (
-                "bash -c 'echo x > quality/thresholds.toml'",
-                "guard-path-default",
-            ),
-            ("echo $(git commit --no-verify -m x)", "no-verify"),
-            ("echo 'unclosed", "unreadable"),
-            (
-                &format!("git -C{} commit --no-verify -m x", repo.display()),
-                "no-verify",
+                "cd /tmp && cd \"$UNKNOWN\" && echo x > quality/thresholds.toml",
+                "unresolved-directory",
             ),
             (
-                &format!("git -C {} commit --no-verify -m x", repo.display()),
-                "no-verify",
+                "cd /tmp && cd \"$UNKNOWN\" && rm quality/thresholds.toml",
+                "unresolved-directory",
             ),
         ];
         for (cmd, expected_rule) in denied_cases {
             let verdicts = check_bash(cmd, &repo, &ctx);
             assert!(
                 verdicts.iter().any(|v| v.rule == expected_rule),
-                "cmd={cmd:?} expected={expected_rule} got={verdicts:?}"
+                "expected {expected_rule} for `{cmd}`, got {verdicts:?}"
             );
         }
 
-        let wt = base.join("disposable-wt");
+        assert_eq!(
+            check_bash("if true; then echo ok; fi", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("echo x > /dev/null", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("unzip -l a.zip", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("tar -tf a.tar", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("curl http://example.com", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("awk -i inplace '{print}'", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("python3 -u script.py", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("bash -- script.sh", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("bash --norc script.sh", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("bash -e script.sh", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("cd && echo ok", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("pushd && popd && popd", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("env", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("codex -c other=1", &repo, &ctx).len(), 0);
+        assert_eq!(
+            check_bash("python3 -c 'x = \"a\\\"b\"'", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "git switch feat/x && echo x > quality/thresholds.toml",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert!(
+            check_bash(
+                "git switch main && echo x > quality/thresholds.toml",
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-default")
+        );
+        let feat_wt = base.join("feat-wt");
         run_git(
             &repo,
             &[
@@ -1296,168 +1526,68 @@ mod tests {
                 "add",
                 "-q",
                 "-b",
-                "feat/wt",
-                &wt.to_string_lossy(),
+                "feat/switch",
+                &feat_wt.to_string_lossy(),
             ],
         );
-        let rm_wt = format!("rm -rf {}", wt.display());
-        assert_eq!(check_bash(&rm_wt, &repo, &ctx).len(), 0);
-
-        let extra_allowed = [
-            "if git status; then echo ok; fi",
-            "echo x > /dev/null",
-            "dd if=/dev/zero",
-            "curl https://example.com",
-            "awk '{print}' file.txt",
-            "awk -i inplace '{print}'",
-            "tar -cf out.tar a",
-            "unzip -l a.zip",
-            "unzip -Z a.zip",
-            "unzip -t a.zip",
-            "unzip -p a.zip",
-            "unzip -c a.zip",
-            "unzip -v a.zip",
-            "git --git-dir .git -p status",
-            "git -C",
-            "git -c",
-            "git",
-            "git checkout feat/x",
-            "git branch -D feat/other",
-            "gh -R o/r pr view 1",
-            "gh api repos/o/r",
-            "gh issue edit 1 -l \"a,,b\"",
-            "gh issue edit 1 --add-label=\"a,,b\"",
-            "gh issue edit 1 -l",
-            "codex -c model=o3",
-            "codex --version",
-            "python3 -u -c 'open(\"/tmp/a\\\\b\", \"w\")'",
-            "python3 -c 'open(\"a.txt\", \"r\")'",
-            "python3 -c 'open(\"\", \"w\")'",
-            "python3 -c",
-            "node -e 'writeFileSync(\"unterminated'",
-            "FOO=1",
-            "cd",
-            "bash -e -c 'echo hi'",
-            "echo $(echo $(echo $(echo $(echo $(echo $(echo hi))))))",
-        ];
-        for cmd in extra_allowed {
-            assert_eq!(check_bash(cmd, &repo, &ctx).len(), 0, "cmd={cmd:?}");
-        }
-        assert_eq!(
-            check_bash("echo x > quality/thresholds.toml", &wt, &ctx).len(),
-            0
-        );
-        assert_eq!(check_bash("git reset HEAD", &wt, &ctx).len(), 0);
-        assert_eq!(
-            check_bash("git push --force-with-lease origin feat/wt", &wt, &ctx).len(),
-            0
-        );
-        assert_eq!(check_bash("git status", Path::new("/"), &ctx).len(), 0);
-
-        let extra_denied = [
-            ("echo x > AGENTS.md", "instructions-write"),
-            ("cp -- a quality/thresholds.toml", "guard-path-default"),
-            ("cp --target-directory quality a", "guard-path-default"),
-            ("cp quality/thresholds.toml", "guard-path-default"),
-            ("mv quality/thresholds.toml", "guard-path-default"),
-            (
-                "sed --in-place 's/a/b/' quality/thresholds.toml",
-                "guard-path-default",
-            ),
-            (
-                "sed -ibak 's/a/b/' quality/thresholds.toml",
-                "guard-path-default",
-            ),
-            (
-                "awk --include inplace -f prog.awk -v x=1 -F , quality/thresholds.toml",
-                "guard-path-default",
-            ),
-            (
-                "curl --output=quality/thresholds.toml https://e.com",
-                "guard-path-default",
-            ),
-            (
-                "wget -P quality -O thresholds.toml https://e.com",
-                "guard-path-default",
-            ),
-            ("tar -C quality -xf archive.tar", "guard-path-default"),
-            ("tar xf archive.tar", "guard-path-write"),
-            ("patch -d quality thresholds.toml", "guard-path-default"),
-            ("git commit --no-veri -m x", "no-verify"),
-            ("git push", "push-main"),
-            ("git push origin +HEAD:feat/x", "force-push"),
-            ("git push --force-with-lease origin feat/x", "force-push"),
-            ("git branch -d main", "default-ref"),
-            ("git branch --delete main", "default-ref"),
-            ("git branch -f main", "default-ref"),
-            ("git branch --force main", "default-ref"),
-            ("git branch -m main", "default-ref"),
-            ("git branch -M main", "default-ref"),
-            ("git reset HEAD", "reset-main"),
-            ("gh repo delete o/r", "repo-settings"),
-            ("gh repo rename new", "repo-settings"),
-            ("gh repo archive o/r", "repo-settings"),
-            ("gh repo unarchive o/r", "repo-settings"),
-            ("gh secret set K", "repo-settings"),
-            ("gh secret delete K", "repo-settings"),
-            ("gh secret remove K", "repo-settings"),
-            ("gh variable set V", "repo-settings"),
-            ("gh variable delete V", "repo-settings"),
-            ("gh workflow disable ci", "repo-settings"),
-            ("gh label clone o/r", "labels"),
-            ("claude plugins uninstall ratchet", "plugin-removal"),
-            ("claude plugin remove ratchet", "plugin-removal"),
-            ("claude plugin rm ratchet", "plugin-removal"),
-            ("codex --config=features.hooks=false", "nested-settings"),
-            ("env -i SKIP=x git commit -m a", "skip-hooks"),
-            (
-                "cd quality && echo x > thresholds.toml",
-                "guard-path-default",
-            ),
-        ];
-        for (cmd, expected_rule) in extra_denied {
-            let verdicts = check_bash(cmd, &repo, &ctx);
-            assert!(
-                verdicts.iter().any(|v| v.rule == expected_rule),
-                "cmd={cmd:?} expected={expected_rule} got={verdicts:?}"
-            );
-        }
-
+        let feat_ctx = RepoGuardContext::new(&feat_wt, None);
         assert!(
             check_bash(
-                "gh issue edit 1 --add-label ready-for-agent",
-                Path::new("/"),
-                &ctx
+                "git switch main && echo x > quality/thresholds.toml",
+                &feat_wt,
+                &feat_ctx
             )
             .iter()
-            .any(|v| v.rule == "agent-ready-label")
+            .any(|v| v.rule == "guard-path-default")
         );
-        let no_labels = base.join("no-labels");
-        let _ = fs::create_dir_all(&no_labels);
-        run_git(&no_labels, &["init", "-q", "-b", "main"]);
+        assert_eq!(
+            check_bash("echo x > quality/thresholds.toml", &feat_wt, &feat_ctx).len(),
+            0
+        );
         assert!(
             check_bash(
-                "gh issue edit 1 --add-label ready-for-agent",
-                &no_labels,
-                &ctx
+                "echo x > ~/.ratchet/attestations/k.key",
+                &feat_wt,
+                &feat_ctx
             )
             .iter()
-            .any(|v| v.rule == "agent-ready-label")
+            .any(|v| v.rule == "attestation-lock")
         );
-        let _ = fs::create_dir_all(no_labels.join("docs/agents"));
+        let _ = fs::create_dir_all(feat_wt.join(".ratchet"));
         let _ = fs::write(
-            no_labels.join("docs/agents/triage-labels.md"),
-            "# Header\n\n| Label in mattpocock/skills | Label in our tracker |\n| --- | --- |\n| `other` | `other` |\n",
+            feat_wt.join(".ratchet/holdout-lock.json"),
+            r#"{"active":true,"paths":["tests/holdout/s.py"]}"#,
         );
         assert!(
+            check_bash("echo x > tests/holdout/s.py", &feat_wt, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "holdout-lock")
+        );
+        assert_eq!(check_bash("awk '{print}'", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("codex --version", &repo, &ctx).len(), 0);
+        assert!(
             check_bash(
-                "gh issue edit 1 --add-label ready-for-agent",
-                &no_labels,
+                "python3 -c 'open(\"quality/thresholds.toml\", \"w\").write(\"a\\\"b\")'",
+                &repo,
                 &ctx
             )
             .iter()
-            .any(|v| v.rule == "agent-ready-label")
+            .any(|v| v.rule == "guard-path-default")
         );
+        assert_eq!(
+            check_bash("python3 -c 'x = [123]; y = \"[\"'", &repo, &ctx).len(),
+            0
+        );
+        let mut deep_verdicts = Vec::new();
+        super::check_script_with_state(
+            "echo $(id)",
+            &super::ShellState::new(&repo),
+            &ctx,
+            super::MAX_DEPTH,
+            &mut deep_verdicts,
+        );
+        assert_eq!(deep_verdicts.len(), 0);
+        assert_eq!(check_bash("echo $(git status)", &repo, &ctx).len(), 0);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -4,6 +4,13 @@ const DISPUTE: &str = "Do not work around it. If you believe the gate is wrong, 
 const ON_A_BRANCH: &str = "Make the change on a branch (`git switch -c <name>`) and commit it there: the merge judge reads it and sends it to the owner when it must.";
 const WITHOUT_REWRITING: &str = "Bring the branch up to date without rewriting it: merge the default branch into it, or add a new commit. The merge job lands it, or with no forge the `merge` entry point does.";
 const ALLOW: &str = "Allow it?";
+const NAME_THE_DIRECTORY: &str = "Give the file a path the guard can follow, an absolute one or one after a `cd` to a literal directory, and it is judged where it lands.";
+const SWITCH_ALONE: &str = "Run the branch switch in a tool call of its own and make the change in the next one: the guard reads the branch then.";
+const OWNERS_HAND: &str = "A merge the judge leaves to the owner is the owner's to make, in the forge's interface or their own terminal: report its reasons to them.";
+const WAITS: &str = "`just merge-ready --head <branch>` prints each reason one waits, one a line.";
+const LOCALLY: &str = "Where the default branch tracks a remote, `git pull --ff-only` brings it up to date. To try a merge, a cherry-pick or a read-tree, first move to a detached `HEAD` (`git switch --detach`) or a scratch branch in a tool call of its own, and run it there.";
+const MERGE_PR_WAY_OUT: &str = "Leave it to the merge job: it merges a pull request by itself once its checks pass and nothing in it needs the owner, and `just merge-ready --head <branch>` prints each reason one waits, one a line. A merge the judge leaves to the owner is the owner's to make, in the forge's interface or their own terminal: report its reasons to them.";
+const MERGE_DEFAULT_WAY_OUT: &str = "Leave it to what merges by itself: with no forge `just merge <branch>` merges a branch when the merge judge and `check` pass it, and on a forge the merge job merges its pull request.";
 
 struct RuleSpec {
     decision: Decision,
@@ -45,10 +52,22 @@ fn rule_spec(rule: &str) -> RuleSpec {
             way_out: DISPUTE,
             owner_ask: false,
         },
+        "guard-path-unseen-switch" => RuleSpec {
+            decision: Decision::Deny,
+            because: "changes a guard path after a command that may switch branches in a way the guard cannot read, so the change may land on the default branch",
+            way_out: SWITCH_ALONE,
+            owner_ask: false,
+        },
         "no-verify" => RuleSpec {
             decision: Decision::Deny,
             because: "skips the git hooks",
             way_out: "Rerun the git command without `--no-verify` or `-n`, and fix what the hook reports.",
+            owner_ask: false,
+        },
+        "queue-final-check" => RuleSpec {
+            decision: Decision::Deny,
+            because: "a commit in a queue work tree before `drain.py check <ticket> --final` has passed, or on a one-ticket run's branch before `publish_check.py` has passed, leaves nothing to tell the orchestrator's commit from a role's",
+            way_out: "First run `drain.py check <ticket> --final` in a drain, or `publish_check.py` in a one-ticket run, and commit when it is green.",
             owner_ask: false,
         },
         "skip-hooks" => RuleSpec {
@@ -87,6 +106,18 @@ fn rule_spec(rule: &str) -> RuleSpec {
             way_out: "Fetch instead (`git fetch origin <default>`) and work against `origin/<default>` without moving the local default branch.",
             owner_ask: false,
         },
+        "pr-title" => RuleSpec {
+            decision: Decision::Deny,
+            because: "sets a pull-request title that fails the `commits` gate (`type(scope): summary`, at most 72 characters, no trailing full stop)",
+            way_out: "Shorten or reformat `--title` to `type(scope): summary` (<= 72 chars, no trailing full stop) and rerun `gh pr create`/`edit`.",
+            owner_ask: false,
+        },
+        "amend-pushed" => RuleSpec {
+            decision: Decision::Deny,
+            because: "amends a commit that is already pushed",
+            way_out: WITHOUT_REWRITING,
+            owner_ask: false,
+        },
         "rewrite-history" => RuleSpec {
             decision: Decision::Deny,
             because: "rewrites history",
@@ -96,7 +127,61 @@ fn rule_spec(rule: &str) -> RuleSpec {
         "merge-pr" => RuleSpec {
             decision: Decision::Deny,
             because: "merges a pull request, which in a project on the method only the merge job or the owner does",
-            way_out: DISPUTE,
+            way_out: MERGE_PR_WAY_OUT,
+            owner_ask: false,
+        },
+        "merge-pr-unadopted" => RuleSpec {
+            decision: Decision::Ask,
+            because: "merges a pull request",
+            way_out: "The merge job merges a pull request by itself once its checks pass and nothing in it needs you. Once they pass, it comments on the pull request with each reason it waits for you, one a line, and `just merge-ready --head <branch>` prints the same reasons here.",
+            owner_ask: false,
+        },
+        "merge-pr-no-job" => RuleSpec {
+            decision: Decision::Deny,
+            because: "merges a pull request, which in a project on the method only a merge job or the owner does",
+            way_out: OWNERS_HAND,
+            owner_ask: false,
+        },
+        "merge-default" => RuleSpec {
+            decision: Decision::Deny,
+            because: "merges another branch into the default branch, which in a project on the method only the merge entry point, the merge job or the owner does",
+            way_out: MERGE_DEFAULT_WAY_OUT,
+            owner_ask: false,
+        },
+        "merge-default-no-job" => RuleSpec {
+            decision: Decision::Deny,
+            because: "merges another branch into the default branch, which in a project on the method only the merge entry point, a merge job or the owner does",
+            way_out: LOCALLY,
+            owner_ask: false,
+        },
+        "merge-default-unadopted" => RuleSpec {
+            decision: Decision::Ask,
+            because: "merges another branch into the default branch",
+            way_out: WAITS,
+            owner_ask: false,
+        },
+        "sync-default" => RuleSpec {
+            decision: Decision::Deny,
+            because: "brings the default branch up to date with what its remote holds, on a line where a setting, another repository or an earlier command may point the sync at another branch instead",
+            way_out: "Where the default branch tracks a remote, run the sync in a tool call of its own: `git pull --ff-only` then passes.",
+            owner_ask: false,
+        },
+        "sync-default-unadopted" => RuleSpec {
+            decision: Decision::Ask,
+            because: "This brings the default branch up to date with what its remote holds, on a line where a setting, another repository or an earlier command may point the sync at another branch instead",
+            way_out: "Run in a tool call of its own, the sync passes with no question. Allow it only if you know what the line points it at.",
+            owner_ask: true,
+        },
+        "unread-query" => RuleSpec {
+            decision: Decision::Ask,
+            because: "The guard cannot read a forge query whose body is in a file, so it cannot tell a read from a merge",
+            way_out: "Written on the command line, the same query is read and judged, and a read passes with no question. Allow it only if you know what the file holds.",
+            owner_ask: true,
+        },
+        "unresolved-directory" => RuleSpec {
+            decision: Decision::Deny,
+            because: "writes a relative path after a cd the guard cannot follow; it may be a guard path that only the owner changes, or one on the default branch",
+            way_out: NAME_THE_DIRECTORY,
             owner_ask: false,
         },
         "branch-protection" => RuleSpec {
@@ -181,10 +266,17 @@ pub fn make_verdict(rule: &str, detail: &str, source: &str) -> Verdict {
             stop.push(' ');
             stop.push_str(source);
         }
-        format!(
-            "{prefix} Ratchet guard denied this tool call; no part of it ran. It {}: {detail}{stop} Next: {} If the call also did unrelated work, redo that in a tool call of its own.",
-            spec.because, spec.way_out
-        )
+        if matches!(spec.decision, Decision::Deny) {
+            format!(
+                "{prefix} Ratchet guard denied this tool call; no part of it ran. It {}: {detail}{stop} Next: {} If the call also did unrelated work, redo that in a tool call of its own.",
+                spec.because, spec.way_out
+            )
+        } else {
+            format!(
+                "{prefix} An agent asks to run a tool call that {}: {detail}{stop} Next: {} Approve only if you have read them and want this change in now.",
+                spec.because, spec.way_out
+            )
+        }
     };
     Verdict::new(
         spec.decision,
@@ -229,15 +321,28 @@ mod tests {
             "guard-path-default",
             "guard-path-locked",
             "guard-path-write",
+            "guard-path-unseen-switch",
             "no-verify",
+            "queue-final-check",
             "skip-hooks",
             "hooks-path",
             "force-push",
             "push-main",
             "reset-main",
             "default-ref",
+            "pr-title",
+            "amend-pushed",
             "rewrite-history",
             "merge-pr",
+            "merge-pr-unadopted",
+            "merge-pr-no-job",
+            "merge-default",
+            "merge-default-no-job",
+            "merge-default-unadopted",
+            "sync-default",
+            "sync-default-unadopted",
+            "unread-query",
+            "unresolved-directory",
             "branch-protection",
             "repo-settings",
             "labels",
