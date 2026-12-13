@@ -2302,10 +2302,15 @@ mod tests {
         assert!(cited.iter().any(|l| l.contains("docs/docs/nope.md")));
         assert!(!cited.iter().any(|l| l.contains("addition_helper")));
 
-        // Without design-brief.md -> expire refuses to delete when answers exist
         let (ok_no_brief, lines_nb) = documents_expire(&dir);
         assert!(!ok_no_brief);
         assert!(lines_nb[0].contains("In the owner's words"));
+        assert!(dir.join(".scratch/done/spec.md").is_file());
+
+        let _ = fs::write(dir.join("docs/design-brief.md"), "# Brief\n\nNo section.\n");
+        let (ok_no_heading, heading_msgs) = documents_expire(&dir);
+        assert!(!ok_no_heading);
+        assert!(heading_msgs[0].contains("In the owner's words"));
         assert!(dir.join(".scratch/done/spec.md").is_file());
 
         // With empty ## In the owner's words followed by another heading -> carries answers and deletes expired .scratch/done
@@ -2340,5 +2345,34 @@ mod tests {
         assert!(brief2.contains("fresh C"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn documents_helper_edge_cases() {
+        assert!(!holds_whole_word("foo_add", "add"));
+        assert_eq!(posix_normpath("a", "/b/c"), "b/c");
+        assert_eq!(
+            parse_answer_line("- short: plain body"),
+            (None, String::from("short: plain body"))
+        );
+        assert_eq!(
+            insert_owners_words(
+                "# Brief\n\nNo section.\n",
+                &[String::from("- 2026-02-01: x")]
+            ),
+            None
+        );
+        assert!(
+            insert_owners_words(
+                "# Brief\n\n## In the owner's words\n",
+                &[String::from("- 2026-02-01: tail")]
+            )
+            .is_some_and(|s| s.contains("- 2026-02-01: tail"))
+        );
+        assert_eq!(
+            extract_citations("[a](a.md) [a](a.md) [s](a b) [e](x [eof", "docs/p.md"),
+            vec![(String::from("docs/a.md"), None)]
+        );
+        prune_empty_parents(Path::new("/tmp"), Path::new(""));
     }
 }

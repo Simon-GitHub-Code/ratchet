@@ -664,6 +664,38 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
 }
 
 #[test]
+fn suppressions_allows_unchanged_counts_and_skips_untracked_binding() {
+    let dir = temp_repo("supp-unchanged-untracked-binding");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| rust-allow | `#\\[allow\\(` | rises |\n",
+    );
+    write_file(
+        &dir,
+        "src/existing.rs",
+        "#[allow(dead_code)]\npub fn existing() {}\n",
+    );
+    commit_all(&dir, "feat(core): add binding and existing suppression");
+    git(&dir, &["checkout", "-q", "-b", "feat/unchanged"]);
+
+    write_file(
+        &dir,
+        "src/existing.rs",
+        "#[allow(dead_code)]\npub fn existing() { let _ = 1; }\n",
+    );
+    git(&dir, &["rm", "-q", "--cached", "docs/process/binding.md"]);
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n#[allow(dead_code)]\n",
+    );
+    assert!(run_suppressions(&dir, &DiffGateOptions::default()).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn prose_and_comments_gates_cover_pass_fail_exemptions_and_renames() {
     let dir = temp_repo("prose-comments");
     init_repo(&dir);
