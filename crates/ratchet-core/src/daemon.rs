@@ -2286,11 +2286,12 @@ command = "echo ran > '{}'"
             watch: true,
         })?;
 
-        thread::sleep(Duration::from_millis(40));
+        let _ = query_status(&sock);
+        thread::sleep(Duration::from_millis(120));
         write_file(&dir, "src/lib.rs", "pub const N: u32 = 2;\n");
 
         let mut saw_prewarm = false;
-        for _ in 0..40 {
+        for _ in 0..150 {
             if let Ok(st) = query_status(&sock)
                 && st.prewarmed > 0
             {

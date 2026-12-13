@@ -3608,6 +3608,7 @@ remove = ["src/never-existed.txt"]
         let dir = temp_dir("state-cmds");
         let cfg = sample_config();
         let mut owner_cfg = cfg.clone();
+        owner_cfg.project.ratchet_version = String::from(crate::VERSION);
         owner_cfg.gates.clear();
 
         assert!(recommend_next(&dir).format_text().contains("adopt ratchet"));
