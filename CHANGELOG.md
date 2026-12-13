@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.8
+
+Patch release restoring full `v0.29.0` parity across Rust guards, `merge-ready`, `conformance`, `status`, `bite` sandboxes, `gate-cache`, triggers, gates, `merge`, `drain`, and pipeline commands across pull requests #673, #674, and #675.
+
+Upgrade from `1.0.7` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Guard parity across shell, symlink, git, `gh`, and session hooks (`crates/ratchet-guards/`, #673).** Enforces fail-closed `merge_base_file` and `lands_now`, dangling symlink resolution, `$HOME`/`$VAR`/glob expansion, a real shell parser covering heredocs, herestrings, subshells, pipes, `eval`, and `find -exec`, missing `git`/`gh`/plugin-removal rules, fixed false denies on `git reset HEAD` and feature-branch hard resets, hash-chained `.git/ratchet-guard-events.jsonl`, and glossary/ticket/session parity.
+- **`merge-ready`, `conformance`, `status`, `bite` sandbox, and `gate_cache` parity (`crates/ratchet-core/src/{runner,conformance,pipeline/gate_cache}.rs`, `crates/ratchet-cli/src/lib.rs`, #674).** Restores full `merge-ready` verdict, tree, door, dispute, ceiling, stakes, and additive-guard checks, full `conformance` checks, `status` `[[owed]]` / `--root` / binding-only repository support, `bite` child env unsetting (`SHARD`, `SHARDS`, `VIRTUAL_ENV`, `RATCHET_RUN`) with `.pth`/`.egg-link`/`direct_url.json` sandbox path rewriting, and `gate_cache` `ExecutableFileBusy` retry.
+- **Triggers, gates, `merge`, `drain`, `publish-check`, `ci with-service`, `quality`, and pipeline parity (`crates/ratchet-core/src/{triggers,gates,ci_ops,quality_ops,pipeline}/`, `crates/ratchet-cli/src/`, #675).** Restores `triggers` ADR 0028 exit codes and `--base`/`--count`, `suppressions` tracked-file `never` scan and no-section handling, `markers` dropping `NOTE`, `change-size` ADR 0124 / pre-deployed / `--set`, `guard-diff --fail-unless-additive`, `comments --record`, `ci with-service --loopback-only` `/proc` listener audit, `quality universe --json` arrays and `test-stability --suite`, real `merge --deep`/`<branch>`/`--records`, real `drain` queue/rebase/patch tracking, fail-closed `publish-check`, `feature-preflight`, real exit codes in `timed`, `documents cited`/`expire`, `expect-outputs` regex matching, and `companions --roles` installed filtering.
+
 ## 1.0.7
 
 Patch release fixing the final three `ratchet bite` sandbox isolation and `remove` pruning defects exposed by live `morpheus` and `engram` CI runs.
