@@ -713,13 +713,29 @@ fn run_bite_command(
                 out_path = Some(PathBuf::from(val));
                 i += 2;
             }
-            "--jobs" | "--limit" => {
+            "--jobs" => {
                 let Some(val) = args.get(i + 1) else {
-                    let _ = writeln!(stderr, "ratchet bite: {} requires a value", args[i]);
+                    let _ = writeln!(stderr, "ratchet bite: --jobs requires a value");
+                    return ExitCode::Usage;
+                };
+                let Ok(n) = val.parse::<usize>() else {
+                    let _ = writeln!(stderr, "ratchet bite: invalid --jobs '{val}'");
+                    return ExitCode::Usage;
+                };
+                if n == 0 {
+                    let _ = writeln!(stderr, "ratchet bite: --jobs must be at least 1");
+                    return ExitCode::Usage;
+                }
+                opts.jobs = Some(n);
+                i += 2;
+            }
+            "--limit" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: --limit requires a value");
                     return ExitCode::Usage;
                 };
                 if val.parse::<f64>().is_err() {
-                    let _ = writeln!(stderr, "ratchet bite: invalid {} '{val}'", args[i]);
+                    let _ = writeln!(stderr, "ratchet bite: invalid --limit '{val}'");
                     return ExitCode::Usage;
                 }
                 i += 2;
@@ -5907,6 +5923,8 @@ expect = "ERR"
             &["bite", "--out"],
             &["bite", "--jobs"],
             &["bite", "--jobs", "bad"],
+            &["bite", "--jobs", "0"],
+            &["bite", "--limit"],
             &["bite", "--limit", "bad"],
             &["bite", "--changed", "--pull-request-gates"],
             &["bite", "--shard", "1/2", "--shard-check", "2"],

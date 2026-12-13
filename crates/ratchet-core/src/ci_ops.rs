@@ -5587,7 +5587,7 @@ impl ProcessGroupGuard {
                     return Ok(());
                 }
                 return Err(format!(
-                    "the service exited with code {} after SIGTERM",
+                    "the service exited with code {} (not 0) after SIGTERM",
                     st.code().unwrap_or(1)
                 ));
             }
@@ -10044,7 +10044,7 @@ s.serve_forever()
         assert!(
             nz.problems
                 .iter()
-                .any(|p| p.contains("exited with code 7 after SIGTERM"))
+                .any(|p| p.contains("exited with code 7 (not 0) after SIGTERM"))
         );
 
         // Service that ignores SIGTERM times out on graceful

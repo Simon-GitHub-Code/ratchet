@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.6
+
+Patch release fixing five `ratchet bite` and `ratchet ci with-service` parity defects exposed by live CI runs on `engram` and `morpheus`.
+
+Upgrade from `1.0.5` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Glob expansion and non-empty match check for `remove` bites (`crates/ratchet-core/src/runner.rs`).** Expands `BiteFault::Remove` patterns recursively across the sandbox (skipping `.git`, `node_modules`, `.venv`, `venv`, and `target`), removes matched files, prunes emptied parent directories, and fails with `no file matches <patterns>` when zero files match.
+- **`stage`, `commit`, and `alone` options on `[[bite]]` entries (`crates/ratchet-core/src/runner.rs`).** Parses `stage = true`, `commit = true` (rejecting both set together), and `alone = true` in `quality/bites.toml`, staging or committing planted faults in the sandbox git repo before invoking the gate.
+- **Preserved git history and isolated `node_modules` in bite sandboxes (`crates/ratchet-core/src/runner.rs`).** Clones repositories with `git clone --shared --no-hardlinks` to keep multi-commit history (overlaying uncommitted working-tree files and falling back to `git init` on unborn HEAD), excludes `node_modules`, `.venv`, `venv`, and `target` in `.git/info/exclude`, and builds a real `sandbox/node_modules` directory (and `@scope` subdirectories) populated with per-entry symlinks so sandbox package mutations never modify the host `node_modules`.
+- **Tier 0/1 scoping on `ratchet bite --changed` and parallel `--jobs` execution (`crates/ratchet-core/src/runner.rs`, `crates/ratchet-cli/src/lib.rs`).** Excludes Tier 2 bites from `bite --changed` when no explicit `--gate` is passed, wires `--jobs <n>` (`>= 1`) into `BiteOptions`, runs non-`alone` bites across a `std::thread::scope` worker pool, and runs `alone` bites sequentially while returning outcomes in deterministic order.
+- **`with-service --graceful` non-zero exit wording (`crates/ratchet-core/src/ci_ops.rs`).** Reports `the service exited with code <N> (not 0) after SIGTERM` so `graceful-stop` bites expecting `not 0` match.
+
 ## 1.0.5
 
 Patch release fixing three rollout defects discovered while upgrading `morpheus` and `engram` to `v1.0.4`.
