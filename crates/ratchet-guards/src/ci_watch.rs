@@ -57,6 +57,7 @@ enum PostAction {
         target: PathBuf,
         repo: String,
         branch: String,
+        pr_ref: String,
     },
     ClearWatch {
         target: PathBuf,
@@ -276,11 +277,33 @@ fn detect_gh_action(words: &[String], current: &Path) -> Option<PostAction> {
             repo,
             branch,
         }),
-        ["pr", "ready", ..] if !undo => Some(PostAction::PrReady {
-            target: current.to_path_buf(),
-            repo,
-            branch,
-        }),
+        ["pr", "ready", rest @ ..] if !undo => {
+            if let Some(&selector) = rest.first() {
+                let digits = selector.strip_prefix('#').unwrap_or(selector);
+                let is_pr_ref = (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                    || selector.contains("://");
+                if is_pr_ref {
+                    return Some(PostAction::PrReady {
+                        target: current.to_path_buf(),
+                        repo,
+                        branch: String::new(),
+                        pr_ref: String::from(selector),
+                    });
+                }
+                return Some(PostAction::PrReady {
+                    target: current.to_path_buf(),
+                    repo,
+                    branch: String::from(selector),
+                    pr_ref: String::new(),
+                });
+            }
+            Some(PostAction::PrReady {
+                target: current.to_path_buf(),
+                repo,
+                branch,
+                pr_ref: String::new(),
+            })
+        }
         ["run", "watch", ..] => Some(PostAction::ClearWatch {
             target: current.to_path_buf(),
         }),
@@ -616,17 +639,13 @@ fn handle_post_tool_with(payload: &JsonValue, cwd: &Path, now: u64, runner: &Cmd
                 &explicit_branch,
                 &source_ref,
                 "",
+                "",
                 true,
                 now,
                 runner,
             );
         }
         PostAction::PrCreate {
-            target,
-            repo,
-            branch: explicit_branch,
-        }
-        | PostAction::PrReady {
             target,
             repo,
             branch: explicit_branch,
@@ -638,12 +657,56 @@ fn handle_post_tool_with(payload: &JsonValue, cwd: &Path, now: u64, runner: &Cmd
                 &explicit_branch,
                 "",
                 &repo,
+                "",
+                false,
+                now,
+                runner,
+            );
+        }
+        PostAction::PrReady {
+            target,
+            repo,
+            branch: explicit_branch,
+            pr_ref,
+        } => {
+            record_watch(
+                payload,
+                cwd,
+                &target,
+                &explicit_branch,
+                "",
+                &repo,
+                &pr_ref,
                 false,
                 now,
                 runner,
             );
         }
     }
+}
+
+fn resolve_pr_view(root: &Path, pr_ref: &str, repo: &str, runner: &CmdRunner) -> (String, String) {
+    let mut args = vec!["pr", "view", pr_ref];
+    if !repo.is_empty() {
+        args.push("-R");
+        args.push(repo);
+    }
+    args.extend(["--json", "headRefName,headRefOid"]);
+    let Some(out) = runner("gh", &args, root) else {
+        return (String::new(), String::new());
+    };
+    let Ok(parsed) = parse_json(&out) else {
+        return (String::new(), String::new());
+    };
+    let branch = parsed
+        .get("headRefName")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let sha = parsed
+        .get("headRefOid")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    (String::from(branch), String::from(sha))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -654,6 +717,7 @@ fn record_watch(
     explicit_branch: &str,
     source_ref: &str,
     repo: &str,
+    pr_ref: &str,
     require_pr: bool,
     now: u64,
     runner: &CmdRunner,
@@ -667,7 +731,22 @@ fn record_watch(
     let Some(target_dirs) = git_dirs(&target_root) else {
         return;
     };
-    let (branch, sha) = resolve_branch_and_sha(&target_root, explicit_branch, source_ref);
+    let (pr_branch, pr_sha) = if pr_ref.is_empty() {
+        (String::new(), String::new())
+    } else {
+        resolve_pr_view(&target_root, pr_ref, repo, runner)
+    };
+    let eff_branch = if pr_branch.is_empty() {
+        explicit_branch
+    } else {
+        &pr_branch
+    };
+    let (branch, resolved_sha) = resolve_branch_and_sha(&target_root, eff_branch, source_ref);
+    let sha = if pr_sha.is_empty() {
+        resolved_sha
+    } else {
+        pr_sha
+    };
     if branch.is_empty() || MAIN_BRANCHES.contains(&branch.as_str()) || sha.is_empty() {
         return;
     }
@@ -848,6 +927,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn detects_push_pr_create_pr_ready_and_clear_triggers() {
         let cwd = Path::new("/tmp");
         assert_eq!(detect_action("echo hi", cwd), None);
@@ -910,6 +990,25 @@ mod tests {
                 target: PathBuf::from("/tmp"),
                 repo: String::from("org/r"),
                 branch: String::from("feat/c"),
+                pr_ref: String::new(),
+            })
+        );
+        assert_eq!(
+            detect_action("gh pr ready 42", cwd),
+            Some(PostAction::PrReady {
+                target: PathBuf::from("/tmp"),
+                repo: String::new(),
+                branch: String::new(),
+                pr_ref: String::from("42"),
+            })
+        );
+        assert_eq!(
+            detect_action("gh pr ready feat/d", cwd),
+            Some(PostAction::PrReady {
+                target: PathBuf::from("/tmp"),
+                repo: String::new(),
+                branch: String::from("feat/d"),
+                pr_ref: String::new(),
             })
         );
         assert_eq!(
@@ -1386,6 +1485,52 @@ mod tests {
             ),
         ]);
         handle_post_tool_with(&claude_err, &repo, 4001, &pr_open);
+
+        let pr_ready_42 = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("Bash")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("command"),
+                    JsonValue::Str(String::from("gh pr ready 42 -R org/r")),
+                )]),
+            ),
+            (
+                String::from("session_id"),
+                JsonValue::Str(String::from("s-pr42")),
+            ),
+        ]);
+        let pr_view_ok = |_prog: &str, _args: &[&str], _cwd: &Path| {
+            Some(String::from(
+                "{\"headRefName\":\"feat/pr42\",\"headRefOid\":\"1111222233334444\"}",
+            ))
+        };
+        let pr_view_bad = |_prog: &str, _args: &[&str], _cwd: &Path| Some(String::from("{bad"));
+        let pr_view_none = |_prog: &str, _args: &[&str], _cwd: &Path| None;
+        let pr_ready_42_no_repo = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("Bash")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("command"),
+                    JsonValue::Str(String::from("gh pr ready 42")),
+                )]),
+            ),
+            (
+                String::from("session_id"),
+                JsonValue::Str(String::from("s-pr42-local")),
+            ),
+        ]);
+        handle_post_tool_with(&pr_ready_42, &repo, 4001, &pr_view_ok);
+        handle_post_tool_with(&pr_ready_42_no_repo, &repo, 4001, &pr_view_ok);
+        handle_post_tool_with(&pr_ready_42, &repo, 4002, &pr_view_bad);
+        handle_post_tool_with(&pr_ready_42, &repo, 4003, &pr_view_none);
 
         let _ = fs::write(repo.join(".ratchet-ignore"), "");
         handle_post_tool_with(&pr_with_repo, &repo, 4001, &pr_open);

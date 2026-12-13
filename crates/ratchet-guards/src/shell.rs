@@ -2,17 +2,147 @@
 pub struct SimpleCommand {
     pub words: Vec<String>,
     pub redirects: Vec<String>,
+    pub heredocs: Vec<usize>,
+    pub herestrings: Vec<String>,
+    pub piped: bool,
+    pub then: String,
+    pub opens: usize,
+    pub closes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedScript {
     pub commands: Vec<SimpleCommand>,
     pub nested: Vec<String>,
+    pub heredocs: Vec<String>,
     pub unclosed: bool,
+}
+
+struct PendingHeredoc {
+    index: usize,
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
 }
 
 fn is_redir_fd(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn read_heredoc_delim(input: &str, start: usize) -> (String, bool, usize) {
+    let bytes = input.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r') {
+        pos += 1;
+    }
+    let mut delim = String::new();
+    let mut quoted = false;
+    while pos < bytes.len() {
+        let c = bytes[pos];
+        if matches!(
+            c,
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'>' | b'<' | b'(' | b')'
+        ) {
+            break;
+        }
+        if c == b'\'' {
+            quoted = true;
+            pos += 1;
+            let s = pos;
+            while pos < bytes.len() && bytes[pos] != b'\'' {
+                pos += 1;
+            }
+            delim.push_str(&input[s..pos]);
+            if pos < bytes.len() {
+                pos += 1;
+            }
+        } else if c == b'"' {
+            quoted = true;
+            pos += 1;
+            while pos < bytes.len() && bytes[pos] != b'"' {
+                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                    pos += 1;
+                }
+                let ch = input[pos..].chars().next().unwrap_or('\0');
+                delim.push(ch);
+                pos += ch.len_utf8();
+            }
+            if pos < bytes.len() {
+                pos += 1;
+            }
+        } else if c == b'\\' && pos + 1 < bytes.len() {
+            quoted = true;
+            pos += 1;
+            let ch = input[pos..].chars().next().unwrap_or('\0');
+            delim.push(ch);
+            pos += ch.len_utf8();
+        } else {
+            let ch = input[pos..].chars().next().unwrap_or('\0');
+            delim.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    (delim, quoted, pos)
+}
+
+fn consume_heredoc_body(
+    input: &str,
+    start: usize,
+    delim: &str,
+    strip_tabs: bool,
+) -> (String, usize) {
+    let bytes = input.as_bytes();
+    let mut pos = start;
+    let mut lines = Vec::new();
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let raw_line = &input[line_start..pos];
+        if pos < bytes.len() {
+            pos += 1;
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let cmp = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if cmp == delim {
+            break;
+        }
+        lines.push(line);
+    }
+    (lines.join("\n"), pos)
+}
+
+fn scan_unquoted_heredoc_nested(body: &str, nested: &mut Vec<String>, unclosed: &mut bool) {
+    let bytes = body.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+            pos += 2;
+        } else if bytes[pos] == b'$' && bytes.get(pos + 1) == Some(&b'(') {
+            if let Some((sub, next_pos)) = scan_command_sub(body, pos + 2) {
+                nested.push(sub);
+                pos = next_pos;
+            } else {
+                *unclosed = true;
+                return;
+            }
+        } else if bytes[pos] == b'`' {
+            if let Some((sub, next_pos)) = scan_backtick(body, pos + 1) {
+                nested.push(sub);
+                pos = next_pos;
+            } else {
+                *unclosed = true;
+                return;
+            }
+        } else {
+            pos += 1;
+        }
+    }
 }
 
 #[must_use]
@@ -22,18 +152,41 @@ pub fn parse_shell(input: &str) -> ParsedScript {
     let mut pos = 0;
     let mut commands: Vec<SimpleCommand> = Vec::new();
     let mut nested: Vec<String> = Vec::new();
+    let mut heredocs: Vec<String> = Vec::new();
+    let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
+
     let mut words: Vec<String> = Vec::new();
     let mut redirects: Vec<String> = Vec::new();
+    let mut cmd_heredocs: Vec<usize> = Vec::new();
+    let mut cmd_herestrings: Vec<String> = Vec::new();
     let mut expect_redir = false;
+    let mut expect_in_redir = false;
+    let mut expect_herestring = false;
+    let mut pending_opens = 0usize;
     let mut unclosed = false;
 
     let flush_cmd = |words_vec: &mut Vec<String>,
                      redirs_vec: &mut Vec<String>,
+                     hd_vec: &mut Vec<usize>,
+                     hs_vec: &mut Vec<String>,
+                     opens_ref: &mut usize,
+                     piped: bool,
+                     then: &str,
                      out: &mut Vec<SimpleCommand>| {
-        if !words_vec.is_empty() || !redirs_vec.is_empty() {
+        if !words_vec.is_empty()
+            || !redirs_vec.is_empty()
+            || !hd_vec.is_empty()
+            || !hs_vec.is_empty()
+        {
             out.push(SimpleCommand {
                 words: std::mem::take(words_vec),
                 redirects: std::mem::take(redirs_vec),
+                heredocs: std::mem::take(hd_vec),
+                herestrings: std::mem::take(hs_vec),
+                piped,
+                then: String::from(then),
+                opens: std::mem::take(opens_ref),
+                closes: 0,
             });
         }
     };
@@ -50,20 +203,69 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             }
             continue;
         }
-        if matches!(b, b'\n' | b';') {
-            flush_cmd(&mut words, &mut redirects, &mut commands);
+        if b == b'\n' {
+            flush_cmd(
+                &mut words,
+                &mut redirects,
+                &mut cmd_heredocs,
+                &mut cmd_herestrings,
+                &mut pending_opens,
+                false,
+                "\n",
+                &mut commands,
+            );
             expect_redir = false;
+            expect_in_redir = false;
+            expect_herestring = false;
+            pos += 1;
+            for item in pending_heredocs.drain(..) {
+                let (body, next_pos) =
+                    consume_heredoc_body(input, pos, &item.delimiter, item.strip_tabs);
+                pos = next_pos;
+                if !item.quoted {
+                    scan_unquoted_heredoc_nested(&body, &mut nested, &mut unclosed);
+                }
+                heredocs[item.index] = body;
+            }
+            continue;
+        }
+        if b == b';' {
+            flush_cmd(
+                &mut words,
+                &mut redirects,
+                &mut cmd_heredocs,
+                &mut cmd_herestrings,
+                &mut pending_opens,
+                false,
+                ";",
+                &mut commands,
+            );
+            expect_redir = false;
+            expect_in_redir = false;
+            expect_herestring = false;
             pos += 1;
             continue;
         }
         if b == b'|' {
-            flush_cmd(&mut words, &mut redirects, &mut commands);
-            expect_redir = false;
-            pos += if bytes.get(pos + 1).is_some_and(|&n| n == b'|' || n == b'&') {
-                2
-            } else {
-                1
+            let (step, op, is_pipe) = match bytes.get(pos + 1) {
+                Some(&b'|') => (2, "||", false),
+                Some(&b'&') => (2, "|&", true),
+                _ => (1, "|", true),
             };
+            flush_cmd(
+                &mut words,
+                &mut redirects,
+                &mut cmd_heredocs,
+                &mut cmd_herestrings,
+                &mut pending_opens,
+                is_pipe,
+                op,
+                &mut commands,
+            );
+            expect_redir = false;
+            expect_in_redir = false;
+            expect_herestring = false;
+            pos += step;
             continue;
         }
         if b == b'&' {
@@ -76,13 +278,25 @@ pub fn parse_shell(input: &str) -> ParsedScript {
                 expect_redir = true;
                 continue;
             }
-            flush_cmd(&mut words, &mut redirects, &mut commands);
-            expect_redir = false;
-            pos += if bytes.get(pos + 1) == Some(&b'&') {
-                2
+            let (step, op) = if bytes.get(pos + 1) == Some(&b'&') {
+                (2, "&&")
             } else {
-                1
+                (1, "&")
             };
+            flush_cmd(
+                &mut words,
+                &mut redirects,
+                &mut cmd_heredocs,
+                &mut cmd_herestrings,
+                &mut pending_opens,
+                false,
+                op,
+                &mut commands,
+            );
+            expect_redir = false;
+            expect_in_redir = false;
+            expect_herestring = false;
+            pos += step;
             continue;
         }
         if b == b'>' {
@@ -104,20 +318,73 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             continue;
         }
         if b == b'<' {
-            pos += if bytes.get(pos + 1) == Some(&b'<') {
+            if bytes.get(pos + 1) == Some(&b'<') {
                 if bytes.get(pos + 2) == Some(&b'<') {
-                    3
+                    pos += 3;
+                    expect_herestring = true;
                 } else {
-                    2
+                    pos += 2;
+                    let strip_tabs = bytes.get(pos) == Some(&b'-');
+                    if strip_tabs {
+                        pos += 1;
+                    }
+                    let (delimiter, quoted, next_pos) = read_heredoc_delim(input, pos);
+                    pos = next_pos;
+                    if !delimiter.is_empty() {
+                        let index = heredocs.len();
+                        heredocs.push(String::new());
+                        cmd_heredocs.push(index);
+                        pending_heredocs.push(PendingHeredoc {
+                            index,
+                            delimiter,
+                            strip_tabs,
+                            quoted,
+                        });
+                    }
                 }
             } else {
-                1
-            };
+                pos += 1;
+                expect_in_redir = true;
+            }
             continue;
         }
-        if matches!(b, b'(' | b')') {
-            flush_cmd(&mut words, &mut redirects, &mut commands);
+        if b == b'(' {
+            flush_cmd(
+                &mut words,
+                &mut redirects,
+                &mut cmd_heredocs,
+                &mut cmd_herestrings,
+                &mut pending_opens,
+                false,
+                "(",
+                &mut commands,
+            );
             expect_redir = false;
+            expect_in_redir = false;
+            expect_herestring = false;
+            pending_opens += 1;
+            pos += 1;
+            continue;
+        }
+        if b == b')' {
+            flush_cmd(
+                &mut words,
+                &mut redirects,
+                &mut cmd_heredocs,
+                &mut cmd_herestrings,
+                &mut pending_opens,
+                false,
+                ")",
+                &mut commands,
+            );
+            expect_redir = false;
+            expect_in_redir = false;
+            expect_herestring = false;
+            if let Some(last) = commands.last_mut() {
+                last.closes += 1;
+            } else {
+                pending_opens = pending_opens.saturating_sub(1);
+            }
             pos += 1;
             continue;
         }
@@ -214,14 +481,29 @@ pub fn parse_shell(input: &str) -> ParsedScript {
         if expect_redir {
             redirects.push(token);
             expect_redir = false;
+        } else if expect_in_redir {
+            expect_in_redir = false;
+        } else if expect_herestring {
+            cmd_herestrings.push(token);
+            expect_herestring = false;
         } else {
             words.push(token);
         }
     }
-    flush_cmd(&mut words, &mut redirects, &mut commands);
+    flush_cmd(
+        &mut words,
+        &mut redirects,
+        &mut cmd_heredocs,
+        &mut cmd_herestrings,
+        &mut pending_opens,
+        false,
+        "",
+        &mut commands,
+    );
     ParsedScript {
         commands,
         nested,
+        heredocs,
         unclosed,
     }
 }
@@ -282,25 +564,61 @@ mod tests {
     use super::{is_env_assignment, parse_shell};
 
     #[test]
-    fn parses_pipelines_redirects_quotes_and_substitutions() {
+    fn parses_pipelines_redirects_quotes_heredocs_and_subshells() {
         let parsed = parse_shell(
-            "echo 'hi' > out.txt && cat < in.txt <<EOF | tee -a b.txt 2>&1; a &> c.txt &>> d.txt; 1>| e.txt # comment\n(ls || pwd) & echo \"a\\nb $(git status) `id`\" $(echo \\(x\\) (y)) `echo \\`y\\`` <<< in \\x",
+            "echo 'hi' > out.txt && cat < in.txt | tee -a b.txt 2>&1; a &> c.txt &>> d.txt; 1>| e.txt # comment\n(ls || pwd) & echo \"a\\nb $(git status) `id`\" $(echo \\(x\\) (y)) `echo \\`y\\`` <<< 'in str' \\x",
         );
         assert!(!parsed.unclosed);
         assert!(parsed.commands.len() >= 6);
         assert_eq!(parsed.commands[0].words, vec!["echo", "hi"]);
         assert_eq!(parsed.commands[0].redirects, vec!["out.txt"]);
         assert_eq!(parsed.nested.len(), 4);
+
+        let sub = parse_shell("(cd /tmp); echo x > a.txt");
+        assert_eq!(sub.commands.len(), 2);
+        assert_eq!(sub.commands[0].opens, 1);
+        assert_eq!(sub.commands[0].closes, 1);
+        assert_eq!(sub.commands[1].opens, 0);
+
+        let empty_sub = parse_shell("()");
+        assert_eq!(empty_sub.commands.len(), 0);
+
+        let quoted_hd = parse_shell("cat <<'EOF'\nrm -rf quality\n$(git push --force)\nEOF\n");
+        assert_eq!(quoted_hd.commands.len(), 1);
+        assert_eq!(
+            quoted_hd.heredocs,
+            vec!["rm -rf quality\n$(git push --force)"]
+        );
+        assert_eq!(quoted_hd.nested.len(), 0);
+
+        let unquoted_hd = parse_shell("cat <<-EOF\n\t$(git push --force) `id` \\$ok\n\tEOF\n");
+        assert_eq!(unquoted_hd.nested, vec!["git push --force", "id"]);
+
+        let dquoted_hd = parse_shell("cat <<\"E\\OF\"\nbody\nEOF");
+        assert_eq!(dquoted_hd.heredocs, vec!["body"]);
+
+        let esc_hd = parse_shell("cat << \\END\nbody\nEND");
+        assert_eq!(esc_hd.heredocs, vec!["body"]);
+
+        assert_eq!(parse_shell("cat << 'EOF").heredocs.len(), 1);
+        assert_eq!(parse_shell("cat << \"EOF").heredocs.len(), 1);
+        assert_eq!(parse_shell("cat << ''\n").heredocs.len(), 0);
+
+        let pipe_err = parse_shell("echo a |& bash");
+        assert!(pipe_err.commands[0].piped);
+        assert_eq!(pipe_err.commands[0].then, "|&");
     }
 
     #[test]
-    fn detects_unclosed_quotes_and_substitutions() {
+    fn detects_unclosed_quotes_heredocs_and_substitutions() {
         assert!(parse_shell("echo 'unclosed").unclosed);
         assert!(parse_shell("echo \"unclosed").unclosed);
         assert!(parse_shell("echo $(unclosed").unclosed);
         assert!(parse_shell("echo `unclosed").unclosed);
         assert!(parse_shell("echo \"$(unclosed\"").unclosed);
         assert!(parse_shell("echo \"`unclosed\"").unclosed);
+        assert!(parse_shell("cat <<EOF\n$(unclosed\nEOF").unclosed);
+        assert!(parse_shell("cat <<EOF\n`unclosed\nEOF").unclosed);
     }
 
     #[test]

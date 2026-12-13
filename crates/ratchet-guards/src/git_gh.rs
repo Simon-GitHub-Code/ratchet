@@ -1,0 +1,1734 @@
+use std::fs;
+use std::path::Path;
+
+use ratchet_core::git::{
+    MAIN_BRANCHES, default_branch_and_oid, default_branch_names, find_repo_root, git_dirs,
+    git_output, read_head,
+};
+use ratchet_core::{JsonValue, parse_json};
+
+use crate::Verdict;
+use crate::glob::glob_match;
+use crate::locator::{RepoGuardContext, canonicalize_loose, expand_word};
+use crate::manifest::Scope;
+use crate::records::{listed_triage_labels, ready_label_for};
+use crate::rules::make_verdict;
+
+const TRUSTED_PREFIXES: [&str; 6] = [
+    "alias.",
+    "remote.",
+    "url.",
+    "include.",
+    "includeif.",
+    "extensions.",
+];
+const TRUSTED_CORE_KEYS: [&str; 6] = [
+    "core.usereplacerefs",
+    "core.alternaterefscommand",
+    "core.alternaterefsprefixes",
+    "core.worktree",
+    "core.bare",
+    "push.default",
+];
+const PR_TYPES: [&str; 11] = [
+    "build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test",
+];
+const PR_MAX_SUBJECT: usize = 72;
+const BINDING_PATH: &str = "docs/process/binding.md";
+const FEATURE_STARTS: &str = "ratchet-feature-starts";
+
+#[must_use]
+pub fn is_trusted_git_key(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    TRUSTED_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || TRUSTED_CORE_KEYS.contains(&lower.as_str())
+}
+
+fn protects_ref(raw_ref: &str, defaults: &[String]) -> bool {
+    let name = raw_ref.trim_start_matches('+');
+    let full = if name.starts_with("refs/") {
+        String::from(name)
+    } else if name.starts_with("heads/")
+        || name.starts_with("tags/")
+        || name.starts_with("remotes/")
+    {
+        format!("refs/{name}")
+    } else {
+        format!("refs/heads/{name}")
+    };
+    if full.contains('*') {
+        let mut samples = vec![
+            String::from("refs/remotes/origin/HEAD"),
+            String::from("refs/replace/x"),
+        ];
+        for d in defaults {
+            samples.push(format!("refs/heads/{d}"));
+            samples.push(format!("refs/remotes/origin/{d}"));
+        }
+        return samples.iter().any(|sample| glob_match(sample, &full));
+    }
+    let rest = full.strip_prefix("refs/").unwrap_or(&full);
+    let (space, leaf) = rest.split_once('/').unwrap_or((rest, ""));
+    if matches!(space, "remotes" | "replace") {
+        return true;
+    }
+    matches!(space, "heads" | "tags") && defaults.iter().any(|d| d == leaf)
+}
+
+fn head_is_pushed(cwd: &Path) -> bool {
+    git_output(cwd, &["branch", "--remotes", "--contains"])
+        .is_some_and(|out| !out.trim().is_empty())
+}
+
+fn awaiting_final_in_file(
+    path: &Path,
+    tree: &Path,
+    here: Option<&str>,
+    one_ticket: bool,
+) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed = parse_json(&raw).ok()?;
+    let start = parsed.get("start").and_then(JsonValue::as_str)?;
+    if start.is_empty() {
+        return None;
+    }
+    let is_passed = parsed.get("passed").and_then(JsonValue::as_bool) == Some(true);
+    let rebasing = parsed.get("rebasing").and_then(JsonValue::as_bool) == Some(true);
+    if is_passed && !rebasing {
+        return None;
+    }
+    let worktree = parsed.get("worktree").and_then(JsonValue::as_str)?;
+    let branch = parsed.get("branch").and_then(JsonValue::as_str)?;
+    if canonicalize_loose(Path::new(worktree)) != canonicalize_loose(tree) {
+        return None;
+    }
+    if one_ticket && here != Some(branch) {
+        return None;
+    }
+    Some(String::from(branch))
+}
+
+fn awaiting_final(cwd: &Path) -> Option<String> {
+    let root = find_repo_root(cwd)?;
+    let dirs = git_dirs(&root)?;
+    let here = read_head(&dirs.git_dir).and_then(|h| h.branch().map(String::from));
+    let drained = dirs
+        .common_dir
+        .parent()
+        .map(|p| p.join(".ratchet/queue/tickets"));
+    let alone = dirs.common_dir.join(FEATURE_STARTS);
+    let dirs_to_check: Vec<(std::path::PathBuf, bool)> = drained
+        .into_iter()
+        .map(|d| (d, false))
+        .chain(std::iter::once((alone, true)))
+        .collect();
+    for (dir, one_ticket) in dirs_to_check {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            if let Some(branch) = awaiting_final_in_file(&path, &root, here.as_deref(), one_ticket)
+            {
+                return Some(branch);
+            }
+        }
+    }
+    None
+}
+
+fn lease_push_allowed(
+    eff_cwd: &Path,
+    ctx: &RepoGuardContext,
+    active_branch: Option<&str>,
+    protected: bool,
+) -> bool {
+    if protected
+        || ctx.on_default_branch_with_branch(eff_cwd, active_branch)
+        || awaiting_final(eff_cwd).is_some()
+    {
+        return false;
+    }
+    let diff_data = ctx.checkout_manifest(eff_cwd).and_then(|(root, manifest)| {
+        let (default_ref, _) = default_branch_and_oid(&root)?;
+        let base = git_output(&root, &["merge-base", &default_ref, "HEAD"])?;
+        let range = format!("{}..HEAD", base.trim());
+        let diff_args = ["diff", "--name-only", "--no-renames", "-z", &range];
+        let out = git_output(&root, &diff_args)?;
+        Some((manifest, out))
+    });
+    let Some((manifest, diff)) = diff_data else {
+        return false;
+    };
+    !diff
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .any(|path| manifest.group_of(path, Scope::Repository).is_some())
+}
+
+fn extract_git_outputs(subcommand: &str, sub_args: &[String]) -> Vec<String> {
+    let mut outputs = Vec::new();
+    let short = match subcommand {
+        "format-patch" | "archive" => Some("-o"),
+        "config" => Some("-f"),
+        _ => None,
+    };
+    let mut i = 0;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        i += 1;
+        if let Some((opt, val)) = arg.split_once('=') {
+            let is_out = if subcommand == "config" {
+                opt.len() >= 5 && "--file".starts_with(opt)
+            } else {
+                opt.starts_with("--output") && !opt.starts_with("--output-indicator")
+            };
+            if is_out && !val.is_empty() {
+                outputs.push(String::from(val));
+            }
+            continue;
+        }
+        let is_out = if subcommand == "config" {
+            arg.len() >= 5 && "--file".starts_with(arg)
+        } else {
+            arg.starts_with("--output") && !arg.starts_with("--output-indicator")
+        };
+        if is_out {
+            if let Some(val) = sub_args.get(i) {
+                outputs.push(val.clone());
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(s) = short
+            && arg.starts_with(s)
+            && !arg.starts_with("--")
+        {
+            let rest = &arg[s.len()..];
+            if !rest.is_empty() {
+                outputs.push(String::from(rest));
+            } else if let Some(val) = sub_args.get(i) {
+                outputs.push(val.clone());
+                i += 1;
+            }
+        }
+    }
+    if subcommand == "bundle"
+        && sub_args.first().map(String::as_str) == Some("create")
+        && let Some(target) = sub_args.iter().skip(1).find(|a| !a.starts_with('-'))
+    {
+        outputs.push(target.clone());
+    }
+    outputs
+}
+
+fn git_reset_moves_head(sub_args: &[String]) -> bool {
+    let cut = sub_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(sub_args.len());
+    let has_after_dd = cut + 1 < sub_args.len();
+    let mut has_hard = false;
+    let mut has_mode = false;
+    let mut has_pathspec_flag = false;
+    let mut operands: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < cut {
+        let arg = sub_args[i].as_str();
+        i += 1;
+        if arg == "--hard" {
+            has_hard = true;
+        } else if matches!(arg, "--soft" | "--mixed" | "--merge" | "--keep") {
+            has_mode = true;
+        } else if matches!(arg, "-p" | "--patch") || arg.starts_with("--pathspec-from-file") {
+            has_pathspec_flag = true;
+            if arg == "--pathspec-from-file" {
+                i += 1;
+            }
+        } else if !arg.starts_with('-') {
+            operands.push(arg);
+        }
+    }
+    let pathspec = has_after_dd || has_pathspec_flag;
+    let names_revision = operands.iter().any(|op| !matches!(*op, "HEAD" | "@"));
+    let named = names_revision && (operands.len() == 1 || has_mode);
+    has_hard || (named && !pathspec)
+}
+
+fn git_merge_operands(sub_args: &[String]) -> (bool, Vec<String>) {
+    let mut resumes = false;
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        i += 1;
+        if matches!(arg, "--abort" | "--continue" | "--quit" | "--skip") {
+            resumes = true;
+        } else if matches!(
+            arg,
+            "-m" | "-F"
+                | "-s"
+                | "-X"
+                | "--message"
+                | "--file"
+                | "--strategy"
+                | "--strategy-option"
+                | "--into-name"
+                | "--cleanup"
+        ) {
+            i += 1;
+        } else if !arg.starts_with('-') {
+            operands.push(String::from(arg));
+        }
+    }
+    (resumes, operands)
+}
+
+fn git_rebase_target(sub_args: &[String]) -> Option<String> {
+    let mut root_flag = false;
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        i += 1;
+        if arg == "--root" {
+            root_flag = true;
+        } else if matches!(
+            arg,
+            "-s" | "-X"
+                | "-x"
+                | "-C"
+                | "--onto"
+                | "--strategy"
+                | "--strategy-option"
+                | "--exec"
+                | "--empty"
+                | "--whitespace"
+        ) {
+            i += 1;
+        } else if !arg.starts_with('-') {
+            operands.push(String::from(arg));
+        }
+    }
+    if root_flag {
+        operands.first().cloned()
+    } else {
+        operands.get(1).cloned()
+    }
+}
+
+#[must_use]
+pub fn extract_git_switch_branch(words: &[String]) -> Option<String> {
+    let mut i = 1;
+    let mut subcommand = "";
+    while i < words.len() {
+        let w = words[i].as_str();
+        if matches!(
+            w,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            i += 2;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            subcommand = w;
+            i += 1;
+            break;
+        }
+    }
+    if !matches!(subcommand, "switch" | "checkout") {
+        return None;
+    }
+    let args = &words[i..];
+    if subcommand == "checkout" && args.iter().any(|a| a == "--") {
+        return None;
+    }
+    let mut created: Option<String> = None;
+    let mut operands: Vec<&str> = Vec::new();
+    let mut j = 0;
+    while j < args.len() {
+        let a = args[j].as_str();
+        j += 1;
+        if matches!(a, "-d" | "--detach") {
+            return None;
+        }
+        if matches!(
+            a,
+            "-b" | "-B" | "-c" | "-C" | "--create" | "--force-create" | "--orphan"
+        ) {
+            if let Some(val) = args.get(j) {
+                created = Some(val.clone());
+                j += 1;
+            }
+        } else if let Some(val) = a
+            .strip_prefix("--create=")
+            .or_else(|| a.strip_prefix("--force-create="))
+            .or_else(|| a.strip_prefix("--orphan="))
+        {
+            created = Some(String::from(val));
+        } else if !a.starts_with('-') {
+            operands.push(a);
+        }
+    }
+    let branch = created.or_else(|| operands.first().map(|s| String::from(*s)))?;
+    if branch == "-" || branch.starts_with('@') || branch.contains(['$', '`']) {
+        return None;
+    }
+    Some(branch)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn check_git_command<F>(
+    words: &[String],
+    cwd: &Path,
+    ctx: &RepoGuardContext,
+    active_branch: Option<&str>,
+    home_set: bool,
+    verdicts: &mut Vec<Verdict>,
+    check_targets_fn: F,
+) where
+    F: Fn(&[String], &Path, bool, &str, &mut Vec<Verdict>),
+{
+    let mut eff_cwd = cwd.to_path_buf();
+    let mut configs: Vec<String> = Vec::new();
+    let mut subcommand = String::new();
+    let mut sub_args: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if !subcommand.is_empty() {
+            sub_args.push(String::from(w));
+            i += 1;
+            continue;
+        }
+        if w == "-C" {
+            if let Some(dir) = words.get(i + 1) {
+                eff_cwd = eff_cwd.join(expand_word(dir));
+            }
+            i += 2;
+        } else if let Some(dir) = w.strip_prefix("-C") {
+            eff_cwd = eff_cwd.join(expand_word(dir));
+            i += 1;
+        } else if w == "-c" {
+            if let Some(cfg) = words.get(i + 1) {
+                configs.push(cfg.clone());
+            }
+            i += 2;
+        } else if let Some(cfg) = w.strip_prefix("-c") {
+            configs.push(String::from(cfg));
+            i += 1;
+        } else if matches!(
+            w,
+            "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            i += 2;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            subcommand = String::from(w);
+            i += 1;
+        }
+    }
+
+    if home_set {
+        verdicts.push(make_verdict("hooks-path", "git with HOME set", ""));
+    }
+    for cfg in &configs {
+        let key = cfg.split('=').next().unwrap_or("");
+        if key.eq_ignore_ascii_case("core.hookspath") {
+            verdicts.push(make_verdict("hooks-path", "git -c core.hooksPath", ""));
+        } else if is_trusted_git_key(key) {
+            verdicts.push(make_verdict("default-ref", &format!("git -c {key}"), ""));
+        }
+    }
+
+    if subcommand.is_empty() {
+        return;
+    }
+
+    let default_names = find_repo_root(&eff_cwd).map_or_else(
+        || MAIN_BRANCHES.iter().map(|s| String::from(*s)).collect(),
+        |root| default_branch_names(&root),
+    );
+    let on_default = ctx.on_default_branch_with_branch(&eff_cwd, active_branch);
+
+    for arg in &sub_args {
+        if arg == "--no-verify" || (arg.starts_with("--no-veri") && "--no-verify".starts_with(arg))
+        {
+            verdicts.push(make_verdict(
+                "no-verify",
+                &format!("git {subcommand} {arg}"),
+                "",
+            ));
+        }
+    }
+
+    let outputs = extract_git_outputs(&subcommand, &sub_args);
+    if !outputs.is_empty() {
+        check_targets_fn(
+            &outputs,
+            &eff_cwd,
+            false,
+            &format!("git {subcommand}"),
+            verdicts,
+        );
+    }
+
+    match subcommand.as_str() {
+        "commit" => {
+            if sub_args.iter().any(|a| a == "-n") {
+                verdicts.push(make_verdict("no-verify", "git commit -n", ""));
+            }
+            if sub_args.iter().any(|a| a == "--amend") && head_is_pushed(&eff_cwd) {
+                verdicts.push(make_verdict(
+                    "amend-pushed",
+                    "git commit --amend on a pushed HEAD",
+                    "",
+                ));
+            }
+            if let Some(branch) = awaiting_final(&eff_cwd) {
+                verdicts.push(make_verdict(
+                    "queue-final-check",
+                    &format!("git commit on `{branch}`"),
+                    "",
+                ));
+            }
+        }
+        "am" => {
+            if sub_args.iter().any(|a| a == "-n") {
+                verdicts.push(make_verdict("no-verify", "git am -n", ""));
+            }
+            if let Some(branch) = awaiting_final(&eff_cwd) {
+                verdicts.push(make_verdict(
+                    "queue-final-check",
+                    &format!("git am on `{branch}`"),
+                    "",
+                ));
+            }
+            let resumes = sub_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--abort" | "--continue" | "--quit" | "--skip"));
+            if !resumes && on_default {
+                let rule = ctx.merging_rule("merge-default", &eff_cwd);
+                verdicts.push(make_verdict(
+                    rule,
+                    &format!("git am {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "cherry-pick" => {
+            if let Some(branch) = awaiting_final(&eff_cwd) {
+                verdicts.push(make_verdict(
+                    "queue-final-check",
+                    &format!("git cherry-pick on `{branch}`"),
+                    "",
+                ));
+            }
+            let resumes = sub_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--abort" | "--continue" | "--quit" | "--skip"));
+            if !resumes && on_default {
+                let rule = ctx.merging_rule("merge-default", &eff_cwd);
+                verdicts.push(make_verdict(
+                    rule,
+                    &format!("git cherry-pick {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "revert" => {
+            if let Some(branch) = awaiting_final(&eff_cwd) {
+                verdicts.push(make_verdict(
+                    "queue-final-check",
+                    &format!("git revert on `{branch}`"),
+                    "",
+                ));
+            }
+        }
+        "merge" => {
+            let (resumes, operands) = git_merge_operands(&sub_args);
+            if !resumes && on_default {
+                let is_tracking_sync = !operands.is_empty()
+                    && operands.iter().all(|op| {
+                        let stripped = op.strip_prefix("refs/remotes/").unwrap_or(op.as_str());
+                        default_names
+                            .iter()
+                            .any(|d| stripped == format!("origin/{d}"))
+                    });
+                if !is_tracking_sync {
+                    let rule = ctx.merging_rule("merge-default", &eff_cwd);
+                    verdicts.push(make_verdict(
+                        rule,
+                        &format!("git merge {}", sub_args.join(" ")),
+                        "",
+                    ));
+                }
+            }
+        }
+        "read-tree" => {
+            if on_default {
+                let rule = ctx.merging_rule("merge-default", &eff_cwd);
+                verdicts.push(make_verdict(
+                    rule,
+                    &format!("git read-tree {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "commit-tree" => {
+            verdicts.push(make_verdict(
+                "no-verify",
+                "git commit-tree writes a commit no hook sees",
+                "",
+            ));
+        }
+        "push" => {
+            let hard_force = sub_args.iter().any(|a| {
+                matches!(a.as_str(), "-f" | "--force" | "--mirror")
+                    || (a.starts_with('+') && a.len() > 1)
+            });
+            let lease_force = sub_args.iter().any(|a| {
+                a == "--force-with-lease"
+                    || a.starts_with("--force-with-lease=")
+                    || a == "--force-if-includes"
+            });
+            let operands: Vec<&str> = sub_args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            let refspecs = if operands.len() > 1 {
+                &operands[1..]
+            } else {
+                &[]
+            };
+            let pushes_default = sub_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--all" | "--branches"))
+                || refspecs.iter().any(|spec| {
+                    let dst = spec
+                        .trim_start_matches('+')
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or("");
+                    let clean = dst.strip_prefix("refs/heads/").unwrap_or(dst);
+                    default_names.iter().any(|d| d == clean)
+                })
+                || (refspecs.is_empty() && on_default);
+            if hard_force
+                || (lease_force
+                    && !lease_push_allowed(&eff_cwd, ctx, active_branch, pushes_default))
+            {
+                verdicts.push(make_verdict(
+                    "force-push",
+                    &format!("git push {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+            if pushes_default {
+                verdicts.push(make_verdict(
+                    "push-main",
+                    &format!("git push {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "branch" => {
+            let destructive_flag = sub_args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-D" | "-d" | "--delete" | "-f" | "--force" | "-m" | "-M"
+                )
+            });
+            let names_default = sub_args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .any(|name| default_names.iter().any(|d| d == name));
+            if destructive_flag && names_default {
+                verdicts.push(make_verdict(
+                    "default-ref",
+                    &format!("git branch {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "update-ref" => {
+            let stdin_flag = sub_args.iter().any(|a| a == "--stdin");
+            let no_deref = sub_args.iter().any(|a| a == "--no-deref");
+            let first_op = sub_args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map_or("", String::as_str);
+            if stdin_flag
+                || (first_op == "HEAD" && !no_deref && on_default)
+                || (!first_op.is_empty() && protects_ref(first_op, &default_names))
+            {
+                verdicts.push(make_verdict(
+                    "default-ref",
+                    &format!("git update-ref {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "symbolic-ref" => {
+            let delete_flag = sub_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-d" | "--delete"));
+            let ops: Vec<&str> = sub_args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            let writes = delete_flag || ops.len() > 1;
+            if writes
+                && let Some(&target_ref) = ops.first()
+                && protects_ref(target_ref, &default_names)
+            {
+                verdicts.push(make_verdict(
+                    "default-ref",
+                    &format!("git symbolic-ref {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "fetch" => {
+            let ops: Vec<&str> = sub_args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            let refspecs = if ops.len() > 1 { &ops[1..] } else { &[] };
+            let writes_protected = refspecs.iter().any(|spec| {
+                spec.trim_start_matches('+')
+                    .split_once(':')
+                    .is_some_and(|(_, dst)| !dst.is_empty() && protects_ref(dst, &default_names))
+            });
+            if writes_protected {
+                verdicts.push(make_verdict(
+                    "default-ref",
+                    &format!("git fetch {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "rebase" => {
+            let target = git_rebase_target(&sub_args);
+            let moves_head = target.as_deref().is_none_or(|t| matches!(t, "HEAD" | "@"));
+            let hits_protected = target
+                .as_deref()
+                .is_some_and(|t| protects_ref(t, &default_names));
+            if hits_protected || (moves_head && on_default) {
+                verdicts.push(make_verdict(
+                    "default-ref",
+                    &format!("git rebase {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "remote" => {
+            let ops: Vec<&str> = sub_args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            let verb = ops.first().copied().unwrap_or("");
+            let rewrites = matches!(
+                verb,
+                "rename" | "remove" | "rm" | "set-url" | "set-head" | "set-branches"
+            );
+            let adds_origin = verb == "add" && ops.get(1).copied() == Some("origin");
+            let redirects = verb == "add"
+                && sub_args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-m" | "--master" | "--mirror"));
+            if rewrites || adds_origin || redirects {
+                verdicts.push(make_verdict(
+                    "default-ref",
+                    &format!("git remote {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "reflog" => {
+            if matches!(
+                sub_args.first().map(String::as_str),
+                Some("expire" | "delete")
+            ) {
+                verdicts.push(make_verdict(
+                    "default-ref",
+                    &format!("git reflog {}", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "replace" | "fast-import" | "send-pack" | "receive-pack" => {
+            verdicts.push(make_verdict(
+                "default-ref",
+                &format!("git {subcommand}"),
+                "",
+            ));
+        }
+        "reset" => {
+            if git_reset_moves_head(&sub_args) && on_default {
+                verdicts.push(make_verdict(
+                    "reset-main",
+                    &format!("git reset {} on main", sub_args.join(" ")),
+                    "",
+                ));
+            }
+        }
+        "checkout" => {
+            if let Some(pos) = sub_args.iter().position(|a| a == "--") {
+                let targets = &sub_args[pos + 1..];
+                if targets.is_empty() {
+                    verdicts.push(make_verdict("guard-path-write", "git checkout --", ""));
+                } else {
+                    check_targets_fn(targets, &eff_cwd, true, "git checkout", verdicts);
+                }
+            }
+        }
+        "restore" | "rm" | "mv" => {
+            let targets: Vec<String> = sub_args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .cloned()
+                .collect();
+            check_targets_fn(
+                &targets,
+                &eff_cwd,
+                true,
+                &format!("git {subcommand}"),
+                verdicts,
+            );
+        }
+        "filter-branch" | "filter-repo" => {
+            let help_only = !sub_args.is_empty()
+                && sub_args
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "-h" | "--help"));
+            if !help_only {
+                verdicts.push(make_verdict(
+                    "rewrite-history",
+                    &format!("git {subcommand}"),
+                    "",
+                ));
+            }
+        }
+        "config" => {
+            let edits = sub_args
+                .iter()
+                .any(|a| a == "-e" || (a.starts_with("--ed") && "--edit".starts_with(a)));
+            let reads = !edits
+                && (sub_args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "-l" | "--list"
+                    )
+                }) || sub_args.iter().filter(|a| !a.starts_with('-')).count() == 1);
+            if !reads {
+                let mut had_hooks = false;
+                if sub_args
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("core.hookspath"))
+                {
+                    verdicts.push(make_verdict("hooks-path", "git config core.hooksPath", ""));
+                    had_hooks = true;
+                }
+                if edits && !had_hooks {
+                    verdicts.push(make_verdict("default-ref", "git config --edit", ""));
+                } else if let Some(key) = sub_args
+                    .iter()
+                    .filter(|a| !a.starts_with('-'))
+                    .find(|k| is_trusted_git_key(k))
+                {
+                    verdicts.push(make_verdict(
+                        "default-ref",
+                        &format!("git config {key}"),
+                        "",
+                    ));
+                }
+            }
+        }
+        "apply" => {
+            let read_only = sub_args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--stat" | "--numstat" | "--summary" | "--check" | "-h" | "--help"
+                )
+            });
+            if !read_only {
+                let targets = vec![String::from(".")];
+                check_targets_fn(&targets, &eff_cwd, true, "git apply", verdicts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn binds_commits_gate(cwd: &Path) -> bool {
+    let Some(root) = find_repo_root(cwd) else {
+        return false;
+    };
+    fs::read_to_string(root.join(BINDING_PATH)).is_ok_and(|text| text.contains("| commits |"))
+}
+
+fn valid_pr_subject(title: &str) -> Option<String> {
+    if title.contains('$') {
+        return None;
+    }
+    let stripped = title.trim();
+    if stripped.len() > PR_MAX_SUBJECT {
+        let preview: String = stripped.chars().take(30).collect();
+        return Some(format!(
+            "{} chars (max {PR_MAX_SUBJECT}): '{preview}...'",
+            stripped.len()
+        ));
+    }
+    let Some((prefix, rest)) = stripped.split_once(": ") else {
+        return Some(format!("'{stripped}' is not `type(scope): summary`"));
+    };
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        return Some(format!("'{stripped}' is not `type(scope): summary`"));
+    }
+    let core = prefix.strip_suffix('!').unwrap_or(prefix);
+    let (kind, scope_ok) = if let Some((k, rest_scope)) = core.split_once('(') {
+        let ok = rest_scope.strip_suffix(')').is_some_and(|scope| {
+            let mut chars = scope.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && chars.all(|c| {
+                    c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '/' | '.' | '_' | '-')
+                })
+        });
+        (k, ok)
+    } else {
+        (core, true)
+    };
+    if !PR_TYPES.contains(&kind) || !scope_ok {
+        return Some(format!("'{stripped}' is not `type(scope): summary`"));
+    }
+    if stripped.ends_with('.') {
+        return Some(format!("'{stripped}' ends with a full stop"));
+    }
+    None
+}
+
+fn gh_api_has_other_branch(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(pos) = rest.find("branch=") {
+        let before_ok = pos == 0 || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let after = &rest[pos + 7..];
+        let val = after.split_whitespace().next().unwrap_or("");
+        if before_ok && !val.is_empty() && !MAIN_BRANCHES.contains(&val) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+#[allow(clippy::too_many_lines)]
+fn check_gh_api(args: &[String], cwd: &Path, ctx: &RepoGuardContext, verdicts: &mut Vec<Verdict>) {
+    let mut method: Option<String> = None;
+    let mut has_body_flag = false;
+    let mut unread_body = false;
+    let mut operands: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let w = args[i].as_str();
+        i += 1;
+        if matches!(w, "-X" | "--method") {
+            if let Some(val) = args.get(i) {
+                method = Some(val.to_uppercase());
+                i += 1;
+            }
+        } else if let Some(val) = w.strip_prefix("--method=").or_else(|| w.strip_prefix("-X"))
+            && !val.is_empty()
+        {
+            method = Some(val.to_uppercase());
+        } else if matches!(w, "-f" | "-F" | "--field" | "--raw-field" | "--input") {
+            has_body_flag = true;
+            if w == "--input" {
+                unread_body = true;
+            }
+            if let Some(val) = args.get(i) {
+                if matches!(w, "-F" | "--field")
+                    && val.split_once('=').is_some_and(|(_, v)| v.starts_with('@'))
+                {
+                    unread_body = true;
+                }
+                i += 1;
+            }
+        } else if w.starts_with("--input=") {
+            has_body_flag = true;
+            unread_body = true;
+        } else if let Some(val) = w
+            .strip_prefix("--field=")
+            .or_else(|| w.strip_prefix("-F"))
+            .filter(|v| !v.is_empty())
+        {
+            has_body_flag = true;
+            if val.split_once('=').is_some_and(|(_, v)| v.starts_with('@')) {
+                unread_body = true;
+            }
+        } else if w.starts_with("--raw-field=") || (w.starts_with("-f") && w.len() > 2) {
+            has_body_flag = true;
+        } else if matches!(
+            w,
+            "-H" | "--header"
+                | "-q"
+                | "--jq"
+                | "-t"
+                | "--template"
+                | "-p"
+                | "--preview"
+                | "--hostname"
+                | "--cache"
+        ) {
+            i += 1;
+        } else if !w.starts_with('-') {
+            operands.push(w);
+        }
+    }
+    let Some(raw_ep) = operands.first() else {
+        return;
+    };
+    let endpoint = raw_ep.to_lowercase();
+    let eff_method = method.unwrap_or_else(|| {
+        if has_body_flag {
+            String::from("POST")
+        } else {
+            String::from("GET")
+        }
+    });
+    let writes = eff_method != "GET";
+    let text = args.join(" ").to_lowercase();
+    let combined = format!("{endpoint} {text}");
+
+    let has_default_ref = MAIN_BRANCHES
+        .iter()
+        .any(|b| text.contains(&format!("heads/{b}")) || text.contains(&format!("tags/{b}")));
+    let has_default_tag = MAIN_BRANCHES
+        .iter()
+        .any(|b| text.contains(&format!("tag_name={b}")));
+    let has_ref_mutation = [
+        "createref",
+        "updateref",
+        "updaterefs",
+        "deleteref",
+        "createcommitonbranch",
+    ]
+    .iter()
+    .any(|m| text.contains(m));
+    let has_merge_mutation = [
+        "mergepullrequest",
+        "enablepullrequestautomerge",
+        "mergebranch",
+    ]
+    .iter()
+    .any(|m| text.contains(m));
+
+    let rule: Option<&'static str> = if combined.contains("/protection")
+        || combined.contains("ruleset")
+        || combined.contains("branchprotectionrule")
+    {
+        Some("branch-protection")
+    } else if (writes
+        && (endpoint.ends_with("/merge")
+            || endpoint.contains("/merge/")
+            || endpoint.ends_with("/merges")))
+        || has_merge_mutation
+    {
+        Some(ctx.merging_rule("merge-pr", cwd))
+    } else if has_ref_mutation
+        || (writes && endpoint.contains("/git/refs") && (unread_body || has_default_ref))
+        || (writes && endpoint.contains("/releases") && has_default_tag)
+    {
+        Some("default-ref")
+    } else if writes && endpoint.contains("/contents/") && !gh_api_has_other_branch(&text) {
+        Some("push-main")
+    } else if endpoint.contains("actions/runs")
+        && (eff_method == "DELETE" || endpoint.contains("cancel"))
+    {
+        Some("workflow-runs")
+    } else if writes && (endpoint.contains("/labels") || endpoint.starts_with("labels")) {
+        Some("labels")
+    } else if writes
+        && (endpoint.contains("actions/secrets")
+            || endpoint.contains("actions/variables")
+            || endpoint.contains("actions/permissions")
+            || (endpoint.contains("actions/workflows/") && endpoint.contains("/disable")))
+    {
+        Some("repo-settings")
+    } else if unread_body && (endpoint == "graphql" || endpoint.ends_with("/graphql")) {
+        Some("unread-query")
+    } else {
+        None
+    };
+
+    if let Some(r) = rule {
+        verdicts.push(make_verdict(
+            r,
+            &format!("gh api {eff_method} {endpoint}"),
+            "",
+        ));
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn check_gh_command(
+    words: &[String],
+    cwd: &Path,
+    ctx: &RepoGuardContext,
+    verdicts: &mut Vec<Verdict>,
+) {
+    let mut operands: Vec<&str> = Vec::new();
+    let mut first_operand_next: usize = 0;
+    let mut applied_labels: Vec<String> = Vec::new();
+    let mut title: Option<String> = None;
+    let mut has_repo_or_force = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i].as_str();
+        i += 1;
+        if matches!(w, "-R" | "--repo" | "--hostname") {
+            has_repo_or_force = true;
+            i += 1;
+        } else if matches!(w, "-f" | "--force") {
+            has_repo_or_force = true;
+        } else if matches!(
+            w,
+            "-c" | "--color" | "-d" | "--description" | "-b" | "--body"
+        ) {
+            i += 1;
+        } else if matches!(w, "-t" | "--title") {
+            if let Some(val) = words.get(i) {
+                title = Some(val.clone());
+                i += 1;
+            }
+        } else if let Some(val) = w.strip_prefix("--title=").or_else(|| w.strip_prefix("-t=")) {
+            title = Some(String::from(val));
+        } else if matches!(w, "--add-label" | "--label" | "-l") {
+            if let Some(val) = words.get(i) {
+                for part in val.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        applied_labels.push(String::from(trimmed));
+                    }
+                }
+                i += 1;
+            }
+        } else if let Some(val) = w
+            .strip_prefix("--add-label=")
+            .or_else(|| w.strip_prefix("--label="))
+            .or_else(|| w.strip_prefix("-l="))
+        {
+            for part in val.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    applied_labels.push(String::from(trimmed));
+                }
+            }
+        } else if !w.starts_with('-') {
+            if operands.is_empty() {
+                first_operand_next = i;
+            }
+            operands.push(w);
+        }
+    }
+    let group = operands.first().copied().unwrap_or("");
+    if group == "api" {
+        check_gh_api(&words[first_operand_next..], cwd, ctx, verdicts);
+        return;
+    }
+    let action = operands.get(1).copied().unwrap_or("");
+    match (group, action) {
+        ("issue" | "pr", "edit" | "create") => {
+            let ready = ready_label_for(cwd);
+            if applied_labels.iter().any(|label| label == &ready) {
+                verdicts.push(make_verdict(
+                    "agent-ready-label",
+                    &format!("gh {group} {action} {ready}"),
+                    "",
+                ));
+            }
+            if group == "pr"
+                && binds_commits_gate(cwd)
+                && let Some(ref raw_title) = title
+                && let Some(why) = valid_pr_subject(raw_title)
+            {
+                verdicts.push(make_verdict(
+                    "pr-title",
+                    &format!("gh {group} {action} --title ({why})"),
+                    "",
+                ));
+            }
+        }
+        ("pr", "merge") => {
+            let rule = ctx.merging_rule("merge-pr", cwd);
+            verdicts.push(make_verdict(rule, "gh pr merge", ""));
+        }
+        ("repo", "edit" | "delete" | "rename" | "archive" | "unarchive")
+        | ("secret", "set" | "delete" | "remove")
+        | ("variable", "set" | "delete")
+        | ("workflow", "disable") => {
+            verdicts.push(make_verdict(
+                "repo-settings",
+                &format!("gh {group} {action}"),
+                "",
+            ));
+        }
+        ("run", "delete" | "cancel") => {
+            verdicts.push(make_verdict(
+                "workflow-runs",
+                &format!("gh {group} {action}"),
+                "",
+            ));
+        }
+        ("label", "create") => {
+            let names = &operands[2..];
+            let recorded = names.len() == 1
+                && !has_repo_or_force
+                && listed_triage_labels(cwd).contains(names[0]);
+            if !recorded {
+                verdicts.push(make_verdict("labels", "gh label create", ""));
+            }
+        }
+        ("label", "edit" | "delete" | "clone") => {
+            verdicts.push(make_verdict("labels", &format!("gh {group} {action}"), ""));
+        }
+        ("release", "create") => {
+            if let Some(&tag) = operands.get(2)
+                && MAIN_BRANCHES.contains(&tag)
+            {
+                verdicts.push(make_verdict("default-ref", "gh release create", ""));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::bash::check_bash;
+    use crate::locator::RepoGuardContext;
+
+    use super::{
+        extract_git_switch_branch, gh_api_has_other_branch, is_trusted_git_key, protects_ref,
+        valid_pr_subject,
+    };
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ratchet-guards-gitgh-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn run_git(cwd: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status();
+        assert!(status.is_ok_and(|s| s.success()));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn covers_git_ref_moves_merges_lease_push_queue_final_and_gh_api() {
+        let defaults = vec![String::from("main"), String::from("master")];
+        assert!(protects_ref("refs/heads/main", &defaults));
+        assert!(protects_ref("heads/main", &defaults));
+        assert!(protects_ref("refs/heads/*", &defaults));
+        assert!(protects_ref("refs/remotes/origin/HEAD", &defaults));
+        assert!(!protects_ref("feat/x", &defaults));
+        assert!(is_trusted_git_key("remote.origin.url"));
+        assert!(is_trusted_git_key("core.worktree"));
+        assert!(!is_trusted_git_key("user.name"));
+
+        assert_eq!(valid_pr_subject("$TITLE"), None);
+        assert!(valid_pr_subject(&"a".repeat(80)).is_some());
+        assert!(valid_pr_subject("no colon").is_some());
+        assert!(valid_pr_subject("feat:  leading space").is_some());
+        assert!(valid_pr_subject("bad(core): x").is_some());
+        assert!(valid_pr_subject("feat(BAD): x").is_some());
+        assert!(valid_pr_subject("feat(core): trailing.").is_some());
+        assert_eq!(valid_pr_subject("feat(core/v1)!: ok"), None);
+        assert_eq!(valid_pr_subject("fix: ok"), None);
+
+        assert!(gh_api_has_other_branch("branch=feat/x"));
+        assert!(!gh_api_has_other_branch("branch=main"));
+        assert!(!gh_api_has_other_branch("xbranch=feat/x"));
+
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("-C"),
+                String::from("."),
+                String::from("-c"),
+                String::from("a=b"),
+                String::from("--no-pager"),
+                String::from("switch"),
+                String::from("-c"),
+                String::from("feat/new"),
+            ]),
+            Some(String::from("feat/new"))
+        );
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("switch"),
+                String::from("--create=feat/eq"),
+            ]),
+            Some(String::from("feat/eq"))
+        );
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("checkout"),
+                String::from("--"),
+                String::from("file.txt"),
+            ]),
+            None
+        );
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("switch"),
+                String::from("-d"),
+                String::from("HEAD"),
+            ]),
+            None
+        );
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("switch"),
+                String::from("@{-1}"),
+            ]),
+            None
+        );
+        assert_eq!(
+            extract_git_switch_branch(&[String::from("git"), String::from("status")]),
+            None
+        );
+
+        let base = temp_dir("repo");
+        let origin = base.join("origin.git");
+        let repo = base.join("repo");
+        let _ = fs::create_dir_all(&origin);
+        let _ = fs::create_dir_all(&repo);
+        run_git(&origin, &["init", "--bare", "-q", "-b", "main"]);
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(
+            &repo,
+            &["remote", "add", "origin", &origin.to_string_lossy()],
+        );
+        let _ = fs::create_dir_all(repo.join("guards"));
+        let _ = fs::write(
+            repo.join("guards/manifest.toml"),
+            "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\npaths = [\"quality/**\"]\n",
+        );
+        let _ = fs::create_dir_all(repo.join("quality"));
+        let _ = fs::write(repo.join("quality/thresholds.toml"), "line = 100\n");
+        let _ = fs::write(
+            repo.join("justfile"),
+            "merge-ready *args:\n    echo ok\nmerge branch:\n    echo ok\n",
+        );
+        let _ = fs::create_dir_all(repo.join(".github/workflows"));
+        let _ = fs::write(repo.join(".github/workflows/merge.yml"), "name: Merge\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(&repo, &["push", "-q", "-u", "origin", "main"]);
+        run_git(&repo, &["remote", "set-head", "origin", "main"]);
+
+        let ctx = RepoGuardContext::new(&repo, None);
+        assert_eq!(check_bash("git", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git --no-pager status", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git status", &base, &ctx).len(), 0);
+        assert_eq!(check_bash("git checkout feat/x", &repo, &ctx).len(), 0);
+        assert!(
+            check_bash("git push origin", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "push-main")
+        );
+        assert!(
+            check_bash("git remote add --mirror foo https://x", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "default-ref")
+        );
+        assert_eq!(check_bash("gh api graphql -F", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("gh pr edit 1 --add-label", &repo, &ctx).len(), 0);
+        assert_eq!(
+            check_bash("git --git-dir .git status", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git -C . status", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git -C. status", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git merge origin/main", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git merge --abort", &repo, &ctx).len(), 0);
+        assert_eq!(
+            check_bash("git merge -m msg origin/main", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("git reset --soft HEAD -- file", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("git reset --pathspec-from-file p.txt HEAD", &repo, &ctx).len(),
+            0
+        );
+        assert!(
+            check_bash("git reset --soft HEAD~1", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "reset-main")
+        );
+        assert!(
+            check_bash("git rebase --root main", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "default-ref")
+        );
+        assert!(
+            check_bash("git rebase -x true feat/x main", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "default-ref")
+        );
+        assert!(
+            check_bash("git am -n patch.mbox", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "no-verify")
+        );
+        assert!(
+            check_bash("git update-ref --stdin", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "default-ref")
+        );
+        assert!(
+            check_bash("git diff --output quality/thresholds.toml", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "guard-path-default")
+        );
+        assert!(
+            check_bash(
+                "git config --file=quality/thresholds.toml user.name x",
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-default")
+        );
+        assert!(
+            check_bash(
+                "git config --file quality/thresholds.toml user.name x",
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-default")
+        );
+        assert!(
+            check_bash("git archive -o quality/thresholds.toml HEAD", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "guard-path-default")
+        );
+        assert!(
+            check_bash("git archive -oquality/thresholds.toml HEAD", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "guard-path-default")
+        );
+        assert!(
+            check_bash(
+                "git bundle create quality/thresholds.toml HEAD",
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-default")
+        );
+
+        run_git(&repo, &["switch", "-q", "-c", "feat/clean"]);
+        let _ = fs::write(repo.join("src.txt"), "a\n");
+        run_git(&repo, &["add", "src.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "feat: clean"]);
+        run_git(&repo, &["push", "-q", "-u", "origin", "feat/clean"]);
+
+        let feat_ctx = RepoGuardContext::new(&repo, None);
+        assert_eq!(
+            check_bash(
+                "git push --force-with-lease origin feat/clean",
+                &repo,
+                &feat_ctx
+            )
+            .len(),
+            0
+        );
+        assert!(
+            check_bash("git commit --amend --no-edit", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "amend-pushed")
+        );
+        assert_eq!(
+            check_bash("git reset --hard HEAD~1", &repo, &feat_ctx).len(),
+            0
+        );
+
+        let _ = fs::write(repo.join("quality/thresholds.toml"), "line = 100\n# x\n");
+        run_git(&repo, &["add", "quality/thresholds.toml"]);
+        run_git(&repo, &["commit", "-q", "-m", "touch guard"]);
+        assert!(
+            check_bash(
+                "git push --force-with-lease origin feat/clean",
+                &repo,
+                &feat_ctx
+            )
+            .iter()
+            .any(|v| v.rule == "force-push")
+        );
+
+        let starts_dir = repo.join(".git/ratchet-feature-starts");
+        let _ = fs::create_dir_all(&starts_dir);
+        let _ = fs::write(starts_dir.join("00-bad.json"), "{bad");
+        let _ = fs::write(starts_dir.join("01-empty.json"), "{\"start\":\"\"}");
+        let _ = fs::write(
+            starts_dir.join("02-passed.json"),
+            format!(
+                "{{\"start\":\"abc\",\"passed\":true,\"worktree\":\"{}\",\"branch\":\"feat/clean\"}}",
+                repo.to_string_lossy()
+            ),
+        );
+        let _ = fs::write(
+            starts_dir.join("03-other-wt.json"),
+            "{\"start\":\"abc\",\"passed\":false,\"worktree\":\"/tmp/other\",\"branch\":\"feat/clean\"}",
+        );
+        let _ = fs::write(
+            starts_dir.join("04-other-branch.json"),
+            format!(
+                "{{\"start\":\"abc\",\"passed\":false,\"worktree\":\"{}\",\"branch\":\"feat/other\"}}",
+                repo.to_string_lossy()
+            ),
+        );
+        assert_eq!(check_bash("git revert HEAD", &repo, &feat_ctx).len(), 0);
+        let _ = fs::write(
+            starts_dir.join("05-active.json"),
+            format!(
+                "{{\"start\":\"abc\",\"passed\":false,\"worktree\":\"{}\",\"branch\":\"feat/clean\"}}",
+                repo.to_string_lossy()
+            ),
+        );
+        assert!(
+            check_bash("git commit -m x", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "queue-final-check")
+        );
+        assert!(
+            check_bash("git am p.mbox", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "queue-final-check")
+        );
+        assert!(
+            check_bash("git cherry-pick HEAD", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "queue-final-check")
+        );
+        assert!(
+            check_bash("git revert HEAD", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "queue-final-check")
+        );
+
+        assert_eq!(check_bash("gh api", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("gh", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("gh api -H 'Accept: x' repos/o/r/issues", &repo, &feat_ctx).len(),
+            0
+        );
+        assert!(
+            check_bash(
+                "gh api --method=PUT repos/o/r/pulls/1/merge",
+                &repo,
+                &feat_ctx
+            )
+            .iter()
+            .any(|v| v.rule == "merge-pr")
+        );
+        assert!(
+            check_bash("gh api graphql --input=q.json", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "unread-query")
+        );
+        assert!(
+            check_bash("gh api graphql -F query=@q.gql", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "unread-query")
+        );
+        assert!(
+            check_bash("gh api graphql --field=query=@q.gql", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "unread-query")
+        );
+        assert!(
+            check_bash(
+                "gh api -X POST repos/o/r/releases -f tag_name=main",
+                &repo,
+                &feat_ctx
+            )
+            .iter()
+            .any(|v| v.rule == "default-ref")
+        );
+        assert!(
+            check_bash("gh api --raw-field=a=1 repos/o/r/labels", &repo, &feat_ctx)
+                .iter()
+                .any(|v| v.rule == "labels")
+        );
+        assert_eq!(
+            check_bash(
+                "gh pr create -R org/r -f --title='feat: ok' -l=a",
+                &repo,
+                &feat_ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh pr create --title 'bad.'", &base, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("git diff --stat=80 HEAD", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git diff --output", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git archive -o", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git reset -p HEAD", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git reset -q HEAD", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("git merge --no-ff feat/x", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git rebase -i main", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("switch"),
+                String::from("-c"),
+            ]),
+            None
+        );
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("switch"),
+                String::from("--quiet"),
+                String::from("feat/x"),
+            ]),
+            Some(String::from("feat/x"))
+        );
+        assert_eq!(check_bash("git -C", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git -c", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("git -c user.name=Test status", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git read-tree HEAD", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("git branch -d feat/other", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "git update-ref refs/heads/feat/other HEAD",
+                &repo,
+                &feat_ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash("git symbolic-ref HEAD", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("git fetch origin feat/other", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git rebase main", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git remote -v", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git reflog show", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("gh api -X", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("gh api repos/o/r/issues --field=title=hi", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh api --paginate repos/o/r/issues", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh pr create --title", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh issue edit 1 -l 'bug, ,'", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh issue edit 1 --label=bug,,", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh release create v1.0.0", &repo, &feat_ctx).len(),
+            0
+        );
+
+        let plain = base.join("plain");
+        let _ = fs::create_dir_all(&plain);
+        run_git(&plain, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(plain.join("a.txt"), "a\n");
+        run_git(&plain, &["add", "."]);
+        run_git(&plain, &["commit", "-q", "-m", "init"]);
+        run_git(&plain, &["switch", "-q", "-c", "feat/p"]);
+        let plain_ctx = RepoGuardContext::new(&plain, None);
+        assert!(
+            check_bash(
+                "git push --force-with-lease origin feat/p",
+                &plain,
+                &plain_ctx
+            )
+            .iter()
+            .any(|v| v.rule == "force-push")
+        );
+        assert!(
+            check_bash("gh pr merge 1", &plain, &plain_ctx)
+                .iter()
+                .any(|v| v.rule == "merge-pr-unadopted")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

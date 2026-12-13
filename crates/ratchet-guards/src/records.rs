@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::Path;
 
 use ratchet_core::JsonValue;
-use ratchet_core::git::MergeBaseFile;
+use ratchet_core::git::{MergeBaseFile, find_repo_root};
 
 const GLOSSARY: &str = "GLOSSARY.md";
 const CONTRACT_DIRS: [&str; 3] = [
@@ -13,6 +14,11 @@ const CONTRACT_DIRS: [&str; 3] = [
 const GROUND_TRUTH_PREFIX: &str = "tests/ground-truth/";
 const ADR_PREFIX: &str = "docs/adr/";
 const RECORD_PREFIXES: [&str; 2] = ["docs/incidents/", "docs/disputes/"];
+const READY_ROLE: &str = "ready-for-agent";
+const LABELS_RECORD: &str = "docs/agents/triage-labels.md";
+
+const LOOKALIKES_FROM: &str = "АВЕЅІЈКМНОРСТУХԚԜаеѕіјкорсухԁԛԝһӏΑΒΕΖΗΙΚΜΝΟΡΤΥΧαικνορυϲϳ";
+const LOOKALIKES_TO: &str = "ABESIJKMHOPCTYXQWaesijkopcyxdqwhlABEZHIKMNOPTYXaikvopucj";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchSection {
@@ -206,12 +212,64 @@ struct GlossaryDoc {
     entries: HashMap<String, GlossaryEntry>,
 }
 
+fn is_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{00AD}'
+    )
+}
+
 fn fold_term(name: &str) -> String {
-    let cleaned = name
+    let visible: String = name.chars().filter(|&c| !is_invisible_format(c)).collect();
+    let cleaned = visible
         .trim()
         .trim_matches(|c| matches!(c, '`' | '*' | '_' | ' '))
         .to_lowercase();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn map_lookalike(ch: char) -> char {
+    for (from, to) in LOOKALIKES_FROM.chars().zip(LOOKALIKES_TO.chars()) {
+        if ch == from {
+            return to;
+        }
+    }
+    ch
+}
+
+fn skeleton(name: &str) -> String {
+    let mapped: String = name.chars().map(map_lookalike).collect();
+    fold_term(&mapped)
+}
+
+fn detect_scripts(name: &str) -> Vec<&'static str> {
+    let mut has_latin = false;
+    let mut has_cyrillic = false;
+    let mut has_greek = false;
+    for ch in name.chars() {
+        if matches!(ch, 'A'..='Z' | 'a'..='z' | '\u{00C0}'..='\u{024F}') {
+            has_latin = true;
+        } else if matches!(ch, '\u{0400}'..='\u{052F}') {
+            has_cyrillic = true;
+        } else if matches!(ch, '\u{0370}'..='\u{03FF}') {
+            has_greek = true;
+        }
+    }
+    let mut out = Vec::new();
+    if has_latin {
+        out.push("Latin");
+    }
+    if has_cyrillic {
+        out.push("Cyrillic");
+    }
+    if has_greek {
+        out.push("Greek");
+    }
+    out
 }
 
 fn parse_term_line(line: &str) -> Option<String> {
@@ -341,8 +399,94 @@ fn parse_glossary(text: &str) -> Result<GlossaryDoc, String> {
     Ok(GlossaryDoc { outline, entries })
 }
 
+fn has_raw_html(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(&next) = bytes.get(i + 1)
+            && (next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_hidden_markup(line: &str) -> bool {
-    line.contains("```") || line.contains("~~~") || line.contains("<!--") || line.contains("-->")
+    line.contains("```")
+        || line.contains("~~~")
+        || line.contains("<!--")
+        || line.contains("-->")
+        || has_raw_html(line)
+}
+
+fn is_underline_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-'))
+}
+
+fn check_no_term_avoided(
+    term: &str,
+    items: &[String],
+    term_skeletons: &HashMap<String, String>,
+) -> Result<(), String> {
+    for item in items {
+        let skel = skeleton(item);
+        if let Some(existing) = term_skeletons.get(&skel) {
+            return Err(format!(
+                "it puts {item} under _Avoid_ for {term}, and {existing} is a term"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_new_glossary_entry(
+    entry: &GlossaryEntry,
+    new: &GlossaryDoc,
+    term_skeletons: &HashMap<String, String>,
+) -> Result<(), String> {
+    let scripts = detect_scripts(&entry.term);
+    if scripts.len() > 1 {
+        return Err(format!(
+            "the new term {} mixes {} letters",
+            entry.term,
+            scripts.join(" and ")
+        ));
+    }
+    if entry
+        .lines
+        .iter()
+        .chain(entry.avoid.iter())
+        .any(|line| has_hidden_markup(line))
+        || entry
+            .lines
+            .iter()
+            .skip(1)
+            .any(|line| is_underline_line(line))
+    {
+        return Err(format!(
+            "the new term {} holds hidden markup or a heading underline",
+            entry.term
+        ));
+    }
+    let entry_skel = skeleton(&entry.term);
+    for other in new.entries.values() {
+        if other.term != entry.term && skeleton(&other.term) == entry_skel {
+            return Err(format!(
+                "it adds the term {}, which reads as the term {}",
+                entry.term, other.term
+            ));
+        }
+        if other.avoid.iter().any(|item| skeleton(item) == entry_skel) {
+            return Err(format!(
+                "it adds the term {}, which {} lists under _Avoid_",
+                entry.term, other.term
+            ));
+        }
+    }
+    check_no_term_avoided(&entry.term, &entry.avoid, term_skeletons)
 }
 
 fn check_glossary_additive(before: Option<&str>, after: &str) -> Result<(), String> {
@@ -370,6 +514,11 @@ fn check_glossary_additive(before: Option<&str>, after: &str) -> Result<(), Stri
             gone.text
         ));
     }
+    let term_skeletons: HashMap<String, String> = new
+        .entries
+        .keys()
+        .map(|name| (skeleton(name), name.clone()))
+        .collect();
     for item in added {
         match item.kind {
             GlossaryItemKind::Loose => {
@@ -388,18 +537,9 @@ fn check_glossary_additive(before: Option<&str>, after: &str) -> Result<(), Stri
                 }
             }
             GlossaryItemKind::Entry => {
-                if let Some(entry) = new.entries.get(&item.text)
-                    && entry
-                        .lines
-                        .iter()
-                        .chain(entry.avoid.iter())
-                        .any(|line| has_hidden_markup(line))
-                {
-                    return Err(format!(
-                        "the new term {} holds a code fence or an HTML comment",
-                        entry.term
-                    ));
-                }
+                new.entries.get(&item.text).map_or(Ok(()), |entry| {
+                    check_new_glossary_entry(entry, &new, &term_skeletons)
+                })?;
             }
         }
     }
@@ -421,6 +561,19 @@ fn check_glossary_additive(before: Option<&str>, after: &str) -> Result<(), Stri
                 was.term
             ));
         }
+        let gained: Vec<String> = now
+            .avoid
+            .iter()
+            .filter(|item| !was.avoid.contains(item))
+            .cloned()
+            .collect();
+        if gained.iter().any(|item| has_hidden_markup(item)) {
+            return Err(format!(
+                "a new _Avoid_ item of {} holds hidden markup",
+                was.term
+            ));
+        }
+        check_no_term_avoided(&was.term, &gained, &term_skeletons)?;
     }
     Ok(())
 }
@@ -559,12 +712,171 @@ pub fn check_additions(
     ))
 }
 
+fn parse_table_cells(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(|c| String::from(c.trim().trim_matches('`').trim()))
+        .collect()
+}
+
+#[must_use]
+pub fn ready_label_for(cwd: &Path) -> String {
+    let Some(root) = find_repo_root(cwd) else {
+        return String::from(READY_ROLE);
+    };
+    let Ok(record) = fs::read_to_string(root.join(LABELS_RECORD)) else {
+        return String::from(READY_ROLE);
+    };
+    let mut role_col: Option<usize> = None;
+    let mut tracker_col: Option<usize> = None;
+    for line in record.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells = parse_table_cells(trimmed);
+        if role_col.is_none() {
+            for (idx, cell) in cells.iter().enumerate() {
+                let lower = cell.to_lowercase();
+                if lower == "label in mattpocock/skills" {
+                    role_col = Some(idx);
+                } else if lower == "label in our tracker" {
+                    tracker_col = Some(idx);
+                }
+            }
+            continue;
+        }
+        if let (Some(r), Some(t)) = (role_col, tracker_col)
+            && cells.get(r).map(String::as_str) == Some(READY_ROLE)
+            && let Some(label) = cells.get(t)
+            && !label.is_empty()
+        {
+            return label.clone();
+        }
+    }
+    String::from(READY_ROLE)
+}
+
+#[must_use]
+pub fn listed_triage_labels(cwd: &Path) -> HashSet<String> {
+    let mut labels = HashSet::new();
+    let Some(root) = find_repo_root(cwd) else {
+        return labels;
+    };
+    let Ok(record) = fs::read_to_string(root.join(LABELS_RECORD)) else {
+        return labels;
+    };
+    let mut tracker_col: Option<usize> = None;
+    for line in record.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells = parse_table_cells(trimmed);
+        if tracker_col.is_none() {
+            tracker_col = cells
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case("label in our tracker"));
+            continue;
+        }
+        if let Some(col) = tracker_col
+            && let Some(val) = cells.get(col)
+            && !val.is_empty()
+            && !val.chars().all(|c| matches!(c, '-' | ':' | ' '))
+        {
+            labels.insert(val.clone());
+        }
+    }
+    labels
+}
+
+#[must_use]
+pub fn is_local_ticket_path(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    if parts.len() < 4 {
+        return false;
+    }
+    let n = parts.len();
+    parts[n - 4] == ".scratch"
+        && parts[n - 2] == "issues"
+        && Path::new(&parts[n - 1])
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+#[must_use]
+pub fn extract_ticket_statuses(text: &str) -> HashSet<String> {
+    let mut found = HashSet::new();
+    for line in text.lines() {
+        let stripped = line.trim().trim_start_matches('*');
+        let lower = stripped.to_lowercase();
+        let Some(after_word) = lower.strip_prefix("status") else {
+            continue;
+        };
+        let rest_orig = &stripped[6..];
+        let trimmed_after = rest_orig.trim_start_matches(['*', ':']);
+        if trimmed_after.len() == rest_orig.len() && !after_word.starts_with([':', '*']) {
+            continue;
+        }
+        let value = trimmed_after.trim().trim_matches('`').trim();
+        if !value.is_empty() {
+            found.insert(String::from(value));
+        }
+    }
+    found
+}
+
+#[must_use]
+pub fn check_ticket_ready_edit(path: &Path, before: &str, after: &str) -> Option<String> {
+    let canonical = crate::locator::canonicalize_loose(path);
+    if !is_local_ticket_path(path) && !is_local_ticket_path(&canonical) {
+        return None;
+    }
+    let parent = canonical.parent().unwrap_or(path);
+    let label = ready_label_for(parent);
+    let before_statuses = extract_ticket_statuses(before);
+    let after_statuses = extract_ticket_statuses(after);
+    if after_statuses.contains(&label) && !before_statuses.contains(&label) {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ticket.md");
+        return Some(format!("{name} gets the status `{label}`"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use ratchet_core::JsonValue;
     use ratchet_core::git::MergeBaseFile;
 
-    use super::{check_additions, parse_patch_sections, patch_after, written_from_tool};
+    use super::{
+        check_additions, check_ticket_ready_edit, extract_ticket_statuses, is_local_ticket_path,
+        listed_triage_labels, parse_patch_sections, patch_after, ready_label_for,
+        written_from_tool,
+    };
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ratchet-guards-records-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
 
     #[test]
     fn patch_sections_and_application() {
@@ -684,7 +996,8 @@ mod tests {
     }
 
     #[test]
-    fn glossary_adr_record_and_contract_additivity() {
+    #[allow(clippy::too_many_lines)]
+    fn glossary_adr_record_contract_and_ticket_checks() {
         let base_glossary =
             "# Glossary\n\nIntro\n\n## Core\n\n**Client**:\nA buyer.\n_Avoid_: customer\n";
         let before_g = MergeBaseFile {
@@ -700,6 +1013,38 @@ mod tests {
         let good_bold_line = format!("{base_glossary}\n**Order**:\n**not-a-term\n");
         assert!(check_additions("GLOSSARY.md", &before_g, Some(&good_bold_line)).is_ok());
 
+        let bad_mixed = format!("{base_glossary}\n**\u{0421}lient**:\nCyrillic C fake.\n");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_mixed)).is_err());
+
+        let bad_greek = format!("{base_glossary}\n**\u{0391}lpha**:\nGreek A fake.\n");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_greek)).is_err());
+
+        let pure_cyr_base = "# Glossary\n\n## Core\n\n**AO**:\nLatin term.\n_Avoid_: customer\n";
+        let pure_cyr_before = MergeBaseFile {
+            text: Some(String::from(pure_cyr_base)),
+            siblings: vec![],
+        };
+        let bad_lookalike =
+            format!("{pure_cyr_base}\n**\u{0410}\u{041E}**:\nPure Cyrillic lookalike.\n");
+        assert!(check_additions("GLOSSARY.md", &pure_cyr_before, Some(&bad_lookalike)).is_err());
+
+        let ok_num = format!("{base_glossary}\n**Order-2**:\nAn order.\n");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&ok_num)).is_ok());
+
+        let bad_avoid_conflict = format!("{base_glossary}\n**Customer**:\nSneaky conflict.\n");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_avoid_conflict)).is_err());
+
+        let bad_avoid_existing =
+            base_glossary.replace("_Avoid_: customer", "_Avoid_: customer, Client");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_avoid_existing)).is_err());
+
+        let bad_avoid_html =
+            base_glossary.replace("_Avoid_: customer", "_Avoid_: customer, <script>");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_avoid_html)).is_err());
+
+        let bad_underline = format!("{base_glossary}\n**Order**:\n===\n");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_underline)).is_err());
+
         let bad_indent_avoid = format!("{base_glossary}\n  _Avoid_: x\n");
         assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_indent_avoid)).is_err());
 
@@ -709,7 +1054,7 @@ mod tests {
         let bad_drop_avoid = base_glossary.replace("_Avoid_: customer", "_Avoid_: user");
         assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_drop_avoid)).is_err());
 
-        let bad_dup = format!("{base_glossary}\n**client**:\nDup.\n");
+        let bad_dup = format!("{base_glossary}\n**cl\u{200B}\u{202A}\u{2060}ient**:\nDup.\n");
         assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_dup)).is_err());
 
         let bad_indent = format!("{base_glossary}\n  **Indented**:\nBad.\n");
@@ -793,5 +1138,48 @@ mod tests {
             .is_err()
         );
         assert!(check_additions("other/file.txt", &missing_g, Some("x")).is_err());
+
+        let base = temp_dir("tickets");
+        assert_eq!(ready_label_for(&base), "ready-for-agent");
+        assert!(listed_triage_labels(&base).is_empty());
+        let _ = fs::create_dir_all(base.join(".git"));
+        assert_eq!(ready_label_for(&base), "ready-for-agent");
+        assert!(listed_triage_labels(&base).is_empty());
+        let _ = fs::create_dir_all(base.join("docs/agents"));
+        let _ = fs::write(
+            base.join("docs/agents/triage-labels.md"),
+            "| Label in mattpocock/skills | Label in our tracker |\n| --- | --- |\n| `other` | `other` |\n",
+        );
+        assert_eq!(ready_label_for(&base), "ready-for-agent");
+        let _ = fs::write(
+            base.join("docs/agents/triage-labels.md"),
+            "Note\n| Label in mattpocock/skills | Label in our tracker |\n| --- | --- |\n| `ready-for-agent` | `agent-ready` |\n",
+        );
+        assert_eq!(ready_label_for(&base), "agent-ready");
+        assert!(listed_triage_labels(&base).contains("agent-ready"));
+        assert!(!is_local_ticket_path(Path::new("a/b.md")));
+        assert!(!is_local_ticket_path(&base.join("src/a.md")));
+        let ticket = base.join(".scratch/feat-a/issues/001.md");
+        assert!(is_local_ticket_path(&ticket));
+        assert!(
+            extract_ticket_statuses("Other line\nStatus: agent-ready\nStatus plain\nStatus: ``\n")
+                .contains("agent-ready")
+        );
+        assert!(
+            check_ticket_ready_edit(&ticket, "Status: draft\n", "Status: agent-ready\n").is_some()
+        );
+        assert!(
+            check_ticket_ready_edit(&ticket, "Status: agent-ready\n", "Status: agent-ready\n")
+                .is_none()
+        );
+        assert!(
+            check_ticket_ready_edit(
+                &base.join("README.md"),
+                "Status: draft",
+                "Status: agent-ready"
+            )
+            .is_none()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

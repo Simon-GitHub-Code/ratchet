@@ -1,5 +1,7 @@
 pub mod bash;
 pub mod ci_watch;
+pub mod events;
+pub mod git_gh;
 pub mod glob;
 pub mod locator;
 pub mod manifest;
@@ -12,16 +14,19 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ratchet_core::git::{find_repo_root, merge_base_file};
+use ratchet_core::git::{find_repo_root, git_dirs, merge_base_file, read_head};
 use ratchet_core::{JsonValue, parse_json};
 
 use crate::bash::{check_bash, is_trivial_noop};
 use crate::ci_watch::{handle_post_tool, handle_stop};
+use crate::events::{LOG_NAME, append_event};
 use crate::locator::{Hit, RepoGuardContext};
 use crate::manifest::{ATTESTATION_LOCK_GROUP, HOLDOUT_LOCK_GROUP, MANIFEST_GROUP, manifest_grown};
-use crate::records::{check_additions, parse_patch_sections, patch_after, written_from_tool};
+use crate::records::{
+    check_additions, check_ticket_ready_edit, parse_patch_sections, patch_after, written_from_tool,
+};
 use crate::rules::{make_verdict, strictest};
-use crate::session::session_message;
+use crate::session::session_message_for;
 
 pub const PROTOCOL_VERSION: u32 = 2;
 
@@ -355,10 +360,13 @@ fn evaluate_edit_hit(
         .unwrap_or(&hit.canonical)
         .to_string_lossy()
         .into_owned();
-    let before = merge_base_file(&root, &rel).unwrap_or(ratchet_core::git::MergeBaseFile {
-        text: None,
-        siblings: Vec::new(),
-    });
+    let Some(before) = merge_base_file(&root, &rel) else {
+        return Some(hit_verdict(
+            hit,
+            " This edit is not an addition: there is no merge base with the default branch to compare it with",
+            None,
+        ));
+    };
     match check_additions(&rel, &before, Some(&after_text)) {
         Ok(()) => None,
         Err(why) => Some(hit_verdict(
@@ -390,6 +398,14 @@ fn check_apply_patch(
         if let Some((rule, rel)) = ctx.is_acting_file(&path) {
             verdicts.push(make_verdict(rule, &rel, ""));
         }
+        let existing = fs::read_to_string(&path).ok();
+        let after_patch = patch_after(section, existing.as_deref());
+        if let Some(ref after_text) = after_patch
+            && let Some(detail) =
+                check_ticket_ready_edit(&path, existing.as_deref().unwrap_or(""), after_text)
+        {
+            verdicts.push(make_verdict("agent-ready-label", &detail, ""));
+        }
         let Some(hit) = ctx.classify(&path, destructive, None) else {
             continue;
         };
@@ -403,8 +419,8 @@ fn check_apply_patch(
             verdicts.push(hit_verdict(&hit, "", None));
             continue;
         }
-        let existing = fs::read_to_string(&hit.canonical).ok();
-        let after = patch_after(section, existing.as_deref());
+        let existing_canon = fs::read_to_string(&hit.canonical).ok();
+        let after = patch_after(section, existing_canon.as_deref());
         if let Some(v) = evaluate_edit_hit("apply_patch", after, &hit, ctx) {
             verdicts.push(v);
         }
@@ -413,6 +429,7 @@ fn check_apply_patch(
 }
 
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn evaluate_pre_tool(
     payload: &JsonValue,
     fallback_cwd: &Path,
@@ -503,6 +520,13 @@ pub fn evaluate_pre_tool(
     let mut verdicts = Vec::new();
     if let Some((rule, rel)) = ctx.is_acting_file(&path) {
         verdicts.push(make_verdict(rule, &rel, ""));
+    }
+    let raw_existing = fs::read_to_string(&path).ok();
+    if let Some(after_text) = written_from_tool(mapped, &tool_input, raw_existing.as_deref())
+        && let Some(detail) =
+            check_ticket_ready_edit(&path, raw_existing.as_deref().unwrap_or(""), &after_text)
+    {
+        verdicts.push(make_verdict("agent-ready-label", &detail, ""));
     }
     if let Some(hit) = ctx.classify(&path, false, None)
         && (hit.group.is_locked()
@@ -613,6 +637,7 @@ fn render_stop(reason: Option<String>, format: RuntimeFormat) -> String {
 }
 
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn run_hook(
     event: HookEvent,
     stdin_text: &str,
@@ -640,6 +665,30 @@ pub fn run_hook(
                 Ok(val) => evaluate_pre_tool(val, fallback_cwd, plugin_root),
                 Err(err) => Some(make_verdict("unreadable", &err.to_string(), "")),
             };
+            if let Some(ref v) = verdict {
+                let log_cwd = parsed.as_ref().map_or_else(
+                    |_| fallback_cwd.to_path_buf(),
+                    |val| extract_root(val, fallback_cwd),
+                );
+                let tool_name = parsed.as_ref().ok().and_then(|val| {
+                    val.get("toolCall")
+                        .and_then(|c| c.get("name"))
+                        .or_else(|| val.get("tool_name"))
+                        .and_then(JsonValue::as_str)
+                });
+                if let Some(dirs) = find_repo_root(&log_cwd).and_then(|r| git_dirs(&r)) {
+                    let branch =
+                        read_head(&dirs.git_dir).and_then(|h| h.branch().map(String::from));
+                    let _ = append_event(
+                        &dirs.common_dir.join(LOG_NAME),
+                        v.decision.as_str(),
+                        tool_name,
+                        &v.rule,
+                        &v.message,
+                        branch.as_deref(),
+                    );
+                }
+            }
             render_pre_tool(verdict.as_ref(), effective_format)
         }
         HookEvent::PostToolUse => {
@@ -667,7 +716,8 @@ pub fn run_hook(
                 |_| fallback_cwd.to_path_buf(),
                 |v| extract_root(v, fallback_cwd),
             );
-            let banner = session_message(&cwd, plugin_root.as_deref());
+            let subagent = matches!(event, HookEvent::SubagentStart);
+            let banner = session_message_for(&cwd, plugin_root.as_deref(), subagent);
             match effective_format {
                 RuntimeFormat::V2 => Verdict::new(
                     Decision::Allow,
@@ -1453,6 +1503,72 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
             ),
             ""
         );
+
+        let _ = fs::create_dir_all(repo.join(".scratch/feat-a/issues"));
+        let _ = fs::write(
+            repo.join(".scratch/feat-a/issues/001.md"),
+            "# T1\n\nStatus: draft\n",
+        );
+        let ticket_edit = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\".scratch/feat-a/issues/001.md\",\"old_string\":\"Status: draft\",\"new_string\":\"Status: ready-for-agent\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &ticket_edit,
+                RuntimeFormat::Claude,
+                &repo,
+            )
+            .contains("[ratchet:agent-ready-label]")
+        );
+        let ticket_patch = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"patch\":\"*** Begin Patch\\n*** Update File: .scratch/feat-a/issues/001.md\\n@@\\n-Status: draft\\n+Status: ready-for-agent\\n*** End Patch\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &ticket_patch,
+                RuntimeFormat::Codex,
+                &repo,
+            )
+            .contains("[ratchet:agent-ready-label]")
+        );
+
+        assert!(
+            run_hook(HookEvent::PreToolUse, "{bad", RuntimeFormat::Claude, &base,)
+                .contains("[ratchet:unreadable]")
+        );
+
+        let orphan_repo = base.join("orphan-repo");
+        let _ = fs::create_dir_all(orphan_repo.join("guards"));
+        let _ = fs::create_dir_all(orphan_repo.join("tests/contracts"));
+        run_git(&orphan_repo, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(
+            orphan_repo.join("guards/manifest.toml"),
+            "[[group]]\nname = \"test-contracts\"\nreason = \"Additive.\"\nedit = \"append\"\npaths = [\"tests/contracts/**\"]\n",
+        );
+        let _ = fs::write(orphan_repo.join("tests/contracts/api.test"), "t1()\n");
+        run_git(&orphan_repo, &["add", "."]);
+        run_git(&orphan_repo, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &orphan_repo,
+            &["checkout", "-q", "--orphan", "unborn-branch"],
+        );
+        run_git(
+            &orphan_repo,
+            &["commit", "-q", "--allow-empty", "-m", "orphan"],
+        );
+        let orphan_cwd = orphan_repo.to_string_lossy().replace('\\', "\\\\");
+        let orphan_write = format!(
+            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"tests/contracts/api.test\",\"content\":\"t1()\\nt2()\\n\"}},\"cwd\":\"{orphan_cwd}\"}}"
+        );
+        let orphan_res = run_hook(
+            HookEvent::PreToolUse,
+            &orphan_write,
+            RuntimeFormat::Claude,
+            &orphan_repo,
+        );
+        assert!(orphan_res.contains("no merge base"));
 
         let _ = fs::remove_dir_all(&base);
     }

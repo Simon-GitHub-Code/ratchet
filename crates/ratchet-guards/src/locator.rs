@@ -1,15 +1,22 @@
+use std::collections::{HashMap, VecDeque};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use ratchet_core::git::{
-    default_branch_names, find_repo_root, git_dirs, read_committed_manifest, read_head,
+    HeadState, default_branch_and_oid, default_branch_names, find_repo_root, git_dirs, git_output,
+    read_committed_manifest, read_head,
 };
 
+use crate::glob::glob_match;
 use crate::manifest::{
     Group, HOLDOUT_LOCK_PATH, Manifest, Scope, attestation_lock_manifest, git_state_manifest,
     parse_holdout_lock, parse_manifest,
 };
+
+const MAX_SYMLINK_HOPS: usize = 40;
+const MERGE_JOB_PATH: &str = ".github/workflows/merge.yml";
 
 #[derive(Debug, Clone)]
 pub struct Hit {
@@ -18,25 +25,63 @@ pub struct Hit {
     pub canonical: PathBuf,
 }
 
+enum PathStep {
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn push_components_front(queue: &mut VecDeque<PathStep>, path: &Path) {
+    let mut items = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::RootDir => items.push(PathStep::Root),
+            Component::ParentDir => items.push(PathStep::Parent),
+            other => items.push(PathStep::Normal(other.as_os_str().to_os_string())),
+        }
+    }
+    for item in items.into_iter().rev() {
+        queue.push_front(item);
+    }
+}
+
 #[must_use]
 pub fn canonicalize_loose(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
-    let mut existing = path.to_path_buf();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
-            break;
-        };
-        suffix.push(name);
-        let _ = existing.pop();
+    let mut queue = VecDeque::new();
+    push_components_front(&mut queue, path);
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Root => {
+                resolved.clear();
+                resolved.push("/");
+            }
+            PathStep::Parent => {
+                let _ = resolved.pop();
+            }
+            PathStep::Normal(seg) => {
+                resolved.push(&seg);
+                if hops < MAX_SYMLINK_HOPS
+                    && let Ok(meta) = fs::symlink_metadata(&resolved)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = fs::read_link(&resolved)
+                {
+                    hops += 1;
+                    let _ = resolved.pop();
+                    if target.is_absolute() {
+                        resolved.clear();
+                    }
+                    push_components_front(&mut queue, &target);
+                }
+            }
+        }
     }
-    let mut base = fs::canonicalize(&existing).unwrap_or(existing);
-    for part in suffix.into_iter().rev() {
-        base.push(part);
-    }
-    normalize_lexical(&base)
+    normalize_lexical(&resolved)
 }
 
 #[must_use]
@@ -54,29 +99,167 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn expand_word_with_tmpdir(word: &str, tmpdir: Option<&str>) -> String {
-    let home = home_dir();
-    let expanded_tilde = if word == "~" {
+fn expand_vars_with<F>(input: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if bytes.get(i + 1) == Some(&b'{')
+                && let Some(rel_end) = input[i + 2..].find('}')
+            {
+                let name = &input[i + 2..i + 2 + rel_end];
+                if is_var_name(name)
+                    && let Some(val) = lookup(name)
+                {
+                    out.push_str(&val);
+                    i += 3 + rel_end;
+                    continue;
+                }
+            } else if bytes
+                .get(i + 1)
+                .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_')
+            {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let name = &input[start..end];
+                if let Some(val) = lookup(name) {
+                    out.push_str(&val);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn expand_tilde(word: &str, home: &Path) -> String {
+    if word == "~" {
         home.to_string_lossy().into_owned()
     } else if let Some(rest) = word.strip_prefix("~/") {
         format!("{}/{rest}", home.to_string_lossy())
     } else {
         String::from(word)
-    };
-    if let Some(dir) = tmpdir.filter(|s| !s.is_empty()) {
-        if let Some(rest) = expanded_tilde.strip_prefix("$TMPDIR/") {
-            return format!("{dir}/{rest}");
-        }
-        if expanded_tilde == "$TMPDIR" {
-            return String::from(dir);
-        }
     }
-    expanded_tilde
+}
+
+#[must_use]
+pub fn expand_word_with_vars<S: std::hash::BuildHasher>(
+    word: &str,
+    vars: &HashMap<String, String, S>,
+) -> String {
+    let home = vars.get("HOME").map_or_else(home_dir, PathBuf::from);
+    let tilde = expand_tilde(word, &home);
+    expand_vars_with(&tilde, |name| {
+        vars.get(name)
+            .cloned()
+            .or_else(|| env::var(name).ok().filter(|v| !v.is_empty()))
+    })
 }
 
 #[must_use]
 pub fn expand_word(word: &str) -> String {
-    expand_word_with_tmpdir(word, env::var("TMPDIR").ok().as_deref())
+    expand_word_with_vars(word, &HashMap::new())
+}
+
+#[must_use]
+pub fn has_glob_meta(word: &str) -> bool {
+    word.contains(['*', '?', '['])
+}
+
+fn walk_glob_segments(base: &Path, first: &str, rest: &[String], out: &mut Vec<PathBuf>) {
+    if !has_glob_meta(first) {
+        let next = base.join(first);
+        if let Some((next_first, next_rest)) = rest.split_first() {
+            if next.is_dir() {
+                walk_glob_segments(&next, next_first, next_rest, out);
+            }
+        } else if fs::symlink_metadata(&next).is_ok() {
+            out.push(next);
+        }
+        return;
+    }
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    let mut names: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            glob_match(&name, first)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    names.sort();
+    for entry_path in names {
+        if let Some((next_first, next_rest)) = rest.split_first() {
+            if entry_path.is_dir() {
+                walk_glob_segments(&entry_path, next_first, next_rest, out);
+            }
+        } else {
+            out.push(entry_path);
+        }
+    }
+}
+
+#[must_use]
+pub fn expand_globs(path: &Path) -> Vec<PathBuf> {
+    let mut base = PathBuf::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut seen_glob = false;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::RootDir => {
+                base.push("/");
+            }
+            Component::ParentDir if !seen_glob => {
+                let _ = base.pop();
+            }
+            other => {
+                let seg = other.as_os_str().to_string_lossy().into_owned();
+                if !seen_glob && !has_glob_meta(&seg) {
+                    base.push(&seg);
+                } else {
+                    seen_glob = true;
+                    rest.push(seg);
+                }
+            }
+        }
+    }
+    if base.as_os_str().is_empty() {
+        base.push(".");
+    }
+    let mut matches = Vec::new();
+    if let Some((first, tail)) = rest.split_first() {
+        walk_glob_segments(&base, first, tail, &mut matches);
+    }
+    if matches.is_empty() {
+        vec![path.to_path_buf()]
+    } else {
+        matches
+    }
 }
 
 #[must_use]
@@ -136,6 +319,27 @@ fn resolve_attestation_env(raw: Option<&str>) -> Option<PathBuf> {
         .map(|s| canonicalize_loose(Path::new(s)))
 }
 
+#[must_use]
+pub fn defines_just_recipe(justfile: &str, name: &str) -> bool {
+    for line in justfile.lines() {
+        if line.starts_with([' ', '\t', '#']) {
+            continue;
+        }
+        let trimmed = line.strip_prefix('@').unwrap_or(line);
+        let Some(after) = trimmed.strip_prefix(name) else {
+            continue;
+        };
+        let next = after.chars().next();
+        if matches!(next, Some(':' | ' ' | '\t'))
+            && after.contains(':')
+            && !after.trim_start().starts_with(":=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct RepoGuardContext {
     pub session_root: PathBuf,
@@ -169,6 +373,60 @@ impl RepoGuardContext {
         let root = find_repo_root(path)?;
         let manifest = load_manifest(&root)?;
         Some((root, manifest))
+    }
+
+    #[must_use]
+    pub fn default_file(&self, root: &Path, relative: &str) -> Option<String> {
+        let (default_ref, _) = default_branch_and_oid(root)?;
+        let spec = format!("{default_ref}:{relative}");
+        git_output(root, &["show", &spec])
+    }
+
+    #[must_use]
+    pub fn merging_rule(&self, rule: &'static str, cwd: &Path) -> &'static str {
+        let canonical = canonicalize_loose(cwd);
+        let adopted = self.checkout_manifest(&canonical).is_some_and(|(root, _)| {
+            self.default_file(&root, "justfile").is_some_and(|text| {
+                defines_just_recipe(&text, "merge-ready") && defines_just_recipe(&text, "merge")
+            })
+        });
+        if !adopted {
+            return match rule {
+                "merge-pr" => "merge-pr-unadopted",
+                "merge-default" => "merge-default-unadopted",
+                "sync-default" => "sync-default-unadopted",
+                other => other,
+            };
+        }
+        if matches!(rule, "merge-pr" | "merge-default") {
+            let has_job = find_repo_root(&canonical)
+                .and_then(|root| self.default_file(&root, MERGE_JOB_PATH))
+                .is_some();
+            if !has_job {
+                return if rule == "merge-pr" {
+                    "merge-pr-no-job"
+                } else {
+                    "merge-default-no-job"
+                };
+            }
+        }
+        rule
+    }
+
+    #[must_use]
+    pub fn could_hit(&self, word: &str, destructive: bool) -> bool {
+        let expanded = expand_word(word);
+        if expanded.is_empty() || expanded.starts_with(['/', '~']) {
+            return false;
+        }
+        let norm = normalize_lexical(Path::new(&expanded));
+        let clean: PathBuf = norm
+            .components()
+            .filter(|c| !matches!(c, Component::ParentDir))
+            .collect();
+        let rel = clean.to_string_lossy();
+        match_manifest(&self.session_manifest, &rel, destructive, Scope::Repository).is_some()
+            || match_manifest(&self.git_state, &rel, destructive, Scope::Repository).is_some()
     }
 
     #[must_use]
@@ -290,32 +548,58 @@ impl RepoGuardContext {
     }
 
     #[must_use]
-    pub fn lands_now(&self, path: &Path) -> bool {
+    pub fn lands_now_with_branch(
+        &self,
+        path: &Path,
+        active_branch: Option<&str>,
+        active_cwd: Option<&Path>,
+    ) -> bool {
         let canonical = canonicalize_loose(path);
         let Some(root) = find_repo_root(&canonical) else {
             return true;
         };
         let defaults = default_branch_names(&root);
-        let branch = git_dirs(&root)
-            .and_then(|dirs| read_head(&dirs.git_dir))
-            .and_then(|head| head.branch().map(String::from));
-        match branch {
-            Some(name) => defaults.iter().any(|d| d == &name),
-            None => false,
+        if let (Some(branch), Some(cwd)) = (active_branch, active_cwd)
+            && find_repo_root(&canonicalize_loose(cwd)).as_deref() == Some(root.as_path())
+        {
+            return defaults.iter().any(|d| d == branch);
+        }
+        let Some(head) = git_dirs(&root).and_then(|dirs| read_head(&dirs.git_dir)) else {
+            return true;
+        };
+        match head {
+            HeadState::Detached(_) => false,
+            HeadState::Symbolic(ref_name) => {
+                let name = ref_name.strip_prefix("refs/heads/").unwrap_or(&ref_name);
+                defaults.iter().any(|d| d == name)
+            }
         }
     }
 
     #[must_use]
-    pub fn on_default_branch(&self, cwd: &Path) -> bool {
+    pub fn lands_now(&self, path: &Path) -> bool {
+        self.lands_now_with_branch(path, None, None)
+    }
+
+    #[must_use]
+    pub fn on_default_branch_with_branch(&self, cwd: &Path, active_branch: Option<&str>) -> bool {
         let canonical = canonicalize_loose(cwd);
         let Some(root) = find_repo_root(&canonical) else {
             return false;
         };
         let defaults = default_branch_names(&root);
+        if let Some(branch) = active_branch {
+            return defaults.iter().any(|d| d == branch);
+        }
         git_dirs(&root)
             .and_then(|dirs| read_head(&dirs.git_dir))
             .and_then(|head| head.branch().map(String::from))
             .is_some_and(|name| defaults.iter().any(|d| d == &name))
+    }
+
+    #[must_use]
+    pub fn on_default_branch(&self, cwd: &Path) -> bool {
+        self.on_default_branch_with_branch(cwd, None)
     }
 
     #[must_use]
@@ -385,14 +669,16 @@ fn match_manifest<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        RepoGuardContext, canonicalize_loose, expand_word, expand_word_with_tmpdir, home_dir,
-        is_disposable_checkout, normalize_lexical, temp_roots_with,
+        RepoGuardContext, canonicalize_loose, defines_just_recipe, expand_globs, expand_word,
+        expand_word_with_vars, home_dir, is_disposable_checkout, normalize_lexical,
+        temp_roots_with,
     };
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -422,23 +708,36 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_expand_and_disposable_checks() {
+    #[allow(clippy::too_many_lines)]
+    fn canonicalize_expand_globs_and_disposable_checks() {
         assert_eq!(normalize_lexical(Path::new("./a/../b")), PathBuf::from("b"));
         assert_eq!(canonicalize_loose(Path::new("")), PathBuf::from(""));
+        assert_eq!(
+            canonicalize_loose(Path::new("./a/../nonexist-xyz")),
+            PathBuf::from("nonexist-xyz")
+        );
         let nonexist = Path::new("/tmp/ratchet-nonexistent-xyz/sub/file.txt");
         assert!(canonicalize_loose(nonexist).ends_with("sub/file.txt"));
         assert_ne!(expand_word("~"), "");
+        assert_ne!(expand_word("$HOME"), "$HOME");
         assert!(expand_word("~/foo").ends_with("/foo"));
         assert_eq!(expand_word("rel/path"), "rel/path");
+        let mut vars = HashMap::new();
+        vars.insert(String::from("TMPDIR"), String::from("/var/tmp"));
+        vars.insert(String::from("DIR"), String::from("quality"));
+        assert_eq!(expand_word_with_vars("$TMPDIR", &vars), "/var/tmp");
         assert_eq!(
-            expand_word_with_tmpdir("$TMPDIR", Some("/var/tmp")),
-            "/var/tmp"
-        );
-        assert_eq!(
-            expand_word_with_tmpdir("$TMPDIR/sub", Some("/var/tmp")),
+            expand_word_with_vars("${TMPDIR}/sub", &vars),
             "/var/tmp/sub"
         );
-        assert_eq!(expand_word_with_tmpdir("plain", Some("/var/tmp")), "plain");
+        assert_eq!(
+            expand_word_with_vars("$DIR/a.toml", &vars),
+            "quality/a.toml"
+        );
+        assert_eq!(
+            expand_word_with_vars("${}/$NO_SUCH_VAR_XYZ/$1", &vars),
+            "${}/$NO_SUCH_VAR_XYZ/$1"
+        );
         assert!(
             temp_roots_with(Some("/var/tmp"))
                 .iter()
@@ -453,8 +752,62 @@ mod tests {
         let manifest = "[[group]]\nname = \"ratchets\"\nreason = \"r\"\npaths = [\"quality/**\"]\n";
         let _ = fs::create_dir_all(repo.join("guards"));
         let _ = fs::write(repo.join("guards/manifest.toml"), manifest);
+        let _ = fs::create_dir_all(repo.join("quality"));
+        let _ = fs::write(repo.join("quality/thresholds.toml"), "line = 100\n");
+        let _ = fs::write(
+            repo.join("justfile"),
+            "# comment\n  indented\nx := 1\n@merge-ready *args:\n    echo ok\nmerge branch:\n    echo ok\n",
+        );
         run_git(&repo, &["add", "."]);
         run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        #[cfg(unix)]
+        {
+            let _ =
+                std::os::unix::fs::symlink("quality/new_guard.toml", repo.join("dangling_guard"));
+            let _ = std::os::unix::fs::symlink(
+                repo.join("quality/abs_new.toml"),
+                repo.join("abs_dangling"),
+            );
+            assert!(
+                canonicalize_loose(&repo.join("dangling_guard"))
+                    .ends_with("quality/new_guard.toml")
+            );
+            assert!(
+                canonicalize_loose(&repo.join("abs_dangling")).ends_with("quality/abs_new.toml")
+            );
+        }
+
+        let globbed = expand_globs(&repo.join("q*/thresholds.toml"));
+        assert_eq!(globbed.len(), 1);
+        assert!(globbed[0].ends_with("quality/thresholds.toml"));
+        let _ = fs::create_dir_all(repo.join("quality/sub"));
+        let _ = fs::write(repo.join("quality/sub/deep.toml"), "x = 1\n");
+        let deep_glob = expand_globs(&repo.join("q*/sub/*.toml"));
+        assert_eq!(deep_glob.len(), 1);
+        assert_eq!(
+            expand_globs(&repo.join("q*/thresholds.toml/*.toml")),
+            vec![repo.join("q*/thresholds.toml/*.toml")]
+        );
+        assert_eq!(
+            expand_globs(&repo.join("q*/missing.toml")),
+            vec![repo.join("q*/missing.toml")]
+        );
+        let mixed_glob = expand_globs(&repo.join("quality/*/*.toml"));
+        assert_eq!(mixed_glob.len(), 1);
+        assert!(mixed_glob[0].ends_with("quality/sub/deep.toml"));
+        assert_eq!(
+            expand_globs(Path::new("/tmp/no-such-glob-root-xyz/*.toml")).len(),
+            1
+        );
+        assert_eq!(expand_globs(Path::new("./nonexist_glob_*.rs")).len(), 1);
+        assert_eq!(expand_globs(&repo.join("plain.txt")).len(), 1);
+        assert_eq!(expand_globs(&repo.join("no_match_*/x.txt")).len(), 1);
+        assert_eq!(expand_globs(Path::new("nonexist_glob_*.rs")).len(), 1);
+        assert_eq!(expand_globs(&repo.join("../repo/quality/*.toml")).len(), 1);
+        assert!(defines_just_recipe("merge-ready:\n", "merge-ready"));
+        assert!(!defines_just_recipe("merge-ready := 1\n", "merge-ready"));
+
         run_git(
             &repo,
             &[
@@ -479,12 +832,39 @@ mod tests {
 
         let ctx = RepoGuardContext::new(&repo, Some(PathBuf::from("/opt/plugin")));
         assert!(ctx.on_default_branch(&repo));
+        assert!(ctx.on_default_branch_with_branch(&wt, Some("main")));
         assert!(!ctx.on_default_branch(Path::new("/")));
         assert!(ctx.lands_now(&repo.join("quality/thresholds.toml")));
         assert!(!ctx.lands_now(&wt.join("quality/thresholds.toml")));
+        assert!(ctx.lands_now_with_branch(
+            &wt.join("quality/thresholds.toml"),
+            Some("main"),
+            Some(&wt),
+        ));
+        assert!(ctx.could_hit("quality/thresholds.toml", false));
+        assert!(!ctx.could_hit("/abs/path", false));
+        assert!(!ctx.could_hit("src/app.py", false));
+        assert_eq!(ctx.merging_rule("merge-pr", &repo), "merge-pr-no-job");
+        assert_eq!(
+            ctx.merging_rule("merge-default", &repo),
+            "merge-default-no-job"
+        );
+        assert_eq!(ctx.merging_rule("sync-default", &repo), "sync-default");
+
+        let _ = fs::create_dir_all(repo.join(".github/workflows"));
+        let _ = fs::write(repo.join(".github/workflows/merge.yml"), "name: Merge\n");
+        run_git(&repo, &["add", ".github/workflows/merge.yml"]);
+        run_git(&repo, &["commit", "-q", "-m", "add merge job"]);
+        assert_eq!(ctx.merging_rule("merge-pr", &repo), "merge-pr");
+
         run_git(&wt, &["checkout", "-q", "--detach", "HEAD"]);
         assert!(!ctx.lands_now(&wt.join("quality/thresholds.toml")));
         assert!(ctx.lands_now(Path::new("/tmp/no-repo-here-abc")));
+
+        let broken_head = base.join("broken-head");
+        let _ = fs::create_dir_all(broken_head.join(".git"));
+        assert!(ctx.lands_now(&broken_head.join("quality/thresholds.toml")));
+
         assert!(
             ctx.classify(&repo.join("quality/thresholds.toml"), false, None)
                 .is_some()
@@ -546,6 +926,19 @@ mod tests {
         run_git(&plain_repo, &["commit", "-q", "-m", "init"]);
         assert!(ctx.checkout_manifest(&plain_repo).is_none());
         assert_eq!(
+            ctx.merging_rule("merge-pr", &plain_repo),
+            "merge-pr-unadopted"
+        );
+        assert_eq!(
+            ctx.merging_rule("merge-default", &plain_repo),
+            "merge-default-unadopted"
+        );
+        assert_eq!(
+            ctx.merging_rule("sync-default", &plain_repo),
+            "sync-default-unadopted"
+        );
+        assert_eq!(ctx.merging_rule("other", &plain_repo), "other");
+        assert_eq!(
             ctx.is_acting_file(&repo.join(".github/workflows/ci.yml"))
                 .map(|(r, _)| r),
             Some("workflow-write")
@@ -564,6 +957,7 @@ mod tests {
                 .map(|(r, _)| r),
             Some("instructions-write")
         );
+        assert_eq!(ctx.is_acting_file(&repo), None);
         assert_eq!(ctx.is_acting_file(&repo.join("src/app.py")), None);
 
         let _ = fs::remove_dir_all(&base);
