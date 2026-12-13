@@ -616,6 +616,9 @@ pub fn run_conformance(root: &Path) -> ConformanceReport {
 
     check_agent_instructions(root, is_full_binding, &mut findings);
     let ratchet_cfg = check_ratchet_config(root, &mut findings);
+    if let Some(cfg) = &ratchet_cfg {
+        check_ratchet_config_parity(cfg, justfile_text.as_deref(), &tracked, &mut findings);
+    }
     if let Some(binding) = &binding_text {
         check_binding(
             root,
@@ -769,6 +772,62 @@ fn check_ratchet_config(
                 err.to_string(),
             ));
             None
+        }
+    }
+}
+
+fn check_ratchet_config_parity(
+    cfg: &RatchetConfig,
+    justfile: Option<&str>,
+    tracked: &[String],
+    findings: &mut Vec<ConformanceFinding>,
+) {
+    for gate in &cfg.gates {
+        if gate.command.trim_start().starts_with('#') {
+            findings.push(ConformanceFinding::new(
+                "ratchet_config",
+                CONFIG_FILENAME,
+                format!(
+                    "gate '{}' command starts with '#' and runs as a bash comment no-op",
+                    gate.name
+                ),
+            ));
+        }
+    }
+    if let Some(jf) = justfile {
+        let vars = parse_justfile_vars(jf);
+        let declared: BTreeSet<&str> = cfg.gates.iter().map(|g| g.name.as_str()).collect();
+        for tier_var in ["tier0_gates", "tier1_gates", "tier2_gates"] {
+            if let Some(val) = vars.get(tier_var) {
+                for gate_name in val.split_whitespace() {
+                    if !declared.contains(gate_name) {
+                        findings.push(ConformanceFinding::new(
+                            "ratchet_config",
+                            CONFIG_FILENAME,
+                            format!(
+                                "justfile {tier_var} declares gate '{gate_name}', which is missing from {CONFIG_FILENAME} [[gate]]"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for part in &cfg.architecture.parts {
+        for pat in &part.paths {
+            let matched = tracked.iter().any(|path| {
+                glob_matches(pat, path) || (pat.ends_with('/') && path.starts_with(pat.as_str()))
+            });
+            if !matched {
+                findings.push(ConformanceFinding::new(
+                    "architecture",
+                    CONFIG_FILENAME,
+                    format!(
+                        "architecture part '{}' path glob '{pat}' matches zero files in the repository",
+                        part.name
+                    ),
+                ));
+            }
         }
     }
 }
@@ -3763,5 +3822,115 @@ jobs:
             "a:\n    ratchet timed 30 -- timeout 5 cmd\nb:\n    $RATCHET_BIN timed 30 -- timeout 5 cmd\n",
         );
         assert_eq!(safe_timeouts.len(), 0);
+    }
+
+    #[test]
+    fn conformance_checks_ratchet_toml_justfile_tier_parity_comment_commands_and_arch_globs() {
+        let dir = temp_dir("ratchet-toml-parity");
+        write(&dir, "AGENTS.md", "load `ratchet:method`\n");
+        write(&dir, "src/domain/model.rs", "pub struct Model;\n");
+        write(
+            &dir,
+            "justfile",
+            concat!(
+                "tier0_gates := \"lint types\"\n",
+                "tier1_gates := \"test security\"\n",
+                "tier2_gates := \"fuzz\"\n",
+                "lint:\n    echo ok\n",
+                "types:\n    echo ok\n",
+                "test:\n    echo ok\n",
+                "security:\n    echo ok\n",
+                "fuzz:\n    echo ok\n",
+            ),
+        );
+        write(
+            &dir,
+            "ratchet.toml",
+            concat!(
+                "[project]\nname = \"demo\"\nschema_version = 1\n\n",
+                "[architecture]\nlayers = [\"domain\", \"ghost\"]\n",
+                "[[architecture.part]]\nname = \"domain\"\npaths = [\"src/domain/**\"]\nlayer = \"domain\"\n",
+                "[[architecture.part]]\nname = \"ghost\"\npaths = [\"src/missing/**\"]\nlayer = \"ghost\"\n\n",
+                "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"#!/usr/bin/env bash && echo hi\"\n",
+                "[[gate]]\nname = \"test\"\ntier = \"1\"\ncommand = \"cargo test\"\n\n",
+                "[[guard]]\nname = \"g\"\npaths = [\"guards/**\"]\nmode = \"immutable\"\n",
+            ),
+        );
+        write(
+            &dir,
+            "quality/bites.toml",
+            concat!(
+                "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+                "[[bite]]\ngate = \"test\"\nname = \"b2\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+            ),
+        );
+
+        let report = run_conformance(&dir);
+        assert!(!report.is_green());
+        assert!(report.findings.iter().any(|f| {
+            f.path == "ratchet.toml"
+                && f.problem.contains("tier0_gates")
+                && f.problem.contains("types")
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.path == "ratchet.toml"
+                && f.problem.contains("tier1_gates")
+                && f.problem.contains("security")
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.path == "ratchet.toml"
+                && f.problem.contains("tier2_gates")
+                && f.problem.contains("fuzz")
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.path == "ratchet.toml"
+                && f.problem.contains("gate 'lint'")
+                && f.problem.contains("starts with '#'")
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.path == "ratchet.toml"
+                && f.problem.contains("ghost")
+                && f.problem.contains("src/missing/**")
+                && f.problem.contains("matches zero files")
+        }));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| { f.path == "ratchet.toml" && f.problem.contains("src/domain/**") })
+        );
+
+        write(&dir, "src/missing/file.rs", "pub fn x() {}\n");
+        write(
+            &dir,
+            "ratchet.toml",
+            concat!(
+                "[project]\nname = \"demo\"\nschema_version = 1\n\n",
+                "[architecture]\nlayers = [\"domain\", \"ghost\"]\n",
+                "[[architecture.part]]\nname = \"domain\"\npaths = [\"src/domain/\"]\nlayer = \"domain\"\n",
+                "[[architecture.part]]\nname = \"ghost\"\npaths = [\"src/missing/**\"]\nlayer = \"ghost\"\n\n",
+                "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"just lint\"\n",
+                "[[gate]]\nname = \"types\"\ntier = \"0\"\ncommand = \"just types\"\n",
+                "[[gate]]\nname = \"test\"\ntier = \"1\"\ncommand = \"just test\"\n",
+                "[[gate]]\nname = \"security\"\ntier = \"1\"\ncommand = \"just security\"\n",
+                "[[gate]]\nname = \"fuzz\"\ntier = \"2\"\ncommand = \"just fuzz\"\n\n",
+                "[[guard]]\nname = \"g\"\npaths = [\"guards/**\"]\nmode = \"immutable\"\n",
+            ),
+        );
+        write(
+            &dir,
+            "quality/bites.toml",
+            concat!(
+                "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+                "[[bite]]\ngate = \"types\"\nname = \"b2\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+                "[[bite]]\ngate = \"test\"\nname = \"b3\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+                "[[bite]]\ngate = \"security\"\nname = \"b4\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+                "[[bite]]\ngate = \"fuzz\"\nname = \"b5\"\nexpect = \"err\"\nwrite = { path = \"x\", content = \"y\" }\n",
+            ),
+        );
+        let clean = run_conformance(&dir);
+        assert!(clean.is_green(), "{}", clean.format_text());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

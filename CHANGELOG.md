@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.4
+
+Patch release fixing live fleet reliability, guard, daemon, migration, telemetry, and `ratchet bite` defects surfaced across `factory-new` and `factory-old` `v1.0.x` repositories.
+
+Upgrade from `1.0.3` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Guard protection for the cached binary directory (`crates/ratchet-guards/src/manifest.rs`).** Adds `~/.ratchet/bin` and `~/.ratchet/bin/**` to `PLUGIN_HOME_PATTERNS` so `PreToolUse` denies writes to the executable cache that `hooks/ratchet-hook.sh` runs before `PATH`.
+- **Race-free stale and legacy report lock recovery (`crates/ratchet-core/src/ci_ops.rs`).** Acquires report locks atomically via `hard_link` and reclaims 0-byte legacy `flock` files and dead-PID locks inside a `.reclaim` critical section instead of spinning for 300 seconds. Also records stamped timing entries for `alone()` CI jobs when `--report` is set.
+- **Sound `justfile` migration and anti-tautology audits (`crates/ratchet-core/src/{migrate,runner,conformance}.rs`).** Emits `just <recipe>` when a recipe uses a shebang, heredoc, line continuation, or multiline shell control flow so `ratchet migrate` never produces bash comment no-ops. `ratchet audit` errors on `#`-prefixed gate commands, excludes built-in plugin gates from missing-bite warnings, and warns on test-only mutations and generic `expect = "FAIL"` bites. `ratchet conformance` cross-checks `ratchet.toml` against `justfile` tier gates and `[architecture]` path globs.
+- **Idle-clean `ratchetd`, sound cache invalidation, and stale PID cleanup (`crates/ratchet-core/src/{daemon,workspace}.rs`, `crates/ratchet-cli/src/daemon_cli.rs`).** Replaces the 200 Hz non-blocking accept loop with blocking `accept()`, adds `.gitignore`-aware single-pass workspace scanning with adaptive idle backoff and post-prewarm snapshotting, hashes `justfile` and `ratchet.toml` into gate cache keys, emits telemetry and `prewarm_failures` counts for daemon runs, and removes stale `ratchetd.pid` on `ratchet daemon stop`.
+- **Unified fleet health, `doctor`, telemetry, and `plugin-pin` (`crates/ratchet-core/src/{fleet,tui,telemetry,runner}.rs`, `crates/ratchet-cli/src/{lib,help,pipeline_cmd}.rs`).** Recognizes `~/.ratchet/bin/<ver>` and `pinned == installed` in `ratchet fleet`, ignores live `ratchetd.pid` while flagging stale daemon and report locks, stamps `"at"`, `"run"`, and `"tree"` onto `.ratchet/timing.jsonl` and `.ratchet/bite-timing.jsonl`, wires `--root`, `--repair-pins`, and cross-repo safe `--prune-pins` in `ratchet doctor`, honors `--report` on direct `ratchet check`, merges `.ratchet/telemetry.jsonl` into `fleet` and `tui`, and stops `plugin-pin` from falling back to `cwd`.
+- **Hardened `ratchet bite` sandbox and `--changed` selection (`crates/ratchet-core/src/runner.rs`).** Supports `args` and `reads` on `[[bite]]` entries, exports `RATCHET_BITING=1` and `CARGO_TARGET_DIR`, skips sockets/FIFOs and symlinks `node_modules`/`.venv` into an initialized git sandbox, and narrows `ratchet bite --changed` to bites affected by changed files.
+- **Extended `ratchet ci gate-cache` and trigger re-evaluation (`crates/ratchet-core/src/{pipeline/gate_cache,triggers,runner}.rs`, `crates/ratchet-cli/src/ci_cmd.rs`).** Adds `--tool`, `--required-output`, `--write-ok`, and `@rust-workspace`/`@ts-check` input macros to `ci gate-cache`, re-surfaces `declined` `life:deployed` events when deploy files change after the decline date, fires `code:user-interface` when a UI file and E2E suite coexist, and reports un-ratcheted coverage headroom in `ratchet status`.
+
 ## 1.0.3
 
 Patch release eliminating the TCP listen-backlog `ECONNRESET` race during `ratchet ci with-service --graceful` + `ratchet quality load-smoke --until-stopped`.

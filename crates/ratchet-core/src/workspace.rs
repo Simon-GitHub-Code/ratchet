@@ -3,12 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::config::{GateConfig, RatchetConfig, glob_matches};
+use crate::config::{CONFIG_FILENAME, GateConfig, RatchetConfig, glob_matches};
 use crate::crypto::{encode_hex, sha256};
 use crate::json::{JsonValue, parse_json};
 use crate::toml::{TomlValue, parse_toml};
 
-pub const SKIPPED_DIRS: [&str; 15] = [
+pub const SKIPPED_DIRS: [&str; 27] = [
     ".git",
     ".ratchet",
     "target",
@@ -24,10 +24,23 @@ pub const SKIPPED_DIRS: [&str; 15] = [
     "dist",
     "build",
     ".impeccable",
+    ".next",
+    ".turbo",
+    ".worktrees",
+    ".claude",
+    "mutants.out",
+    ".cache",
+    "htmlcov",
+    ".scratch",
+    "vendor",
+    ".dart_tool",
+    ".gradle",
+    "out",
 ];
 
 pub const SKIPPED_REL_DIRS: [&str; 1] = ["quality/snapshots"];
 pub const SKIPPED_FILE_SUFFIXES: [&str; 1] = [".tsbuildinfo"];
+const JUSTFILE_NAMES: [&str; 3] = ["justfile", "Justfile", ".justfile"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ecosystem {
@@ -218,8 +231,52 @@ pub fn is_ignored_workspace_path(rel_path: &str) -> bool {
 }
 
 #[must_use]
-pub fn list_workspace_files(root: &Path) -> Vec<String> {
-    let mut files = Vec::new();
+pub fn load_gitignore_ignores(root: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(root.join(".gitignore")) else {
+        return Vec::new();
+    };
+    let mut patterns = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            continue;
+        }
+        let anchored = trimmed.starts_with('/');
+        let cleaned = normalize_rel_path(trimmed.trim_matches('/'));
+        if cleaned == "." {
+            continue;
+        }
+        if anchored {
+            patterns.push(format!("/{cleaned}"));
+        } else {
+            patterns.push(cleaned);
+        }
+    }
+    patterns
+}
+
+fn matches_gitignore_pattern(rel: &str, pat: &str) -> bool {
+    let has_glob = pat.contains('*') || pat.contains('?');
+    if let Some(prefix) = pat
+        .strip_prefix('/')
+        .or_else(|| pat.contains('/').then_some(pat))
+    {
+        return rel
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            || (has_glob && glob_matches(prefix, rel));
+    }
+    if has_glob {
+        rel.split('/').any(|seg| glob_matches(pat, seg))
+    } else {
+        rel.split('/').any(|seg| seg == pat)
+    }
+}
+
+#[must_use]
+pub fn list_workspace_files_with_meta(root: &Path) -> BTreeMap<String, (u128, u64)> {
+    let gitignore_patterns = load_gitignore_ignores(root);
+    let mut files = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -235,18 +292,64 @@ pub fn list_workspace_files(root: &Path) -> Vec<String> {
                 continue;
             }
             let rel = path_to_rel_posix(root, &path);
-            if is_ignored_workspace_path(&rel) {
+            if is_ignored_workspace_path(&rel)
+                || gitignore_patterns
+                    .iter()
+                    .any(|pat| matches_gitignore_pattern(&rel, pat))
+            {
                 continue;
             }
             if meta.is_dir() {
                 stack.push(path);
             } else {
-                files.push(rel);
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                files.insert(rel, (mtime_ns, meta.len()));
             }
         }
     }
-    files.sort();
     files
+}
+
+#[must_use]
+pub fn list_workspace_files(root: &Path) -> Vec<String> {
+    list_workspace_files_with_meta(root).into_keys().collect()
+}
+
+fn command_references_just(command: &str) -> bool {
+    command
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
+        .any(|tok| tok == "just" || tok.ends_with("/just"))
+}
+
+#[must_use]
+pub fn effective_command_hash(
+    repo_root: &Path,
+    command: &str,
+    file_cache: &mut FileFingerprintCache,
+) -> String {
+    let mut payload = String::from("cmd:");
+    payload.push_str(command);
+    if let Some(cfg_digest) = file_cache.hash_file(repo_root, CONFIG_FILENAME) {
+        payload.push_str("\ncfg:");
+        payload.push_str(&cfg_digest);
+    } else {
+        payload.push_str("\ncfg:none");
+    }
+    if command_references_just(command) {
+        for candidate in JUSTFILE_NAMES {
+            if let Some(just_digest) = file_cache.hash_file(repo_root, candidate) {
+                payload.push_str("\njust:");
+                payload.push_str(candidate);
+                payload.push('=');
+                payload.push_str(&just_digest);
+            }
+        }
+    }
+    encode_hex(&sha256(payload.as_bytes()))
 }
 
 fn normalize_python_name(raw: &str) -> String {
@@ -726,9 +829,13 @@ impl WorkspaceGraph {
             .filter(|p| affected_pkg_names.contains(&p.name))
             .collect();
 
+        let meta_changed = norm_changed
+            .iter()
+            .any(|p| p == CONFIG_FILENAME || JUSTFILE_NAMES.contains(&p.as_str()));
+
         let mut out = Vec::new();
         for gate in &config.gates {
-            if gate.paths.is_empty() {
+            if meta_changed || gate.paths.is_empty() {
                 out.push(gate.name.clone());
                 continue;
             }
@@ -826,6 +933,14 @@ impl WorkspaceGraph {
         let files_fp = fingerprint_file_list(root, &matched_files, cache);
         payload.push_str("files:");
         payload.push_str(&files_fp);
+        for meta_file in [CONFIG_FILENAME, "justfile", "Justfile", ".justfile"] {
+            if let Some(digest) = cache.hash_file(root, meta_file) {
+                payload.push_str("\nmeta:");
+                payload.push_str(meta_file);
+                payload.push('=');
+                payload.push_str(&digest);
+            }
+        }
         encode_hex(&sha256(payload.as_bytes()))
     }
 
@@ -1306,5 +1421,127 @@ command = "echo all"
         assert!(!super::is_ignored_workspace_path("src/lib.rs"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignores_extended_build_dirs_and_root_gitignore_entries() {
+        let dir = temp_dir("gitignore-and-extended");
+        write_file(
+            &dir,
+            ".gitignore",
+            "# comment\n\n!keep.txt\n/\n/anchored_out/\ncustom_gen/\n*.log\nsub/ignored_dir/\n",
+        );
+        write_file(&dir, "src/lib.rs", "pub fn ok() {}\n");
+        write_file(&dir, "sub/anchored_out/keep.rs", "pub fn keep() {}\n");
+        write_file(&dir, "anchored_out/drop.rs", "drop\n");
+        write_file(&dir, "custom_gen/a.rs", "drop\n");
+        write_file(&dir, "nested/custom_gen/b.rs", "drop\n");
+        write_file(&dir, "app.log", "drop\n");
+        write_file(&dir, "sub/ignored_dir/c.rs", "drop\n");
+        for skipped in [
+            ".next/cache/a",
+            ".turbo/a",
+            ".worktrees/a/src/lib.rs",
+            ".claude/settings.json",
+            "mutants.out/log.txt",
+            ".cache/x",
+            "htmlcov/index.html",
+            ".scratch/tmp.txt",
+            "vendor/pkg/a.go",
+            ".dart_tool/package_config.json",
+            ".gradle/cache.bin",
+            "out/app.js",
+        ] {
+            write_file(&dir, skipped, "x");
+        }
+
+        let files = list_workspace_files(&dir);
+        assert_eq!(
+            files,
+            vec![
+                String::from(".gitignore"),
+                String::from("src/lib.rs"),
+                String::from("sub/anchored_out/keep.rs"),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gitignore_meta_walk_and_effective_command_hash_invalidate_on_config_and_justfile_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("meta-and-hash");
+        assert_eq!(super::load_gitignore_ignores(&dir), Vec::<String>::new());
+
+        write_file(&dir, ".gitignore", "/root_*.tmp\nsub/*/drop\n");
+        write_file(&dir, "root_a.tmp", "skip");
+        write_file(&dir, "sub/x/drop", "skip");
+        write_file(&dir, "src/lib.rs", "pub fn x() {}\n");
+        write_file(&dir, "justfile", "lint:\n\techo v1\n");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            "[project]\nname = \"demo\"\nschema_version = 1\n\n[[gate]]\nname = \"g\"\ntier = \"0\"\ncommand = \"just lint\"\npaths = [\"src/**\"]\n",
+        );
+
+        let patterns = super::load_gitignore_ignores(&dir);
+        assert_eq!(
+            patterns,
+            vec![String::from("/root_*.tmp"), String::from("sub/*/drop")]
+        );
+        let meta = super::list_workspace_files_with_meta(&dir);
+        assert!(meta.contains_key("src/lib.rs"));
+        assert!(!meta.contains_key("root_a.tmp"));
+        assert!(!meta.contains_key("sub/x/drop"));
+        assert_eq!(meta.get("src/lib.rs").map(|&(_, len)| len), Some(14));
+
+        let mut cache = FileFingerprintCache::new();
+        let h_just_1 = super::effective_command_hash(&dir, "just lint", &mut cache);
+        let h_echo_1 = super::effective_command_hash(&dir, "echo justfile", &mut cache);
+        assert_ne!(h_just_1, h_echo_1);
+
+        let cfg = RatchetConfig::load(&dir.join("ratchet.toml"))?;
+        let files = list_workspace_files(&dir);
+        let graph = WorkspaceGraph::discover_from_files(&dir, &files);
+        let repo_fp = WorkspaceGraph::repo_fingerprint(&dir, &files, &mut cache);
+        let pkg_fps = graph.package_fingerprints(&dir, &files, &mut cache);
+        let gate_fp_1 =
+            graph.gate_fingerprint(&dir, &files, &cfg.gates[0], &pkg_fps, &repo_fp, &mut cache);
+
+        assert_eq!(
+            graph.affected_gates(&cfg, &[String::from("justfile")]),
+            vec![String::from("g")]
+        );
+        assert_eq!(
+            graph.affected_gates(&cfg, &[String::from("ratchet.toml")]),
+            vec![String::from("g")]
+        );
+
+        write_file(&dir, "justfile", "lint:\n\techo v2-changed\n");
+        let h_just_2 = super::effective_command_hash(&dir, "just lint", &mut cache);
+        let h_echo_2 = super::effective_command_hash(&dir, "echo justfile", &mut cache);
+        let gate_fp_2 =
+            graph.gate_fingerprint(&dir, &files, &cfg.gates[0], &pkg_fps, &repo_fp, &mut cache);
+        assert_ne!(h_just_1, h_just_2);
+        assert_eq!(h_echo_1, h_echo_2);
+        assert_ne!(gate_fp_1, gate_fp_2);
+
+        write_file(
+            &dir,
+            "ratchet.toml",
+            "[project]\nname = \"demo-v2\"\nschema_version = 1\n\n[[gate]]\nname = \"g\"\ntier = \"0\"\ncommand = \"just lint\"\npaths = [\"src/**\"]\n",
+        );
+        let h_just_3 = super::effective_command_hash(&dir, "just lint", &mut cache);
+        let h_echo_3 = super::effective_command_hash(&dir, "echo justfile", &mut cache);
+        assert_ne!(h_just_2, h_just_3);
+        assert_ne!(h_echo_2, h_echo_3);
+
+        let _ = fs::remove_file(dir.join("ratchet.toml"));
+        let h_no_cfg = super::effective_command_hash(&dir, "echo justfile", &mut cache);
+        assert_ne!(h_echo_3, h_no_cfg);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

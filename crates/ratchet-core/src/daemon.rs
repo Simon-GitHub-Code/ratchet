@@ -16,7 +16,8 @@ use crate::json::{JsonValue, parse_json};
 use crate::runner::CommandOutput;
 use crate::telemetry::emit_gate_run_telemetry;
 use crate::workspace::{
-    FileFingerprintCache, WorkspaceGraph, is_ignored_workspace_path, list_workspace_files,
+    FileFingerprintCache, WorkspaceGraph, effective_command_hash, list_workspace_files,
+    list_workspace_files_with_meta,
 };
 
 pub const DAEMON_SOCK_ENV: &str = "RATCHET_DAEMON_SOCK";
@@ -431,6 +432,7 @@ pub struct DaemonStatus {
     pub hit_rate: f64,
     pub packages: u64,
     pub prewarmed: u64,
+    pub prewarm_failures: usize,
     pub gates: Vec<CachedGateSummary>,
 }
 
@@ -483,6 +485,10 @@ impl DaemonStatus {
             ),
             (String::from("packages"), JsonValue::U64(self.packages)),
             (String::from("prewarmed"), JsonValue::U64(self.prewarmed)),
+            (
+                String::from("prewarm_failures"),
+                JsonValue::U64(u64::try_from(self.prewarm_failures).unwrap_or(u64::MAX)),
+            ),
             (String::from("gates"), JsonValue::Array(gate_items)),
         ])
         .to_json()
@@ -521,6 +527,11 @@ impl DaemonStatus {
                 .unwrap_or(0.0),
             packages: val.get("packages")?.as_u64()?,
             prewarmed: val.get("prewarmed")?.as_u64()?,
+            prewarm_failures: val
+                .get("prewarm_failures")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0),
             gates,
         })
     }
@@ -529,7 +540,7 @@ impl DaemonStatus {
     pub fn format_text(&self) -> String {
         let state = if self.running { "running" } else { "stopped" };
         format!(
-            "ratchetd: {state} (pid={}, uptime={}ms, packages={}, cache={}, hits={}, misses={}, hit_rate={:.1}%, prewarmed={})\n",
+            "ratchetd: {state} (pid={}, uptime={}ms, packages={}, cache={}, hits={}, misses={}, hit_rate={:.1}%, prewarmed={}, prewarm_failures={})\n",
             self.pid,
             self.uptime_ms,
             self.packages,
@@ -537,7 +548,8 @@ impl DaemonStatus {
             self.cache_hits,
             self.cache_misses,
             self.hit_rate * 100.0,
-            self.prewarmed
+            self.prewarmed,
+            self.prewarm_failures
         )
     }
 }
@@ -625,6 +637,12 @@ impl DaemonState {
                 duration_ms: e.duration_ms,
             })
             .collect();
+        let prewarm_failures = self
+            .disk_cache
+            .entries
+            .values()
+            .filter(|e| !e.passed)
+            .count();
         DaemonStatus {
             running: true,
             pid: std::process::id(),
@@ -637,6 +655,7 @@ impl DaemonState {
             hit_rate: self.disk_cache.hit_rate(),
             packages: u64::try_from(self.graph.packages.len()).unwrap_or(u64::MAX),
             prewarmed: self.disk_cache.prewarmed,
+            prewarm_failures,
             gates,
         }
     }
@@ -661,6 +680,10 @@ pub struct DaemonHandle {
     server_thread: Option<JoinHandle<()>>,
 }
 
+fn wake_listener(socket_path: &Path) {
+    let _ = UnixStream::connect(socket_path);
+}
+
 impl DaemonHandle {
     #[must_use]
     pub fn socket_path(&self) -> &Path {
@@ -672,20 +695,22 @@ impl DaemonHandle {
         &self.pid_path
     }
 
+    fn stop_inner(&mut self) {
+        if let Some(handle) = self.server_thread.take() {
+            self.running.store(false, Ordering::SeqCst);
+            wake_listener(&self.socket_path);
+            let _ = handle.join();
+        }
+    }
+
     pub fn stop(mut self) {
-        let _ = send_shutdown(&self.socket_path);
-        self.running.store(false, Ordering::SeqCst);
-        let _ = self.server_thread.take().map(JoinHandle::join);
+        self.stop_inner();
     }
 }
 
 impl Drop for DaemonHandle {
     fn drop(&mut self) {
-        if let Some(handle) = self.server_thread.take() {
-            let _ = send_shutdown(&self.socket_path);
-            self.running.store(false, Ordering::SeqCst);
-            let _ = handle.join();
-        }
+        self.stop_inner();
     }
 }
 
@@ -881,7 +906,7 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
                 &repo_fp,
                 &mut state.file_cache,
             );
-            let cmd_hash = command_hash(&gate.command);
+            let cmd_hash = effective_command_hash(&repo_root, &gate.command, &mut state.file_cache);
             plan.push((gate, input_fp, cmd_hash));
         }
         (repo_root, cfg, plan)
@@ -1206,11 +1231,7 @@ fn file_mtime_size(path: &Path) -> Option<FileSig> {
 }
 
 fn snapshot_tree(root: &Path) -> TreeSnapshot {
-    let map: BTreeMap<String, FileSig> = list_workspace_files(root)
-        .into_iter()
-        .filter(|rel| !is_ignored_workspace_path(rel))
-        .filter_map(|rel| file_mtime_size(&root.join(&rel)).map(|info| (rel, info)))
-        .collect();
+    let map = list_workspace_files_with_meta(root);
     let git_head = file_mtime_size(&root.join(".git/HEAD"));
     let git_index = file_mtime_size(&root.join(".git/index"));
     let git_sig = match (git_head, git_index) {
@@ -1241,7 +1262,7 @@ fn diff_snapshots(
 }
 
 fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[String]) {
-    let plan: Vec<(PathBuf, GateConfig, String, String)> = {
+    let (project_name, plan): (String, Vec<(PathBuf, GateConfig, String, String)>) = {
         let mut state = lock_state(state_arc);
         let repo_root = state.repo_root.clone();
         let Ok(cfg) = RatchetConfig::load(&repo_root.join(CONFIG_FILENAME)) else {
@@ -1270,7 +1291,7 @@ fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[
                 &repo_fp,
                 &mut state.file_cache,
             );
-            let cmd_hash = command_hash(&gate.command);
+            let cmd_hash = effective_command_hash(&repo_root, &gate.command, &mut state.file_cache);
             let already_valid = state
                 .disk_cache
                 .entries
@@ -1280,18 +1301,28 @@ fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[
                 to_run.push((repo_root.clone(), gate.clone(), input_fp, cmd_hash));
             }
         }
-        to_run
+        (cfg.project.name, to_run)
     };
 
     for (repo_root, gate, input_fp, cmd_hash) in plan {
         let out = execute_gate_streaming(&gate.command, &repo_root, &mut noop_stream);
+        let passed = out.exit_code == 0;
+        emit_gate_run_telemetry(
+            &repo_root,
+            &project_name,
+            &gate.name,
+            &gate.tier,
+            passed,
+            out.duration_ms,
+            false,
+        );
         let entry = CachedGateEntry {
             gate_name: gate.name.clone(),
             tier: gate.tier.clone(),
             command: gate.command.clone(),
             command_hash: cmd_hash,
             input_fingerprint: input_fp,
-            passed: out.exit_code == 0,
+            passed,
             exit_code: out.exit_code,
             duration_ms: out.duration_ms,
             stdout: out.stdout,
@@ -1304,6 +1335,11 @@ fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[
     }
 }
 
+fn next_idle_wait_ms(current_wait_ms: u64, base_poll_ms: u64) -> u64 {
+    let max_wait = base_poll_ms.saturating_mul(8).max(4_000);
+    current_wait_ms.saturating_mul(2).min(max_wait)
+}
+
 fn spawn_watcher(
     repo_root: PathBuf,
     poll_ms: u64,
@@ -1312,11 +1348,12 @@ fn spawn_watcher(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let (mut prev_files, mut prev_git) = snapshot_tree(&repo_root);
-        let step_ms = 20u64;
+        let step_ms = 100u64;
+        let mut wait_ms = poll_ms;
         while running.load(Ordering::SeqCst) {
             let mut slept = 0u64;
-            while slept < poll_ms && running.load(Ordering::SeqCst) {
-                let chunk = (poll_ms - slept).min(step_ms);
+            while slept < wait_ms && running.load(Ordering::SeqCst) {
+                let chunk = (wait_ms - slept).min(step_ms);
                 thread::sleep(Duration::from_millis(chunk));
                 slept = slept.saturating_add(chunk);
             }
@@ -1327,8 +1364,12 @@ fn spawn_watcher(
             let changed = diff_snapshots(&prev_files, &curr_files);
             if !changed.is_empty() || curr_git != prev_git {
                 prewarm_affected_gates(&state_arc, &changed);
-                prev_files = curr_files;
-                prev_git = curr_git;
+                let (post_files, post_git) = snapshot_tree(&repo_root);
+                prev_files = post_files;
+                prev_git = post_git;
+                wait_ms = poll_ms;
+            } else {
+                wait_ms = next_idle_wait_ms(wait_ms, poll_ms);
             }
         }
     })
@@ -1344,7 +1385,6 @@ fn bind_listener(socket_path: &Path, pid_path: &Path) -> Result<UnixListener, Da
     }
     let _ = socket_path.parent().map(fs::create_dir_all);
     let listener = UnixListener::bind(socket_path)?;
-    listener.set_nonblocking(true)?;
     fs::write(pid_path, format!("{}\n", std::process::id()))?;
     Ok(listener)
 }
@@ -1366,11 +1406,13 @@ fn run_accept_loop(
         None
     };
 
-    while running.load(Ordering::SeqCst) {
-        if let Ok((stream, _)) = listener.accept() {
-            handle_client(stream, state_arc, running);
-        } else {
-            thread::sleep(Duration::from_millis(5));
+    for stream in listener.incoming().flatten() {
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+        handle_client(stream, state_arc, running);
+        if !running.load(Ordering::SeqCst) {
+            break;
         }
     }
 
@@ -1985,6 +2027,7 @@ command = "echo deep"
             hit_rate: 0.0,
             packages: 0,
             prewarmed: 0,
+            prewarm_failures: 0,
             gates: Vec::new(),
         };
         assert!(stopped.format_text().contains("stopped"));
@@ -2156,6 +2199,174 @@ command = "echo ran > '{}'"
         assert!(stats.mean_time_to_green_s.is_some());
 
         handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn editing_justfile_invalidates_cached_just_gate_and_path_scoped_fingerprint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("justfile-invalidation");
+        let bin_dir = dir.join("fake-bin");
+        fs::create_dir_all(&bin_dir)?;
+        let fake_just = bin_dir.join("just");
+        fs::write(&fake_just, "#!/bin/sh\ncat justfile\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_just, fs::Permissions::from_mode(0o755))?;
+        }
+        write_file(&dir, "src/lib.rs", "pub fn x() {}\n");
+        write_file(&dir, "justfile", "v1\n");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            &format!(
+                "[project]\nname = \"just-demo\"\nschema_version = 1\n\n[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"{}/just lint\"\npaths = [\"src/**\"]\n",
+                bin_dir.display()
+            ),
+        );
+
+        let sock = dir.join(".ratchet/just.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+
+        let req = DaemonCheckRequest {
+            tiers: vec![String::from("0")],
+            ..DaemonCheckRequest::default()
+        };
+        let first = check_via_daemon(&sock, &req, &mut noop_chunk)?;
+        assert!(first.passed);
+        assert_eq!(first.cache_misses, 1);
+        assert!(first.results[0].stdout.contains("v1"));
+
+        let warm = check_via_daemon(&sock, &req, &mut noop_chunk)?;
+        assert_eq!(warm.cache_hits, 1);
+
+        thread::sleep(Duration::from_millis(15));
+        write_file(&dir, "justfile", "v2-updated\n");
+
+        let after_edit = check_via_daemon(&sock, &req, &mut noop_chunk)?;
+        assert!(after_edit.passed);
+        assert_eq!(after_edit.cache_hits, 0);
+        assert_eq!(after_edit.cache_misses, 1);
+        assert!(after_edit.results[0].stdout.contains("v2-updated"));
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn watcher_prewarm_touching_repo_does_not_self_trigger_and_emits_telemetry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("no-self-trigger");
+        let runs_log = dir.join(".ratchet/runs.log");
+        write_file(&dir, ".git/HEAD", "ref: refs/heads/main\n");
+        write_file(&dir, ".git/index", "idx-0");
+        write_file(&dir, "src/lib.rs", "pub const N: u32 = 1;\n");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            &format!(
+                "[project]\nname = \"no-loop\"\nschema_version = 1\n\n[[gate]]\nname = \"touching-gate\"\ntier = \"0\"\ncommand = \"echo run >> '{}' && echo touch >> state.txt && echo touch >> .git/index && exit 1\"\n",
+                runs_log.display()
+            ),
+        );
+
+        let sock = dir.join(".ratchet/loop.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 25,
+            watch: true,
+        })?;
+
+        let _ = query_status(&sock);
+        thread::sleep(Duration::from_millis(120));
+        write_file(&dir, "src/lib.rs", "pub const N: u32 = 2;\n");
+
+        let mut saw_prewarm = false;
+        for _ in 0..150 {
+            if let Ok(st) = query_status(&sock)
+                && st.prewarmed > 0
+            {
+                saw_prewarm = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_prewarm);
+
+        thread::sleep(Duration::from_millis(200));
+        let run_count = fs::read_to_string(&runs_log)?.lines().count();
+        assert_eq!(run_count, 1);
+
+        let events = crate::telemetry::ingest_repo_local(&dir, "no-loop");
+        assert!(
+            events.iter().any(|ev| matches!(
+                &ev.payload,
+                crate::telemetry::TelemetryPayload::GateRun { gate, status, .. }
+                    if gate == "touching-gate" && status == "fail"
+            )),
+            "expected prewarm failure telemetry to be recorded"
+        );
+
+        let st = query_status(&sock)?;
+        assert_eq!(st.prewarm_failures, 1);
+        assert!(st.to_json().contains("\"prewarm_failures\":1"));
+        assert!(st.format_text().contains("prewarm_failures=1"));
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_accept_wakes_cleanly_on_stop_and_shutdown_and_backoff_caps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("blocking-wake");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            "[project]\nname = \"wake\"\nschema_version = 1\n\n[[gate]]\nname = \"g\"\ntier = \"0\"\ncommand = \"echo ok\"\n",
+        );
+        let sock = dir.join(".ratchet/wake.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        assert_eq!(ping(&sock)?, std::process::id());
+        let stop_start = Instant::now();
+        handle.stop();
+        assert!(stop_start.elapsed() < Duration::from_secs(2));
+        assert!(!sock.exists());
+
+        let handle2 = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        assert_eq!(ping(&sock)?, std::process::id());
+        send_shutdown(&sock)?;
+        let rpc_shutdown_start = Instant::now();
+        handle2.stop();
+        assert!(rpc_shutdown_start.elapsed() < Duration::from_secs(2));
+        assert!(!sock.exists());
+
+        assert_eq!(super::command_hash("echo ok").len(), 64);
+        assert_eq!(super::next_idle_wait_ms(500, 500), 1_000);
+        assert_eq!(super::next_idle_wait_ms(2_000, 500), 4_000);
+        assert_eq!(super::next_idle_wait_ms(4_000, 500), 4_000);
+        assert_eq!(super::next_idle_wait_ms(5_000, 1_000), 8_000);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

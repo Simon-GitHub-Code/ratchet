@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::config::{CONFIG_FILENAME, RatchetConfig};
 use crate::daemon::{DaemonCacheDisk, cache_path_for_repo, default_socket_path, query_status};
 use crate::json::{JsonValue, parse_json};
+use crate::telemetry::parse_timestamp_str;
 use crate::toml::{TomlValue, parse_toml};
 
 const MAX_GUARD_DECISIONS: usize = 10;
@@ -90,10 +91,29 @@ impl Default for TuiOptions {
     }
 }
 
-fn load_timing_jsonl(root: &Path) -> BTreeMap<String, GateTimingRow> {
-    let mut rows = BTreeMap::new();
-    let Ok(text) = fs::read_to_string(root.join(".ratchet/timing.jsonl")) else {
-        return rows;
+fn extract_entry_ts(val: &JsonValue) -> u64 {
+    ["ts", "at"]
+        .into_iter()
+        .find_map(|key| match val.get(key)? {
+            JsonValue::Str(s) => parse_timestamp_str(s),
+            other => other.as_u64(),
+        })
+        .unwrap_or(0)
+}
+
+fn push_timing_rows(
+    path: &Path,
+    from_telemetry: bool,
+    seq: &mut usize,
+    entries: &mut Vec<(u64, usize, GateTimingRow)>,
+) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let source = if from_telemetry {
+        "telemetry.jsonl"
+    } else {
+        "timing.jsonl"
     };
     for line in text.lines() {
         let trimmed = line.trim();
@@ -103,11 +123,24 @@ fn load_timing_jsonl(root: &Path) -> BTreeMap<String, GateTimingRow> {
         let Ok(val) = parse_json(trimmed) else {
             continue;
         };
-        let Some(key) = val.get("key").and_then(JsonValue::as_str) else {
+        if from_telemetry && val.get("kind").and_then(JsonValue::as_str) != Some("gate_run") {
+            continue;
+        }
+        let key_field = if from_telemetry { "gate" } else { "key" };
+        let Some(key) = val
+            .get(key_field)
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
+        let dur_field = if from_telemetry {
+            "duration_s"
+        } else {
+            "seconds"
+        };
         let seconds = val
-            .get("seconds")
+            .get(dur_field)
             .and_then(JsonValue::as_f64)
             .unwrap_or(0.0);
         let status = val
@@ -116,16 +149,41 @@ fn load_timing_jsonl(root: &Path) -> BTreeMap<String, GateTimingRow> {
             .unwrap_or("unknown")
             .to_owned();
         let ceiling_seconds = val.get("ceiling").and_then(JsonValue::as_f64);
-        rows.insert(
-            key.to_owned(),
+        let ts = extract_entry_ts(&val);
+        entries.push((
+            ts,
+            *seq,
             GateTimingRow {
                 name: key.to_owned(),
                 seconds,
                 status,
-                source: String::from("timing.jsonl"),
+                source: String::from(source),
                 ceiling_seconds,
             },
-        );
+        ));
+        *seq += 1;
+    }
+}
+
+fn load_timing_jsonl(root: &Path) -> BTreeMap<String, GateTimingRow> {
+    let mut entries = Vec::new();
+    let mut seq = 0;
+    push_timing_rows(
+        &root.join(".ratchet/timing.jsonl"),
+        false,
+        &mut seq,
+        &mut entries,
+    );
+    push_timing_rows(
+        &root.join(".ratchet/telemetry.jsonl"),
+        true,
+        &mut seq,
+        &mut entries,
+    );
+    entries.sort_by_key(|(ts, idx, _)| (*ts, *idx));
+    let mut rows = BTreeMap::new();
+    for (_, _, row) in entries {
+        rows.insert(row.name.clone(), row);
     }
     rows
 }
@@ -876,6 +934,63 @@ command = "exit 1"
         assert_eq!(collect_snapshot(&dir, Some(&missing_sock)).owed.len(), 0);
         write_file(&dir, "quality/owed.toml", "owed = [123]\n");
         assert_eq!(collect_snapshot(&dir, Some(&missing_sock)).owed.len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_gate_timings_from_telemetry_jsonl_when_timing_absent_or_older() {
+        let dir = temp_repo("telemetry-fallback");
+        let missing_sock = dir.join("missing.sock");
+        write_file(
+            &dir,
+            ".ratchet/telemetry.jsonl",
+            concat!(
+                "\n{bad-json}\n",
+                "{\"version\":1,\"ts\":1780000000,\"kind\":\"bite_run\",\"repo\":\"demo\",\"gate\":\"ignored\",\"bite\":\"b1\",\"passed\":true,\"duration_s\":1.0}\n",
+                "{\"version\":1,\"ts\":1780000010,\"kind\":\"gate_run\",\"repo\":\"demo\",\"gate\":\"\",\"status\":\"pass\",\"duration_s\":1.0}\n",
+                "{\"version\":1,\"ts\":1780000100,\"kind\":\"gate_run\",\"repo\":\"demo\",\"gate\":\"lint\",\"status\":\"pass\",\"duration_s\":1.25}\n",
+                "{\"version\":1,\"ts\":1780000200,\"kind\":\"gate_run\",\"repo\":\"demo\",\"gate\":\"test\",\"status\":\"fail\",\"duration_s\":3.5}\n"
+            ),
+        );
+
+        let snap = collect_snapshot(&dir, Some(&missing_sock));
+        assert_eq!(snap.timings.len(), 2);
+        let lint = snap.timings.iter().find(|r| r.name == "lint");
+        assert!(lint.is_some_and(|r| {
+            r.status == "pass" && (r.seconds - 1.25).abs() < 1e-6 && r.source == "telemetry.jsonl"
+        }));
+        let test_row = snap.timings.iter().find(|r| r.name == "test");
+        assert!(test_row.is_some_and(|r| {
+            r.status == "fail" && (r.seconds - 3.5).abs() < 1e-6 && r.source == "telemetry.jsonl"
+        }));
+
+        write_file(
+            &dir,
+            ".ratchet/timing.jsonl",
+            concat!(
+                "{\"key\":\"lint\",\"seconds\":5.0,\"status\":\"failed\",\"at\":\"2026-03-01T10:00:00Z\"}\n",
+                "{\"key\":\"types\",\"seconds\":0.5,\"status\":\"ok\",\"at\":\"2026-07-01T00:00:00Z\"}\n"
+            ),
+        );
+        write_file(
+            &dir,
+            ".ratchet/telemetry.jsonl",
+            concat!(
+                "{\"version\":1,\"ts\":1780000100,\"kind\":\"gate_run\",\"repo\":\"demo\",\"gate\":\"lint\",\"status\":\"pass\",\"duration_s\":1.1}\n",
+                "{\"version\":1,\"ts\":1700000000,\"kind\":\"gate_run\",\"repo\":\"demo\",\"gate\":\"types\",\"status\":\"fail\",\"duration_s\":2.0}\n"
+            ),
+        );
+
+        let merged = collect_snapshot(&dir, Some(&missing_sock));
+        let merged_lint = merged.timings.iter().find(|r| r.name == "lint");
+        assert!(merged_lint.is_some_and(|r| {
+            r.status == "pass" && (r.seconds - 1.1).abs() < 1e-6 && r.source == "telemetry.jsonl"
+        }));
+        let merged_types = merged.timings.iter().find(|r| r.name == "types");
+        assert!(merged_types.is_some_and(|r| {
+            r.status == "ok" && (r.seconds - 0.5).abs() < 1e-6 && r.source == "timing.jsonl"
+        }));
 
         let _ = fs::remove_dir_all(&dir);
     }

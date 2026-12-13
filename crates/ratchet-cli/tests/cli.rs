@@ -1,7 +1,12 @@
 use std::fs;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ratchet_core::{JsonValue, parse_json};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_ratchet")
@@ -207,6 +212,493 @@ paths = ["crates/b/**"]
     assert!(!sock.exists());
     assert!(!pid.exists());
 
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let status = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Ratchet Test")
+        .env("GIT_AUTHOR_EMAIL", "test@ratchet.local")
+        .env("GIT_COMMITTER_NAME", "Ratchet Test")
+        .env("GIT_COMMITTER_EMAIL", "test@ratchet.local")
+        .status()?;
+    assert!(status.success(), "git {args:?} failed");
+    Ok(())
+}
+
+fn fleet_app_entry(
+    parent: &Path,
+    versions_dir: &Path,
+    fake_home: &Path,
+) -> Result<JsonValue, Box<dyn std::error::Error>> {
+    let out = Command::new(bin())
+        .args(["fleet", "--root"])
+        .arg(parent)
+        .arg("--versions-dir")
+        .arg(versions_dir)
+        .arg("--json")
+        .env("HOME", fake_home)
+        .env_remove("RATCHET_VERSIONS_DIR")
+        .env_remove("RATCHET_BIN_CACHE_DIR")
+        .output()?;
+    assert!(
+        out.status.success(),
+        "fleet failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed = parse_json(&String::from_utf8(out.stdout)?)?;
+    let local_repos = parsed
+        .get("local_repos")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing local_repos array")?;
+    local_repos
+        .iter()
+        .find(|r| r.get("name").and_then(JsonValue::as_str) == Some("app"))
+        .cloned()
+        .ok_or_else(|| "app repo missing from fleet report".into())
+}
+
+#[test]
+fn upgrade_lock_recovery_and_fleet_health() -> Result<(), Box<dyn std::error::Error>> {
+    let parent = temp_repo("fleet-lock");
+    let fake_home = parent.join("home");
+    let versions_dir = fake_home.join(".ratchet/versions");
+    let repo = parent.join("app");
+    fs::create_dir_all(&versions_dir)?;
+    fs::create_dir_all(repo.join(".ratchet/reports"))?;
+
+    write_file(
+        &repo,
+        "ratchet.toml",
+        &format!(
+            "[project]\nname = \"app\"\nschema_version = 1\nratchet_version = \"{}\"\n\n[[gate]]\nname = \"ok\"\ntier = \"0\"\ncommand = \"echo ok\"\n",
+            ratchet_core::VERSION
+        ),
+    );
+    let lock_path = repo.join(".ratchet/reports/tier0-1of1.lock");
+    fs::write(&lock_path, "")?;
+    let stale_time = SystemTime::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or(UNIX_EPOCH);
+    fs::File::options()
+        .write(true)
+        .open(&lock_path)?
+        .set_modified(stale_time)?;
+
+    let app_before = fleet_app_entry(&parent, &versions_dir, &fake_home)?;
+    assert_eq!(
+        app_before
+            .get("broken_pin_cache")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let locks_before: Vec<&str> = app_before
+        .get("active_locks")
+        .and_then(JsonValue::as_array)
+        .map(|items| items.iter().filter_map(JsonValue::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        locks_before.contains(&"reports/tier0-1of1.lock (stale)"),
+        "expected stale lock in {locks_before:?}"
+    );
+
+    let start = Instant::now();
+    let report_out = Command::new(bin())
+        .args(["ci", "report", "tier0", "--root"])
+        .arg(&repo)
+        .args([
+            "--produce",
+            "sh -c 'echo ok > out.txt'",
+            "--path",
+            "out.txt",
+        ])
+        .env("SHARD", "1")
+        .env("SHARDS", "1")
+        .output()?;
+    let elapsed = start.elapsed();
+    assert!(
+        report_out.status.success(),
+        "ci report failed: {}",
+        String::from_utf8_lossy(&report_out.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "ci report took {elapsed:?} reclaiming stale lock"
+    );
+    assert!(repo.join("out.txt").is_file());
+    assert!(!lock_path.exists());
+
+    let app_after = fleet_app_entry(&parent, &versions_dir, &fake_home)?;
+    let locks_after = app_after
+        .get("active_locks")
+        .and_then(JsonValue::as_array)
+        .map_or(1, <[_]>::len);
+    assert_eq!(locks_after, 0);
+
+    let _ = fs::remove_dir_all(&parent);
+    Ok(())
+}
+
+#[test]
+fn migrate_audit_and_guard_bin_cache() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_repo("migrate-audit-guard");
+    let fake_home = dir.join("home");
+    fs::create_dir_all(&fake_home)?;
+
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "# Binding\n\n## Gates\n\n| Gate | Kind | Tier | Scope | Command |\n| --- | --- | --- | --- | --- |\n| check-shebang | bash | 0 | config | `just check-shebang` |\n",
+    );
+    write_file(
+        &dir,
+        "justfile",
+        "check-shebang:\n    #!/usr/bin/env bash\n    set -euo pipefail\n    echo ok\n",
+    );
+
+    let migrate = Command::new(bin())
+        .current_dir(&dir)
+        .args(["migrate", "--apply"])
+        .output()?;
+    assert!(
+        migrate.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    let toml_text = fs::read_to_string(dir.join("ratchet.toml"))?;
+    assert!(toml_text.contains("command = \"just check-shebang\""));
+
+    let audit_ok = Command::new(bin())
+        .current_dir(&dir)
+        .args(["audit", "--json"])
+        .output()?;
+    assert!(
+        audit_ok.status.success(),
+        "audit failed: {}",
+        String::from_utf8_lossy(&audit_ok.stdout)
+    );
+    let audit_ok_json = parse_json(&String::from_utf8(audit_ok.stdout)?)?;
+    assert_eq!(
+        audit_ok_json.get("ok").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[project]\nname = \"bad-cmd\"\nschema_version = 1\n\n[[gate]]\nname = \"noop\"\ntier = \"0\"\ncommand = \"#!/usr/bin/env bash\"\n",
+    );
+    let audit_bad = Command::new(bin())
+        .current_dir(&dir)
+        .args(["audit", "--json"])
+        .output()?;
+    assert!(!audit_bad.status.success());
+    let audit_bad_out = String::from_utf8(audit_bad.stdout)?;
+    let audit_bad_json = parse_json(&audit_bad_out)?;
+    assert_eq!(
+        audit_bad_json.get("ok").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(audit_bad_out.contains("starts with '#'"));
+
+    let target_bin = fake_home.join(".ratchet/bin/1.0.3/linux-x86_64/ratchet");
+    let payload = JsonValue::Object(vec![
+        (
+            String::from("tool_name"),
+            JsonValue::Str(String::from("Write")),
+        ),
+        (
+            String::from("tool_input"),
+            JsonValue::Object(vec![
+                (
+                    String::from("file_path"),
+                    JsonValue::Str(target_bin.to_string_lossy().into_owned()),
+                ),
+                (String::from("content"), JsonValue::Str(String::from("bad"))),
+            ]),
+        ),
+        (
+            String::from("cwd"),
+            JsonValue::Str(dir.to_string_lossy().into_owned()),
+        ),
+    ])
+    .to_json();
+
+    let mut child = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hook", "pre-tool", "--format", "claude"])
+        .env("HOME", &fake_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.as_bytes())?;
+    }
+    let hook_out = child.wait_with_output()?;
+    assert!(hook_out.status.success());
+    let hook_stdout = String::from_utf8(hook_out.stdout)?;
+    assert!(
+        hook_stdout.contains("\"permissionDecision\":\"deny\""),
+        "expected deny for bin cache write, got: {hook_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn check_report_flows_into_stats_since_days_and_tui() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_repo("report-stats-tui");
+    let empty_telemetry = dir.join("global-telemetry");
+    fs::create_dir_all(&empty_telemetry)?;
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[project]\nname = \"e2e-stats-tui\"\nschema_version = 1\n\n[[gate]]\nname = \"direct-gate\"\ntier = \"0\"\ncommand = \"echo direct-ok\"\n",
+    );
+
+    let direct = Command::new(bin())
+        .current_dir(&dir)
+        .args(["check", "--report", ".ratchet/timing.jsonl"])
+        .output()?;
+    assert!(
+        direct.status.success(),
+        "direct check failed: {}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+
+    let parallel = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "check",
+            "--runner",
+            "echo",
+            "--report",
+            ".ratchet/timing.jsonl",
+            "--",
+            "parallel-gate",
+        ])
+        .output()?;
+    assert!(
+        parallel.status.success(),
+        "parallel check failed: {}",
+        String::from_utf8_lossy(&parallel.stderr)
+    );
+
+    let timing_raw = fs::read_to_string(dir.join(".ratchet/timing.jsonl"))?;
+    let mut keys = Vec::new();
+    for line in timing_raw.lines() {
+        let row = parse_json(line)?;
+        let at = row
+            .get("at")
+            .and_then(JsonValue::as_str)
+            .ok_or("missing \"at\" stamp in timing row")?;
+        assert_ne!(at, "");
+        if let Some(key) = row.get("key").and_then(JsonValue::as_str) {
+            keys.push(key.to_owned());
+        }
+    }
+    assert!(keys.iter().any(|k| k == "direct-gate"), "keys: {keys:?}");
+    assert!(keys.iter().any(|k| k == "parallel-gate"), "keys: {keys:?}");
+
+    let stats = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "--dir"])
+        .arg(&empty_telemetry)
+        .args(["--since-days", "1", "--json"])
+        .output()?;
+    assert!(stats.status.success());
+    let stats_out = String::from_utf8(stats.stdout)?;
+    let stats_json = parse_json(&stats_out)?;
+    let runs = stats_json
+        .get("gate_runs_total")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    assert!(runs >= 2, "expected >= 2 gate runs in stats: {stats_out}");
+    assert!(stats_out.contains("\"direct-gate\""));
+    assert!(stats_out.contains("\"parallel-gate\""));
+
+    let tui = Command::new(bin())
+        .current_dir(&dir)
+        .args(["tui", "--once", "--json"])
+        .output()?;
+    assert!(tui.status.success());
+    let tui_out = String::from_utf8(tui.stdout)?;
+    let tui_json = parse_json(&tui_out)?;
+    let timing_names: Vec<&str> = tui_json
+        .get("timings")
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|r| r.get("name").and_then(JsonValue::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        timing_names.contains(&"direct-gate"),
+        "missing direct-gate in tui timings: {timing_names:?}"
+    );
+    assert!(
+        timing_names.contains(&"parallel-gate"),
+        "missing parallel-gate in tui timings: {timing_names:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn doctor_cross_repo_safe_repair_and_prune_pins() -> Result<(), Box<dyn std::error::Error>> {
+    let parent = temp_repo("doctor-cross-repo");
+    let fake_home = parent.join("home");
+    let versions_dir = fake_home.join(".ratchet/versions");
+    let current_pin_dir = versions_dir.join(ratchet_core::VERSION);
+    let sibling_pin_dir = versions_dir.join("0.99.0");
+    let stale_pin_dir = versions_dir.join("0.1.0");
+    fs::create_dir_all(&current_pin_dir)?;
+    fs::create_dir_all(&sibling_pin_dir)?;
+    fs::create_dir_all(&stale_pin_dir)?;
+
+    let repo_a = parent.join("repo-a");
+    let repo_b = parent.join("repo-b");
+    fs::create_dir_all(&repo_a)?;
+    fs::create_dir_all(&repo_b)?;
+    git_ok(&repo_a, &["init", "-q", "-b", "main"])?;
+    write_file(
+        &repo_a,
+        "ratchet.toml",
+        &format!(
+            "[project]\nname = \"repo-a\"\nschema_version = 1\nratchet_version = \"{}\"\n\n[[guard]]\nname = \"g\"\npaths = [\"ratchet.toml\"]\n\n[[gate]]\nname = \"ok\"\ntier = \"0\"\ncommand = \"echo ok\"\n",
+            ratchet_core::VERSION
+        ),
+    );
+    write_file(&repo_a, ".git/ratchet-plugin", "/nonexistent/plugin\n");
+    write_file(
+        &repo_b,
+        "ratchet.toml",
+        "[project]\nname = \"repo-b\"\nschema_version = 1\nratchet_version = \"0.99.0\"\n",
+    );
+
+    let doc = Command::new(bin())
+        .args(["doctor", "--root"])
+        .arg(&repo_a)
+        .args(["--repair-pins", "--prune-pins", "--json"])
+        .env("HOME", &fake_home)
+        .env_remove("RATCHET_VERSIONS_DIR")
+        .env_remove("RATCHET_BIN_CACHE_DIR")
+        .output()?;
+    let doc_stdout = String::from_utf8(doc.stdout)?;
+    assert!(
+        doc.status.success(),
+        "doctor failed: {doc_stdout} / {}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let parsed = parse_json(&doc_stdout)?;
+    assert_eq!(parsed.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let checks = parsed
+        .get("checks")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing checks array")?;
+    for required in ["pin-cache", "repair-pins", "prune-pins"] {
+        let ok = checks
+            .iter()
+            .find(|c| c.get("name").and_then(JsonValue::as_str) == Some(required))
+            .and_then(|c| c.get("ok"))
+            .and_then(JsonValue::as_bool);
+        assert_eq!(ok, Some(true), "check {required} not ok in {doc_stdout}");
+    }
+
+    let repaired_ptr = fs::read_to_string(repo_a.join(".git/ratchet-plugin"))?;
+    assert_eq!(
+        repaired_ptr.trim(),
+        current_pin_dir.to_string_lossy().as_ref()
+    );
+    assert!(!stale_pin_dir.exists(), "stale pin 0.1.0 was not pruned");
+    assert!(
+        sibling_pin_dir.is_dir(),
+        "sibling pin 0.99.0 must be preserved"
+    );
+    assert!(
+        current_pin_dir.is_dir(),
+        "active pin {} must be preserved",
+        ratchet_core::VERSION
+    );
+
+    let _ = fs::remove_dir_all(&parent);
+    Ok(())
+}
+
+#[test]
+fn bite_changed_args_env_and_live_unix_socket() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_repo("bite-e2e");
+    git_ok(&dir, &["init", "-q", "-b", "main"])?;
+    write_file(&dir, "src/app.txt", "clean\n");
+    write_file(&dir, "docs/notes.md", "initial\n");
+    write_file(
+        &dir,
+        "scripts/check-diff.sh",
+        "#!/bin/sh\nset -eu\nif [ \"${RATCHET_BITING:-}\" != \"1\" ]; then\n  echo \"MISSING_BITING_ENV\"\n  exit 0\nfi\ndiff_out=$(git diff -- \"$@\" || true)\nif printf '%s' \"$diff_out\" | grep -q \"FAULT_MARKER\"; then\n  echo \"CAUGHT:$1:BITING=$RATCHET_BITING\"\n  exit 1\nfi\nexit 0\n",
+    );
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[project]\nname = \"bite-e2e\"\nschema_version = 1\n\n[[gate]]\nname = \"diff-guard\"\ntier = \"0\"\ncommand = \"sh scripts/check-diff.sh\"\npaths = [\"src/**\"]\n",
+    );
+    write_file(
+        &dir,
+        "quality/bites.toml",
+        "[[bite]]\ngate = \"diff-guard\"\nname = \"planted-diff\"\nargs = [\"src/app.txt\"]\nexpect = \"CAUGHT:src/app.txt:BITING=1\"\n\n[bite.write]\npath = \"src/app.txt\"\ncontent = \"FAULT_MARKER\\n\"\n",
+    );
+    git_ok(&dir, &["add", "-A"])?;
+    git_ok(&dir, &["commit", "-q", "-m", "init"])?;
+
+    fs::create_dir_all(dir.join(".ratchet"))?;
+    #[cfg(unix)]
+    let live_sock = UnixListener::bind(dir.join(".ratchet/ratchetd.sock"))?;
+
+    write_file(&dir, "docs/notes.md", "unrelated edit\n");
+    let changed_list = Command::new(bin())
+        .current_dir(&dir)
+        .args(["bite", "--changed", "--list"])
+        .output()?;
+    assert!(
+        changed_list.status.success(),
+        "bite --changed --list failed: {}",
+        String::from_utf8_lossy(&changed_list.stderr)
+    );
+    let list_out = String::from_utf8(changed_list.stdout)?;
+    assert!(
+        list_out.contains("the gates the change affects have no bite; nothing to prove"),
+        "expected 0 bites for unrelated edit, got: {list_out}"
+    );
+
+    let bite_run = Command::new(bin())
+        .current_dir(&dir)
+        .args(["bite", "--gate", "diff-guard"])
+        .output()?;
+    let bite_out = String::from_utf8(bite_run.stdout)?;
+    let bite_err = String::from_utf8(bite_run.stderr)?;
+    assert!(
+        bite_run.status.success(),
+        "bite --gate diff-guard failed: stdout={bite_out} stderr={bite_err}"
+    );
+    assert!(
+        bite_out.contains("[BIT] diff-guard :: planted-diff"),
+        "stdout: {bite_out}"
+    );
+    assert!(
+        bite_out.contains("ratchet bite: ok (1 bites)"),
+        "stdout: {bite_out}"
+    );
+    assert!(!bite_err.contains("os error 6"), "stderr: {bite_err}");
+
+    #[cfg(unix)]
+    drop(live_sock);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

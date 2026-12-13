@@ -553,7 +553,7 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
         }
         if let Some(ref rep) = opts.report {
             let status = if res.passed { "green" } else { "failed" };
-            let rec = JsonValue::Object(vec![
+            let mut fields = vec![
                 (String::from("key"), JsonValue::Str(res.name.clone())),
                 (
                     String::from("seconds"),
@@ -564,8 +564,9 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
                     String::from("exit"),
                     JsonValue::I64(i64::from(res.exit_code)),
                 ),
-            ]);
-            let _ = append_jsonl(&root.join(rep), &rec);
+            ];
+            fields.extend(crate::ci_ops::run_stamp(root, None));
+            let _ = append_jsonl(&root.join(rep), &JsonValue::Object(fields));
         }
     }
 
@@ -591,6 +592,7 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
         if let Some(ref budget) = opts.budget {
             fields.push((String::from("budget"), JsonValue::Str(budget.clone())));
         }
+        fields.extend(crate::ci_ops::run_stamp(root, None));
         let _ = append_jsonl(&root.join(rep), &JsonValue::Object(fields));
     }
 
@@ -639,6 +641,8 @@ pub struct BiteSpec {
     pub name: String,
     pub expect: Vec<String>,
     pub forbid: Vec<String>,
+    pub args: Vec<String>,
+    pub reads: Vec<String>,
     pub allow_crash: bool,
     pub fault: BiteFault,
 }
@@ -768,6 +772,14 @@ pub fn load_bites(root: &Path) -> Result<Vec<BiteSpec>, String> {
                 .get("forbid")
                 .and_then(TomlValue::as_string_list)
                 .unwrap_or_default(),
+            args: tbl
+                .get("args")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default(),
+            reads: tbl
+                .get("reads")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default(),
             allow_crash: tbl
                 .get("allow_crash")
                 .and_then(TomlValue::as_bool)
@@ -778,26 +790,132 @@ pub fn load_bites(root: &Path) -> Result<Vec<BiteSpec>, String> {
     Ok(specs)
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+fn posix_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn build_bite_shell_command(root: &Path, gate_command: &str, args: &[String]) -> String {
+    let mut cmd = String::from("export RATCHET_BITING=1; ");
+    let target_dir = root.join("target");
+    if target_dir.is_dir() {
+        let abs_target = fs::canonicalize(&target_dir).unwrap_or(target_dir);
+        let quoted_target = posix_shell_quote(&abs_target.to_string_lossy());
+        let _ = write!(
+            cmd,
+            "[ -n \"${{CARGO_TARGET_DIR:-}}\" ] || export CARGO_TARGET_DIR={quoted_target}; "
+        );
+    }
+    cmd.push_str(gate_command);
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(&posix_shell_quote(arg));
+    }
+    cmd
+}
+
+fn should_skip_sandbox_entry(rel: &str, name: &str) -> bool {
+    matches!(name, ".git" | "target" | ".venv" | "node_modules")
+        || matches!(rel, ".ratchet/ratchetd.sock" | ".ratchet/ratchetd.pid")
+        || (rel.starts_with(".ratchet/")
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock")))
+}
+
+fn copy_tree_rel(root: &Path, src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(io_err)?;
     let entries = fs::read_dir(src).map_err(io_err)?;
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
-        if matches!(name.as_ref(), ".git" | "target" | ".venv" | "node_modules") {
+        let from = entry.path();
+        let rel = from
+            .strip_prefix(root)
+            .unwrap_or(&from)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if should_skip_sandbox_entry(&rel, &name) {
             continue;
         }
-        out.push((entry.path(), dst.join(&file_name)));
+        out.push((from, dst.join(&file_name)));
     }
     for (from, to) in out {
-        if from.is_dir() {
-            copy_tree(&from, &to)?;
-        } else {
+        let meta = fs::symlink_metadata(&from).map_err(io_err)?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            copy_tree_rel(root, &from, &to)?;
+        } else if ft.is_file() {
             fs::copy(&from, &to).map_err(io_err)?;
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&from).map_err(io_err)?;
+                std::os::unix::fs::symlink(&target, &to).map_err(io_err)?;
+            }
         }
     }
     Ok(())
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_tree_rel(src, src, dst)
+}
+
+fn link_sandbox_env_dirs(root: &Path, sandbox: &Path) {
+    #[cfg(unix)]
+    for dir_name in ["node_modules", ".venv"] {
+        let src = root.join(dir_name);
+        if src.is_dir() {
+            let abs_src = fs::canonicalize(&src).unwrap_or(src);
+            let _ = std::os::unix::fs::symlink(&abs_src, sandbox.join(dir_name));
+        }
+    }
+}
+
+fn run_sandbox_git(sandbox: &Path, args: &[&str]) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(sandbox)
+        .args(args)
+        .output()
+        .map_err(io_err)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!("git {} failed: {}", args.join(" "), stderr.trim()))
+}
+
+fn init_sandbox_git(sandbox: &Path) -> Result<(), String> {
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "bite@example.invalid"],
+        &["config", "user.name", "bite"],
+        &["add", "-A"],
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--no-verify",
+            "--no-gpg-sign",
+            "-m",
+            "bite-base",
+        ],
+        &["checkout", "-q", "-b", "bite-fault"],
+    ] {
+        run_sandbox_git(sandbox, args)?;
+    }
+    Ok(())
+}
+
+fn prepare_bite_sandbox(root: &Path, sandbox: &Path, fault: &BiteFault) -> Result<(), String> {
+    copy_tree(root, sandbox)?;
+    link_sandbox_env_dirs(root, sandbox);
+    if root.join(".git").exists() {
+        init_sandbox_git(sandbox)?;
+    }
+    apply_fault(sandbox, fault)
 }
 
 fn apply_fault(sandbox: &Path, fault: &BiteFault) -> Result<(), String> {
@@ -806,7 +924,11 @@ fn apply_fault(sandbox: &Path, fault: &BiteFault) -> Result<(), String> {
             let target = sandbox.join(path);
             let parent = target.parent().unwrap_or(sandbox);
             fs::create_dir_all(parent).map_err(io_err)?;
-            fs::write(&target, content).map_err(io_err)
+            fs::write(&target, content).map_err(io_err)?;
+            if sandbox.join(".git").exists() {
+                run_sandbox_git(sandbox, &["add", "-N", "-f", "--", path])?;
+            }
+            Ok(())
         }
         BiteFault::Replace(swaps) => {
             for (path, old, new) in swaps {
@@ -832,6 +954,9 @@ fn apply_fault(sandbox: &Path, fault: &BiteFault) -> Result<(), String> {
             let patch_path = sandbox.join(patch_rel);
             if !patch_path.is_file() {
                 return Err(format!("missing patch file {patch_rel}"));
+            }
+            if sandbox.join(".git").exists() {
+                run_sandbox_git(sandbox, &["apply", "--intent-to-add", patch_rel])?;
             }
             Ok(())
         }
@@ -997,38 +1122,101 @@ pub fn merge_bite_timings(source_dir: &Path, out: &Path) -> Result<String, Strin
     ))
 }
 
-fn changed_bite_gates(
-    config: &RatchetConfig,
-    root: &Path,
-    executor: &dyn CommandExecutor,
-) -> BTreeSet<String> {
+fn collect_changed_paths(root: &Path, executor: &dyn CommandExecutor) -> Vec<String> {
     let diff = executor.run_program("git", &["diff", "--name-only", "HEAD"], root);
     let untracked =
         executor.run_program("git", &["ls-files", "--others", "--exclude-standard"], root);
-    let changed_paths: Vec<&str> = diff
+    let mut paths: Vec<String> = diff
         .stdout
         .lines()
         .chain(untracked.stdout.lines())
         .map(str::trim)
         .filter(|l| !l.is_empty())
+        .map(str::to_owned)
         .collect();
+    if paths.is_empty()
+        && let Some(base) = crate::ci_ops::base_commit(root, None)
+    {
+        let range = format!("{base}...HEAD");
+        let branch_diff = executor.run_program("git", &["diff", "--name-only", &range], root);
+        paths.extend(
+            branch_diff
+                .stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    paths
+}
+
+fn is_gate_meta_path(path: &str) -> bool {
+    path == CONFIG_FILENAME
+        || path == "quality/bites.toml"
+        || path.starts_with("quality/bites/")
+        || path == "docs/process/binding.md"
+        || path == "justfile"
+        || path.starts_with(".github/workflows/")
+}
+
+fn bite_target_paths(fault: &BiteFault) -> Vec<&str> {
+    match fault {
+        BiteFault::Write { path, .. } => vec![path.as_str()],
+        BiteFault::Replace(swaps) => swaps.iter().map(|(p, _, _)| p.as_str()).collect(),
+        BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
+        BiteFault::Patch(patch) => vec![patch.as_str()],
+    }
+}
+
+fn arg_matches_changed_path(arg: &str, changed: &str) -> bool {
+    let token = arg.split_once('=').map_or(arg, |(_, rhs)| rhs);
+    let trimmed = token.trim_start_matches("./").trim_end_matches('/');
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && (trimmed == changed
+            || glob_matches(trimmed, changed)
+            || changed
+                .strip_prefix(trimmed)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
+fn bite_matches_changed_path(bite: &BiteSpec, gate: Option<&GateConfig>, changed: &str) -> bool {
+    let norm = changed.trim_start_matches("./");
+    gate.is_some_and(|g| g.paths.iter().any(|pat| glob_matches(pat, norm)))
+        || bite.reads.iter().any(|pat| glob_matches(pat, norm))
+        || bite_target_paths(&bite.fault)
+            .into_iter()
+            .any(|target| target.trim_start_matches("./") == norm)
+        || bite
+            .args
+            .iter()
+            .any(|arg| arg_matches_changed_path(arg, norm))
+}
+
+fn filter_changed_bites(
+    config: &RatchetConfig,
+    bites: Vec<BiteSpec>,
+    root: &Path,
+    executor: &dyn CommandExecutor,
+) -> Vec<BiteSpec> {
+    let changed_paths = collect_changed_paths(root, executor);
     if changed_paths.is_empty() {
-        return BTreeSet::new();
+        return Vec::new();
     }
-    let touches_gate_meta = changed_paths.iter().any(|p| {
-        *p == CONFIG_FILENAME
-            || *p == "quality/bites.toml"
-            || p.starts_with("quality/bites/")
-            || *p == "docs/process/binding.md"
-    });
-    if touches_gate_meta {
-        return config.gates.iter().map(|g| g.name.clone()).collect();
+    if changed_paths.iter().any(|p| is_gate_meta_path(p)) {
+        return bites;
     }
-    config
-        .gates
-        .iter()
-        .filter(|g| matches!(g.tier.as_str(), "0" | "1"))
-        .map(|g| g.name.clone())
+    let gate_map: BTreeMap<&str, &GateConfig> =
+        config.gates.iter().map(|g| (g.name.as_str(), g)).collect();
+    bites
+        .into_iter()
+        .filter(|bite| {
+            let gate = gate_map.get(bite.gate.as_str()).copied();
+            changed_paths
+                .iter()
+                .any(|path| bite_matches_changed_path(bite, gate, path))
+        })
         .collect()
 }
 
@@ -1070,17 +1258,14 @@ pub fn run_bites_with_options(
         .filter(|g| matches!(g.tier.as_str(), "0" | "1"))
         .map(|g| g.name.as_str())
         .collect();
-    let changed_set = if opts.changed {
-        Some(changed_bite_gates(config, root, executor))
-    } else {
-        None
-    };
     let mut filtered: Vec<BiteSpec> = bites
         .into_iter()
         .filter(|b| opts.gates.is_empty() || opts.gates.iter().any(|g| g == &b.gate))
         .filter(|b| !opts.pull_request_gates || pr_gates.contains(b.gate.as_str()))
-        .filter(|b| changed_set.as_ref().is_none_or(|s| s.contains(&b.gate)))
         .collect();
+    if opts.changed {
+        filtered = filter_changed_bites(config, filtered, root, executor);
+    }
     if let Some((index, total)) = opts.shard {
         let weights = opts
             .timing
@@ -1116,7 +1301,7 @@ pub fn run_bites_with_options(
     let mut all_passed = true;
     for (idx, bite) in filtered.iter().enumerate() {
         let sandbox = make_temp_sandbox(&format!("{idx}"));
-        let setup = copy_tree(root, &sandbox).and_then(|()| apply_fault(&sandbox, &bite.fault));
+        let setup = prepare_bite_sandbox(root, &sandbox, &bite.fault);
         let (outcome, dur_ms, exit_code) = if opts.check_plantable {
             match setup {
                 Ok(()) => (
@@ -1156,7 +1341,8 @@ pub fn run_bites_with_options(
                     1,
                 )
             } else {
-                let res = executor.run_shell(&gate.command, &sandbox);
+                let bite_cmd = build_bite_shell_command(root, &gate.command, &bite.args);
+                let res = executor.run_shell(&bite_cmd, &sandbox);
                 let combined = format!("{}\n{}", res.stdout, res.stderr);
                 let (passed, detail) = evaluate_bite_output(bite, res.exit_code, &combined);
                 (
@@ -1186,7 +1372,8 @@ pub fn run_bites_with_options(
         };
         let _ = fs::remove_dir_all(&sandbox);
         if let Some(timing_path) = opts.timing.as_deref() {
-            let record = JsonValue::Object(vec![
+            let mut fields = vec![
+                (String::from("kind"), JsonValue::Str(String::from("fault"))),
                 (
                     String::from("key"),
                     JsonValue::Str(format!("bite:{}/{}", bite.gate, bite.name)),
@@ -1202,8 +1389,9 @@ pub fn run_bites_with_options(
                     JsonValue::Str(String::from(if outcome.passed { "green" } else { "red" })),
                 ),
                 (String::from("exit"), JsonValue::I64(i64::from(exit_code))),
-            ]);
-            let _ = append_jsonl(timing_path, &record);
+            ];
+            fields.extend(crate::ci_ops::run_stamp(root, None));
+            let _ = append_jsonl(timing_path, &JsonValue::Object(fields));
         }
         if !outcome.passed {
             all_passed = false;
@@ -1990,6 +2178,123 @@ impl AuditReport {
     }
 }
 
+const BUILTIN_PLUGIN_GATE_NAMES: [&str; 21] = [
+    "flags",
+    "markers",
+    "markers-staged",
+    "prose",
+    "snapshots-check",
+    "ratchet-lowered",
+    "suppressions",
+    "suppressions-staged",
+    "comments",
+    "commits",
+    "bite",
+    "change-size",
+    "guard-diff",
+    "settings-check",
+    "conformance",
+    "incidents",
+    "triggers",
+    "pins",
+    "secrets",
+    "secrets-staged",
+    "hooks-installed",
+];
+
+const BUILTIN_PLUGIN_CMD_PREFIXES: [&str; 4] = [
+    "ratchet gate ",
+    "ratchet conformance",
+    "ratchet triggers",
+    "ratchet bite",
+];
+
+const TEST_OR_TOOL_DOMAIN_GATES: [&str; 9] = [
+    "pins",
+    "supply-chain",
+    "test-counts",
+    "lint-workflows",
+    "test-hygiene",
+    "bite",
+    "settings-check",
+    "conformance",
+    "incidents",
+];
+
+fn is_builtin_plugin_gate(gate: &GateConfig) -> bool {
+    BUILTIN_PLUGIN_GATE_NAMES.contains(&gate.name.as_str())
+        || BUILTIN_PLUGIN_CMD_PREFIXES
+            .iter()
+            .any(|prefix| gate.command.contains(prefix))
+}
+
+fn bite_mutated_paths(fault: &BiteFault) -> Vec<&str> {
+    match fault {
+        BiteFault::Write { path, .. } => vec![path.as_str()],
+        BiteFault::Replace(swaps) => swaps.iter().map(|(p, _, _)| p.as_str()).collect(),
+        BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
+        BiteFault::Patch(_) => Vec::new(),
+    }
+}
+
+fn is_adopt_scaffold_bite(bite: &BiteSpec) -> bool {
+    matches!(
+        &bite.fault,
+        BiteFault::Write { path, .. } if path.starts_with("quality/bites/_ratchet_bite_")
+    )
+}
+
+fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding>) {
+    let Ok(bites) = load_bites(root) else {
+        return;
+    };
+    if bites.is_empty() {
+        return;
+    }
+    let bit_gates: BTreeSet<&str> = bites.iter().map(|b| b.gate.as_str()).collect();
+    for gate in &cfg.gates {
+        if matches!(gate.tier.as_str(), "0" | "1")
+            && !is_builtin_plugin_gate(gate)
+            && !bit_gates.contains(gate.name.as_str())
+        {
+            findings.push(AuditFinding {
+                severity: String::from("warn"),
+                message: format!("gate '{}' has no [[bite]] in quality/bites.toml", gate.name),
+            });
+        }
+    }
+    for bite in &bites {
+        if !TEST_OR_TOOL_DOMAIN_GATES.contains(&bite.gate.as_str()) {
+            let paths = bite_mutated_paths(&bite.fault);
+            if !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|p| p.starts_with("tests/") || p.starts_with("tools/"))
+            {
+                findings.push(AuditFinding {
+                    severity: String::from("warn"),
+                    message: format!(
+                        "bite '{}/{}' only mutates files under tests/ or tools/",
+                        bite.gate, bite.name
+                    ),
+                });
+            }
+        }
+        if !is_adopt_scaffold_bite(bite)
+            && !bite.expect.is_empty()
+            && bite.expect.iter().all(|e| e.trim() == "FAIL")
+        {
+            findings.push(AuditFinding {
+                severity: String::from("warn"),
+                message: format!(
+                    "bite '{}/{}' uses generic expect = \"FAIL\"; specify a concrete diagnostic phrase",
+                    bite.gate, bite.name
+                ),
+            });
+        }
+    }
+}
+
 #[must_use]
 pub fn run_audit(root: &Path) -> AuditReport {
     let mut findings = Vec::new();
@@ -2013,6 +2318,18 @@ pub fn run_audit(root: &Path) -> AuditReport {
             severity: String::from("error"),
             message: String::from("ratchet.toml declares no [[gate]] entries"),
         });
+    }
+
+    for gate in &cfg.gates {
+        if gate.command.trim_start().starts_with('#') {
+            findings.push(AuditFinding {
+                severity: String::from("error"),
+                message: format!(
+                    "gate '{}' command starts with '#' and runs as a bash comment no-op",
+                    gate.name
+                ),
+            });
+        }
     }
 
     let manifest_path = root.join("guards/manifest.toml");
@@ -2042,22 +2359,247 @@ pub fn run_audit(root: &Path) -> AuditReport {
         }
     }
 
-    if let Ok(bites) = load_bites(root)
-        && !bites.is_empty()
-    {
-        let bit_gates: BTreeSet<&str> = bites.iter().map(|b| b.gate.as_str()).collect();
-        for gate in &cfg.gates {
-            if matches!(gate.tier.as_str(), "0" | "1") && !bit_gates.contains(gate.name.as_str()) {
-                findings.push(AuditFinding {
-                    severity: String::from("warn"),
-                    message: format!("gate '{}' has no [[bite]] in quality/bites.toml", gate.name),
-                });
-            }
-        }
-    }
+    audit_bites(root, &cfg, &mut findings);
 
     let ok = !findings.iter().any(|f| f.severity == "error");
     AuditReport { ok, findings }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DoctorOptions {
+    pub repair_pins: bool,
+    pub prune_pins: bool,
+    pub versions_dir: Option<PathBuf>,
+    pub bin_cache_dir: Option<PathBuf>,
+    pub sibling_roots: Vec<PathBuf>,
+}
+
+fn resolve_cache_dir(env_val: Option<&str>, home: Option<&str>, leaf: &str) -> PathBuf {
+    if let Some(dir) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    home.map(str::trim).filter(|s| !s.is_empty()).map_or_else(
+        || PathBuf::from(".ratchet").join(leaf),
+        |h| PathBuf::from(h).join(".ratchet").join(leaf),
+    )
+}
+
+fn default_bin_cache_dir() -> PathBuf {
+    let env_dir = std::env::var("RATCHET_BIN_CACHE_DIR").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_cache_dir(env_dir.as_deref(), home.as_deref(), "bin")
+}
+
+fn read_pinned_version(repo_root: &Path) -> Option<String> {
+    if let Ok(toml_text) = fs::read_to_string(repo_root.join(CONFIG_FILENAME))
+        && let Ok(parsed) = parse_toml(&toml_text)
+        && let Some(project) = parsed.get("project")
+        && let Some(ver) = project
+            .get("pin")
+            .or_else(|| project.get("ratchet_version"))
+            .or_else(|| project.get("version"))
+            .and_then(TomlValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('<'))
+    {
+        return Some(ver.to_owned());
+    }
+    if let Ok(binding) = fs::read_to_string(repo_root.join("docs/process/binding.md")) {
+        for line in binding.lines() {
+            if let Some(rest) = line.trim().strip_prefix("- Ratchet plugin:")
+                && let Some(ver) = rest
+                    .split_whitespace()
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with('<'))
+            {
+                return Some(ver.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn check_pin_cache(root: &Path, versions_dir: &Path, bin_cache_dir: &Path) -> DoctorCheck {
+    let Some(pinned) = read_pinned_version(root) else {
+        return DoctorCheck {
+            name: String::from("pin-cache"),
+            ok: true,
+            detail: String::from("no version pin configured"),
+        };
+    };
+    if pinned == crate::VERSION {
+        return DoctorCheck {
+            name: String::from("pin-cache"),
+            ok: true,
+            detail: format!("pin {pinned} matches running ratchet {}", crate::VERSION),
+        };
+    }
+    if bin_cache_dir.join(&pinned).exists() || versions_dir.join(&pinned).exists() {
+        return DoctorCheck {
+            name: String::from("pin-cache"),
+            ok: true,
+            detail: format!("pin {pinned} cached"),
+        };
+    }
+    DoctorCheck {
+        name: String::from("pin-cache"),
+        ok: false,
+        detail: format!(
+            "pinned version {pinned} missing from {} and {}",
+            versions_dir.display(),
+            bin_cache_dir.display()
+        ),
+    }
+}
+
+fn find_repair_target(
+    pinned: Option<&str>,
+    versions_dir: &Path,
+    bin_cache_dir: &Path,
+    active_plugin_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let target_ver = pinned.unwrap_or(crate::VERSION);
+    let ver_dir = versions_dir.join(target_ver);
+    if ver_dir.is_dir() {
+        return Some(ver_dir);
+    }
+    let bin_dir = bin_cache_dir.join(target_ver);
+    if bin_dir.is_dir() {
+        return Some(bin_dir);
+    }
+    if target_ver == crate::VERSION {
+        return active_plugin_dir
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf);
+    }
+    None
+}
+
+fn repair_plugin_pin(
+    root: &Path,
+    versions_dir: &Path,
+    bin_cache_dir: &Path,
+    active_plugin_dir: Option<&Path>,
+) -> DoctorCheck {
+    let Some(dirs) = git_dirs(root) else {
+        return DoctorCheck {
+            name: String::from("repair-pins"),
+            ok: false,
+            detail: String::from("not a git repository; cannot locate git common dir"),
+        };
+    };
+    let pointer = dirs.common_dir.join("ratchet-plugin");
+    if let Ok(raw) = fs::read_to_string(&pointer) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+            return DoctorCheck {
+                name: String::from("repair-pins"),
+                ok: true,
+                detail: format!("ratchet-plugin pointer valid ({trimmed})"),
+            };
+        }
+    }
+    let pinned = read_pinned_version(root);
+    let Some(target) = find_repair_target(
+        pinned.as_deref(),
+        versions_dir,
+        bin_cache_dir,
+        active_plugin_dir,
+    ) else {
+        return DoctorCheck {
+            name: String::from("repair-pins"),
+            ok: false,
+            detail: format!(
+                "cannot repair {}: no matching cached plugin directory found",
+                pointer.display()
+            ),
+        };
+    };
+    let written = fs::write(&pointer, format!("{}\n", target.display()));
+    DoctorCheck {
+        name: String::from("repair-pins"),
+        ok: written.is_ok(),
+        detail: match written {
+            Ok(()) => format!("repaired {} -> {}", pointer.display(), target.display()),
+            Err(err) => format!("failed writing {}: {err}", pointer.display()),
+        },
+    }
+}
+
+fn collect_pins_under(dir: &Path, protected: &mut BTreeSet<String>) {
+    if let Some(pin) = read_pinned_version(dir) {
+        protected.insert(pin);
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && let Some(pin) = read_pinned_version(&path)
+        {
+            protected.insert(pin);
+        }
+    }
+}
+
+fn prune_unreferenced_pins(
+    root: &Path,
+    versions_dir: &Path,
+    sibling_roots: &[PathBuf],
+) -> DoctorCheck {
+    let mut protected = BTreeSet::new();
+    protected.insert(String::from(crate::VERSION));
+    if let Some(pin) = read_pinned_version(root) {
+        protected.insert(pin);
+    }
+    for dir in root
+        .parent()
+        .into_iter()
+        .chain(sibling_roots.iter().map(PathBuf::as_path))
+    {
+        collect_pins_under(dir, &mut protected);
+    }
+    let protected_list: Vec<String> = protected.iter().cloned().collect();
+    let Ok(entries) = fs::read_dir(versions_dir) else {
+        return DoctorCheck {
+            name: String::from("prune-pins"),
+            ok: true,
+            detail: format!(
+                "versions dir {} absent; protected: [{}]",
+                versions_dir.display(),
+                protected_list.join(", ")
+            ),
+        };
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let mut pruned = Vec::new();
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_owned();
+        if name.is_empty() || protected.contains(&name) {
+            continue;
+        }
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        let _ = removed.map(|()| pruned.push(name));
+    }
+    DoctorCheck {
+        name: String::from("prune-pins"),
+        ok: true,
+        detail: format!(
+            "pruned: [{}]; protected: [{}]",
+            pruned.join(", "),
+            protected_list.join(", ")
+        ),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2106,7 +2648,11 @@ impl DoctorReport {
 }
 
 #[must_use]
-pub fn run_doctor(root: &Path, executor: &dyn CommandExecutor) -> DoctorReport {
+pub fn run_doctor_with_options(
+    root: &Path,
+    executor: &dyn CommandExecutor,
+    opts: &DoctorOptions,
+) -> DoctorReport {
     let mut checks = Vec::new();
     let git_out = executor.run_program("git", &["--version"], root);
     checks.push(DoctorCheck {
@@ -2153,8 +2699,44 @@ pub fn run_doctor(root: &Path, executor: &dyn CommandExecutor) -> DoctorReport {
         ok: true,
         detail: format!("ratchet {} ({})", crate::VERSION, crate::TARGET),
     });
+
+    let versions_dir = opts
+        .versions_dir
+        .clone()
+        .unwrap_or_else(crate::fleet::default_versions_dir);
+    let bin_cache_dir = opts
+        .bin_cache_dir
+        .clone()
+        .unwrap_or_else(default_bin_cache_dir);
+    checks.push(check_pin_cache(root, &versions_dir, &bin_cache_dir));
+
+    if opts.repair_pins {
+        let active = std::env::var("RATCHET_PLUGIN_ROOT")
+            .or_else(|_| std::env::var("CLAUDE_PLUGIN_ROOT"))
+            .ok()
+            .map(PathBuf::from);
+        checks.push(repair_plugin_pin(
+            root,
+            &versions_dir,
+            &bin_cache_dir,
+            active.as_deref(),
+        ));
+    }
+    if opts.prune_pins {
+        checks.push(prune_unreferenced_pins(
+            root,
+            &versions_dir,
+            &opts.sibling_roots,
+        ));
+    }
+
     let ok = checks.iter().all(|c| c.ok);
     DoctorReport { ok, checks }
+}
+
+#[must_use]
+pub fn run_doctor(root: &Path, executor: &dyn CommandExecutor) -> DoctorReport {
+    run_doctor_with_options(root, executor, &DoctorOptions::default())
 }
 
 fn count_owed_items(root: &Path) -> usize {
@@ -2171,6 +2753,132 @@ fn count_owed_items(root: &Path) -> usize {
         .map_or(0, <[TomlValue]>::len)
 }
 
+fn flatten_json_numbers(prefix: &str, val: &JsonValue, out: &mut BTreeMap<String, f64>) {
+    if let Some(n) = val.as_f64()
+        && n.is_finite()
+        && !prefix.is_empty()
+    {
+        out.insert(prefix.to_owned(), n);
+    } else if let JsonValue::Object(entries) = val {
+        for (k, v) in entries {
+            let next = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            flatten_json_numbers(&next, v, out);
+        }
+    }
+}
+
+fn load_measured_coverage(root: &Path) -> BTreeMap<String, f64> {
+    let mut measured = BTreeMap::new();
+    for rel in [
+        ".ratchet/coverage-actual.json",
+        ".ratchet/status-metrics.json",
+    ] {
+        if let Ok(text) = fs::read_to_string(root.join(rel))
+            && let Ok(val) = parse_json(&text)
+        {
+            flatten_json_numbers("", &val, &mut measured);
+            if !measured.is_empty() {
+                return measured;
+            }
+        }
+    }
+    for rel in [".ratchet/telemetry.jsonl", ".ratchet/timing.jsonl"] {
+        let Ok(text) = fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
+        for line in text.lines().rev() {
+            if let Ok(val) = parse_json(line.trim())
+                && (val.get("coverage").is_some()
+                    || val.get("coverage_pct").is_some()
+                    || val.get("kind").and_then(JsonValue::as_str) == Some("coverage"))
+            {
+                flatten_json_numbers("", &val, &mut measured);
+                if !measured.is_empty() {
+                    return measured;
+                }
+            }
+        }
+    }
+    measured
+}
+
+fn lookup_measured_coverage(
+    measured: &BTreeMap<String, f64>,
+    candidates: &[String],
+) -> Option<f64> {
+    candidates.iter().find_map(|k| measured.get(k).copied())
+}
+
+fn collect_coverage_headroom_warnings(root: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(root.join("quality/thresholds.toml")) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = parse_toml(&text) else {
+        return Vec::new();
+    };
+    let mut targets: Vec<(String, Vec<String>, f64)> = Vec::new();
+    for group in crate::quality_ops::load_coverage_groups(&parsed) {
+        let leaf = group.key.rsplit('.').next().unwrap_or(&group.key);
+        for (metric, threshold) in [("line", group.line), ("branch", group.branch)] {
+            if let Some(t) = threshold {
+                let mut keys = vec![
+                    format!("{}.{metric}", group.key),
+                    format!("coverage.{}.{metric}", group.key),
+                    format!("{leaf}.{metric}"),
+                    format!("coverage.{leaf}.{metric}"),
+                ];
+                if metric == "line" {
+                    keys.push(group.key.clone());
+                    keys.push(format!("coverage.{leaf}"));
+                    keys.push(leaf.to_owned());
+                    keys.push(String::from("coverage_pct"));
+                    keys.push(String::from("coverage"));
+                }
+                targets.push((format!("{}.{metric}", group.key), keys, t));
+            }
+        }
+    }
+    if let Some(cov) = parsed.get("coverage").and_then(TomlValue::as_table) {
+        for (k, v) in cov {
+            if let Some(t) = v.as_f64() {
+                targets.push((
+                    format!("coverage.{k}"),
+                    vec![
+                        format!("coverage.{k}"),
+                        k.clone(),
+                        String::from("coverage_pct"),
+                        String::from("coverage"),
+                    ],
+                    t,
+                ));
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let measured = load_measured_coverage(root);
+    if measured.is_empty() {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    for (label, candidates, threshold) in targets {
+        if let Some(actual) = lookup_measured_coverage(&measured, &candidates)
+            && actual - threshold >= 0.5
+        {
+            warnings.push(format!(
+                "coverage headroom: {label} measured {actual:.1}% exceeds threshold {threshold:.1}% by +{:.1}%",
+                actual - threshold
+            ));
+        }
+    }
+    warnings
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReport {
     pub project: String,
@@ -2182,11 +2890,13 @@ pub struct StatusReport {
     pub off_ci_gates: usize,
     pub guards: usize,
     pub owed: usize,
+    pub warnings: Vec<String>,
 }
 
 impl StatusReport {
     #[must_use]
     pub fn to_json(&self) -> String {
+        let warnings = self.warnings.iter().cloned().map(JsonValue::Str).collect();
         JsonValue::Object(vec![
             (
                 String::from("project"),
@@ -2215,13 +2925,14 @@ impl StatusReport {
             ),
             (String::from("guards"), JsonValue::U64(self.guards as u64)),
             (String::from("owed"), JsonValue::U64(self.owed as u64)),
+            (String::from("warnings"), JsonValue::Array(warnings)),
         ])
         .to_json()
     }
 
     #[must_use]
     pub fn format_text(&self) -> String {
-        format!(
+        let mut out = format!(
             "project: {} (schema v{})\nbranch: {}\ngates: tier0={} tier1={} tier2={} off-ci={}\nguards: {}\nowed: {}\n",
             self.project,
             self.schema_version,
@@ -2232,7 +2943,11 @@ impl StatusReport {
             self.off_ci_gates,
             self.guards,
             self.owed,
-        )
+        );
+        for warning in &self.warnings {
+            let _ = writeln!(out, "warning: {warning}");
+        }
+        out
     }
 }
 
@@ -2254,6 +2969,7 @@ pub fn run_status(root: &Path) -> Result<StatusReport, String> {
         off_ci_gates: count_tier("off-ci"),
         guards: cfg.guards.len(),
         owed: count_owed_items(root),
+        warnings: collect_coverage_headroom_warnings(root),
     })
 }
 
@@ -2352,10 +3068,10 @@ mod tests {
 
     use super::{
         BiteFault, BiteOptions, CheckFilter, CommandExecutor, CommandOutput, MergeReadyOptions,
-        MergeReadyReport, SystemExecutor, changed_bite_gates, create_dispute, evaluate_merge_ready,
-        evaluate_merge_ready_with_options, list_disputes, load_bites, load_config_or_manifest,
-        merge_bite_timings, recommend_next, run_audit, run_bites, run_bites_with_options,
-        run_doctor, run_gates, run_status, run_watch_ci,
+        MergeReadyReport, SystemExecutor, create_dispute, evaluate_merge_ready,
+        evaluate_merge_ready_with_options, filter_changed_bites, list_disputes, load_bites,
+        load_config_or_manifest, merge_bite_timings, recommend_next, run_audit, run_bites,
+        run_bites_with_options, run_doctor, run_gates, run_status, run_watch_ci,
     };
     use crate::config::{CONFIG_FILENAME, RatchetConfig};
 
@@ -2610,7 +3326,10 @@ paths = [".claude/**"]
         let _ = fs::create_dir_all(dir.join(".git"));
         let _ = fs::write(dir.join("src/app.txt"), "clean\n");
         let _ = fs::write(dir.join("src/drop.txt"), "bye\n");
-        let _ = fs::write(dir.join("quality/bites/a.patch"), "diff\n");
+        let _ = fs::write(
+            dir.join("quality/bites/a.patch"),
+            "diff --git a/src/app.txt b/src/app.txt\n--- a/src/app.txt\n+++ b/src/app.txt\n@@ -1 +1 @@\n-clean\n+patched\n",
+        );
         let _ = fs::write(
             dir.join("quality/bites.toml"),
             r#"
@@ -2709,6 +3428,8 @@ write = { path = "src/x.txt", content = "x" }
         let _ = fs::write(dir.join("src/app.txt"), "clean\n");
         let cfg = sample_config();
 
+        let _ = fs::create_dir_all(dir.join("quality/bites"));
+        let _ = fs::write(dir.join("quality/bites/nongit.patch"), "diff\n");
         let _ = fs::write(
             dir.join("quality/bites.toml"),
             r#"
@@ -2722,6 +3443,11 @@ replace = [{ path = "src/app.txt", old = "notfound", new = "x" }]
 gate = "lint"
 name = "bad-patch"
 patch = "quality/bites/missing.patch"
+
+[[bite]]
+gate = "lint"
+name = "nongit-patch"
+patch = "quality/bites/nongit.patch"
 
 [[bite]]
 gate = "lint"
@@ -2748,6 +3474,12 @@ remove = ["src/never-existed.txt"]
             &MockExecutor::new(vec![
                 CommandOutput {
                     exit_code: 1,
+                    stdout: String::from("ok"),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                },
+                CommandOutput {
+                    exit_code: 1,
                     stdout: String::from("other"),
                     stderr: String::new(),
                     duration_ms: 1,
@@ -2763,7 +3495,7 @@ remove = ["src/never-existed.txt"]
         assert!(run2.is_ok());
         let run2_rep = run2.ok();
         assert_eq!(run2_rep.as_ref().map(|r| r.passed), Some(false));
-        assert_eq!(run2_rep.as_ref().map(|r| r.outcomes.len()), Some(5));
+        assert_eq!(run2_rep.as_ref().map(|r| r.outcomes.len()), Some(6));
 
         for bad_bite in [
             "bad = [\n",
@@ -2876,6 +3608,7 @@ remove = ["src/never-existed.txt"]
         let dir = temp_dir("state-cmds");
         let cfg = sample_config();
         let mut owner_cfg = cfg.clone();
+        owner_cfg.project.ratchet_version = String::from(crate::VERSION);
         owner_cfg.gates.clear();
 
         assert!(recommend_next(&dir).format_text().contains("adopt ratchet"));
@@ -3241,29 +3974,31 @@ remove = ["src/never-existed.txt"]
                 }
             }
         }
-        let code_gates = changed_bite_gates(
-            &cfg,
-            &dir,
-            &DiffExec {
-                out: String::from("src/app.py\n"),
-            },
-        );
-        assert!(!code_gates.is_empty());
-        let meta_gates = changed_bite_gates(
-            &cfg,
-            &dir,
-            &DiffExec {
-                out: String::from("quality/bites.toml\n"),
-            },
-        );
-        assert_eq!(meta_gates.len(), cfg.gates.len());
-
-        // check_plantable failure path
         let _ = fs::create_dir_all(dir.join("quality"));
         let _ = fs::write(
             dir.join("quality/bites.toml"),
             "[[bite]]\ngate = \"lint\"\nname = \"bad\"\n[bite.replace]\npath = \"missing.py\"\nold = \"x\"\nnew = \"y\"\n",
         );
+        let loaded_for_changed = load_bites(&dir).unwrap_or_default();
+        let unrelated_bites = filter_changed_bites(
+            &cfg,
+            loaded_for_changed.clone(),
+            &dir,
+            &DiffExec {
+                out: String::from("src/app.py\n"),
+            },
+        );
+        assert_eq!(unrelated_bites.len(), 0);
+        let meta_bites = filter_changed_bites(
+            &cfg,
+            loaded_for_changed,
+            &dir,
+            &DiffExec {
+                out: String::from("quality/bites.toml\n"),
+            },
+        );
+        assert_eq!(meta_bites.len(), 1);
+
         let plant_res = run_bites_with_options(
             &cfg,
             &dir,
@@ -3685,6 +4420,795 @@ remove = ["src/never-existed.txt"]
         );
         assert!(!alone_fail.passed);
         assert_eq!(alone_fail.results.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_and_bite_timings_emit_stamps_and_fault_kind() {
+        let dir = temp_dir("timing-stamps");
+        let report_path = PathBuf::from(".ratchet/parallel.jsonl");
+        let outcome = super::run_parallel_recipes(
+            &dir,
+            &super::ParallelRecipeOptions {
+                runner: String::from("echo"),
+                recipes: vec![String::from("lint"), String::from("types")],
+                jobs: 2,
+                first: Vec::new(),
+                serial_groups: Vec::new(),
+                alone: Vec::new(),
+                wide: Vec::new(),
+                fail_fast: false,
+                partial: false,
+                budget: None,
+                report: Some(report_path.clone()),
+            },
+        );
+        assert!(outcome.passed);
+        let raw = fs::read_to_string(dir.join(&report_path)).unwrap_or_default();
+        let rows: Vec<crate::json::JsonValue> = raw
+            .lines()
+            .filter_map(|l| crate::json::parse_json(l).ok())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            let at = row
+                .get("at")
+                .and_then(crate::json::JsonValue::as_str)
+                .unwrap_or("");
+            assert!(!at.is_empty(), "missing 'at' stamp in row: {row:?}");
+            assert!(row.get("run").is_some(), "missing 'run' stamp");
+            assert!(row.get("tree").is_some(), "missing 'tree' stamp");
+        }
+        assert!(rows.iter().any(|r| {
+            r.get("kind").and_then(crate::json::JsonValue::as_str) == Some("parallel")
+        }));
+        let ingested_parallel =
+            crate::telemetry::ingest_timing_jsonl(&dir.join(&report_path), "demo");
+        assert!(ingested_parallel.iter().any(|ev| ev.ts > 0));
+
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(dir.join("src/a.txt"), "ok\n");
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nexpect = \"err-code\"\nwrite = { path = \"src/bad.txt\", content = \"bad\" }\n",
+        );
+        let bite_timing = dir.join(".ratchet/bite-timing.jsonl");
+        let cfg = sample_config();
+        let bite_res = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                timing: Some(bite_timing.clone()),
+                ..BiteOptions::default()
+            },
+            &MockExecutor::new(vec![CommandOutput {
+                exit_code: 1,
+                stdout: String::from("err-code"),
+                stderr: String::new(),
+                duration_ms: 12,
+            }]),
+        );
+        assert!(bite_res.is_ok());
+        let bite_raw = fs::read_to_string(&bite_timing).unwrap_or_default();
+        let bite_rows: Vec<crate::json::JsonValue> = bite_raw
+            .lines()
+            .filter_map(|l| crate::json::parse_json(l).ok())
+            .collect();
+        assert_eq!(bite_rows.len(), 1);
+        assert_eq!(
+            bite_rows[0]
+                .get("kind")
+                .and_then(crate::json::JsonValue::as_str),
+            Some("fault")
+        );
+        let bite_at = bite_rows[0]
+            .get("at")
+            .and_then(crate::json::JsonValue::as_str)
+            .unwrap_or("");
+        assert!(!bite_at.is_empty(), "missing 'at' stamp in bite row");
+        let bite_events = crate::telemetry::ingest_timing_jsonl(&bite_timing, "demo");
+        assert!(bite_events.iter().any(|ev| {
+            ev.ts > 0
+                && matches!(
+                    &ev.payload,
+                    crate::telemetry::TelemetryPayload::BiteRun { gate, bite, .. }
+                        if gate == "lint" && bite == "b1"
+                )
+        }));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_catches_comment_noop_excludes_builtin_gates_and_flags_tautological_bites() {
+        let dir = temp_dir("audit-rules");
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::write(
+            dir.join(CONFIG_FILENAME),
+            concat!(
+                "[project]\nname = \"demo\"\nschema_version = 1\n\n",
+                "[[gate]]\nname = \"shebang-broken\"\ntier = \"0\"\ncommand = \"#!/usr/bin/env bash && echo hi\"\n\n",
+                "[[gate]]\nname = \"flags\"\ntier = \"0\"\ncommand = \"just flags\"\n\n",
+                "[[gate]]\nname = \"custom-plugin\"\ntier = \"1\"\ncommand = \"ratchet gate pins --root .\"\n\n",
+                "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"cargo clippy\"\n\n",
+                "[[gate]]\nname = \"pins\"\ntier = \"0\"\ncommand = \"just check-pins\"\n\n",
+                "[[gate]]\nname = \"test-hygiene\"\ntier = \"1\"\ncommand = \"just test-hygiene\"\n",
+            ),
+        );
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "[[bite]]\ngate = \"lint\"\nname = \"tautology-test-only\"\nexpect = \"FAIL\"\n",
+                "write = { path = \"tests/fake.rs\", content = \"bad\" }\n\n",
+                "[[bite]]\ngate = \"lint\"\nname = \"tautology-tools-replace\"\nexpect = \"clippy::err\"\n",
+                "replace = { path = \"tools/helper.py\", old = \"a\", new = \"b\" }\n\n",
+                "[[bite]]\ngate = \"lint\"\nname = \"tautology-remove\"\nexpect = \"clippy::err\"\n",
+                "remove = [\"tests/x.rs\"]\n\n",
+                "[[bite]]\ngate = \"lint\"\nname = \"patch-bite\"\nexpect = \"clippy::err\"\n",
+                "patch = \"quality/bites/p.patch\"\n\n",
+                "[[bite]]\ngate = \"test-hygiene\"\nname = \"allowed-test-domain\"\nexpect = \"skipped test\"\n",
+                "write = { path = \"tests/skip.rs\", content = \"#[ignore]\" }\n",
+            ),
+        );
+        let report = run_audit(&dir);
+        assert!(!report.ok);
+        assert!(report.findings.iter().any(|f| {
+            f.severity == "error"
+                && f.message
+                    .contains("gate 'shebang-broken' command starts with '#' and runs as a bash comment no-op")
+        }));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("gate 'flags' has no [[bite]]"))
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("gate 'custom-plugin' has no [[bite]]"))
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("gate 'pins' has no [[bite]]"))
+        );
+        assert!(report.findings.iter().any(|f| {
+            f.severity == "warn"
+                && f.message.contains("tautology-test-only")
+                && f.message.contains("tests/ or tools/")
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.severity == "warn"
+                && f.message.contains("tautology-tools-replace")
+                && f.message.contains("tests/ or tools/")
+        }));
+        assert!(report.findings.iter().any(|f| {
+            f.severity == "warn"
+                && f.message.contains("tautology-remove")
+                && f.message.contains("tests/ or tools/")
+        }));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("allowed-test-domain"))
+        );
+        assert!(report.findings.iter().any(|f| {
+            f.severity == "warn"
+                && f.message.contains("tautology-test-only")
+                && f.message.contains("FAIL")
+        }));
+        let _ = fs::write(dir.join("quality/bites.toml"), "invalid = [\n");
+        let bad_bites_audit = run_audit(&dir);
+        assert!(!bad_bites_audit.ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn doctor_options_checks_pin_cache_repairs_pointer_and_prunes_safely() {
+        assert_eq!(
+            super::resolve_cache_dir(Some("/custom/bin"), Some("/home/u"), "bin"),
+            PathBuf::from("/custom/bin")
+        );
+        assert_eq!(
+            super::resolve_cache_dir(None, Some("/home/u"), "bin"),
+            PathBuf::from("/home/u/.ratchet/bin")
+        );
+        assert_eq!(
+            super::resolve_cache_dir(None, None, "bin"),
+            PathBuf::from(".ratchet/bin")
+        );
+
+        let workspace = temp_dir("doctor-ws");
+        let repo = workspace.join("repo-a");
+        let sibling_a = workspace.join("repo-b");
+        let extra_ws = temp_dir("doctor-extra-ws");
+        let extra_repo = extra_ws.join("repo-c");
+        let versions = temp_dir("doctor-versions");
+        let bin_cache = temp_dir("doctor-bin-cache");
+        let active_plugin = temp_dir("doctor-active-plugin");
+        let _ = fs::create_dir_all(repo.join(".git"));
+        let _ = fs::create_dir_all(sibling_a.join("docs/process"));
+        let _ = fs::create_dir_all(&extra_repo);
+
+        let mut cfg = sample_config();
+        cfg.project.ratchet_version = String::from("0.28.1");
+        let _ = fs::write(repo.join(CONFIG_FILENAME), cfg.to_toml());
+        let _ = fs::write(
+            sibling_a.join("docs/process/binding.md"),
+            "- Ratchet plugin: 0.27.0 at 0123456789abcdef0123456789abcdef01234567\n",
+        );
+        let _ = fs::write(
+            extra_repo.join(CONFIG_FILENAME),
+            "[project]\nname = \"c\"\nschema_version = 1\nratchet_version = \"0.26.0\"\n",
+        );
+
+        let git_ok = || {
+            MockExecutor::new(vec![CommandOutput {
+                exit_code: 0,
+                stdout: String::from("git version 2.45\n"),
+                stderr: String::new(),
+                duration_ms: 1,
+            }])
+        };
+
+        let missing_pin = super::run_doctor_with_options(
+            &repo,
+            &git_ok(),
+            &super::DoctorOptions {
+                repair_pins: true,
+                prune_pins: false,
+                versions_dir: Some(versions.clone()),
+                bin_cache_dir: Some(bin_cache.clone()),
+                sibling_roots: Vec::new(),
+            },
+        );
+        assert!(!missing_pin.ok);
+        assert!(
+            missing_pin
+                .checks
+                .iter()
+                .any(|c| c.name == "pin-cache" && !c.ok)
+        );
+        assert!(
+            missing_pin
+                .checks
+                .iter()
+                .any(|c| c.name == "repair-pins" && !c.ok)
+        );
+
+        let _ = fs::create_dir_all(versions.join("0.28.1"));
+        let _ = fs::write(
+            repo.join(".git/ratchet-plugin"),
+            "/nonexistent/plugin/dir\n",
+        );
+        let repaired = super::run_doctor_with_options(
+            &repo,
+            &git_ok(),
+            &super::DoctorOptions {
+                repair_pins: true,
+                prune_pins: false,
+                versions_dir: Some(versions.clone()),
+                bin_cache_dir: Some(bin_cache.clone()),
+                sibling_roots: Vec::new(),
+            },
+        );
+        assert!(repaired.ok);
+        assert!(
+            repaired
+                .checks
+                .iter()
+                .any(|c| c.name == "pin-cache" && c.ok)
+        );
+        assert!(
+            repaired
+                .checks
+                .iter()
+                .any(|c| c.name == "repair-pins" && c.ok && c.detail.contains("repaired"))
+        );
+        let written_ptr = fs::read_to_string(repo.join(".git/ratchet-plugin")).unwrap_or_default();
+        assert_eq!(
+            written_ptr.trim(),
+            versions.join("0.28.1").to_string_lossy()
+        );
+
+        let already_valid = super::run_doctor_with_options(
+            &repo,
+            &git_ok(),
+            &super::DoctorOptions {
+                repair_pins: true,
+                prune_pins: false,
+                versions_dir: Some(versions.clone()),
+                bin_cache_dir: Some(bin_cache.clone()),
+                sibling_roots: Vec::new(),
+            },
+        );
+        assert!(already_valid.ok);
+        assert!(
+            already_valid
+                .checks
+                .iter()
+                .any(|c| c.name == "repair-pins" && c.detail.contains("valid"))
+        );
+
+        let non_git = temp_dir("doctor-non-git");
+        let non_git_check = super::repair_plugin_pin(&non_git, &versions, &bin_cache, None);
+        assert!(!non_git_check.ok);
+
+        let _ = fs::remove_file(repo.join(".git/ratchet-plugin"));
+        let _ = fs::remove_dir_all(versions.join("0.28.1"));
+        let _ = fs::create_dir_all(bin_cache.join("0.28.1"));
+        let bin_repaired = super::repair_plugin_pin(&repo, &versions, &bin_cache, None);
+        assert!(bin_repaired.ok);
+        assert!(bin_repaired.detail.contains("repaired"));
+
+        let _ = fs::remove_file(repo.join(".git/ratchet-plugin"));
+        let _ = fs::create_dir_all(repo.join(".git/ratchet-plugin"));
+        let write_err = super::repair_plugin_pin(&repo, &versions, &bin_cache, None);
+        assert!(!write_err.ok);
+        let _ = fs::remove_dir_all(repo.join(".git/ratchet-plugin"));
+
+        let active_target = super::find_repair_target(
+            Some(crate::VERSION),
+            &versions,
+            &bin_cache,
+            Some(&active_plugin),
+        );
+        assert_eq!(active_target, Some(active_plugin.clone()));
+
+        let current_repo = workspace.join("repo-current");
+        let _ = fs::create_dir_all(&current_repo);
+        let _ = fs::write(
+            current_repo.join(CONFIG_FILENAME),
+            format!(
+                "[project]\nname = \"cur\"\nschema_version = 1\nratchet_version = \"{}\"\n",
+                crate::VERSION
+            ),
+        );
+        let cur_pin = super::check_pin_cache(&current_repo, &versions, &bin_cache);
+        assert!(cur_pin.ok);
+        assert!(cur_pin.detail.contains("matches running ratchet"));
+
+        let _ = fs::create_dir_all(versions.join("0.28.1"));
+        let _ = fs::create_dir_all(versions.join("0.27.0"));
+        let _ = fs::create_dir_all(versions.join("0.26.0"));
+        let _ = fs::create_dir_all(versions.join(crate::VERSION));
+        let _ = fs::create_dir_all(versions.join("0.10.0-stale"));
+        let _ = fs::write(versions.join("stale-file"), "x");
+
+        let pruned = super::run_doctor_with_options(
+            &repo,
+            &git_ok(),
+            &super::DoctorOptions {
+                repair_pins: false,
+                prune_pins: true,
+                versions_dir: Some(versions.clone()),
+                bin_cache_dir: Some(bin_cache.clone()),
+                sibling_roots: vec![
+                    extra_repo.clone(),
+                    extra_ws.clone(),
+                    extra_ws.join("missing"),
+                ],
+            },
+        );
+        assert!(pruned.ok);
+        let prune_check = pruned.checks.iter().find(|c| c.name == "prune-pins");
+        assert!(prune_check.is_some());
+        let detail = prune_check.map_or("", |c| c.detail.as_str());
+        assert!(detail.contains("0.10.0-stale"), "{detail}");
+        assert!(detail.contains("0.28.1"), "{detail}");
+        assert!(detail.contains("0.27.0"), "{detail}");
+        assert!(detail.contains("0.26.0"), "{detail}");
+        assert!(detail.contains(crate::VERSION), "{detail}");
+        assert!(!versions.join("0.10.0-stale").exists());
+        assert!(!versions.join("stale-file").exists());
+        assert!(versions.join("0.28.1").is_dir());
+        assert!(versions.join("0.27.0").is_dir());
+        assert!(versions.join("0.26.0").is_dir());
+        assert!(versions.join(crate::VERSION).is_dir());
+
+        let missing_vdir =
+            super::prune_unreferenced_pins(&non_git, &workspace.join("no-vdir"), &[]);
+        assert!(missing_vdir.ok);
+        assert!(missing_vdir.detail.contains("absent"));
+
+        let _ = fs::remove_dir_all(&workspace);
+        let _ = fs::remove_dir_all(&extra_ws);
+        let _ = fs::remove_dir_all(&versions);
+        let _ = fs::remove_dir_all(&bin_cache);
+        let _ = fs::remove_dir_all(&active_plugin);
+        let _ = fs::remove_dir_all(&non_git);
+    }
+
+    #[test]
+    fn status_reports_coverage_headroom_warnings_across_sources() {
+        let dir = temp_dir("status-headroom");
+        let cfg = sample_config();
+        let _ = fs::write(dir.join(CONFIG_FILENAME), cfg.to_toml());
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::create_dir_all(dir.join(".ratchet"));
+
+        let _ = fs::write(dir.join("quality/thresholds.toml"), "invalid = [\n");
+        assert!(run_status(&dir).is_ok_and(|s| s.warnings.is_empty()));
+
+        let _ = fs::write(
+            dir.join("quality/thresholds.toml"),
+            "[ceilings.seconds]\ntier0 = 10\n",
+        );
+        assert!(run_status(&dir).is_ok_and(|s| s.warnings.is_empty()));
+
+        let _ = fs::write(
+            dir.join("quality/thresholds.toml"),
+            concat!(
+                "[python.coverage.core]\n",
+                "paths = [\"src/**\"]\n",
+                "line = 80.0\n",
+                "branch = 75.0\n\n",
+                "[python.coverage.aux]\n",
+                "paths = [\"aux/**\"]\n",
+                "line = 90.0\n",
+            ),
+        );
+        let _ = fs::write(dir.join(".ratchet/coverage-actual.json"), "{}");
+        assert!(run_status(&dir).is_ok_and(|s| s.warnings.is_empty()));
+
+        let _ = fs::write(
+            dir.join(".ratchet/coverage-actual.json"),
+            r#"{"python.coverage.core":{"line":80.4,"branch":75.2}}"#,
+        );
+        assert!(run_status(&dir).is_ok_and(|s| s.warnings.is_empty()));
+
+        let _ = fs::write(
+            dir.join(".ratchet/coverage-actual.json"),
+            r#"{"python.coverage.core":{"line":85.5,"branch":75.5}}"#,
+        );
+        let st_actual = run_status(&dir);
+        assert!(st_actual.is_ok());
+        let st_val = st_actual.ok();
+        assert_eq!(st_val.as_ref().map(|s| s.warnings.len()), Some(2));
+        assert!(
+            st_val
+                .as_ref()
+                .is_some_and(|s| s.format_text().contains("warning: coverage headroom:"))
+        );
+        assert!(
+            st_val
+                .as_ref()
+                .is_some_and(|s| s.to_json().contains("\"warnings\":["))
+        );
+
+        let _ = fs::remove_file(dir.join(".ratchet/coverage-actual.json"));
+        let _ = fs::write(
+            dir.join("quality/thresholds.toml"),
+            "[coverage]\ncore = 80.0\ntool = \"pytest\"\n",
+        );
+        let _ = fs::write(
+            dir.join(".ratchet/status-metrics.json"),
+            r#"{"coverage":{"core":91.0}}"#,
+        );
+        let st_metrics = run_status(&dir);
+        assert!(st_metrics.is_ok_and(|s| s.warnings.iter().any(|w| w.contains("91.0%"))));
+
+        let _ = fs::remove_file(dir.join(".ratchet/status-metrics.json"));
+        let _ = fs::write(
+            dir.join(".ratchet/telemetry.jsonl"),
+            "{\"kind\":\"coverage\",\"core\":88.5}\n{\"kind\":\"coverage\"}\n{\"kind\":\"gate\",\"seconds\":1.0}\n",
+        );
+        let st_tel = run_status(&dir);
+        assert!(st_tel.is_ok_and(|s| s.warnings.iter().any(|w| w.contains("88.5%"))));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bites_forward_args_export_env_skip_sockets_link_deps_and_preserve_git_diff() {
+        let dir = temp_dir("bite-prod-fixes");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("quality/bites"));
+        let _ = fs::create_dir_all(dir.join(".ratchet/reports"));
+        let _ = fs::create_dir_all(dir.join("target"));
+        let _ = fs::create_dir_all(dir.join("node_modules/pkg"));
+        let _ = fs::create_dir_all(dir.join(".venv/bin"));
+        let _ = fs::write(dir.join("src/app.txt"), "clean\n");
+        let _ = fs::write(
+            dir.join("node_modules/pkg/index.js"),
+            "module.exports = 1;\n",
+        );
+        let _ = fs::write(dir.join(".venv/bin/tool"), "ok\n");
+        let _ = fs::write(dir.join(".ratchet/ratchetd.pid"), "12345\n");
+        let _ = fs::write(dir.join(".ratchet/daemon.lock"), "locked\n");
+        let _ = fs::write(dir.join(".ratchet/reports/r.lock"), "locked\n");
+        let _ = fs::write(dir.join(".ratchet/keep.txt"), "keep\n");
+
+        #[cfg(unix)]
+        let (_sock_ratchet, _sock_other) = {
+            let s1 =
+                std::os::unix::net::UnixListener::bind(dir.join(".ratchet/ratchetd.sock")).ok();
+            let s2 = std::os::unix::net::UnixListener::bind(dir.join("stray.sock")).ok();
+            let _ = std::os::unix::fs::symlink("src/app.txt", dir.join("app.link"));
+            (s1, s2)
+        };
+
+        let run_git = |args: &[&str]| {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output();
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["add", "src/app.txt"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "seed"]);
+
+        let _ = fs::write(
+            dir.join("quality/bites/bad.patch"),
+            "not a valid unified diff\n",
+        );
+        let _ = fs::write(
+            dir.join("quality/bites/good.patch"),
+            "diff --git a/src/app.txt b/src/app.txt\n--- a/src/app.txt\n+++ b/src/app.txt\n@@ -1 +1 @@\n-clean\n+broken\n",
+        );
+
+        let probe_script = concat!(
+            "printf 'BITING=%s\\n' \"${RATCHET_BITING:-}\"; ",
+            "printf 'TARGET=%s\\n' \"${CARGO_TARGET_DIR:-}\"; ",
+            "printf 'ARGS=%s|%s\\n' \"${1:-}\" \"${2:-}\"; ",
+            "printf 'LINK_NM=%s\\n' \"$(test -f node_modules/pkg/index.js && echo yes || echo no)\"; ",
+            "printf 'LINK_VENV=%s\\n' \"$(test -f .venv/bin/tool && echo yes || echo no)\"; ",
+            "printf 'NO_PID=%s\\n' \"$(test ! -e .ratchet/ratchetd.pid && echo yes || echo no)\"; ",
+            "printf 'NO_LOCK=%s\\n' \"$(test ! -e .ratchet/daemon.lock && test ! -e .ratchet/reports/r.lock && echo yes || echo no)\"; ",
+            "printf 'NO_SOCK=%s\\n' \"$(test ! -e .ratchet/ratchetd.sock && test ! -e stray.sock && echo yes || echo no)\"; ",
+            "printf 'DIFF=%s\\n' \"$(git diff --name-only \"$(git merge-base HEAD main)\" | tr '\\n' ',')\"; ",
+            "exit 1"
+        );
+        let mut cfg = sample_config();
+        cfg.gates[0].command = format!("bash -c {}", super::posix_shell_quote(probe_script));
+        cfg.gates[0].command.push_str(" _");
+
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"write-probe\"\n",
+                "args = [\"--mode\", \"it's ok\"]\n",
+                "reads = [\"src/**/*.txt\"]\n",
+                "expect = [",
+                "\"BITING=1\", ",
+                "\"ARGS=--mode|it's ok\", ",
+                "\"LINK_NM=yes\", ",
+                "\"LINK_VENV=yes\", ",
+                "\"NO_PID=yes\", ",
+                "\"NO_LOCK=yes\", ",
+                "\"NO_SOCK=yes\", ",
+                "\"DIFF=src/planted.txt,\"",
+                "]\n",
+                "write = { path = \"src/planted.txt\", content = \"fault\\n\" }\n\n",
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"patch-good\"\n",
+                "expect = [\"BITING=1\", \"DIFF=src/app.txt,\"]\n",
+                "patch = \"quality/bites/good.patch\"\n\n",
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"patch-bad\"\n",
+                "expect = [\"BITING=1\"]\n",
+                "patch = \"quality/bites/bad.patch\"\n",
+            ),
+        );
+
+        let loaded = load_bites(&dir);
+        assert!(loaded.is_ok());
+        let specs = loaded.unwrap_or_default();
+        assert_eq!(specs[0].args, vec!["--mode", "it's ok"]);
+        assert_eq!(specs[0].reads, vec!["src/**/*.txt"]);
+
+        let report = run_bites(&cfg, &dir, Some("lint"), false, &SystemExecutor);
+        assert!(report.is_ok());
+        let rep = report.ok();
+        let outcomes = rep.as_ref().map_or(&[][..], |r| r.outcomes.as_slice());
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes[0].passed);
+        assert!(outcomes[1].passed);
+        assert!(!outcomes[2].passed);
+        assert!(outcomes[2].detail.contains("git apply"));
+        assert!(dir.join("node_modules/pkg/index.js").is_file());
+        assert!(dir.join(".venv/bin/tool").is_file());
+
+        let cmd_with_target =
+            super::build_bite_shell_command(&dir, "just check", &[String::from("a'b")]);
+        assert!(cmd_with_target.starts_with("export RATCHET_BITING=1; "));
+        assert!(cmd_with_target.contains("CARGO_TARGET_DIR="));
+        assert!(cmd_with_target.ends_with("just check 'a'\\''b'"));
+
+        let target_out = SystemExecutor.run_shell(
+            &format!(
+                "unset CARGO_TARGET_DIR; {}; printf '%s' \"$CARGO_TARGET_DIR\"",
+                super::build_bite_shell_command(&dir, "true", &[])
+            ),
+            &dir,
+        );
+        assert_eq!(target_out.exit_code, 0);
+        let target_dir = dir.join("target");
+        let expected_target = fs::canonicalize(&target_dir)
+            .unwrap_or(target_dir)
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(target_out.stdout, expected_target);
+
+        let preset_out = SystemExecutor.run_shell(
+            &format!(
+                "export CARGO_TARGET_DIR='/custom/target'; {}; printf '%s' \"$CARGO_TARGET_DIR\"",
+                super::build_bite_shell_command(&dir, "true", &[])
+            ),
+            &dir,
+        );
+        assert_eq!(preset_out.exit_code, 0);
+        assert_eq!(preset_out.stdout, "/custom/target");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bite_changed_filters_by_meta_gate_paths_reads_targets_args_and_branch_base() {
+        let dir = temp_dir("bite-changed-filter");
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::create_dir_all(dir.join("crates/core/src"));
+        let _ = fs::create_dir_all(dir.join("crates/api/src"));
+        let _ = fs::create_dir_all(dir.join("crates/book/src"));
+        let _ = fs::write(dir.join("crates/core/src/lib.rs"), "pub fn core() {}\n");
+        let _ = fs::write(dir.join("crates/api/src/lib.rs"), "pub fn api() {}\n");
+        let _ = fs::write(
+            dir.join("crates/book/src/snapshots_tests.rs"),
+            "pub fn snap() {}\n",
+        );
+
+        let cfg = RatchetConfig::parse(
+            r#"
+[project]
+name = "demo"
+schema_version = 1
+
+[[gate]]
+name = "core-lint"
+tier = "0"
+command = "true"
+paths = ["crates/core/**"]
+
+[[gate]]
+name = "api-check"
+tier = "0"
+command = "true"
+
+[[gate]]
+name = "docs-check"
+tier = "1"
+command = "true"
+"#,
+        )
+        .unwrap_or_default();
+
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "[[bite]]\n",
+                "gate = \"core-lint\"\n",
+                "name = \"by-gate-paths\"\n",
+                "write = { path = \"crates/core/src/bad.rs\", content = \"bad\" }\n\n",
+                "[[bite]]\n",
+                "gate = \"api-check\"\n",
+                "name = \"by-reads\"\n",
+                "reads = [\"crates/api/**/*.rs\"]\n",
+                "write = { path = \"crates/api/src/other.rs\", content = \"bad\" }\n\n",
+                "[[bite]]\n",
+                "gate = \"docs-check\"\n",
+                "name = \"by-target-replace\"\n",
+                "replace = { path = \"docs/guide.md\", old = \"a\", new = \"b\" }\n\n",
+                "[[bite]]\n",
+                "gate = \"docs-check\"\n",
+                "name = \"by-target-remove\"\n",
+                "remove = [\"docs/old.md\"]\n\n",
+                "[[bite]]\n",
+                "gate = \"docs-check\"\n",
+                "name = \"by-target-patch\"\n",
+                "patch = \"custom/fault.patch\"\n\n",
+                "[[bite]]\n",
+                "gate = \"api-check\"\n",
+                "name = \"by-args\"\n",
+                "args = [\"--strict\", \"--file=tools/schema.json\", \"crates/cli\"]\n",
+                "write = { path = \"crates/cli/src/x.rs\", content = \"x\" }\n",
+            ),
+        );
+
+        let list_for = |changed: &str| -> Vec<String> {
+            run_bites_with_options(
+                &cfg,
+                &dir,
+                &BiteOptions {
+                    changed: true,
+                    list_only: true,
+                    ..BiteOptions::default()
+                },
+                &MockExecutor::new(vec![CommandOutput {
+                    exit_code: 0,
+                    stdout: changed.to_owned(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                }]),
+            )
+            .ok()
+            .map_or_default(|r| r.outcomes.into_iter().map(|o| o.name).collect())
+        };
+
+        assert_eq!(list_for("crates/book/src/snapshots_tests.rs\n").len(), 0);
+        assert_eq!(list_for("crates/core/src/lib.rs\n"), vec!["by-gate-paths"]);
+        assert_eq!(list_for("crates/api/src/lib.rs\n"), vec!["by-reads"]);
+        assert_eq!(list_for("docs/guide.md\n"), vec!["by-target-replace"]);
+        assert_eq!(list_for("docs/old.md\n"), vec!["by-target-remove"]);
+        assert_eq!(list_for("custom/fault.patch\n"), vec!["by-target-patch"]);
+        assert_eq!(list_for("tools/schema.json\n"), vec!["by-args"]);
+        assert_eq!(list_for("crates/cli/src/main.rs\n"), vec!["by-args"]);
+
+        for meta in [
+            "ratchet.toml\n",
+            "quality/bites.toml\n",
+            "quality/bites/any.patch\n",
+            "docs/process/binding.md\n",
+            "justfile\n",
+            ".github/workflows/ci.yml\n",
+        ] {
+            assert_eq!(list_for(meta).len(), 6);
+        }
+
+        let run_git = |args: &[&str]| {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output();
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "base"]);
+        run_git(&["checkout", "-q", "-b", "feat/branch-only"]);
+        let _ = fs::write(
+            dir.join("crates/api/src/lib.rs"),
+            "pub fn api() { let _ = 1; }\n",
+        );
+        run_git(&["add", "crates/api/src/lib.rs"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "touch api"]);
+
+        let branch_res = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                changed: true,
+                list_only: true,
+                ..BiteOptions::default()
+            },
+            &SystemExecutor,
+        );
+        assert!(branch_res.is_ok());
+        let names: Vec<String> = branch_res
+            .ok()
+            .map_or_default(|r| r.outcomes.into_iter().map(|o| o.name).collect());
+        assert_eq!(names, vec!["by-reads"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
