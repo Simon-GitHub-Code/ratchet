@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use ratchet_core::ExitCode;
 use ratchet_core::ci_ops::{
     AlreadyProvenJudgeOptions, AlreadyProvenSelectOptions, BudgetOptions, CacheRestoreOptions,
-    ChangedOptions, CiRunJobOptions, DEFAULT_HEADROOM, DEFAULT_MAX_AGE_SECS, DeepState,
-    ForgeLoopOptions, OverPolicy, PullSpec, RED_GATES_DEFAULT_LINES, ReportOptions,
-    THRESHOLDS_PATH, WORK_HEADROOM, WithServiceOptions, asks_deep_start, build_deep_answer,
-    evaluate_forge_ci, evaluate_forge_loop, evaluate_on_tip, format_deep_answer_json,
-    format_forge_ci_report, format_red_gates, format_speaks, is_hex_commit, judge_already_proven,
-    parse_service_url, record_already_proven, run_budget, run_cache_restore, run_changed,
-    run_ci_job, run_shared_report, run_with_service, select_already_proven, shape_ci_jobs,
-    validate_listen_spec,
+    ChangedOptions, CiRunJobOptions, DEFAULT_HEADROOM, DEFAULT_MAX_AGE_SECS,
+    DEFAULT_SIGNAL_AFTER_SECS, DeepState, ForgeLoopOptions, OverPolicy, PullSpec,
+    RED_GATES_DEFAULT_LINES, ReportOptions, THRESHOLDS_PATH, WORK_HEADROOM, WithServiceOptions,
+    asks_deep_start, build_deep_answer, evaluate_forge_ci, evaluate_forge_loop, evaluate_on_tip,
+    format_deep_answer_json, format_forge_ci_report, format_red_gates, format_speaks,
+    is_hex_commit, judge_already_proven, parse_service_url, record_already_proven, run_budget,
+    run_cache_restore, run_changed, run_ci_job, run_shared_report, run_with_service,
+    select_already_proven, shape_ci_jobs, validate_listen_spec,
 };
 use ratchet_core::pipeline::gate_cache::{DEFAULT_CACHE_DIR, GateCacheOptions, run_gate_cache};
 
@@ -1151,6 +1151,7 @@ fn parse_with_service_opts(
     let mut env_pairs: Vec<(String, String)> = Vec::new();
     let mut refuses: Vec<String> = Vec::new();
     let mut graceful_secs: Option<f64> = None;
+    let mut signal_after_secs = DEFAULT_SIGNAL_AFTER_SECS;
     let mut listens: Vec<String> = Vec::new();
     let mut i = 0;
     while i < flag_args.len() {
@@ -1219,6 +1220,22 @@ fn parse_with_service_opts(
                 }
                 graceful_secs = Some(val);
             }
+            "--signal-after" => {
+                let val: f64 = parse_val(
+                    take_opt(flag_args, &mut i, inline, flag, "with-service", stderr)?,
+                    flag,
+                    "with-service",
+                    stderr,
+                )?;
+                if !val.is_finite() || val <= 0.0 {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet ci with-service: --signal-after must be positive"
+                    );
+                    return Err(ExitCode::Usage);
+                }
+                signal_after_secs = val;
+            }
             "--listens" => {
                 let val = take_opt(flag_args, &mut i, inline, flag, "with-service", stderr)?;
                 let mut count = 0usize;
@@ -1257,6 +1274,7 @@ fn parse_with_service_opts(
         env_pairs,
         refuses,
         graceful_secs,
+        signal_after_secs,
         listens,
         command,
     })
@@ -2199,6 +2217,16 @@ mod tests {
             (&["with-service", "--timeout", "bad"], "", ExitCode::Usage),
             (&["with-service", "--graceful", "0"], "", ExitCode::Usage),
             (&["with-service", "--graceful", "bad"], "", ExitCode::Usage),
+            (
+                &["with-service", "--signal-after", "0"],
+                "",
+                ExitCode::Usage,
+            ),
+            (
+                &["with-service", "--signal-after", "bad"],
+                "",
+                ExitCode::Usage,
+            ),
             (&["with-service", "--listens", " "], "", ExitCode::Usage),
             (
                 &["with-service", "--listens", "bad-ip"],
@@ -2231,6 +2259,8 @@ mod tests {
                     "0.2",
                     "--graceful",
                     "1",
+                    "--signal-after",
+                    "0.2",
                     "--listens",
                     "127.0.0.1",
                 ],

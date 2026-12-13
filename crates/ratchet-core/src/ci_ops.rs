@@ -24,6 +24,10 @@ pub const RUN_ENV: &str = "RATCHET_RUN";
 pub const BITING_ENV: &str = "RATCHET_BITING";
 pub const BASE_ENV: &str = "RATCHET_BASE";
 pub const READY_ENV: &str = "RATCHET_READY";
+pub const STOPPING_ENV: &str = "RATCHET_STOPPING";
+pub const SENDING_ENV: &str = "RATCHET_SENDING";
+pub const HOLD_WITHIN_ENV: &str = "RATCHET_HOLD_WITHIN";
+pub const DEFAULT_SIGNAL_AFTER_SECS: f64 = 1.0;
 pub const LOCK_WAIT_ENV: &str = "RATCHET_REPORT_WAIT_FILE";
 pub const NO_RUN: &str = "none: RATCHET_RUN is not set";
 pub const NO_TREE: &str = "unknown: the tree's content could not be read";
@@ -5332,6 +5336,7 @@ pub struct WithServiceOptions {
     pub env_pairs: Vec<(String, String)>,
     pub refuses: Vec<String>,
     pub graceful_secs: Option<f64>,
+    pub signal_after_secs: f64,
     pub listens: Vec<String>,
     pub command: Vec<String>,
 }
@@ -5403,7 +5408,7 @@ impl ProcessGroupGuard {
         self.stop_group_with_grace(Duration::from_secs(2));
     }
 
-    fn stop_group_graceful(&mut self, grace: Duration) -> Result<(), String> {
+    fn send_sigterm(&mut self) -> Result<Instant, String> {
         if let Ok(Some(st)) = self.child.try_wait() {
             self.reaped = true;
             return Err(format!(
@@ -5425,7 +5430,11 @@ impl ProcessGroupGuard {
         {
             let _ = self.child.kill();
         }
-        let deadline = Instant::now() + grace;
+        Ok(Instant::now())
+    }
+
+    fn wait_after_sigterm(&mut self, grace: Duration, signalled: Instant) -> Result<(), String> {
+        let deadline = signalled + grace;
         while Instant::now() < deadline {
             if let Ok(Some(st)) = self.child.try_wait() {
                 self.reaped = true;
@@ -5444,6 +5453,11 @@ impl ProcessGroupGuard {
             "the service was still running {}s after SIGTERM",
             format_compact_f64(grace.as_secs_f64())
         ))
+    }
+
+    fn stop_group_graceful(&mut self, grace: Duration) -> Result<(), String> {
+        let signalled = self.send_sigterm()?;
+        self.wait_after_sigterm(grace, signalled)
     }
 
     fn stop_group_with_grace(&mut self, grace: Duration) {
@@ -5758,6 +5772,210 @@ fn prepare_unoccupied_plan(
     ))
 }
 
+struct HeldRequest {
+    stream: TcpStream,
+    last_byte: u8,
+    target: crate::quality_ops::LoadTarget,
+}
+
+impl HeldRequest {
+    fn finish(mut self, deadline: Instant) -> Result<(), String> {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
+        let _ = self.stream.set_write_timeout(Some(remaining));
+        let _ = self.stream.set_read_timeout(Some(remaining));
+        let _ = self.stream.write_all(&[self.last_byte]);
+        let mut response = Vec::new();
+        let _ = self.stream.read_to_end(&mut response);
+        let first_line = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let status = first_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| {
+                format!(
+                    "held request {} was dropped during graceful shutdown: '{}'",
+                    self.target.label(),
+                    first_line
+                )
+            })?;
+        if self.target.accepts(status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "held request {} answered HTTP {status} during graceful shutdown",
+                self.target.label()
+            ))
+        }
+    }
+}
+
+fn write_atomic_marker(path: &Path, content: &str) {
+    let mut pending = path.as_os_str().to_os_string();
+    pending.push(".pending");
+    let pending_path = PathBuf::from(pending);
+    if fs::write(&pending_path, content).is_ok() {
+        let _ = fs::rename(&pending_path, path);
+    }
+}
+
+fn open_held_request(sending_path: &Path, timeout: Duration) -> Option<HeldRequest> {
+    let raw = fs::read_to_string(sending_path).ok()?;
+    let target = raw
+        .lines()
+        .filter_map(|l| crate::quality_ops::parse_load_target(l).ok())
+        .find(|t| t.body.as_deref().is_some_and(|b| !b.is_empty()))?;
+    let body = target.body.as_deref()?;
+    let parsed = parse_service_url(&target.url).ok()?;
+    let addr = resolve_socket_addr(&parsed.host, parsed.port).ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        target.method,
+        parsed.path_and_query,
+        parsed.host,
+        parsed.port,
+        body.len()
+    );
+    let mut head = req.into_bytes();
+    head.extend_from_slice(&body[..body.len() - 1]);
+    stream.write_all(&head).ok()?;
+    Some(HeldRequest {
+        stream,
+        last_byte: body[body.len() - 1],
+        target,
+    })
+}
+
+fn wait_for_sending_or_exit(child: &mut Child, sending: &Path, timeout_secs: f64) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(0.05));
+    while !sending.exists() {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Some(st.code().unwrap_or(1));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+fn wait_until_signal_or_exit(child: &mut Child, signal_after_secs: f64) -> Option<i32> {
+    let signal_at = Instant::now() + Duration::from_secs_f64(signal_after_secs.max(0.01));
+    while Instant::now() < signal_at {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Some(st.code().unwrap_or(1));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+fn run_graceful_command(
+    guard: &mut ProcessGroupGuard,
+    opts: &WithServiceOptions,
+    plan: &ExpandedServicePlan,
+    grace: Duration,
+) -> (i32, Vec<String>) {
+    let Some((prog, args)) = plan.command.split_first() else {
+        let mut problems = Vec::new();
+        if let Err(err) = guard.stop_group_graceful(grace) {
+            problems.push(err);
+        }
+        return (i32::from(!problems.is_empty()), problems);
+    };
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let scratch = env::temp_dir().join(format!("ratchet-graceful-{}-{seq}", std::process::id()));
+    let _ = fs::create_dir_all(&scratch);
+    let stopping = scratch.join("stopping");
+    let sending = scratch.join("sending");
+    let holding = crate::quality_ops::holding_marker_path(&sending);
+    let mut cmd_envs = plan.envs.clone();
+    cmd_envs.insert(
+        String::from(STOPPING_ENV),
+        stopping.to_string_lossy().into_owned(),
+    );
+    cmd_envs.insert(
+        String::from(SENDING_ENV),
+        sending.to_string_lossy().into_owned(),
+    );
+    cmd_envs.insert(
+        String::from(HOLD_WITHIN_ENV),
+        format_compact_f64(opts.timeout_secs),
+    );
+    let mut child = match Command::new(prog)
+        .args(args)
+        .current_dir(&opts.root)
+        .env_clear()
+        .envs(&cmd_envs)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let problems = vec![format!("cannot run {prog}: {e}")];
+            let _ = guard.stop_group_graceful(grace);
+            let _ = fs::remove_dir_all(&scratch);
+            return (127, problems);
+        }
+    };
+    let early_exit = wait_for_sending_or_exit(&mut child, &sending, opts.timeout_secs);
+    let mut problems = Vec::new();
+    let cmd_code = if let Some(code) = early_exit {
+        if let Err(err) = guard.stop_group_graceful(grace) {
+            problems.push(err);
+        }
+        code
+    } else if !sending.exists() {
+        write_atomic_marker(&stopping, "stopping\n");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = guard.stop_group_graceful(grace);
+        problems.push(format!(
+            "the command did not start sending within {}s: expected it to create ${SENDING_ENV}",
+            format_compact_f64(opts.timeout_secs)
+        ));
+        1
+    } else {
+        let held = open_held_request(
+            &sending,
+            Duration::from_secs_f64(opts.timeout_secs.max(0.5)),
+        );
+        write_atomic_marker(&holding, if held.is_some() { "held" } else { "" });
+        let exited_code = wait_until_signal_or_exit(&mut child, opts.signal_after_secs);
+        write_atomic_marker(&stopping, "stopping\n");
+        match guard.send_sigterm() {
+            Ok(signalled) => {
+                let deadline = signalled + grace;
+                if let Some(req) = held {
+                    thread::sleep(Duration::from_millis(20));
+                    if let Err(err) = req.finish(deadline) {
+                        problems.push(err);
+                    }
+                }
+                if let Err(err) = guard.wait_after_sigterm(grace, signalled) {
+                    problems.push(err);
+                }
+            }
+            Err(err) => problems.push(err),
+        }
+        exited_code.unwrap_or_else(|| child.wait().ok().and_then(|st| st.code()).unwrap_or(1))
+    };
+    let _ = fs::remove_dir_all(&scratch);
+    let exit_code = if cmd_code != 0 {
+        cmd_code
+    } else {
+        i32::from(!problems.is_empty())
+    };
+    (exit_code, problems)
+}
+
 fn attempt_with_service_on(
     opts: &WithServiceOptions,
     picked: bool,
@@ -5803,6 +6021,15 @@ fn attempt_with_service_on(
             problems.extend(check_listens_specs(&plan.ready, &plan.listens));
             if !problems.is_empty() {
                 exit_code = 1;
+            } else if let Some(grace_secs) = opts.graceful_secs {
+                let (code, grace_problems) = run_graceful_command(
+                    &mut guard,
+                    opts,
+                    &plan,
+                    Duration::from_secs_f64(grace_secs),
+                );
+                exit_code = code;
+                problems.extend(grace_problems);
             } else if let Some((prog, args)) = plan.command.split_first() {
                 match Command::new(prog)
                     .args(args)
@@ -5819,12 +6046,6 @@ fn attempt_with_service_on(
                 }
             } else {
                 exit_code = 0;
-            }
-            if let Some(grace_secs) = opts.graceful_secs
-                && let Err(err) = guard.stop_group_graceful(Duration::from_secs_f64(grace_secs))
-            {
-                problems.push(err);
-                exit_code = 1;
             }
         }
         guard.stop_group();
@@ -6646,6 +6867,7 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             env_pairs: vec![(String::from("CUSTOM_TOKEN"), String::from("hello-{port}"))],
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: vec![
                 String::from("sh"),
@@ -6671,6 +6893,7 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             env_pairs: Vec::new(),
             refuses: vec![String::from("SECRET_KEY")],
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -6684,6 +6907,7 @@ with socketserver.TCPServer(('127.0.0.1', port), H) as httpd:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -7620,6 +7844,7 @@ top: true
                     env_pairs: Vec::new(),
                     refuses: Vec::new(),
                     graceful_secs: None,
+                    signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
                     listens: Vec::new(),
                     command: Vec::new(),
                 });
@@ -8632,6 +8857,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: vec![String::from("TOK=bad")],
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -8645,6 +8871,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -8658,6 +8885,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -8675,6 +8903,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -8688,6 +8917,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: vec![String::from("__ratchet_no_such_probe_xyz__")],
         });
@@ -8705,6 +8935,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: vec![String::from("true")],
         });
@@ -8926,6 +9157,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         };
@@ -8941,6 +9173,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         };
@@ -9301,6 +9534,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: vec![String::from("echo"), String::from("{port}")],
         });
@@ -9313,6 +9547,7 @@ jobs:
             env_pairs: vec![(String::from("P"), String::from("{port}"))],
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -9325,6 +9560,7 @@ jobs:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: vec![String::from("127.0.0.1:{port}")],
             command: Vec::new(),
         });
@@ -9531,6 +9767,7 @@ on:
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         };
@@ -9592,6 +9829,7 @@ s.serve_forever()
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: vec![
                 String::from("127.0.0.1"),
                 String::from("0.0.0.0"),
@@ -9610,6 +9848,7 @@ s.serve_forever()
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: None,
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: vec![String::from("127.0.0.1:1"), String::from("bad-spec")],
             command: Vec::new(),
         });
@@ -9651,6 +9890,7 @@ s.serve_forever()
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -9683,6 +9923,7 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(0.15),
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: Vec::new(),
         });
@@ -9711,6 +9952,7 @@ sys.exit(0)
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(1.0),
+            signal_after_secs: DEFAULT_SIGNAL_AFTER_SECS,
             listens: Vec::new(),
             command: vec![String::from("sleep"), String::from("0.1")],
         });
@@ -9720,6 +9962,242 @@ sys.exit(0)
                 .problems
                 .iter()
                 .any(|p| p.contains("before it was signalled"))
+        );
+    }
+
+    #[test]
+    fn with_service_graceful_held_request_protocol() {
+        let dir = TempDir::new("graceful-held");
+        let short_srv = dir.write(
+            "short_srv.py",
+            "\
+import http.server, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(('127.0.0.1', port), H).handle_request()
+sys.exit(0)
+",
+        );
+
+        // Full graceful-stop protocol with held body request across SIGTERM
+        let drain_srv = dir.write(
+            "drain_srv.py",
+            "\
+import http.server, signal, socketserver, sys, threading
+port = int(sys.argv[1])
+mode = sys.argv[2]
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = False
+    allow_reuse_address = True
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'ok')
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', '0'))
+        self.rfile.read(n)
+        if mode == 'drop':
+            self.close_connection = True
+            return
+        code = 500 if mode == 'wrong' else 422
+        self.send_response(code); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'{}')
+    def log_message(self, *a): pass
+s = S(('127.0.0.1', port), H)
+def stop(*a):
+    if mode == 'drop':
+        import os; os._exit(0)
+    if mode == 'exit7':
+        import os; os._exit(7)
+    threading.Thread(target=s.shutdown, daemon=True).start()
+signal.signal(signal.SIGTERM, stop)
+s.serve_forever()
+",
+        );
+        let sender_py = dir.write(
+            "sender.py",
+            "\
+import os, pathlib, sys, time
+sending = pathlib.Path(os.environ['RATCHET_SENDING'])
+stopping = pathlib.Path(os.environ['RATCHET_STOPPING'])
+holding = pathlib.Path(str(sending) + '.holding')
+sending.write_text(sys.argv[1] + '\\n')
+deadline = time.monotonic() + 5
+while not holding.exists() and not stopping.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+if sys.argv[2] == 'wait':
+    while not stopping.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+",
+        );
+        let held_ok = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}} ok", drain_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(3.0),
+            signal_after_secs: 0.05,
+            listens: Vec::new(),
+            command: vec![
+                String::from("python3"),
+                sender_py.to_string_lossy().into_owned(),
+                String::from("POST http://127.0.0.1:{port}/api 422 {}"),
+                String::from("wait"),
+            ],
+        });
+        assert_eq!(held_ok.exit_code, 0, "{:?}", held_ok.problems);
+
+        // Held request dropped on abrupt SIGTERM exit -> red
+        let held_drop = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}} drop", drain_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(3.0),
+            signal_after_secs: 0.05,
+            listens: Vec::new(),
+            command: vec![
+                String::from("python3"),
+                sender_py.to_string_lossy().into_owned(),
+                String::from("POST http://127.0.0.1:{port}/api 422 {}"),
+                String::from("wait"),
+            ],
+        });
+        assert_eq!(held_drop.exit_code, 1);
+        assert!(held_drop.problems.iter().any(|p| p.contains("was dropped")));
+
+        // Held request answered with wrong status -> red
+        let held_wrong = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}} wrong", drain_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(3.0),
+            signal_after_secs: 0.05,
+            listens: Vec::new(),
+            command: vec![
+                String::from("python3"),
+                sender_py.to_string_lossy().into_owned(),
+                String::from("POST http://127.0.0.1:{port}/api 422 {}"),
+                String::from("wait"),
+            ],
+        });
+        assert_eq!(held_wrong.exit_code, 1);
+        assert!(held_wrong.problems.iter().any(|p| p.contains("HTTP 500")));
+
+        // No body route + sender exits before signal-after -> fallback path succeeds
+        let no_body_ok = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}} ok", drain_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(3.0),
+            signal_after_secs: 0.5,
+            listens: Vec::new(),
+            command: vec![
+                String::from("python3"),
+                sender_py.to_string_lossy().into_owned(),
+                String::from("GET http://127.0.0.1:{port}/health 200"),
+                String::from("exit"),
+            ],
+        });
+        assert_eq!(no_body_ok.exit_code, 0, "{:?}", no_body_ok.problems);
+
+        // Command never creates RATCHET_SENDING within timeout -> red
+        let no_send = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}} ok", drain_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 0.25,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(2.0),
+            signal_after_secs: 0.05,
+            listens: Vec::new(),
+            command: vec![String::from("sleep"), String::from("2")],
+        });
+        assert_eq!(no_send.exit_code, 1);
+        assert!(
+            no_send
+                .problems
+                .iter()
+                .any(|p| p.contains("did not start sending"))
+        );
+
+        // Command cannot be spawned under --graceful -> 127
+        let bad_cmd = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}} ok", drain_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(2.0),
+            signal_after_secs: 0.05,
+            listens: Vec::new(),
+            command: vec![String::from("/nonexistent-ratchet-graceful-cmd")],
+        });
+        assert_eq!(bad_cmd.exit_code, 127);
+
+        // Service dies before SIGTERM after sending -> red
+        let died_after_send = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}}", short_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(2.0),
+            signal_after_secs: 0.1,
+            listens: Vec::new(),
+            command: vec![
+                String::from("python3"),
+                sender_py.to_string_lossy().into_owned(),
+                String::from("GET http://127.0.0.1:{port}/health 200"),
+                String::from("exit"),
+            ],
+        });
+        assert_eq!(died_after_send.exit_code, 1);
+        assert!(
+            died_after_send
+                .problems
+                .iter()
+                .any(|p| p.contains("before it was signalled"))
+        );
+
+        // Service exits non-zero after SIGTERM on sending path -> red
+        let nz_after_send = run_with_service(&WithServiceOptions {
+            root: dir.path().to_path_buf(),
+            boot: format!("exec python3 {} {{port}} exit7", drain_srv.display()),
+            ready: String::from("http://127.0.0.1:{port}/health"),
+            timeout_secs: 5.0,
+            env_pairs: Vec::new(),
+            refuses: Vec::new(),
+            graceful_secs: Some(2.0),
+            signal_after_secs: 0.05,
+            listens: Vec::new(),
+            command: vec![
+                String::from("python3"),
+                sender_py.to_string_lossy().into_owned(),
+                String::from("GET http://127.0.0.1:{port}/health 200"),
+                String::from("wait"),
+            ],
+        });
+        assert_eq!(nz_after_send.exit_code, 1);
+        assert!(
+            nz_after_send
+                .problems
+                .iter()
+                .any(|p| p.contains("exited with code 7"))
         );
     }
 }

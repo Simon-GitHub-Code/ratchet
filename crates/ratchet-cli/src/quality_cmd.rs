@@ -9,16 +9,17 @@ use ratchet_core::quality_ops::{
     ChangedTestsOptions, CoverageOptions, DEFAULT_MAX_SIMILARITY, DEFAULT_SHINGLE_SIZE,
     HoldoutLockOptions, JunitSliceOptions, LoadSmokeOptions, LoopBreakerPrompt, MutationPlanFormat,
     MutationPlanOptions, MutationSurvivorsOptions, ParserFuzzMode, ParserFuzzOptions,
-    TestCountsOptions, TestStabilityOptions, TripwireEvaluation, WireCompatOptions, audit_universe,
-    changed_mutation_scope, check_anti_tautology_paths, check_bundle_budget, check_error_envelopes,
-    check_loop_breaker, check_oracle_independence, check_ssrf_targets, check_wire_compat,
-    detect_test_tamper, evaluate_adr_tripwires, evaluate_coverage_groups, evaluate_junit_slice,
-    evaluate_mutation_survivors, evaluate_test_counts, holdout_context, holdout_lock,
-    holdout_status, holdout_unlock, holdout_verify, load_bundle_budget_config,
-    load_mutation_weights, parse_budget_spec, parse_load_target, parse_shard_spec,
-    parse_weight_spec, parser_fuzz_corpus, render_loop_breaker_text,
-    render_tripwire_evaluations_text, resolve_load_smoke_targets, run_changed_tests,
-    run_load_smoke, run_mutation_plan, run_parser_fuzz, run_test_stability, verify_oracle,
+    TestCountsOptions, TestStabilityOptions, TripwireEvaluation, UntilStoppedConfig,
+    WireCompatOptions, audit_universe, changed_mutation_scope, check_anti_tautology_paths,
+    check_bundle_budget, check_error_envelopes, check_loop_breaker, check_oracle_independence,
+    check_ssrf_targets, check_wire_compat, detect_test_tamper, evaluate_adr_tripwires,
+    evaluate_coverage_groups, evaluate_junit_slice, evaluate_mutation_survivors,
+    evaluate_test_counts, holdout_context, holdout_lock, holdout_status, holdout_unlock,
+    holdout_verify, load_bundle_budget_config, load_mutation_weights, parse_budget_spec,
+    parse_load_target, parse_shard_spec, parse_weight_spec, parser_fuzz_corpus,
+    render_loop_breaker_text, render_tripwire_evaluations_text, resolve_load_smoke_targets,
+    run_changed_tests, run_load_smoke, run_mutation_plan, run_parser_fuzz, run_test_stability,
+    verify_oracle,
 };
 
 struct ArgCursor<'a> {
@@ -1342,14 +1343,38 @@ fn run_adr_tripwires_cmd(
     )
 }
 
-fn missing_until_stopped_env(
+fn resolve_until_stopped_arg(
+    until_stopped: bool,
     stopping: Option<&str>,
     sending: Option<&str>,
     hold_within: Option<&str>,
-) -> bool {
-    stopping.is_none()
-        || sending.is_none()
-        || hold_within.and_then(|v| v.parse::<f64>().ok()).is_none()
+) -> Result<Option<UntilStoppedConfig>, &'static str> {
+    if !until_stopped {
+        return Ok(None);
+    }
+    let Some(stopping) = stopping.filter(|s| !s.is_empty()) else {
+        return Err(
+            "ratchet quality load-smoke: --until-stopped needs RATCHET_STOPPING, RATCHET_SENDING and RATCHET_HOLD_WITHIN in seconds",
+        );
+    };
+    let Some(sending) = sending.filter(|s| !s.is_empty()) else {
+        return Err(
+            "ratchet quality load-smoke: --until-stopped needs RATCHET_STOPPING, RATCHET_SENDING and RATCHET_HOLD_WITHIN in seconds",
+        );
+    };
+    let Some(hold_within_secs) = hold_within
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+    else {
+        return Err(
+            "ratchet quality load-smoke: --until-stopped needs RATCHET_STOPPING, RATCHET_SENDING and RATCHET_HOLD_WITHIN in seconds",
+        );
+    };
+    Ok(Some(UntilStoppedConfig {
+        stopping: PathBuf::from(stopping),
+        sending: PathBuf::from(sending),
+        hold_within_secs,
+    }))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1414,18 +1439,15 @@ fn run_load_smoke_cmd(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Wr
             return usage_err(stderr, &m);
         }
     }
-    if until_stopped
-        && missing_until_stopped_env(
-            std::env::var("RATCHET_STOPPING").ok().as_deref(),
-            std::env::var("RATCHET_SENDING").ok().as_deref(),
-            std::env::var("RATCHET_HOLD_WITHIN").ok().as_deref(),
-        )
-    {
-        return usage_err(
-            stderr,
-            "ratchet quality load-smoke: --until-stopped needs RATCHET_STOPPING, RATCHET_SENDING and RATCHET_HOLD_WITHIN in seconds",
-        );
-    }
+    let until_stopped_cfg = match resolve_until_stopped_arg(
+        until_stopped,
+        std::env::var("RATCHET_STOPPING").ok().as_deref(),
+        std::env::var("RATCHET_SENDING").ok().as_deref(),
+        std::env::var("RATCHET_HOLD_WITHIN").ok().as_deref(),
+    ) {
+        Ok(cfg) => cfg,
+        Err(msg) => return usage_err(stderr, msg),
+    };
     let ready_raw = ready_arg
         .or_else(|| std::env::var("RATCHET_READY").ok())
         .and_then(|v| (!v.trim().is_empty()).then_some(v));
@@ -1462,6 +1484,7 @@ fn run_load_smoke_cmd(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Wr
         seconds,
         min_requests: min_requests.or(requests).unwrap_or(20),
         timeout_secs: timeout,
+        until_stopped: until_stopped_cfg,
     });
     emit_result(
         rep.ok,
@@ -2900,18 +2923,18 @@ mod tests {
         );
 
         // load-smoke --health-only / --ready / --until-stopped branches
-        assert!(super::missing_until_stopped_env(None, None, None));
-        assert!(super::missing_until_stopped_env(Some("a"), None, None));
-        assert!(super::missing_until_stopped_env(
-            Some("a"),
-            Some("b"),
-            Some("bad")
-        ));
-        assert!(!super::missing_until_stopped_env(
-            Some("a"),
-            Some("b"),
-            Some("1.5")
-        ));
+        assert_eq!(
+            super::resolve_until_stopped_arg(false, None, None, None),
+            Ok(None)
+        );
+        assert!(super::resolve_until_stopped_arg(true, None, None, None).is_err());
+        assert!(super::resolve_until_stopped_arg(true, Some("a"), None, None).is_err());
+        assert!(super::resolve_until_stopped_arg(true, Some("a"), Some("b"), Some("bad")).is_err());
+        assert!(super::resolve_until_stopped_arg(true, Some("a"), Some("b"), Some("0")).is_err());
+        assert!(
+            super::resolve_until_stopped_arg(true, Some("a"), Some("b"), Some("1.5"))
+                .is_ok_and(|c| c.is_some())
+        );
         assert_eq!(
             invoke(&cwd, &["quality", "load-smoke", "--health-only"], "").0,
             ExitCode::Usage
