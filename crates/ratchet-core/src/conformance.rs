@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::config::{CONFIG_FILENAME, RatchetConfig, glob_matches};
+use crate::gates::{SettingsMode, run_settings};
 use crate::json::JsonValue;
 use crate::owed::{self, LEDGER_REL, OwedKey};
 use crate::toml::{TomlValue, parse_toml};
@@ -82,9 +83,10 @@ const CI_TIER_VARS: [&str; 8] = [
     "tier2_sharded",
 ];
 
-const SHIPPED_DOC_GLOBS: [&str; 17] = [
+const SHIPPED_DOC_GLOBS: [&str; 18] = [
     "AGENTS.md",
     "**/AGENTS.md",
+    ".github/pull_request_template.md",
     "docs/process/**",
     "docs/agents/**",
     "GLOSSARY.md",
@@ -606,41 +608,42 @@ fn extract_incident_bites(text: &str) -> Vec<String> {
 pub fn run_conformance(root: &Path) -> ConformanceReport {
     let mut findings = Vec::new();
     let binding_text = fs::read_to_string(root.join(BINDING_REL)).ok();
-    let is_full_binding = binding_text.as_deref().is_some_and(|text| {
-        extract_markdown_section(text, "## Runner").is_some()
-            || extract_markdown_section(text, "## Architecture").is_some()
-            || extract_markdown_section(text, "## Entry points").is_some()
-    });
+    let has_binding = binding_text.is_some();
     let tracked = list_tracked_files(root);
     let justfile_text = read_justfile_with_imports(root);
 
-    check_agent_instructions(root, is_full_binding, &mut findings);
+    check_agent_instructions(root, has_binding, &mut findings);
     let ratchet_cfg = check_ratchet_config(root, &mut findings);
     if let Some(cfg) = &ratchet_cfg {
         check_ratchet_config_parity(cfg, justfile_text.as_deref(), &tracked, &mut findings);
     }
     if let Some(binding) = &binding_text {
+        check_plugin_pin_line(binding, &mut findings);
+        check_glossary(root, &mut findings);
+        check_brief(root, &mut findings);
+        check_adrs(root, true, &mut findings);
         check_binding(
             root,
             binding,
-            is_full_binding,
             &tracked,
             justfile_text.as_deref(),
             &mut findings,
         );
-    } else if ratchet_cfg.is_none() {
-        findings.push(ConformanceFinding::new("binding", BINDING_REL, "missing"));
+        check_commit_hooks(root, binding, &mut findings);
+        check_settings_sync(root, &mut findings);
+        check_features_dir(root, &mut findings);
+        check_pr_template(root, binding, &mut findings);
+    } else {
+        if ratchet_cfg.is_none() {
+            findings.push(ConformanceFinding::new("binding", BINDING_REL, "missing"));
+        }
+        check_adrs(root, false, &mut findings);
     }
     if let Some(jf) = &justfile_text {
-        check_justfile(jf, is_full_binding, &mut findings);
+        check_justfile(root, jf, has_binding, &mut findings);
     }
-    check_workflows(
-        root,
-        binding_text.as_deref(),
-        is_full_binding,
-        &mut findings,
-    );
-    check_guards_and_doors(root, ratchet_cfg.as_ref(), is_full_binding, &mut findings);
+    check_workflows(root, binding_text.as_deref(), has_binding, &mut findings);
+    check_guards_and_doors(root, ratchet_cfg.as_ref(), has_binding, &mut findings);
     check_bites(
         root,
         binding_text.as_deref(),
@@ -648,7 +651,8 @@ pub fn run_conformance(root: &Path) -> ConformanceReport {
         &tracked,
         &mut findings,
     );
-    check_thresholds_and_register(root, is_full_binding, &mut findings);
+    check_thresholds_and_register(root, has_binding, &mut findings);
+    check_disputes_dir(root, has_binding, &mut findings);
 
     let incidents = check_incidents(root);
     findings.extend(incidents.findings);
@@ -835,7 +839,6 @@ fn check_ratchet_config_parity(
 fn check_binding(
     root: &Path,
     binding: &str,
-    is_full_binding: bool,
     tracked: &[String],
     justfile: Option<&str>,
     findings: &mut Vec<ConformanceFinding>,
@@ -847,22 +850,630 @@ fn check_binding(
             "has no '## Gates' section",
         ));
     }
-    if !is_full_binding {
-        return;
-    }
+    check_default_branch_line(binding, findings);
     check_architecture_section(root, binding, findings);
+    check_topology_section(binding, findings);
     check_entry_points_section(binding, justfile, findings);
     check_gates_section(root, binding, findings);
+    check_trigger_kinds_consistency(binding, findings);
+    check_suppressions_section(binding, findings);
+    check_signs_section(binding, findings);
+    check_operability_section(root, binding, findings);
     check_tests_section(binding, findings);
     check_speed_section(binding, findings);
     check_comments_section(binding, findings);
     check_shared_reports_section(binding, justfile, findings);
     check_off_ci_section(root, binding, justfile, findings);
-    check_documents_section(root, binding, tracked, findings);
+    check_documents_section(binding, tracked, findings);
+    check_gate_reads_section(binding, findings);
     check_optional_sections(binding, findings);
     let (_, trigger_problems) = parse_triggers_table(binding);
     for prob in trigger_problems {
         findings.push(ConformanceFinding::new("triggers", BINDING_REL, prob));
+    }
+}
+
+fn check_plugin_pin_line(binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    if parse_plugin_pin(binding).is_none() {
+        findings.push(ConformanceFinding::new(
+            "plugin_pin",
+            BINDING_REL,
+            "missing `- Ratchet plugin: <version> at <40-hex-sha>` pin line",
+        ));
+    }
+}
+
+fn check_glossary(root: &Path, findings: &mut Vec<ConformanceFinding>) {
+    if root.join("GLOSSARY-MAP.md").is_file() {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(root.join("GLOSSARY.md")) else {
+        findings.push(ConformanceFinding::new(
+            "glossary",
+            "GLOSSARY.md (or GLOSSARY-MAP.md)",
+            "missing",
+        ));
+        return;
+    };
+    if extract_markdown_section(&text, "## Language").is_none() {
+        findings.push(ConformanceFinding::new(
+            "glossary",
+            "GLOSSARY.md",
+            "has no '## Language' section",
+        ));
+    } else if text.contains("<project>") {
+        findings.push(ConformanceFinding::new(
+            "glossary",
+            "GLOSSARY.md",
+            "still names '<project>'; name the project",
+        ));
+    }
+}
+
+fn check_brief(root: &Path, findings: &mut Vec<ConformanceFinding>) {
+    let rel = "docs/design-brief.md";
+    let Ok(text) = fs::read_to_string(root.join(rel)) else {
+        findings.push(ConformanceFinding::new("brief", rel, "missing"));
+        return;
+    };
+    for heading in ["## Slice one", "## Explicitly out"] {
+        if extract_markdown_section(&text, heading).is_none() {
+            findings.push(ConformanceFinding::new(
+                "brief",
+                rel,
+                format!("has no '{heading}' section"),
+            ));
+        }
+    }
+}
+
+fn numbered_md_files(dir: &Path) -> Vec<(u32, String, std::path::PathBuf)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".md") else {
+            continue;
+        };
+        if stem.len() > 5
+            && stem.as_bytes()[4] == b'-'
+            && let Ok(num) = stem[..4].parse::<u32>()
+        {
+            found.push((num, name, p));
+        }
+    }
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found
+}
+
+fn check_adr_front_matter(
+    rel: &str,
+    text: &str,
+    adrs: &BTreeSet<u32>,
+    findings: &mut Vec<ConformanceFinding>,
+) {
+    let body = if let Some(after) = text.strip_prefix("---\n") {
+        let Some((fm, rest)) = after.split_once("\n---\n") else {
+            findings.push(ConformanceFinding::new(
+                "adrs",
+                rel,
+                "opens with a '# ' title, optionally after 'status:' front matter",
+            ));
+            return;
+        };
+        let mut status: Option<&str> = None;
+        let mut superseded_by: Option<&str> = None;
+        for line in fm.lines() {
+            if let Some(s) = line.strip_prefix("status: ") {
+                status = Some(s.trim());
+            } else if let Some(b) = line.strip_prefix("superseded-by: ") {
+                superseded_by = Some(b.trim());
+            }
+        }
+        if let Some(st) = status {
+            let valid = matches!(
+                st,
+                "proposed" | "accepted" | "deprecated" | "rejected" | "superseded"
+            ) || st
+                .strip_prefix("superseded by ADR-")
+                .is_some_and(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_digit()));
+            if !valid {
+                findings.push(ConformanceFinding::new(
+                    "adrs",
+                    rel,
+                    format!(
+                        "status '{st}' is not proposed|accepted|deprecated|rejected|superseded"
+                    ),
+                ));
+            }
+            if st == "superseded" && superseded_by.is_none() {
+                findings.push(ConformanceFinding::new(
+                    "adrs",
+                    rel,
+                    "a superseded ADR names its successor: 'superseded-by: NNNN'",
+                ));
+            }
+        }
+        if let Some(by) = superseded_by
+            && by.parse::<u32>().ok().is_none_or(|n| !adrs.contains(&n))
+        {
+            findings.push(ConformanceFinding::new(
+                "adrs",
+                rel,
+                format!("superseded-by: {by} names no ADR in docs/adr"),
+            ));
+        }
+        rest.trim_start_matches('\n')
+    } else {
+        text
+    };
+    if !body.starts_with("# ") {
+        findings.push(ConformanceFinding::new(
+            "adrs",
+            rel,
+            "opens with a '# ' title, optionally after 'status:' front matter",
+        ));
+    }
+}
+
+fn check_adrs(root: &Path, required: bool, findings: &mut Vec<ConformanceFinding>) {
+    let dir = root.join("docs/adr");
+    if !dir.is_dir() {
+        if required {
+            findings.push(ConformanceFinding::new("adrs", "docs/adr", "missing"));
+        }
+        return;
+    }
+    let files = numbered_md_files(&dir);
+    if files.is_empty() {
+        if required {
+            findings.push(ConformanceFinding::new(
+                "adrs",
+                "docs/adr",
+                "no NNNN-<slug>.md record",
+            ));
+        }
+        return;
+    }
+    let numbers: Vec<u32> = files.iter().map(|(n, _, _)| *n).collect();
+    let expected: Vec<u32> = (1..=u32::try_from(numbers.len()).unwrap_or(u32::MAX)).collect();
+    if numbers != expected {
+        findings.push(ConformanceFinding::new(
+            "adrs",
+            "docs/adr",
+            format!("numbering has gaps or duplicates: {numbers:?}"),
+        ));
+    }
+    let adrs: BTreeSet<u32> = numbers.iter().copied().collect();
+    let names: BTreeSet<String> = files.iter().map(|(_, name, _)| name.clone()).collect();
+    for (num, name, path) in &files {
+        let rel = format!("docs/adr/{name}");
+        let text = fs::read_to_string(path).unwrap_or_default();
+        check_adr_front_matter(&rel, &text, &adrs, findings);
+        match extract_markdown_section(&text, "## Refutation criterion") {
+            None => findings.push(ConformanceFinding::new(
+                "adrs",
+                &rel,
+                "has no '## Refutation criterion' section",
+            )),
+            Some(sec) if sec.trim().is_empty() => findings.push(ConformanceFinding::new(
+                "adrs",
+                &rel,
+                "'## Refutation criterion' names no observation that would show it wrong",
+            )),
+            Some(_) => {}
+        }
+        if *num == 1 && !text.contains("Ratchet method") {
+            findings.push(ConformanceFinding::new(
+                "adrs",
+                &rel,
+                "ADR 0001 records adopting the Ratchet method",
+            ));
+        }
+    }
+    let mut cite_targets = vec![String::from(BINDING_REL), String::from(THRESHOLDS_REL)];
+    for (_, name, _) in &files {
+        cite_targets.push(format!("docs/adr/{name}"));
+    }
+    for rel in cite_targets {
+        let Ok(text) = fs::read_to_string(root.join(&rel)) else {
+            continue;
+        };
+        let mut seen = BTreeSet::new();
+        let mut rest = text.as_str();
+        while let Some(idx) = rest.find("docs/adr/") {
+            let after = &rest[idx + 9..];
+            let token: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+                .collect();
+            if Path::new(&token)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                && token.len() > 8
+                && token.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+                && token.as_bytes()[4] == b'-'
+                && seen.insert(token.clone())
+                && !names.contains(&token)
+            {
+                findings.push(ConformanceFinding::new(
+                    "adrs",
+                    &rel,
+                    format!("references missing ADR docs/adr/{token}"),
+                ));
+            }
+            rest = after;
+        }
+        if rel == THRESHOLDS_REL {
+            let mut seen_nums = BTreeSet::new();
+            for num in extract_adr_numbers(&text) {
+                if seen_nums.insert(num) && !adrs.contains(&num) {
+                    findings.push(ConformanceFinding::new(
+                        "adrs",
+                        &rel,
+                        format!("cites ADR {num:04}, which docs/adr does not hold"),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn check_default_branch_line(binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let found = binding.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("- Default branch:")
+            .map(|r| r.trim().trim_matches('`').trim())
+    });
+    if found.is_none_or(|v| v.is_empty() || v.starts_with('<')) {
+        findings.push(ConformanceFinding::new(
+            "default_branch",
+            BINDING_REL,
+            "missing or unfilled '- Default branch:' line",
+        ));
+    }
+}
+
+fn check_topology_section(binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let Some(section) = extract_markdown_section(binding, "## Architecture") else {
+        return;
+    };
+    let bullets = parse_bullets(&section);
+    if let Some(val) = bullets.get("Composition root") {
+        let trimmed = val.trim().trim_matches('`').trim();
+        if trimmed.is_empty() || trimmed.starts_with('<') {
+            findings.push(ConformanceFinding::new(
+                "topology",
+                BINDING_REL,
+                "'- Composition root:' is still unfilled",
+            ));
+        } else if let Some(reason) = trimmed.strip_prefix("none:")
+            && reason.trim().len() < 10
+        {
+            findings.push(ConformanceFinding::new(
+                "topology",
+                BINDING_REL,
+                "'- Composition root: none:' needs a reason of 10+ characters",
+            ));
+        }
+    }
+}
+
+fn check_trigger_kinds_consistency(binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let (kinds, _) = parse_triggers_table(binding);
+    let declared: BTreeSet<&str> = kinds.iter().map(|k| k.name.as_str()).collect();
+    for row in parse_binding_gate_rows(binding) {
+        if let Some(expr) = row.later_trigger() {
+            for part in expr.split(" and ") {
+                if let Some(code_kind) = part.trim().strip_prefix("code:")
+                    && !code_kind.is_empty()
+                    && !declared.contains(code_kind)
+                {
+                    findings.push(ConformanceFinding::new(
+                        "trigger_kinds",
+                        BINDING_REL,
+                        format!(
+                            "gate '{}' waits on `code:{code_kind}`, which '## Triggers' does not declare",
+                            row.question
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn check_suppressions_section(binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let Some(section) = extract_markdown_section(binding, "## Suppressions") else {
+        findings.push(ConformanceFinding::new(
+            "suppressions",
+            BINDING_REL,
+            "has no '## Suppressions' section",
+        ));
+        return;
+    };
+    let rows = parse_markdown_table_rows(&section);
+    if rows.is_empty() {
+        findings.push(ConformanceFinding::new(
+            "suppressions",
+            BINDING_REL,
+            "the Suppressions section has no rows",
+        ));
+        return;
+    }
+    for row in &rows {
+        if row.iter().any(|c| c.starts_with('<')) {
+            findings.push(ConformanceFinding::new(
+                "suppressions",
+                BINDING_REL,
+                "the Suppressions table still has the template's placeholder row",
+            ));
+            break;
+        }
+        if row.len() >= 3 {
+            let rule = unwrap_cell(&row[2]).to_ascii_lowercase();
+            if !matches!(rule.as_str(), "rises" | "never") && !rule.starts_with("none:") {
+                findings.push(ConformanceFinding::new(
+                    "suppressions",
+                    BINDING_REL,
+                    format!(
+                        "Suppressions row '{}' has invalid rule '{rule}'",
+                        unwrap_cell(&row[0])
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn check_signs_section(binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let Some(section) = extract_markdown_section(binding, "## Signs") else {
+        findings.push(ConformanceFinding::new(
+            "signs",
+            BINDING_REL,
+            "has no '## Signs' section",
+        ));
+        return;
+    };
+    for row in parse_markdown_table_rows(&section) {
+        if row.iter().any(|c| c.starts_with('<')) {
+            findings.push(ConformanceFinding::new(
+                "signs",
+                BINDING_REL,
+                "the Signs table still has the template's placeholder row",
+            ));
+            break;
+        }
+    }
+}
+
+fn check_operability_section(root: &Path, binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let rows = parse_binding_gate_rows(binding);
+    let is_bound = |q: &str| rows.iter().any(|r| r.question == q && r.is_bound());
+    if (is_bound("telemetry emitted") || is_bound("telemetry arrives"))
+        && extract_markdown_section(binding, "## Telemetry").is_none()
+    {
+        findings.push(ConformanceFinding::new(
+            "operability",
+            BINDING_REL,
+            "a telemetry gate is bound and '## Telemetry' is missing",
+        ));
+    }
+    if is_bound("changed flags off and on") || is_bound("no flag past its removal date") {
+        if extract_markdown_section(binding, "## Feature flags").is_none() {
+            findings.push(ConformanceFinding::new(
+                "operability",
+                BINDING_REL,
+                "a feature-flag gate is bound and '## Feature flags' is missing",
+            ));
+        }
+        if !root.join("flags.toml").is_file() {
+            findings.push(ConformanceFinding::new(
+                "operability",
+                "flags.toml",
+                "missing while a feature-flag gate is bound",
+            ));
+        }
+    }
+}
+
+fn check_gate_reads_section(binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let Some(section) = extract_markdown_section(binding, "## Gate reads") else {
+        return;
+    };
+    let known: BTreeSet<String> = parse_binding_gate_rows(binding)
+        .into_iter()
+        .map(|r| r.gate().to_owned())
+        .filter(|g| !g.is_empty())
+        .collect();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- ")
+            && let Some((gate_raw, paths_raw)) = rest.split_once(':')
+        {
+            let gate = gate_raw.trim().trim_matches('`');
+            if !known.is_empty() && !known.contains(gate) {
+                findings.push(ConformanceFinding::new(
+                    "gate_reads",
+                    BINDING_REL,
+                    format!("'## Gate reads' has a bullet for '{gate}', no entry point"),
+                ));
+            }
+            if extract_ticked(paths_raw).is_empty() {
+                findings.push(ConformanceFinding::new(
+                    "gate_reads",
+                    BINDING_REL,
+                    format!("'## Gate reads' has an empty bullet for '{gate}'"),
+                ));
+            }
+        }
+    }
+}
+
+fn check_commit_hooks(root: &Path, binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let hook_rel = binding
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("- Commit hooks:")
+                .and_then(|rest| extract_ticked(rest).into_iter().next())
+        })
+        .unwrap_or_else(|| String::from(".pre-commit-config.yaml"));
+    let target = root.join(&hook_rel);
+    if hook_rel == ".pre-commit-config.yaml" {
+        let Ok(text) = fs::read_to_string(&target) else {
+            findings.push(ConformanceFinding::new(
+                "commit_hooks",
+                &hook_rel,
+                "missing; the tier 0 commit hooks are installed from it",
+            ));
+            return;
+        };
+        let has_default = text
+            .lines()
+            .any(|l| l.starts_with("default_install_hook_types:") && l.contains("commit-msg"));
+        let has_stage = text
+            .lines()
+            .any(|l| l.trim().starts_with("stages:") && l.contains("commit-msg"));
+        if !(has_default && has_stage) {
+            findings.push(ConformanceFinding::new(
+                "commit_hooks",
+                &hook_rel,
+                "no commit-msg hook installed, so a bad subject is first seen in CI",
+            ));
+        }
+        let whole_tier0 = text.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("entry:") && t.split_whitespace().any(|w| w == "tier0")
+        });
+        if whole_tier0 {
+            findings.push(ConformanceFinding::new(
+                "commit_hooks",
+                &hook_rel,
+                "a hook runs the whole tier0; run `pre-commit` and `commit-msg` instead",
+            ));
+        }
+    } else if !target.exists() {
+        findings.push(ConformanceFinding::new(
+            "commit_hooks",
+            &hook_rel,
+            "missing; the tier 0 commit hooks are installed from it",
+        ));
+    }
+}
+
+fn check_settings_sync(root: &Path, findings: &mut Vec<ConformanceFinding>) {
+    if !root.join(MANIFEST_REL).is_file() {
+        return;
+    }
+    let outcome = run_settings(root, SettingsMode::Check);
+    if !outcome.passed {
+        for prob in outcome.lines {
+            findings.push(ConformanceFinding::new(
+                "settings",
+                ".claude/settings.json",
+                prob,
+            ));
+        }
+    }
+}
+
+fn check_disputes_dir(root: &Path, required: bool, findings: &mut Vec<ConformanceFinding>) {
+    let dir = root.join("docs/disputes");
+    if !dir.is_dir() {
+        if required {
+            findings.push(ConformanceFinding::new(
+                "disputes",
+                "docs/disputes/.gitkeep",
+                "the directory docs/disputes is missing",
+            ));
+        }
+        return;
+    }
+    for (_, name, path) in numbered_md_files(&dir) {
+        let rel = format!("docs/disputes/{name}");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let status = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("- Status:").map(str::trim));
+        if !status.is_some_and(|s| matches!(s, "open" | "upheld" | "rejected")) {
+            findings.push(ConformanceFinding::new(
+                "disputes",
+                &rel,
+                "needs '- Status: open|upheld|rejected'",
+            ));
+        }
+        for section in [
+            "## Gate",
+            "## Exact failure",
+            "## Why the gate is wrong",
+            "## Options",
+            "## Recommendation",
+        ] {
+            if extract_markdown_section(&text, section).is_none() {
+                findings.push(ConformanceFinding::new(
+                    "disputes",
+                    &rel,
+                    format!("has no '{section}' section"),
+                ));
+            }
+        }
+    }
+}
+
+fn check_features_dir(root: &Path, findings: &mut Vec<ConformanceFinding>) {
+    if !root.join("docs/features").is_dir() {
+        findings.push(ConformanceFinding::new(
+            "features",
+            "docs/features/.gitkeep",
+            "the directory docs/features is missing",
+        ));
+    }
+}
+
+fn check_pr_template(root: &Path, binding: &str, findings: &mut Vec<ConformanceFinding>) {
+    let rel = binding
+        .lines()
+        .find_map(|l| {
+            let t = l.trim();
+            t.strip_prefix("- Pull request template:")
+                .or_else(|| t.strip_prefix("- Change template:"))
+                .and_then(|r| extract_ticked(r).into_iter().next())
+        })
+        .unwrap_or_else(|| String::from(".github/pull_request_template.md"));
+    let Ok(text) = fs::read_to_string(root.join(&rel)) else {
+        findings.push(ConformanceFinding::new(
+            "pr_template",
+            &rel,
+            "missing (the binding names the pull request template)",
+        ));
+        return;
+    };
+    let required: [(&str, &[&str]); 6] = [
+        (
+            "## Intent & Invariants",
+            &["## Intent & Invariants", "## Conjecture"],
+        ),
+        ("## Operability", &["## Operability"]),
+        ("## Criticism", &["## Criticism"]),
+        ("## Guard paths", &["## Guard paths"]),
+        ("## Decisions", &["## Decisions"]),
+        ("## Gates", &["## Gates"]),
+    ];
+    for (label, aliases) in required {
+        if !aliases
+            .iter()
+            .any(|h| extract_markdown_section(&text, h).is_some())
+        {
+            findings.push(ConformanceFinding::new(
+                "pr_template",
+                &rel,
+                format!("has no '{label}' section"),
+            ));
+        }
     }
 }
 
@@ -1431,7 +2042,6 @@ fn check_off_ci_section(
 }
 
 fn check_documents_section(
-    root: &Path,
     binding: &str,
     tracked: &[String],
     findings: &mut Vec<ConformanceFinding>,
@@ -1511,16 +2121,6 @@ fn check_documents_section(
             ));
         }
     }
-    if root.join("GLOSSARY.md").is_file()
-        && let Ok(text) = fs::read_to_string(root.join("GLOSSARY.md"))
-        && text.contains("<project>")
-    {
-        findings.push(ConformanceFinding::new(
-            "glossary",
-            "GLOSSARY.md",
-            "still contains the template placeholder `<project>`",
-        ));
-    }
 }
 
 fn check_optional_sections(binding: &str, findings: &mut Vec<ConformanceFinding>) {
@@ -1546,10 +2146,15 @@ fn check_optional_sections(binding: &str, findings: &mut Vec<ConformanceFinding>
     }
 }
 
-fn check_justfile(justfile: &str, is_full_binding: bool, findings: &mut Vec<ConformanceFinding>) {
+fn check_justfile(
+    root: &Path,
+    justfile: &str,
+    has_binding: bool,
+    findings: &mut Vec<ConformanceFinding>,
+) {
     let recipes = parse_justfile_recipes(justfile);
     let vars = parse_justfile_vars(justfile);
-    if is_full_binding {
+    if has_binding {
         for var in ["tier0_gates", "tier1_gates"] {
             if !vars.contains_key(var) {
                 findings.push(ConformanceFinding::new(
@@ -1558,6 +2163,33 @@ fn check_justfile(justfile: &str, is_full_binding: bool, findings: &mut Vec<Conf
                     format!("missing required tier gate list variable `{var}`"),
                 ));
             }
+        }
+    }
+    for (var, recipe) in [("tier1_sharded", "bite"), ("tier2_sharded", "bite-all")] {
+        if vars
+            .get(var)
+            .is_some_and(|v| v.split_whitespace().any(|tok| tok == recipe))
+            && recipes.contains(recipe)
+        {
+            let body = extract_justfile_recipe_body(justfile, recipe);
+            if !body.contains("--shard") {
+                findings.push(ConformanceFinding::new(
+                    "bite_sharding",
+                    "justfile",
+                    format!("`{recipe}` is in `{var}`, but its recipe does not pass `--shard`"),
+                ));
+            }
+        }
+    }
+    if recipes.contains("coverage") {
+        let body = extract_justfile_recipe_body(justfile, "coverage");
+        let calls_cov = body.contains("coverage_groups.py") || body.contains("coverage-groups");
+        if calls_cov && !body.contains("--check-unrecorded") && has_absolute_coverage_group(root) {
+            findings.push(ConformanceFinding::new(
+                "floor_proofs",
+                "justfile",
+                "the `coverage` recipe invokes `coverage-groups` without `--check-unrecorded` while an `absolute = true` group exists (ADR 0107)",
+            ));
         }
     }
     for recipe in ["check", "check-fast"] {
@@ -1590,6 +2222,32 @@ fn check_justfile(justfile: &str, is_full_binding: bool, findings: &mut Vec<Conf
     }
 }
 
+fn has_absolute_coverage_group(root: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root.join(THRESHOLDS_REL)) else {
+        return false;
+    };
+    let Ok(table) = parse_toml(&text) else {
+        return false;
+    };
+    for (lang, val) in &table {
+        if lang == "ceilings" {
+            continue;
+        }
+        if let Some(cov) = val
+            .as_table()
+            .and_then(|t| t.get("coverage"))
+            .and_then(TomlValue::as_table)
+            && cov
+                .values()
+                .filter_map(TomlValue::as_table)
+                .any(|g| g.get("absolute").and_then(TomlValue::as_bool) == Some(true))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_workflows(
     root: &Path,
     binding: Option<&str>,
@@ -1608,13 +2266,6 @@ fn check_workflows(
         return;
     }
     let pin = binding.and_then(parse_plugin_pin);
-    if is_full_binding && pin.is_none() {
-        findings.push(ConformanceFinding::new(
-            "plugin_pin",
-            BINDING_REL,
-            "missing `- Ratchet plugin: <version> at <40-hex-sha>` pin line",
-        ));
-    }
 
     let ci_path = wf_dir.join("ci.yml");
     if let Ok(text) = fs::read_to_string(&ci_path) {
@@ -2044,9 +2695,8 @@ fn check_bites(
 ) {
     let bites_path = root.join(BITES_REL);
     let gate_rows: Vec<BindingGateRow> = binding.map(parse_binding_gate_rows).unwrap_or_default();
-    let has_full_gates =
-        binding.is_some_and(|b| extract_markdown_section(b, "## Runner").is_some());
-    let bound_gates: Vec<(String, String)> = if has_full_gates {
+    let has_binding_gates = binding.is_some() && !gate_rows.is_empty();
+    let bound_gates: Vec<(String, String)> = if has_binding_gates {
         gate_rows
             .iter()
             .filter(|r| r.is_bound() && !r.gate().is_empty())
@@ -2078,7 +2728,7 @@ fn check_bites(
         findings.push(ConformanceFinding::new("bites", BITES_REL, prob));
     }
 
-    let known_gates: BTreeSet<String> = if has_full_gates {
+    let known_gates: BTreeSet<String> = if has_binding_gates {
         gate_rows.iter().map(|r| r.gate().to_owned()).collect()
     } else {
         bound_gates.iter().map(|(_, g)| g.clone()).collect()
@@ -2292,6 +2942,15 @@ fn check_thresholds_and_register(
                         .enumerate()
                         .filter_map(|(i, item)| item.as_table().map(|t| (i, t)))
                     {
+                        for key in ["tool", "identity", "reason", "date"] {
+                            if !s.contains_key(key) {
+                                findings.push(ConformanceFinding::new(
+                                    "quality",
+                                    MUTATION_REGISTER_REL,
+                                    format!("survivor {} lacks '{key}'", idx + 1),
+                                ));
+                            }
+                        }
                         let reason = s.get("reason").and_then(TomlValue::as_str).unwrap_or("");
                         if reason.trim().len() < 20 {
                             findings.push(ConformanceFinding::new(
@@ -2307,6 +2966,19 @@ fn check_thresholds_and_register(
                 }
             }
         }
+    } else if is_full_binding {
+        findings.push(ConformanceFinding::new(
+            "quality",
+            MUTATION_REGISTER_REL,
+            "missing",
+        ));
+    }
+    if is_full_binding && !root.join("quality/snapshots").is_dir() {
+        findings.push(ConformanceFinding::new(
+            "quality",
+            "quality/snapshots",
+            "missing",
+        ));
     }
 }
 
@@ -2338,15 +3010,35 @@ fn validate_thresholds_table(
     is_full_binding: bool,
     findings: &mut Vec<ConformanceFinding>,
 ) {
-    let has_change = table
-        .get("ceilings")
-        .and_then(TomlValue::as_table)
-        .is_some_and(|c| c.contains_key("change"));
-    if is_full_binding && !has_change {
+    let ceilings = table.get("ceilings").and_then(TomlValue::as_table);
+    let change_tbl = ceilings
+        .and_then(|c| c.get("change"))
+        .and_then(TomlValue::as_table);
+    if is_full_binding && change_tbl.is_none() {
         findings.push(ConformanceFinding::new(
             "quality",
             THRESHOLDS_REL,
             "missing `[ceilings.change]` section",
+        ));
+    }
+    if let Some(ct) = change_tbl
+        && (ct.contains_key("files") || ct.contains_key("lines"))
+    {
+        findings.push(ConformanceFinding::new(
+            "quality",
+            THRESHOLDS_REL,
+            "`[ceilings.change]` holds legacy `files`/`lines`; move to `product_files`/`product_lines` (ADR 0045)",
+        ));
+    }
+    if let Some(secs) = ceilings
+        .and_then(|c| c.get("seconds"))
+        .and_then(TomlValue::as_table)
+        && !secs.contains_key("bite-all")
+    {
+        findings.push(ConformanceFinding::new(
+            "bite_all_ceiling",
+            THRESHOLDS_REL,
+            "`[ceilings.seconds]` has no `bite-all` ceiling",
         ));
     }
     for (lang, val) in table {
@@ -2853,11 +3545,20 @@ mod tests {
             "AGENTS.md",
             "# Demo\n\n- `pstack`\n- load `ratchet:method`\n\n## Asking the owner\n\nAsk product questions only.\n",
         );
-        write(root, "GLOSSARY.md", "# Demo glossary\n");
+        write(
+            root,
+            "GLOSSARY.md",
+            "# Demo glossary\n\n## Language\n\nTerms.\n",
+        );
+        write(
+            root,
+            "docs/design-brief.md",
+            "# Design Brief\n\n## Slice one\n\nShip CLI.\n\n## Explicitly out\n\nWeb UI.\n",
+        );
         write(
             root,
             "docs/adr/0001-arch.md",
-            "# Architecture\n\n## Decision\n\nModular CLI.\n\n- Chosen by: the owner\n\n## Considered options\n\n- Option A\n- Option B\n\n## Reversal cost\n\nOne day.\n\n## Refutation criterion\n\nWrong if coupled.\n",
+            "# Architecture\n\nAdopts the Ratchet method.\n\n## Decision\n\nModular CLI.\n\n- Chosen by: the owner\n\n## Considered options\n\n- Option A\n- Option B\n\n## Reversal cost\n\nOne day.\n\n## Refutation criterion\n\nWrong if coupled.\n",
         );
         write(root, "src/lib.rs", "pub fn ok() -> i32 { 1 }\n");
         let binding = format!(
@@ -2869,6 +3570,10 @@ mod tests {
 `just`
 
 - Ratchet plugin: 0.29.0 at {sha} tree {sha}
+
+## Forge
+
+- Default branch: `main`
 
 ## Architecture
 
@@ -2957,6 +3662,18 @@ mod tests {
 - Affected only: git diff
 - Ceilings: quality/thresholds.toml
 - Benchmark runner: none: no benchmarks yet
+
+## Suppressions
+
+| Kind | Pattern | Rule |
+| --- | --- | --- |
+| `allow` | `#\\[allow\\(` | `rises` |
+
+## Signs
+
+| Event | Signal |
+| --- | --- |
+| `deployed` | `release tag` |
 
 ## Comments
 
@@ -3172,8 +3889,22 @@ branch = 100.0
         write(
             root,
             "quality/mutation-register.toml",
-            "[[survivor]]\ntool = \"mutants\"\nidentity = \"x\"\nreason = \"equivalent mutant on unreachable branch\"\n",
+            "[[survivor]]\ntool = \"mutants\"\nidentity = \"x\"\nreason = \"equivalent mutant on unreachable branch\"\ndate = 2026-01-01\n",
         );
+        write(
+            root,
+            ".pre-commit-config.yaml",
+            "default_install_hook_types: [pre-commit, commit-msg]\nrepos:\n  - repo: local\n    hooks:\n      - id: commit-msg\n        stages: [commit-msg]\n        entry: just commit-msg\n",
+        );
+        write(
+            root,
+            ".github/pull_request_template.md",
+            "## Intent & Invariants\n\n## Operability\n\n## Criticism\n\n## Guard paths\n\n## Decisions\n\n## Gates\n",
+        );
+        let _ = fs::create_dir_all(root.join("quality/snapshots"));
+        let _ = fs::create_dir_all(root.join("docs/disputes"));
+        let _ = fs::create_dir_all(root.join("docs/features"));
+        let _ = crate::gates::run_settings(root, crate::gates::SettingsMode::Write);
         write(
             root,
             "docs/incidents/0001-catch.md",
@@ -3186,7 +3917,7 @@ branch = 100.0
         let dir = temp_dir("pristine");
         build_pristine_repo(&dir);
         let report = run_conformance(&dir);
-        assert!(report.is_green());
+        assert!(report.is_green(), "{}", report.format_text());
         assert_eq!(report.red_count, 0);
         assert_eq!(report.owed_count, 0);
         assert!(parse_json(&report.to_json()).is_ok());
@@ -3196,6 +3927,22 @@ branch = 100.0
                 .contains("conformance: green (0 failures)")
         );
 
+        let one_red = crate::upgrade::UpgradeReport {
+            old_version: String::from("0.28.0"),
+            new_version: String::from("0.29.0"),
+            old_ref: None,
+            new_ref: None,
+            applied: false,
+            changes: Vec::new(),
+            newly_owed: Vec::new(),
+            pruned_owed: Vec::new(),
+            red_remaining: vec![super::ConformanceFinding::new(
+                "agents",
+                "AGENTS.md",
+                "missing",
+            )],
+        };
+        assert!(one_red.plain_summary().contains("thing stops"));
         let inc = check_incidents(&dir);
         assert!(inc.is_green());
         assert_eq!(inc.checked_files, 1);
@@ -3464,7 +4211,13 @@ reason = \"short\"
         assert!(report.format_text().contains("not running until fixed: q6"));
 
         let sha = "e5e1a62b7677631488f246eb66ddf2edd64fbed8";
-        let pin = parse_plugin_pin(&format!("- Ratchet plugin: 0.29.0 at {sha} tree {sha}\n"));
+        let pin = parse_plugin_pin(&format!(
+            "- Ratchet plugin: 0.29.0 at {sha} tree {sha}
+
+## Forge
+
+- Default branch: `main`\n"
+        ));
         assert!(pin.is_some_and(|p| p.version == "0.29.0" && p.tree.is_some()));
         assert!(!is_reusable_caller("other.yml", "anything"));
         let refs = extract_ratchet_workflow_refs(&format!(
@@ -3622,6 +4375,7 @@ reason = \"short\"
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn covers_full_binding_workflow_manifest_and_register_edge_cases() {
         let sha1 = "1111111111111111111111111111111111111111";
         let sha2 = "2222222222222222222222222222222222222222";
@@ -4057,6 +4811,326 @@ jobs:
         );
         let report = run_conformance(&dir);
         assert!(report.is_green(), "{}", report.format_text());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn restored_conformance_checks_catch_all_violations() {
+        let dir = temp_dir("restored-checks");
+        build_pristine_repo(&dir);
+        let rep0 = run_conformance(&dir);
+        assert!(rep0.is_green(), "{}", rep0.format_text());
+
+        // Glossary variants: GLOSSARY-MAP.md short-circuit, missing, no Language, placeholder
+        write(&dir, "GLOSSARY-MAP.md", "# Map\n");
+        let rep0 = run_conformance(&dir);
+        assert!(rep0.is_green(), "{}", rep0.format_text());
+        let _ = fs::remove_file(dir.join("GLOSSARY-MAP.md"));
+        let _ = fs::remove_file(dir.join("GLOSSARY.md"));
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.rule == "glossary" && f.problem == "missing")
+        );
+        write(&dir, "GLOSSARY.md", "# Glossary\n");
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.problem.contains("## Language"))
+        );
+        write(
+            &dir,
+            "GLOSSARY.md",
+            "# Glossary\n\n## Language\n<project>\n",
+        );
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.problem.contains("<project>"))
+        );
+        write(&dir, "GLOSSARY.md", "# Glossary\n\n## Language\nok\n");
+
+        // Brief missing and missing sections
+        let _ = fs::remove_file(dir.join("docs/design-brief.md"));
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.rule == "brief" && f.problem == "missing")
+        );
+        write(&dir, "docs/design-brief.md", "# Brief\n");
+        assert_eq!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .filter(|f| f.rule == "brief")
+                .count(),
+            2
+        );
+        write(
+            &dir,
+            "docs/design-brief.md",
+            "# Brief\n\n## Slice one\nx\n\n## Explicitly out\ny\n",
+        );
+
+        // ADRs: missing dir, empty dir, gaps, bad front matter, bad status, superseded without successor,
+        // dangling superseded-by, missing/empty refutation, ADR 0001 missing Ratchet method, broken citations
+        let _ = fs::remove_dir_all(dir.join("docs/adr"));
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.rule == "adrs" && f.problem == "missing")
+        );
+        let _ = fs::create_dir_all(dir.join("docs/adr"));
+        write(&dir, "docs/adr/README.txt", "ignore\n");
+        let _ = fs::create_dir_all(dir.join("docs/adr/sub"));
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.problem.contains("no NNNN"))
+        );
+        write(
+            &dir,
+            "docs/adr/0001-first.md",
+            "---\nstatus: bogus\n---\nNo title\n",
+        );
+        write(
+            &dir,
+            "docs/adr/0003-gap.md",
+            "---\nstatus: superseded\n---\n# Gap\n\n## Refutation criterion\n\n",
+        );
+        write(
+            &dir,
+            "docs/adr/0004-bad-fm.md",
+            "---\nstatus: accepted\nno closing fence\n",
+        );
+        write(
+            &dir,
+            "docs/adr/0005-sup.md",
+            "---\nstatus: superseded by ADR-0001\nsuperseded-by: 0099\n---\n# Sup\n\nSee docs/adr/0088-missing.md\n\n## Refutation criterion\nok\n",
+        );
+        write(
+            &dir,
+            "docs/adr/0006-nostatus.md",
+            "---\nauthor: owner\n---\n# No status\n\n## Refutation criterion\nok\n",
+        );
+        write(
+            &dir,
+            "quality/thresholds.toml",
+            "[ceilings.change]\nfiles = 10\n\n[ceilings.seconds]\nlint = 5\n# ADR 0077\n\n[rust.coverage.core]\npaths = [\"src/**\"]\nabsolute = true\nline = 100.0\n",
+        );
+        let adr_rep = run_conformance(&dir);
+        for needle in [
+            "gaps or duplicates",
+            "status 'bogus'",
+            "opens with a '# '",
+            "names its successor",
+            "names no ADR in docs/adr",
+            "names no observation",
+            "ADR 0001 records adopting",
+            "docs/adr/0088-missing.md",
+            "cites ADR 0077",
+            "legacy `files`/`lines`",
+            "no `bite-all` ceiling",
+        ] {
+            assert!(adr_rep.findings.iter().any(|f| f.problem.contains(needle)));
+        }
+
+        // Restored binding sections: missing/placeholder Suppressions, Signs, Operability, Gate reads,
+        // Default branch, Topology, Trigger kinds, Commit hooks (custom & pre-commit), Disputes, Features, PR template, Settings, Justfile sharding & coverage
+        let broken_binding = "\
+# Binding
+
+## Architecture
+
+- Composition root: none: short
+
+## Gates
+
+| Question | Tool | Tier | Threshold source | Entry point |
+| --- | --- | --- | --- | --- |
+| telemetry emitted | otel | 1 | `x` | `just tel` |
+| changed flags off and on | pytest | 1 | `x` | `just flg` |
+| fuzzing | later: code:undeclared-kind | 2 | `none` | `just fuzz` |
+
+## Suppressions
+
+| Kind | Pattern | Rule |
+| --- | --- | --- |
+| `x` | `p` | `badrule` |
+
+| Question | Kinds |
+| --- | --- |
+| Lint | `x` |
+
+## Signs
+
+| Event | Signal |
+| --- | --- |
+| <event> | <sig> |
+
+## Gate reads
+
+- unknown-gate:
+";
+        write(&dir, "docs/process/binding.md", broken_binding);
+        write(
+            &dir,
+            ".pre-commit-config.yaml",
+            "repos:\n  - repo: local\n    hooks:\n      - id: t0\n        entry: just tier0\n",
+        );
+        write(&dir, ".claude/settings.json", "{}\n");
+        write(
+            &dir,
+            "justfile",
+            "tier1_sharded := \"bite\"\nbite:\n    ratchet bite\ncoverage:\n    ratchet quality coverage-groups\n",
+        );
+        write(
+            &dir,
+            "docs/disputes/0001-bad.md",
+            "# Dispute\n- Status: bogus\n",
+        );
+        let _ = fs::remove_dir_all(dir.join("docs/features"));
+        let _ = fs::remove_dir_all(dir.join("quality/snapshots"));
+        let _ = fs::remove_file(dir.join("quality/mutation-register.toml"));
+        write(&dir, ".github/pull_request_template.md", "# Empty PR\n");
+        let rep2 = run_conformance(&dir);
+        for needle in [
+            "missing `- Ratchet plugin:",
+            "missing or unfilled '- Default branch:'",
+            "Composition root: none:",
+            "code:undeclared-kind",
+            "invalid rule 'badrule'",
+            "Signs table still has",
+            "## Telemetry",
+            "## Feature flags",
+            "flags.toml",
+            "no entry point",
+            "empty bullet",
+            "no commit-msg hook",
+            "runs the whole tier0",
+            "does not pass `--shard`",
+            "--check-unrecorded",
+            "needs '- Status: open|upheld|rejected'",
+            "has no '## Gate' section",
+            "docs/features is missing",
+            "has no '## Operability' section",
+        ] {
+            assert!(
+                rep2.findings
+                    .iter()
+                    .any(|f| f.problem.contains(needle) || f.path.contains(needle))
+            );
+        }
+
+        // Empty suppressions, missing sections, custom commit hook missing, missing PR template, missing disputes dir, unfilled composition root, mutation register missing key
+        write(
+            &dir,
+            "docs/process/binding.md",
+            "# Binding\n\n- Commit hooks: `.githooks`\n- Pull request template: `.github/custom_pr.md`\n\n## Architecture\n\n- Composition root: <fill>\n\n## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| <k> | <p> | rises |\n",
+        );
+        let _ = fs::remove_dir_all(dir.join("docs/disputes"));
+        let _ = fs::remove_file(dir.join(".github/pull_request_template.md"));
+        write(
+            &dir,
+            "quality/mutation-register.toml",
+            "[[survivor]]\nreason = \"short\"\n",
+        );
+        let rep3 = run_conformance(&dir);
+        for needle in [
+            "Composition root:' is still unfilled",
+            "Suppressions table still has",
+            "has no '## Signs'",
+            "docs/disputes is missing",
+            "survivor 1 lacks 'tool'",
+            ".githooks",
+            ".github/custom_pr.md",
+        ] {
+            assert!(
+                rep3.findings
+                    .iter()
+                    .any(|f| f.problem.contains(needle) || f.path.contains(needle))
+            );
+        }
+        // Empty suppressions table (no rows) + missing suppressions section
+        write(
+            &dir,
+            "docs/process/binding.md",
+            "# Binding\n\n## Suppressions\n\nempty\n",
+        );
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.problem.contains("Suppressions section has no rows"))
+        );
+        write(&dir, "docs/process/binding.md", "# Binding\n");
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.problem.contains("has no '## Suppressions'"))
+        );
+        // Missing pre-commit-config.yaml
+        let _ = fs::remove_file(dir.join(".pre-commit-config.yaml"));
+        assert!(
+            run_conformance(&dir)
+                .findings
+                .iter()
+                .any(|f| f.rule == "commit_hooks")
+        );
+        // has_absolute_coverage_group false branches (valid without absolute, missing, bad)
+        write(
+            &dir,
+            "quality/thresholds.toml",
+            "[ceilings.change]\nproduct_files = 10\n\n[rust.coverage.core]\npaths = [\"src/**\"]\nline = 90.0\n",
+        );
+        assert!(!super::has_absolute_coverage_group(&dir));
+        write(&dir, "quality/thresholds.toml", "bad = [\n");
+        assert!(!super::has_absolute_coverage_group(&dir));
+        let _ = fs::remove_file(dir.join("quality/thresholds.toml"));
+        assert!(!super::has_absolute_coverage_group(&dir));
+
+        // Positive (false-branch) coverage for all restored single-branch checks
+        let pos = temp_dir("restored-positive");
+        build_pristine_repo(&pos);
+        write(
+            &pos,
+            "quality/thresholds.toml",
+            "[ceilings.change]\nproduct_files = 40\n# ADR 0001\n\n[rust.coverage.core]\npaths = [\"src/**\"]\nabsolute = true\nline = 100.0\n",
+        );
+        write(
+            &pos,
+            "docs/disputes/0001-valid.md",
+            "# Valid\n\n- Status: open\n\n## Gate\nx\n\n## Exact failure\nx\n\n## Why the gate is wrong\nx\n\n## Options\nx\n\n## Recommendation\nx\n",
+        );
+        write(&pos, "flags.toml", "[[flag]]\nkey = \"f\"\n");
+        let _ = fs::create_dir_all(pos.join(".githooks"));
+        let base_b = fs::read_to_string(pos.join("docs/process/binding.md")).unwrap_or_default();
+        let ext_b = base_b.replace(
+            "| duplication | jscpd | 0 | `Cargo.toml` | `just dup` |",
+            "| duplication | jscpd | 0 | `Cargo.toml` | `just dup` |\n| changed flags off and on | flags | 1 | `flags.toml` | `just flg` |",
+        ) + "\n- Commit hooks: `.githooks`\n\n## Feature flags\n\n- Registry: `flags.toml`\n\n## Gate reads\n\n- lint: `src/**`\n";
+        write(&pos, "docs/process/binding.md", &ext_b);
+        let base_jf = fs::read_to_string(pos.join("justfile")).unwrap_or_default();
+        let ext_jf = format!(
+            "tier1_sharded := \"bite\"\n{base_jf}\nbite:\n    ratchet bite --shard 1/1\ncoverage:\n    ratchet quality coverage-groups --check-unrecorded\n"
+        );
+        write(&pos, "justfile", &ext_jf);
+        let _ = run_conformance(&pos);
+        // Non-binding repo with empty docs/adr dir (required == false)
+        let _ = fs::remove_file(pos.join("docs/process/binding.md"));
+        let _ = fs::remove_dir_all(pos.join("docs/adr"));
+        let _ = fs::create_dir_all(pos.join("docs/adr"));
+        let _ = run_conformance(&pos);
+        let _ = fs::remove_dir_all(&pos);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

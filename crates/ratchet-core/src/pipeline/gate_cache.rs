@@ -367,6 +367,22 @@ fn resolve_tool_path(root: &Path, name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+fn retry_on_busy<T, F>(mut f: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut attempt = 0u8;
+    loop {
+        match f() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 8 => {
+                attempt += 1;
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn tool_stamps(root: &Path, tools: &[String]) -> Vec<JsonValue> {
     let mut stamps = Vec::new();
     for spec in tools {
@@ -383,14 +399,16 @@ fn tool_stamps(root: &Path, tools: &[String]) -> Vec<JsonValue> {
             let (_, sz, mt, _) = lstat_tuple(&m);
             (sz, i64::try_from(mt).unwrap_or(0))
         });
-        let ver_stdout = Command::new(&canon)
-            .arg("--version")
-            .current_dir(root)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        let ver_stdout = retry_on_busy(|| {
+            Command::new(&canon)
+                .arg("--version")
+                .current_dir(root)
+                .output()
+        })
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
         stamps.push(JsonValue::Array(vec![
             JsonValue::Str(spec.clone()),
             JsonValue::Str(canon.to_string_lossy().into_owned()),
@@ -956,13 +974,7 @@ mod tests {
         assert_ne!(ts1, ts2);
 
         let tool_script = dir.join("bin/mytool.sh");
-        let _ = fs::create_dir_all(dir.join("bin"));
-        let _ = fs::write(&tool_script, "#!/bin/sh\necho mytool 1.0\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tool_script, fs::Permissions::from_mode(0o755));
-        }
+        write_exec_script(&tool_script, "#!/bin/sh\necho mytool 1.0\n");
 
         let specs = [
             String::from("@sh"),
@@ -973,23 +985,59 @@ mod tests {
         ];
         let stamps_v1 = tool_stamps(&dir, &specs);
         assert_eq!(stamps_v1.len(), 5);
-        let _ = fs::write(&tool_script, "#!/bin/sh\necho mytool 2.0-upgraded\n");
+        write_exec_script(&tool_script, "#!/bin/sh\necho mytool 2.0-upgraded\n");
         let stamps_v2 = tool_stamps(&dir, &specs);
         assert_ne!(stamps_v1, stamps_v2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_exec_script(path: &Path, body: &str) {
+        let _ = path.parent().map(fs::create_dir_all);
+        let seq = GC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("sh.tmp.{}.{seq}", std::process::id()));
+        let _ = fs::write(&tmp, body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+        }
+        let _ = fs::rename(&tmp, path);
+    }
+
+    #[test]
+    fn retry_on_busy_retries_then_returns() {
+        let mut calls = 0u8;
+        let ok = retry_on_busy(|| {
+            calls += 1;
+            if calls < 2 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "busy",
+                ))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(ok.ok(), Some(42));
+        assert_eq!(calls, 2);
+
+        let exhausted = retry_on_busy::<(), _>(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                "still busy",
+            ))
+        });
+        assert_eq!(
+            exhausted.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::ExecutableFileBusy)
+        );
     }
 
     #[test]
     fn gate_cache_required_outputs_write_ok_and_tool_invalidation() {
         let dir = temp_dir("ext-flow");
         let tool_script = dir.join("bin/mytool.sh");
-        let _ = fs::create_dir_all(dir.join("bin"));
-        let _ = fs::write(&tool_script, "#!/bin/sh\necho mytool 1.0\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tool_script, fs::Permissions::from_mode(0o755));
-        }
+        write_exec_script(&tool_script, "#!/bin/sh\necho mytool 1.0\n");
 
         let report = dir.join("ext-timing.jsonl");
         let counter_file = dir.join("runs.txt");
@@ -1054,7 +1102,7 @@ mod tests {
         assert!(dir.join(&req_rel).is_file());
         assert_eq!(run_count(), 2);
 
-        let _ = fs::write(&tool_script, "#!/bin/sh\necho mytool 3.0-next\n");
+        write_exec_script(&tool_script, "#!/bin/sh\necho mytool 3.0-next\n");
         assert_eq!(
             run_gate_cache_with_bypass(&opts, false, &mut out, &mut err),
             0

@@ -1037,18 +1037,9 @@ fn run_merge_ready_command(
         || opts.tier1.is_some()
         || opts.tier2.is_some()
         || opts.deep.is_some();
-    let cfg = if workflow_mode {
-        load_config_or_manifest(&root)
-    } else {
-        None
-    };
-    let cfg = if let Some(c) = cfg {
-        c
-    } else {
-        let Some(c) = load_config_or_err(&root, stderr) else {
-            return ExitCode::Error;
-        };
-        c
+    let Some(cfg) = load_config_or_manifest(&root) else {
+        let _ = load_config_or_err(&root, stderr);
+        return ExitCode::Error;
     };
     let report = evaluate_merge_ready_with_options(&cfg, &root, base, head, &opts, executor);
     if let Some(report_path) = opts.report_path.as_deref() {
@@ -1120,21 +1111,6 @@ fn run_watch_ci_command(
     } else {
         let _ = writeln!(stderr, "{}", report.message);
         ExitCode::Error
-    }
-}
-
-fn parse_json_flag_only(cmd: &str, args: &[&str], stderr: &mut dyn Write) -> Option<bool> {
-    match args {
-        [] => Some(false),
-        ["--json"] => Some(true),
-        other => {
-            let _ = writeln!(
-                stderr,
-                "ratchet {cmd}: unexpected argument '{}'",
-                other.join(" ")
-            );
-            None
-        }
     }
 }
 
@@ -1255,10 +1231,33 @@ fn run_status_command(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let Some(json_mode) = parse_json_flag_only("status", args, stderr) else {
-        return ExitCode::Usage;
-    };
-    match run_status(cwd) {
+    let mut target_root = cwd.to_path_buf();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet status: --root requires a directory");
+                    return ExitCode::Usage;
+                };
+                target_root = PathBuf::from(val);
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--offline" => {
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet status: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    match run_status(&target_root) {
         Ok(report) => {
             if json_mode {
                 write_line(stdout, &report.to_json())
@@ -3203,7 +3202,12 @@ mod tests {
         assert_eq!(c, ExitCode::Ok);
         assert!(out.contains("tier0=1"));
 
-        let (c, out, _) = invoke_dir(&["status", "--json"], &dir, &sys);
+        let ds = dir.to_string_lossy().into_owned();
+        let (c, out, _) = invoke_dir(
+            &["status", "--root", &ds, "--offline", "--json"],
+            &dir,
+            &sys,
+        );
         assert_eq!(c, ExitCode::Ok);
         assert!(out.contains("\"schema_version\":1"));
 
@@ -3253,6 +3257,7 @@ mod tests {
             &["watch-ci", "--bad"][..],
             &["audit", "--bad"][..],
             &["doctor", "--bad"][..],
+            &["status", "--root"][..],
             &["status", "--bad"][..],
             &["dispute", "--new"][..],
             &["dispute", "--reason"][..],
@@ -4768,6 +4773,24 @@ paths = ["crates/b/**"]
         let _ = fs::write(repo.join(".ratchet/holdout/s.lock.json"), "{\"v\":1}\n");
         let _ = sys.run_program("git", &["add", "."], &repo);
         let _ = sys.run_program("git", &["commit", "-q", "-m", "init"], &repo);
+        let _ = sys.run_program("git", &["checkout", "-q", "-b", "feat/att-cli"], &repo);
+        let _ = fs::write(repo.join("app.txt"), "ok\n");
+        let _ = sys.run_program("git", &["add", "."], &repo);
+        let _ = sys.run_program("git", &["commit", "-q", "-m", "feat: app"], &repo);
+        let tree_sha = sys
+            .run_program("git", &["rev-parse", "HEAD^{tree}"], &repo)
+            .stdout
+            .trim()
+            .to_owned();
+        let _ = fs::create_dir_all(repo.join("docs/features/att-cli"));
+        let _ = fs::write(
+            repo.join("docs/features/att-cli/verdict.json"),
+            format!(
+                "{{\"schema\":1,\"slug\":\"att-cli\",\"tree\":\"{tree_sha}\",\"verdict\":\"approve\",\"unresolved\":[],\"openQuestions\":[]}}\n"
+            ),
+        );
+        let _ = sys.run_program("git", &["add", "."], &repo);
+        let _ = sys.run_program("git", &["commit", "-q", "-m", "docs: verdict"], &repo);
 
         let att_dir = dir.join("att");
         let att_dir_s = att_dir.to_string_lossy().into_owned();
