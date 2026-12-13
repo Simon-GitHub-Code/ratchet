@@ -603,7 +603,7 @@ pub fn run_plugin_pin_command(
     }
     let resolved = plugin
         .or_else(|| resolve_plugin_dir(&root))
-        .unwrap_or_else(|| cwd.to_path_buf());
+        .unwrap_or_default();
     let (ok, lines) = run_plugin_pin(&root, &resolved);
     for l in lines {
         let _ = writeln!(stdout, "{l}");
@@ -1787,9 +1787,12 @@ mod tests {
             call(|o, e| run_plugin_pin_command(&["--root", &ds, "--plugin", &ds], &dir, o, e)).0,
             ExitCode::Error
         );
-        assert_eq!(
-            call(|o, e| run_plugin_pin_command(&["--root", &ds], &dir, o, e)).0,
-            ExitCode::Error
+        let (pin_code, pin_out, pin_err) =
+            call(|o, e| run_plugin_pin_command(&["--root", &ds], &dir, o, e));
+        assert_eq!(pin_code, ExitCode::Error);
+        assert!(
+            pin_out.contains("no plugin recorded") || pin_err.contains("no plugin recorded"),
+            "expected 'no plugin recorded' message, got stdout={pin_out:?} stderr={pin_err:?}"
         );
 
         for bad in [

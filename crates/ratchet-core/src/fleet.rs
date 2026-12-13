@@ -7,6 +7,7 @@ use crate::config::CONFIG_FILENAME;
 use crate::git::{git_dirs, read_head};
 use crate::json::{JsonValue, parse_json};
 use crate::runner::CommandExecutor;
+use crate::telemetry::parse_timestamp_str;
 use crate::toml::{TomlValue, parse_toml};
 
 pub const FLEET_CONFIG_FILENAME: &str = "fleet.toml";
@@ -297,6 +298,28 @@ pub fn default_versions_dir() -> PathBuf {
     resolve_ratchet_home_subpath(env_dir.as_deref(), home.as_deref(), "versions")
 }
 
+fn resolve_bin_cache_dir(
+    versions_dir: &Path,
+    env_override: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if versions_dir.file_name().and_then(|s| s.to_str()) == Some("versions")
+        && let Some(parent) = versions_dir.parent()
+    {
+        return parent.join("bin");
+    }
+    resolve_ratchet_home_subpath(None, home, "bin")
+}
+
+fn default_bin_cache_dir(versions_dir: &Path) -> PathBuf {
+    let env_dir = std::env::var("RATCHET_BIN_CACHE_DIR").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_bin_cache_dir(versions_dir, env_dir.as_deref(), home.as_deref())
+}
+
 #[allow(clippy::missing_errors_doc)]
 pub fn parse_fleet_config(text: &str) -> Result<FleetConfig, FleetError> {
     let root = parse_toml(text).map_err(|e| FleetError::InvalidConfig(e.to_string()))?;
@@ -470,12 +493,25 @@ fn count_owed(repo_root: &Path) -> usize {
     owed_len + item_len
 }
 
-fn inspect_recent_timing(repo_root: &Path) -> (Vec<String>, Vec<String>) {
-    let Ok(text) = fs::read_to_string(repo_root.join(".ratchet/timing.jsonl")) else {
-        return (Vec::new(), Vec::new());
+fn extract_entry_ts(val: &JsonValue) -> u64 {
+    ["ts", "at"]
+        .into_iter()
+        .find_map(|key| match val.get(key)? {
+            JsonValue::Str(s) => parse_timestamp_str(s),
+            other => other.as_u64(),
+        })
+        .unwrap_or(0)
+}
+
+fn push_timing_entries(
+    path: &Path,
+    from_telemetry: bool,
+    seq: &mut usize,
+    entries: &mut Vec<(u64, usize, String, bool, bool)>,
+) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
     };
-    let mut latest_failed: BTreeMap<String, bool> = BTreeMap::new();
-    let mut slow_gates: BTreeSet<String> = BTreeSet::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -484,8 +520,12 @@ fn inspect_recent_timing(repo_root: &Path) -> (Vec<String>, Vec<String>) {
         let Ok(val) = parse_json(trimmed) else {
             continue;
         };
+        if from_telemetry && val.get("kind").and_then(JsonValue::as_str) != Some("gate_run") {
+            continue;
+        }
+        let key_field = if from_telemetry { "gate" } else { "key" };
         let Some(key) = val
-            .get("key")
+            .get(key_field)
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
         else {
@@ -493,16 +533,51 @@ fn inspect_recent_timing(repo_root: &Path) -> (Vec<String>, Vec<String>) {
         };
         let status = val.get("status").and_then(JsonValue::as_str).unwrap_or("");
         let exit_code = val.get("exit").and_then(JsonValue::as_i64).unwrap_or(0);
-        let failed = matches!(status, "fail" | "failed") || exit_code != 0;
-        latest_failed.insert(key.to_owned(), failed);
+        let caught_defect = val
+            .get("caught_defect")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let failed = matches!(status, "fail" | "failed") || exit_code != 0 || caught_defect;
+        let dur_field = if from_telemetry {
+            "duration_s"
+        } else {
+            "seconds"
+        };
         let seconds = val
-            .get("seconds")
+            .get(dur_field)
             .and_then(JsonValue::as_f64)
             .unwrap_or(0.0);
         let ceiling = val.get("ceiling").and_then(JsonValue::as_f64);
         let over_ceiling = ceiling.is_some_and(|c| seconds > c);
-        if status == "over" || over_ceiling || seconds >= SLOW_GATE_THRESHOLD_S {
-            slow_gates.insert(key.to_owned());
+        let slow = status == "over" || over_ceiling || seconds >= SLOW_GATE_THRESHOLD_S;
+        let ts = extract_entry_ts(&val);
+        entries.push((ts, *seq, key.to_owned(), failed, slow));
+        *seq += 1;
+    }
+}
+
+fn inspect_recent_timing(repo_root: &Path) -> (Vec<String>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut seq = 0;
+    push_timing_entries(
+        &repo_root.join(".ratchet/timing.jsonl"),
+        false,
+        &mut seq,
+        &mut entries,
+    );
+    push_timing_entries(
+        &repo_root.join(".ratchet/telemetry.jsonl"),
+        true,
+        &mut seq,
+        &mut entries,
+    );
+    entries.sort_by_key(|(ts, idx, ..)| (*ts, *idx));
+    let mut latest_failed: BTreeMap<String, bool> = BTreeMap::new();
+    let mut slow_gates: BTreeSet<String> = BTreeSet::new();
+    for (_, _, key, failed, slow) in entries {
+        latest_failed.insert(key.clone(), failed);
+        if slow {
+            slow_gates.insert(key);
         }
     }
     let failed: Vec<String> = latest_failed
@@ -510,6 +585,27 @@ fn inspect_recent_timing(repo_root: &Path) -> (Vec<String>, Vec<String>) {
         .filter_map(|(gate, is_failed)| is_failed.then_some(gate))
         .collect();
     (failed, slow_gates.into_iter().collect())
+}
+
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    pid > 0 && Path::new(&format!("/proc/{pid}")).is_dir()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_pid_alive(pid: u32) -> bool {
+    pid > 0
+        && std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+fn pid_file_is_alive(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| raw.split_whitespace().next()?.parse::<u32>().ok())
+        .is_some_and(is_pid_alive)
 }
 
 fn inspect_active_locks(repo_root: &Path) -> Vec<String> {
@@ -520,8 +616,24 @@ fn inspect_active_locks(repo_root: &Path) -> Vec<String> {
     let mut locks = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_lock_marker(&name) {
+        if name == "ratchetd.pid" {
+            if !pid_file_is_alive(&entry.path()) {
+                locks.push(String::from("ratchetd.pid (stale)"));
+            }
+        } else if is_lock_marker(&name) {
             locks.push(name);
+        }
+    }
+    if let Ok(report_entries) = fs::read_dir(state_dir.join("reports")) {
+        for entry in report_entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+                && !pid_file_is_alive(&entry.path())
+            {
+                locks.push(format!("reports/{name} (stale)"));
+            }
         }
     }
     locks.sort();
@@ -551,9 +663,10 @@ pub fn scan_local_repo(
     let pin_drift = pinned_version
         .as_deref()
         .is_some_and(|p| p != installed_version);
-    let broken_pin_cache = pinned_version
-        .as_deref()
-        .is_some_and(|p| !versions_dir.join(p).is_dir());
+    let bin_cache_dir = default_bin_cache_dir(versions_dir);
+    let broken_pin_cache = pinned_version.as_deref().is_some_and(|p| {
+        p != installed_version && !versions_dir.join(p).is_dir() && !bin_cache_dir.join(p).is_dir()
+    });
     let owed_count = count_owed(repo_root);
     let (recent_failed_gates, recent_slow_gates) = inspect_recent_timing(repo_root);
     let active_locks = inspect_active_locks(repo_root);
@@ -1072,6 +1185,181 @@ mod tests {
         let json = report.to_json();
         assert!(json.contains("\"unreachable_hosts\":4"));
         assert!(json.contains("\"host\":\"good-box\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_cache_accepts_installed_version_and_bin_cache_dir() {
+        let dir = temp_dir("pin-cache");
+        let versions = dir.join("versions");
+        let _ = fs::create_dir_all(&versions);
+        let _ = fs::create_dir_all(dir.join("bin/0.27.0"));
+
+        let repo_matching = dir.join("ws/matching");
+        let _ = fs::create_dir_all(&repo_matching);
+        let _ = fs::write(
+            repo_matching.join("ratchet.toml"),
+            "[project]\nname = \"matching\"\nschema_version = 1\nratchet_version = \"1.0.3\"\n",
+        );
+
+        let repo_bin_cached = dir.join("ws/bin-cached");
+        let _ = fs::create_dir_all(&repo_bin_cached);
+        let _ = fs::write(
+            repo_bin_cached.join("ratchet.toml"),
+            "[project]\nname = \"bin-cached\"\nschema_version = 1\nratchet_version = \"0.27.0\"\n",
+        );
+
+        let repo_missing = dir.join("ws/missing-cache");
+        let _ = fs::create_dir_all(&repo_missing);
+        let _ = fs::write(
+            repo_missing.join("ratchet.toml"),
+            "[project]\nname = \"missing-cache\"\nschema_version = 1\nratchet_version = \"0.26.0\"\n",
+        );
+
+        let matching = super::scan_local_repo(&repo_matching, &versions, "1.0.3");
+        assert!(!matching.broken_pin_cache);
+        assert!(!matching.pin_drift);
+        assert!(matching.healthy);
+
+        let bin_cached = super::scan_local_repo(&repo_bin_cached, &versions, "1.0.3");
+        assert!(!bin_cached.broken_pin_cache);
+        assert!(bin_cached.pin_drift);
+
+        let missing = super::scan_local_repo(&repo_missing, &versions, "1.0.3");
+        assert!(missing.broken_pin_cache);
+        assert!(!missing.healthy);
+
+        assert_eq!(
+            super::resolve_bin_cache_dir(&versions, Some("/custom/bin"), Some("/home/u")),
+            PathBuf::from("/custom/bin")
+        );
+        assert_eq!(
+            super::resolve_bin_cache_dir(&dir.join("custom-vers"), None, Some("/home/u")),
+            PathBuf::from("/home/u/.ratchet/bin")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspects_daemon_pid_liveness_and_stale_report_locks() {
+        let dir = temp_dir("locks");
+        let versions = dir.join("versions");
+
+        let repo_live = dir.join("live");
+        let _ = fs::create_dir_all(repo_live.join(".ratchet/reports"));
+        let _ = fs::write(
+            repo_live.join("ratchet.toml"),
+            "[project]\nname = \"live\"\nschema_version = 1\n",
+        );
+        let live_pid = std::process::id().to_string();
+        let _ = fs::write(
+            repo_live.join(".ratchet/ratchetd.pid"),
+            format!("{live_pid}\n"),
+        );
+        let _ = fs::write(
+            repo_live.join(".ratchet/reports/tier1-live.lock"),
+            format!("{live_pid}\n"),
+        );
+        let _ = fs::write(repo_live.join(".ratchet/reports/note.txt"), "ok\n");
+
+        let live_status = super::scan_local_repo(&repo_live, &versions, "1.0.3");
+        assert_eq!(live_status.active_locks, Vec::<String>::new());
+
+        let repo_stale = dir.join("stale");
+        let _ = fs::create_dir_all(repo_stale.join(".ratchet/reports"));
+        let _ = fs::write(
+            repo_stale.join("ratchet.toml"),
+            "[project]\nname = \"stale\"\nschema_version = 1\n",
+        );
+        let _ = fs::write(repo_stale.join(".ratchet/ratchetd.pid"), "999999999\n");
+        let _ = fs::write(repo_stale.join(".ratchet/next.lock"), "1234\n");
+        let _ = fs::write(repo_stale.join(".ratchet/reports/tier0-rust-1of1.lock"), "");
+        let _ = fs::write(
+            repo_stale.join(".ratchet/reports/tier1-dead.lock"),
+            "999999999\n",
+        );
+
+        let stale_status = super::scan_local_repo(&repo_stale, &versions, "1.0.3");
+        assert_eq!(
+            stale_status.active_locks,
+            vec![
+                String::from("next.lock"),
+                String::from("ratchetd.pid (stale)"),
+                String::from("reports/tier0-rust-1of1.lock (stale)"),
+                String::from("reports/tier1-dead.lock (stale)"),
+            ]
+        );
+
+        let _ = fs::write(repo_stale.join(".ratchet/ratchetd.pid"), "corrupt\n");
+        let corrupt_status = super::scan_local_repo(&repo_stale, &versions, "1.0.3");
+        assert!(
+            corrupt_status
+                .active_locks
+                .contains(&String::from("ratchetd.pid (stale)"))
+        );
+
+        let _ = fs::write(repo_stale.join(".ratchet/ratchetd.pid"), "0\n");
+        let zero_status = super::scan_local_repo(&repo_stale, &versions, "1.0.3");
+        assert!(
+            zero_status
+                .active_locks
+                .contains(&String::from("ratchetd.pid (stale)"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_failed_and_slow_gates_from_telemetry_jsonl() {
+        let dir = temp_dir("telemetry-timing");
+        let versions = dir.join("versions");
+
+        let repo_tel = dir.join("tel-only");
+        let _ = fs::create_dir_all(repo_tel.join(".ratchet"));
+        let _ = fs::write(
+            repo_tel.join("ratchet.toml"),
+            "[project]\nname = \"tel-only\"\nschema_version = 1\n",
+        );
+        let _ = fs::write(
+            repo_tel.join(".ratchet/telemetry.jsonl"),
+            concat!(
+                "\nnot-json\n",
+                "{\"version\":1,\"ts\":1770000050,\"kind\":\"bite_run\",\"repo\":\"tel-only\",\"gate\":\"ignored\",\"bite\":\"b1\",\"passed\":false,\"duration_s\":1.0}\n",
+                "{\"version\":1,\"ts\":1770000060,\"kind\":\"gate_run\",\"repo\":\"tel-only\",\"gate\":\"\",\"status\":\"fail\",\"duration_s\":1.0}\n",
+                "{\"version\":1,\"ts\":1770000100,\"kind\":\"gate_run\",\"repo\":\"tel-only\",\"gate\":\"clippy\",\"status\":\"fail\",\"duration_s\":1.5,\"caught_defect\":true}\n",
+                "{\"version\":1,\"ts\":1770000150,\"kind\":\"gate_run\",\"repo\":\"tel-only\",\"gate\":\"ceiling-hit\",\"status\":\"pass\",\"duration_s\":12.0,\"ceiling\":10.0,\"caught_defect\":false}\n",
+                "{\"version\":1,\"ts\":1770000200,\"kind\":\"gate_run\",\"repo\":\"tel-only\",\"gate\":\"cov\",\"status\":\"pass\",\"duration_s\":35.0,\"caught_defect\":false}\n"
+            ),
+        );
+
+        let status = super::scan_local_repo(&repo_tel, &versions, "1.0.3");
+        assert_eq!(status.recent_failed_gates, vec![String::from("clippy")]);
+        assert_eq!(
+            status.recent_slow_gates,
+            vec![String::from("ceiling-hit"), String::from("cov")]
+        );
+        assert!(!status.healthy);
+
+        let repo_merged = dir.join("merged");
+        let _ = fs::create_dir_all(repo_merged.join(".ratchet"));
+        let _ = fs::write(
+            repo_merged.join("ratchet.toml"),
+            "[project]\nname = \"merged\"\nschema_version = 1\n",
+        );
+        let _ = fs::write(
+            repo_merged.join(".ratchet/timing.jsonl"),
+            "{\"key\":\"lint\",\"seconds\":1.0,\"exit\":1,\"status\":\"failed\",\"at\":\"2026-03-01T10:00:00Z\"}\n",
+        );
+        let _ = fs::write(
+            repo_merged.join(".ratchet/telemetry.jsonl"),
+            "{\"version\":1,\"ts\":1780000000,\"kind\":\"gate_run\",\"repo\":\"merged\",\"gate\":\"lint\",\"status\":\"pass\",\"duration_s\":0.8,\"caught_defect\":false}\n",
+        );
+
+        let merged_status = super::scan_local_repo(&repo_merged, &versions, "1.0.3");
+        assert_eq!(merged_status.recent_failed_gates, Vec::<String>::new());
+        assert!(merged_status.healthy);
 
         let _ = fs::remove_dir_all(&dir);
     }
