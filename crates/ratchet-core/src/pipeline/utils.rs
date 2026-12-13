@@ -16,66 +16,45 @@ use crate::pipeline::{git_run, git_trimmed, today_iso};
 
 const LANE_RULES: &[(&str, &[&str])] = &[
     ("docs/adr/*.md", &[]),
-    ("docs/adr/0034-*.md", &["hooks/tests/test_skills.py"]),
-    ("docs/*.md", &["hooks/tests/test_skills.py"]),
-    ("docs/harness/*.md", &["hooks/tests/test_skills.py"]),
-    ("docs/research/*.md", &["hooks/tests/test_skills.py"]),
-    ("docs/model/README.md", &["hooks/tests/test_skills.py"]),
+    (
+        "docs/adr/0034-*.md",
+        &["hooks/tests/test_cli_templates_and_skills.py"],
+    ),
+    (
+        "docs/*.md",
+        &["hooks/tests/test_cli_templates_and_skills.py"],
+    ),
+    (
+        "docs/harness/*.md",
+        &["hooks/tests/test_cli_templates_and_skills.py"],
+    ),
+    (
+        "docs/research/*.md",
+        &["hooks/tests/test_cli_templates_and_skills.py"],
+    ),
+    (
+        "docs/model/*.md",
+        &["hooks/tests/test_cli_templates_and_skills.py"],
+    ),
     (
         "docs/acceptance.md",
-        &["hooks/tests/test_acceptance_record.py"],
+        &["hooks/tests/test_cli_templates_and_skills.py"],
     ),
     (
-        "docs/model/drain.md",
-        &[
-            "hooks/tests/test_skills.py",
-            "hooks/tests/test_drain_model.py",
-        ],
+        "README.md",
+        &["hooks/tests/test_cli_templates_and_skills.py"],
     ),
     (
-        "docs/model/pipeline.md",
-        &[
-            "hooks/tests/test_skills.py",
-            "hooks/tests/test_pipeline_model.py",
-        ],
+        "CHANGELOG.md",
+        &["hooks/tests/test_cli_templates_and_skills.py"],
     ),
-    (
-        "docs/model/ratchet.md",
-        &[
-            "hooks/tests/test_skills.py",
-            "hooks/tests/test_ratchet_model.py",
-        ],
-    ),
-    (
-        "docs/model/route.md",
-        &[
-            "hooks/tests/test_skills.py",
-            "hooks/tests/test_route_model.py",
-        ],
-    ),
-    (
-        "docs/model/safeguard.md",
-        &[
-            "hooks/tests/test_skills.py",
-            "hooks/tests/test_safeguard_model.py",
-        ],
-    ),
-    ("README.md", &["hooks/tests/test_skills.py"]),
-    ("CHANGELOG.md", &["hooks/tests/test_release.py"]),
     (
         ".claude-plugin/plugin.json",
-        &[
-            "hooks/tests/test_plugin.py",
-            "hooks/tests/test_release.py",
-            "hooks/tests/test_release_edges.py",
-        ],
+        &["hooks/tests/test_cli_templates_and_skills.py"],
     ),
     (
         ".claude-plugin/marketplace.json",
-        &[
-            "hooks/tests/test_conformance_companions.py",
-            "hooks/tests/test_release.py",
-        ],
+        &["hooks/tests/test_cli_templates_and_skills.py"],
     ),
 ];
 
@@ -943,10 +922,9 @@ mod tests {
         );
         assert_eq!(
             lane_owed(&[String::from("README.md"), String::from("CHANGELOG.md")]),
-            Some(vec![
-                String::from("hooks/tests/test_release.py"),
-                String::from("hooks/tests/test_skills.py"),
-            ])
+            Some(vec![String::from(
+                "hooks/tests/test_cli_templates_and_skills.py"
+            )])
         );
         assert_eq!(lane_owed(&[String::from("scripts/foo.py")]), None);
 
@@ -973,7 +951,10 @@ mod tests {
         assert!(fs::write(dir.join("README.md"), "# updated\n").is_ok());
         git_ok(&dir, &["add", "."]);
         git_ok(&dir, &["commit", "-q", "-m", "readme"]);
-        assert_eq!(lane_for(&dir, "main"), "pages hooks/tests/test_skills.py");
+        assert_eq!(
+            lane_for(&dir, "main"),
+            "pages hooks/tests/test_cli_templates_and_skills.py"
+        );
 
         assert!(fs::write(dir.join("code.rs"), "fn main() {}\n").is_ok());
         git_ok(&dir, &["add", "."]);

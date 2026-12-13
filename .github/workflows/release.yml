@@ -13,12 +13,17 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       tag: ${{ steps.tag.outputs.name }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 2026-11-15
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked --bin ratchet
       - run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -27,7 +32,11 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "workflow_dispatch" ]; then made="$(python3 scripts/release.py --existing)"; else made="$(python3 scripts/release.py)"; fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            made="$(./target/release/ratchet release bump --existing)"
+          else
+            made="$(./target/release/ratchet release bump)"
+          fi
           echo "$made"
           case "$made" in
             created*) made="${made#created }"; echo "name=${made%% *}" >> "$GITHUB_OUTPUT"; echo "fresh=true" >> "$GITHUB_OUTPUT" ;;
@@ -41,13 +50,13 @@ jobs:
         run: |
           set -euo pipefail
           tag="$TAG"
-          python3 scripts/release.py --notes "${tag#v}" > "$RUNNER_TEMP/notes.md"
+          ./target/release/ratchet release bump --notes "${tag#v}" > "$RUNNER_TEMP/notes.md"
           if [ "$FRESH" = "true" ]; then
-            python3 scripts/release_check.py "$tag" --local --main HEAD
+            ./target/release/ratchet release check "$tag" --local --main HEAD
             git push origin "refs/tags/$tag"
           fi
           git fetch --quiet --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          python3 scripts/release_check.py "$tag"
+          ./target/release/ratchet release check "$tag"
           if gh release view "$tag" > /dev/null 2>&1; then
             echo "release page for $tag exists; left alone"
             exit 0
@@ -108,16 +117,11 @@ jobs:
           mkdir -p dist
           asset="ratchet-${ver}-${ASSET_TARGET}.tar.gz"
           tar -C "target/${RUST_TARGET}/release" -czf "dist/${asset}" ratchet
-          python3 - "$asset" <<'PY'
-          import hashlib
-          import sys
-          from pathlib import Path
-
-          asset = sys.argv[1]
-          digest = hashlib.sha256((Path("dist") / asset).read_bytes()).hexdigest()
-          (Path("dist") / f"{asset}.sha256").write_text(f"{digest}  {asset}\n", encoding="utf-8")
-          PY
-          python3 scripts/ratchet_bin.py verify "dist/${asset}" "dist/${asset}.sha256" "$asset"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "$asset" > "${asset}.sha256" && sha256sum -c "${asset}.sha256")
+          else
+            (cd dist && shasum -a 256 "$asset" > "${asset}.sha256" && shasum -a 256 -c "${asset}.sha256")
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: binary-${{ matrix.asset_target }}

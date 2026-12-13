@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib.util
 import inspect
 import json
 import os
+import re
 import shutil
-import sys
+import subprocess
+import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -102,10 +104,6 @@ def resolve_pipeline_js(
     candidates: list[Path] = []
     if script_path is not None:
         candidates.append(Path(script_path).resolve().with_name("pipeline.js"))
-    if isinstance(workflow_args, dict):
-        preflight = workflow_args.get("preflight")
-        if isinstance(preflight, str) and preflight.strip():
-            candidates.append(Path(preflight).resolve().parents[1] / "workflows/pipeline.js")
     for env_name in ("CLAUDE_PLUGIN_ROOT", "RATCHET_PLUGIN"):
         value = os.environ.get(env_name, "").strip()
         if value:
@@ -117,20 +115,28 @@ def resolve_pipeline_js(
     return None
 
 
-def resolve_preflight_script(workflow_args: object, js_path: Path) -> Path:
+def resolve_ratchet_bin(workflow_args: object, js_path: Path) -> str | None:
     if isinstance(workflow_args, dict):
-        given = workflow_args.get("preflight")
+        given = workflow_args.get("ratchetBin")
         if isinstance(given, str) and given.strip():
-            return Path(given)
-    return js_path.resolve().parents[1] / "scripts/feature_preflight.py"
-
-
-def resolve_holdout_script(workflow_args: object, js_path: Path) -> Path:
-    if isinstance(workflow_args, dict):
-        given = workflow_args.get("holdoutScript")
-        if isinstance(given, str) and given.strip():
-            return Path(given)
-    return js_path.resolve().parents[1] / "scripts/holdout.py"
+            path = Path(given.strip())
+            if path.is_file():
+                return str(path)
+    env_bin = os.environ.get("RATCHET_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    hook = js_path.resolve().parents[1] / "hooks/ratchet-hook.sh"
+    if hook.is_file():
+        res = subprocess.run(
+            [str(hook), "--resolve"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        resolved = res.stdout.strip()
+        if res.returncode == 0 and resolved and Path(resolved).is_file():
+            return resolved
+    return shutil.which("ratchet")
 
 
 async def run_holdout_verify_direct(
@@ -138,17 +144,17 @@ async def run_holdout_verify_direct(
     *,
     js_path: Path,
 ) -> dict[str, Any]:
-    script = resolve_holdout_script(workflow_args, js_path)
-    if not script.is_file():
+    ratchet_bin = resolve_ratchet_bin(workflow_args, js_path)
+    if not ratchet_bin:
         return {
             "ok": False,
             "slug": "",
             "verified": [],
             "mismatches": [],
-            "output": f"holdout script not found: {script}",
+            "output": "compiled ratchet binary not found",
         }
     root = str(workflow_args.get("root") or ".").strip() or "."
-    argv = [sys.executable, "-E", "-s", "-B", str(script), "verify", "--root", root, "--json"]
+    argv = [ratchet_bin, "quality", "holdout", "verify", "--root", root, "--json"]
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdout=asyncio.subprocess.PIPE,
@@ -183,35 +189,48 @@ async def run_holdout_verify_direct(
     }
 
 
-def _load_script_module(js_path: Path, filename: str, module_name: str) -> Any:
-    scripts_dir = js_path.resolve().parents[1] / "scripts"
-    module_path = scripts_dir / filename
-    if not module_path.is_file():
-        return None
-    existing = sys.modules.get(module_name)
-    if existing is not None and getattr(existing, "__file__", None) == str(module_path):
-        return existing
-    if str(scripts_dir) not in sys.path:
-        sys.path.insert(0, str(scripts_dir))
-    spec = importlib.util.spec_from_file_location(module_name, module_path)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
+CHECKPOINT_SCHEMA = 1
+CHECKPOINT_NON_KEY = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _checkpoint_path(root: Path, ref: str) -> Path:
+    cleaned = ref.strip().lstrip("#").removesuffix(".md")
+    key = CHECKPOINT_NON_KEY.sub("-", cleaned).strip(".-") or "ticket"
+    return root / ".ratchet" / "runs" / f"{key}.json"
+
+
+def _load_checkpoint(root: Path, ref: str) -> dict[str, Any] | None:
+    path = _checkpoint_path(root, ref)
     try:
-        spec.loader.exec_module(module)
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != CHECKPOINT_SCHEMA:
+        return None
+    return data
+
+
+def _save_checkpoint(root: Path, ref: str, data: dict[str, Any]) -> Path:
+    path = _checkpoint_path(root, ref)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        **data,
+        "schema": CHECKPOINT_SCHEMA,
+        "ref": ref,
+        "updatedAt": datetime.now(tz=UTC).isoformat(timespec="seconds"),
+    }
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".cp-")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        tmp_path.replace(path)
     except BaseException:
-        sys.modules.pop(module_name, None)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
         raise
-    return module
-
-
-def _load_checkpoint_module(js_path: Path) -> Any:
-    return _load_script_module(js_path, "run_checkpoint.py", "_ratchet_run_checkpoint")
-
-
-def _load_companions_module(js_path: Path) -> Any:
-    return _load_script_module(js_path, "companions.py", "_ratchet_companions")
+    return path
 
 
 def load_worker_preamble(
@@ -230,10 +249,14 @@ def load_worker_preamble(
                 raw = container.get("workerPreamble")
                 if isinstance(raw, str) and raw.strip():
                     return raw.strip()
-    comp_mod = _load_companions_module(js_path)
-    if comp_mod is None:
+    ratchet_bin = resolve_ratchet_bin(workflow_args, js_path)
+    if not ratchet_bin:
         return ""
-    return str(comp_mod.worker_preamble(root=root)).strip()
+    argv = [ratchet_bin, "companions", "--preamble"]
+    if root is not None:
+        argv.extend(["--root", str(root)])
+    res = subprocess.run(argv, capture_output=True, text=True, check=False)
+    return res.stdout.strip() if res.returncode == 0 else ""
 
 
 def _compose_prompt(prompt: str, *, worker_preamble: str, stance_text: str) -> str:
@@ -339,15 +362,15 @@ async def run_preflight_direct(
     *,
     js_path: Path,
 ) -> dict[str, Any]:
-    script = resolve_preflight_script(workflow_args, js_path)
-    if not script.is_file():
+    ratchet_bin = resolve_ratchet_bin(workflow_args, js_path)
+    if not ratchet_bin:
         return _preflight_error(
-            f"preflight script not found: {script}",
-            "install the ratchet plugin; the skill passes the script path as args.preflight",
+            "compiled ratchet binary not found",
+            "install the compiled ratchet CLI binary (or run hooks/ratchet-hook.sh --resolve)",
         )
     ref = str(workflow_args.get("ref") or "").strip()
     root = str(workflow_args.get("root") or ".").strip() or "."
-    argv = [sys.executable, "-E", "-s", "-B", str(script), ref, "--root", root]
+    argv = [ratchet_bin, "feature-preflight", ref, "--root", root]
     base = workflow_args.get("base")
     if isinstance(base, str) and base.strip():
         argv.extend(["--base", base.strip()])
@@ -444,7 +467,6 @@ async def run_pipeline(
             "Install Node 20+ on PATH so workflows/pipeline.py can execute workflows/pipeline.js",
         )
     args_dict = dict(workflow_args) if isinstance(workflow_args, dict) else workflow_args
-    cp_mod = _load_checkpoint_module(js_path)
     cp_root = (
         Path(str(args_dict["root"])).resolve()
         if isinstance(args_dict, dict)
@@ -460,8 +482,8 @@ async def run_pipeline(
     want_resume = resume or (isinstance(args_dict, dict) and args_dict.get("resume") is True)
     if isinstance(args_dict, dict) and want_resume:
         args_dict["resume"] = True
-        if cp_mod is not None and cp_root is not None and cp_ref and "checkpoint" not in args_dict:
-            loaded = cp_mod.load(cp_root, cp_ref)
+        if cp_root is not None and cp_ref and "checkpoint" not in args_dict:
+            loaded = _load_checkpoint(cp_root, cp_ref)
             if loaded is not None:
                 args_dict["checkpoint"] = loaded
 
@@ -557,8 +579,8 @@ async def run_pipeline(
                 log(msg["line"])
             elif op == "checkpoint":
                 data = msg.get("data")
-                if cp_mod is not None and cp_root is not None and cp_ref and isinstance(data, dict):
-                    cp_mod.save(cp_root, cp_ref, data)
+                if cp_root is not None and cp_ref and isinstance(data, dict):
+                    _save_checkpoint(cp_root, cp_ref, data)
             elif op == "agent":
                 task = asyncio.create_task(handle_agent(msg))
                 tasks.add(task)

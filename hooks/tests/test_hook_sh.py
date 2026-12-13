@@ -1,0 +1,247 @@
+import functools
+import hashlib
+import http.server
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tarfile
+import threading
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+HOOK_SH = ROOT / "hooks/ratchet-hook.sh"
+
+
+def _run_hook(
+    args: list[str],
+    *,
+    env: dict[str, str],
+    stdin_text: str = "",
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 # -- fixed hook entrypoint
+        [str(HOOK_SH), *args],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    base = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),  # noqa: S108 # -- fallback home only
+        "CLAUDE_PLUGIN_ROOT": str(ROOT),
+    }
+    if extra:
+        base.update(extra)
+    return base
+
+
+def test_resolve_returns_configured_ratchet_binary(ratchet_bin: Path) -> None:
+    res = _run_hook(["--resolve"], env=_clean_env({"RATCHET_BIN": str(ratchet_bin)}))
+    assert res.returncode == 0, res.stderr
+    assert Path(res.stdout.strip()) == ratchet_bin
+
+
+def test_all_five_hook_events_execute_real_ratchet_binary(
+    ratchet_bin: Path, tmp_path: Path
+) -> None:
+    env = _clean_env({"RATCHET_BIN": str(ratchet_bin)})
+    cwd = str(tmp_path)
+
+    allow_payload = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+            "cwd": cwd,
+        }
+    )
+    allowed = _run_hook(["pre-tool"], env=env, stdin_text=allow_payload)
+    assert allowed.returncode == 0, allowed.stderr
+    assert "deny" not in allowed.stdout
+
+    deny_payload = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "git push --force origin main"},
+            "cwd": cwd,
+        }
+    )
+    denied = _run_hook(["pre-tool"], env=env, stdin_text=deny_payload)
+    assert denied.returncode == 0, denied.stderr
+    parsed = json.loads(denied.stdout)
+    decision = parsed["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "[ratchet:" in decision["permissionDecisionReason"]
+
+    post_payload = json.dumps(
+        {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+            "cwd": cwd,
+        }
+    )
+    assert _run_hook(["post-tool"], env=env, stdin_text=post_payload).returncode == 0
+
+    stop_payload = json.dumps({"hook_event_name": "Stop", "cwd": cwd})
+    assert _run_hook(["stop"], env=env, stdin_text=stop_payload).returncode == 0
+
+    session_payload = json.dumps({"hook_event_name": "SessionStart", "cwd": str(ROOT)})
+    sess = _run_hook(["session-start"], env=env, stdin_text=session_payload)
+    assert sess.returncode == 0, sess.stderr
+    assert "The stance" in sess.stdout
+
+    sub_payload = json.dumps({"hook_event_name": "SubagentStart", "cwd": str(ROOT)})
+    sub = _run_hook(["subagent-start"], env=env, stdin_text=sub_payload)
+    assert sub.returncode == 0, sub.stderr
+    assert "The stance" in sub.stdout
+
+
+def test_missing_binary_fails_closed_on_pre_tool_and_resolve(tmp_path: Path) -> None:
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    for tool in ("dirname", "head", "sed", "uname"):
+        found = shutil.which(tool)
+        if found:
+            (empty_bin / tool).symlink_to(found)
+    env = _clean_env(
+        {
+            "PATH": str(empty_bin),
+            "RATCHET_BIN": "",
+            "RATCHET_BIN_CACHE_DIR": str(tmp_path / "cache"),
+            "RATCHET_OFFLINE": "1",
+        }
+    )
+
+    resolve = _run_hook(["--resolve"], env=env)
+    assert resolve.returncode == 2
+    assert "compiled ratchet binary not found" in resolve.stderr
+
+    pre = _run_hook(["pre-tool"], env=env, stdin_text="{}")
+    assert pre.returncode == 2
+    assert "compiled ratchet binary not found" in pre.stderr
+
+    for event in ("post-tool", "stop", "session-start", "subagent-start"):
+        res = _run_hook([event], env=env, stdin_text="{}")
+        assert res.returncode == 0, (event, res.stderr)
+
+
+def _current_target() -> str | None:
+    system = platform.system()
+    machine = platform.machine().lower()
+    mapping = {
+        ("Linux", "x86_64"): "linux-x86_64",
+        ("Linux", "amd64"): "linux-x86_64",
+        ("Linux", "aarch64"): "linux-aarch64",
+        ("Linux", "arm64"): "linux-aarch64",
+        ("Darwin", "arm64"): "macos-aarch64",
+        ("Darwin", "aarch64"): "macos-aarch64",
+        ("Darwin", "x86_64"): "macos-x86_64",
+        ("Darwin", "amd64"): "macos-x86_64",
+    }
+    return mapping.get((system, machine))
+
+
+def _stage_clean_path(tmp_path: Path) -> Path:
+    clean_path = tmp_path / "bin"
+    clean_path.mkdir()
+    tools = (
+        "awk",
+        "chmod",
+        "cp",
+        "curl",
+        "dirname",
+        "gzip",
+        "head",
+        "mkdir",
+        "mktemp",
+        "mv",
+        "rm",
+        "sed",
+        "sha256sum",
+        "shasum",
+        "tar",
+        "uname",
+    )
+    for tool in tools:
+        found = shutil.which(tool)
+        if found:
+            (clean_path / tool).symlink_to(found)
+    return clean_path
+
+
+def test_on_demand_download_verifies_sha256_and_caches_binary(
+    ratchet_bin: Path, tmp_path: Path
+) -> None:
+    target = _current_target()
+    if target is None or shutil.which("curl") is None:
+        pytest.skip("unsupported platform or curl absent")
+    version = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))[
+        "version"
+    ]
+    asset = f"ratchet-{version}-{target}.tar.gz"
+    release_dir = tmp_path / "www" / f"v{version}"
+    release_dir.mkdir(parents=True)
+    tar_path = release_dir / asset
+    with tarfile.open(tar_path, "w:gz") as archive:
+        archive.add(ratchet_bin, arcname="ratchet")
+    digest = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+    (release_dir / "SHA256SUMS").write_text(f"{digest}  {asset}\n", encoding="utf-8")
+
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002, ARG002
+            return
+
+    handler = functools.partial(QuietHandler, directory=str(tmp_path / "www"))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        cache_dir = tmp_path / "cache"
+        env = _clean_env(
+            {
+                "PATH": str(_stage_clean_path(tmp_path)),
+                "RATCHET_BIN": "",
+                "RATCHET_BIN_CACHE_DIR": str(cache_dir),
+                "RATCHET_RELEASE_BASE_URL": f"http://127.0.0.1:{port}",
+            }
+        )
+        res = _run_hook(["--resolve"], env=env)
+        assert res.returncode == 0, res.stderr
+        resolved = Path(res.stdout.strip())
+        assert resolved == cache_dir / version / target / "ratchet"
+        assert resolved.is_file()
+        ver = subprocess.run(  # noqa: S603 # -- verified downloaded binary
+            [str(resolved), "version", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(ver.stdout)["version"] == version
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_hook_sh_passes_shellcheck_when_installed() -> None:
+    shellcheck = shutil.which("shellcheck")
+    if shellcheck is None:
+        pytest.skip("shellcheck not installed")
+    done = subprocess.run(  # noqa: S603 # -- fixed shellcheck invocation
+        [shellcheck, str(HOOK_SH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr

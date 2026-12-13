@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0
+
+Ratchet `1.0.0` completes the transition to a single compiled, zero-dependency Rust CLI (`ratchet`) and incremental daemon (`ratchetd`), retiring all legacy Python runtime hooks and gate scripts. Every guard event, built-in gate, conformance check, upgrade pass, release check, and CI orchestration command now runs natively from the compiled binary with 100% Rust line coverage and zero external crate dependencies.
+
+Upgrade from `0.29.0` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Full Rust CLI parity and retirement of Python runtime hooks and scripts (`crates/ratchet-{core,guards,cli}`, `hooks/ratchet-hook.sh`, #606, #664).** Retires `hooks/{guard,ci_watch,session}.py`, `hooks/ratchet_guards/`, and all `scripts/*.py` scripts. `hooks/hooks.json`, `adapters/{pi,opencode}/ratchet-guard.ts`, and `workflows/pipeline.{js,py}` now invoke `hooks/ratchet-hook.sh` and the compiled `ratchet` CLI exclusively, with fail-closed exit `2` on `pre-tool` and `--resolve` and SHA-256 verified on-demand binary resolution.
+- **Native CI, release, and companion workflows (`.github/workflows/{ci,release,companion-canary,reusable-*}.yml`, `justfile`).** Dogfoods the compiled `ratchet` CLI across CI (`ratchet ci budget`, `ratchet ci already-proven`, `ratchet lane`, `ratchet bite --self`, `ratchet gate pins`, `ratchet gate ratchet-lowered`, `ratchet conformance`), release automation (`ratchet release bump`, `ratchet release check`, `sha256sum`), and weekly companion canary checks (`ratchet companions --check --require-installed`).
+- **Ratchet `1.0.0` release and documentation overhaul (`README.md`, `AGENTS.md`, `docs/harness/*.md`, `skills/adopt/templates/reusable/`, #607).** Stabilizes the `1.0.0` CLI, `ratchetd` daemon, 5-panel TUI, universal 6-harness PreToolUse guard protocol, Instant Floor & Brownfield Shadow Mode adoption, Signed Stack Packs, blind holdouts & anti-tautology controls, executable formal verification & DST, cryptographic review attestations, and local-first fleet telemetry.
+
 ## 0.29.0
 
 This non-disruptive pre-1.0 minor release ships the complete compiled Rust CLI, `ratchetd` incremental gate daemon, 5-panel TUI, executable formal verification and Deterministic Simulation Testing suite, tamper-resistant assurance controls and Ed25519 Software Assurance Certificates, 5-minute Instant Floor adoption, Brownfield Shadow Mode, Signed Stack Packs, local-first fleet telemetry, reusable GitHub Actions workflows, plain engineering UX, and plugin-agnostic companion hooks across pull requests #638 through #655. **100% backward compatibility with existing Python hooks, `justfile` templates, and `docs/process/binding.md` repositories is preserved**; Python retirement remains deferred to `v1.0.0`.

@@ -8,32 +8,36 @@ default:
 tier0_gates := "lint types leaks validate parse-workflow parse-adapters"
 tier1_gates := "test conformance-self-test lowered-smoke bite"
 
-test_shards := "12"
+test_shards := "4"
 shard := env_var_or_default("SHARD", "1")
 shards := env_var_or_default("SHARDS", "1")
-parallel := "python3 scripts/parallel.py --runner '" + just_executable() + "' --report .ratchet/timing.jsonl --wide test"
+ratchet_bin := env_var_or_default("RATCHET_BIN", justfile_directory() + "/target/release/ratchet")
 
 configured_jobs := `git config --get ratchet.jobs 2>/dev/null || true`
 workers := env_var_or_default("RATCHET_JOBS", if configured_jobs == "" { "auto" } else { configured_jobs })
 
-tier0: sync
-    python3 scripts/budget.py tier0 --over report --report .ratchet/timing.jsonl -- {{parallel}} -- {{tier0_gates}}
+ratchet-bin:
+    @test -x "{{ratchet_bin}}" || cargo build --release --locked --bin ratchet
 
-tier1: sync
-    python3 scripts/budget.py tier1 --over report --report .ratchet/timing.jsonl -- {{parallel}} -- {{tier1_gates}}
+tier0: sync ratchet-bin
+    "{{ratchet_bin}}" ci budget tier0 --over report --report .ratchet/timing.jsonl -- bash -euo pipefail -c 'for g in {{tier0_gates}}; do just "$g"; done'
 
-check: sync
-    python3 scripts/budget.py check --over report --report .ratchet/timing.jsonl -- {{parallel}} --first {{tier0_gates}} -- {{tier0_gates}} {{tier1_gates}}
+tier1: sync ratchet-bin
+    "{{ratchet_bin}}" ci budget tier1 --over report --report .ratchet/timing.jsonl -- bash -euo pipefail -c 'for g in {{tier1_gates}}; do just "$g"; done'
 
-check-fast: sync
-    python3 scripts/budget.py check-fast --over report --report .ratchet/timing.jsonl -- {{parallel}} --fail-fast --first {{tier0_gates}} -- {{tier0_gates}} {{tier1_gates}}
+check: sync ratchet-bin
+    "{{ratchet_bin}}" ci budget check --over report --report .ratchet/timing.jsonl -- bash -euo pipefail -c 'for g in {{tier0_gates}} {{tier1_gates}}; do just "$g"; done'
+
+check-fast: sync ratchet-bin
+    "{{ratchet_bin}}" ci budget check-fast --over report --report .ratchet/timing.jsonl -- bash -euo pipefail -c 'for g in {{tier0_gates}} {{tier1_gates}}; do just "$g"; done'
 
 sync:
     uv sync --locked
 
 lint:
-    uv run ruff check hooks scripts evals/first-hour
-    uv run ruff format --check hooks scripts evals/first-hour
+    uv run ruff check hooks/tests evals/first-hour
+    uv run ruff format --check hooks/tests evals/first-hour
+    if command -v shellcheck >/dev/null 2>&1; then shellcheck hooks/ratchet-hook.sh; fi
 
 types:
     uv run ty check
@@ -51,8 +55,8 @@ parse-workflow:
 parse-adapters:
     node --no-warnings scripts/parse-js.mjs adapter adapters/pi/ratchet-guard.ts adapters/opencode/ratchet-guard.ts
 
-test:
-    uv run pytest -n {{workers}} --dist worksteal --durations=10 --cov {{cov_report}} hooks/tests evals/first-hour/tests
+test: ratchet-bin
+    RATCHET_BIN="{{ratchet_bin}}" uv run pytest -n {{workers}} --dist worksteal --durations=10 --cov {{cov_report}} hooks/tests evals/first-hour/tests
     {{cov_keep}}
 
 cov_report := if shards == "1" { "--cov-report=term-missing:skip-covered" } else { "--cov-report= --cov-fail-under=0" }
@@ -91,14 +95,45 @@ shard-check: sync
     echo "whole suite: $(wc -l < "$dir/all") tests"
     sort "$dir/union" | diff "$dir/all" - > "$dir/diff" || { echo "the shards do not partition the suite (< left out, > run twice):"; cat "$dir/diff"; exit 1; }
 
-conformance-self-test:
-    python3 scripts/conformance.py --self-test
+conformance-self-test: ratchet-bin
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{ratchet_bin}}" self-check
+    "{{ratchet_bin}}" gate pins --root .
+    dir="$(mktemp -d)"
+    trap 'rm -rf "$dir"' EXIT
+    git -C "$dir" init -q -b main
+    git -C "$dir" config user.email t@example.invalid
+    git -C "$dir" config user.name t
+    printf 'Load `ratchet:method` before any work.\n' > "$dir/AGENTS.md"
+    git -C "$dir" add -A
+    git -C "$dir" commit -q -m 'feat(core): seed'
+    "{{ratchet_bin}}" adopt --repo "$dir" --apply
+    "{{ratchet_bin}}" conformance --root "$dir"
 
-bite:
-    python3 scripts/bite.py
+bite: ratchet-bin
+    "{{ratchet_bin}}" bite --self
 
-lowered-smoke:
-    python3 scripts/lowered.py
+lowered-smoke: ratchet-bin
+    #!/usr/bin/env bash
+    set -euo pipefail
+    "{{ratchet_bin}}" gate ratchet-lowered --root .
+    dir="$(mktemp -d)"
+    trap 'rm -rf "$dir"' EXIT
+    git -C "$dir" init -q -b main
+    git -C "$dir" config user.email t@example.invalid
+    git -C "$dir" config user.name t
+    mkdir -p "$dir/quality"
+    printf '[coverage]\nlines = 80\n' > "$dir/quality/thresholds.toml"
+    git -C "$dir" add -A
+    git -C "$dir" commit -q -m 'feat(core): seed thresholds'
+    "{{ratchet_bin}}" gate ratchet-lowered --root "$dir" --base HEAD
+    printf '[coverage]\nlines = 70\n' > "$dir/quality/thresholds.toml"
+    if "{{ratchet_bin}}" gate ratchet-lowered --root "$dir" --base HEAD >/dev/null 2>&1; then
+        echo "lowered-smoke: ratchet-lowered failed to bite on lowered threshold" >&2
+        exit 1
+    fi
+    echo "lowered-smoke: green (bites on lowered threshold)"
 
 rust-lint:
     cargo fmt --all -- --check
@@ -119,5 +154,5 @@ first-hour plugin dir *flags:
 first-hour-matrix plugin dir *flags:
     uv run evals/first-hour/run.py matrix --plugin {{plugin}} --dir {{dir}} {{flags}}
 
-budget key *flags:
-    cmd=(python3 scripts/budget.py {{key}} --report .ratchet/timing.jsonl {{flags}}); case " {{flags}} " in *" --set "*|*" --set="*|*" -- "*) ;; *) cmd+=(-- just {{key}}) ;; esac; "${cmd[@]}"
+budget key *flags: ratchet-bin
+    cmd=("{{ratchet_bin}}" ci budget {{key}} --report .ratchet/timing.jsonl {{flags}}); case " {{flags}} " in *" --set "*|*" --set="*|*" -- "*) ;; *) cmd+=(-- just {{key}}) ;; esac; "${cmd[@]}"

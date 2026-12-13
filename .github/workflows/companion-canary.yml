@@ -11,7 +11,7 @@ concurrency:
 jobs:
   canary:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       issues: write
@@ -21,6 +21,11 @@ jobs:
       RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 2026-11-15
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked --bin ratchet
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: mattpocock/skills
@@ -62,7 +67,7 @@ jobs:
               return repo.resolve()
 
           roots = {name: plugin_root(name, repo) for name, repo in REPOS.items()}
-          cmd = ["python3", "scripts/companions.py", "--check", "--require-installed"]
+          cmd = ["./target/release/ratchet", "companions", "--check", "--require-installed"]
           for name, root in roots.items():
               cmd.extend(["--plugin-dir", f"{name}={root}"])
           res = subprocess.run(cmd, text=True, check=False)

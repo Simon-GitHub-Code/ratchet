@@ -1,7 +1,7 @@
 [project]
 name = "ratchet"
-version = "0.29.0"
-description = "The Ratchet method as a Claude Code plugin: harness-enforced guards on the quality gates."
+version = "1.0.0"
+description = "The Ratchet method: compiled zero-dependency Rust CLI and coding-agent plugin for deterministic quality gates and harness-enforced guards."
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = []
@@ -23,7 +23,7 @@ package = false
 
 [tool.coverage.run]
 branch = true
-source = ["scripts", "hooks", "evals/first-hour/first_hour"]
+source = ["evals/first-hour/first_hour"]
 omit = ["*/hooks/tests/*", "*/evals/first-hour/first_hour/drive.py"]
 parallel = true
 patch = ["subprocess"]
@@ -36,14 +36,14 @@ exclude_also = ['if __name__ == "__main__":']
 [tool.pytest.ini_options]
 addopts = "-q --strict-markers --strict-config"
 testpaths = ["hooks/tests", "evals/first-hour/tests"]
-pythonpath = ["hooks", "scripts", "evals/first-hour"]
+pythonpath = ["hooks", "evals/first-hour"]
 xfail_strict = true
 filterwarnings = ["error"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-src = ["hooks", "scripts", "evals/first-hour"]
+src = ["hooks/tests", "evals/first-hour"]
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -54,30 +54,6 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"hooks/guard.py" = [
-    "INP001",
-]
-"hooks/ci_watch.py" = [
-    "INP001",
-]
-"hooks/session.py" = [
-    "INP001",
-    "T201",
-]
-"hooks/ratchet_guards/session.py" = [
-    "T201",
-]
-"hooks/tests/test_session.py" = [
-    "S603",
-]
-"hooks/ratchet_guards/diff.py" = [
-    "T201",
-]
-"scripts/*.py" = [
-    "T201",
-    "S603", "S607",
-    "INP001",
-]
 "evals/first-hour/run.py" = [
     "T201",
     "S603",
@@ -111,14 +87,14 @@ max-positional-args = 3
 max-statements = 40
 
 [tool.ruff.lint.isort]
-known-first-party = ["ratchet_guards", "tests", "guard", "first_hour"]
+known-first-party = ["tests", "first_hour"]
 
 [tool.ty.environment]
 python-version = "3.11"
-extra-paths = ["hooks", "scripts", "evals/first-hour"]
+extra-paths = ["hooks", "evals/first-hour"]
 
 [tool.ty.src]
-include = ["hooks/ratchet_guards", "scripts", "evals/first-hour/first_hour"]
+include = ["evals/first-hour/first_hour"]
 exclude = ["evals/first-hour/first_hour/drive.py"]
 
 [tool.ty.terminal]
