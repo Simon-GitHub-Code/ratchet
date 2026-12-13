@@ -38,6 +38,9 @@ pub struct GateCacheOptions {
     pub inputs: Vec<String>,
     pub env_vars: Vec<String>,
     pub version_cmds: Vec<String>,
+    pub tools: Vec<String>,
+    pub required_outputs: Vec<PathBuf>,
+    pub write_ok: Option<PathBuf>,
     pub report: Option<PathBuf>,
     pub command: Vec<String>,
 }
@@ -279,6 +282,37 @@ fn append_entries_digest(
     }
 }
 
+#[must_use]
+pub fn expand_input_specs(root: &Path, specs: &[String]) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for spec in specs {
+        match spec.as_str() {
+            "@rust-workspace" => {
+                expanded.push(String::from("Cargo.toml"));
+                expanded.push(String::from("Cargo.lock"));
+                if root.join("crates").is_dir() {
+                    expanded.push(String::from("crates:.rs,.toml"));
+                }
+                if root.join("src").is_dir() {
+                    expanded.push(String::from("src:.rs"));
+                }
+            }
+            "@ts-check" => {
+                expanded.push(String::from("package.json"));
+                expanded.push(String::from("tsconfig.json"));
+                if root.join("src").is_dir() {
+                    expanded.push(String::from("src:.ts,.tsx"));
+                }
+                if root.join("tests").is_dir() {
+                    expanded.push(String::from("tests:.ts,.tsx"));
+                }
+            }
+            _ => expanded.push(spec.clone()),
+        }
+    }
+    expanded
+}
+
 fn compute_inputs_digest_at(
     root: &Path,
     specs: &[String],
@@ -288,7 +322,8 @@ fn compute_inputs_digest_at(
     let racy_i128 = i128::try_from(RACY_NS).unwrap_or(2_000_000_000);
     let mut next_stat = BTreeMap::new();
     let mut buf = Vec::new();
-    for spec in specs {
+    let expanded = expand_input_specs(root, specs);
+    for spec in &expanded {
         let (rel_base, exts) = parse_input_spec(spec);
         buf.extend_from_slice(b"S:");
         buf.extend_from_slice(spec.as_bytes());
@@ -308,6 +343,63 @@ fn compute_inputs_digest_at(
         );
     }
     (sha256_hex(&buf), next_stat)
+}
+
+fn resolve_under_root(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+fn resolve_tool_path(root: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') || name.contains('\\') {
+        let candidate = resolve_under_root(root, Path::new(name));
+        return candidate.is_file().then_some(candidate);
+    }
+    let path_env = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_env)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn tool_stamps(root: &Path, tools: &[String]) -> Vec<JsonValue> {
+    let mut stamps = Vec::new();
+    for spec in tools {
+        let name = spec.strip_prefix('@').unwrap_or(spec).trim();
+        let Some(resolved) = resolve_tool_path(root, name) else {
+            stamps.push(JsonValue::Array(vec![
+                JsonValue::Str(spec.clone()),
+                JsonValue::Str(String::from("missing")),
+            ]));
+            continue;
+        };
+        let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
+        let (size, mtime_ns) = fs::metadata(&canon).map_or((0, 0), |m| {
+            let (_, sz, mt, _) = lstat_tuple(&m);
+            (sz, i64::try_from(mt).unwrap_or(0))
+        });
+        let ver_stdout = Command::new(&canon)
+            .arg("--version")
+            .current_dir(root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        stamps.push(JsonValue::Array(vec![
+            JsonValue::Str(spec.clone()),
+            JsonValue::Str(canon.to_string_lossy().into_owned()),
+            JsonValue::U64(size),
+            JsonValue::I64(mtime_ns),
+            JsonValue::Str(ver_stdout),
+        ]));
+    }
+    stamps
 }
 
 fn split_simple_cmd(raw: &str) -> Vec<String> {
@@ -343,6 +435,7 @@ fn compute_fingerprint(
     opts: &GateCacheOptions,
     inputs_hash: &str,
     versions: Vec<JsonValue>,
+    tools: Vec<JsonValue>,
 ) -> String {
     let env_pairs: Vec<(String, JsonValue)> = opts
         .env_vars
@@ -369,6 +462,7 @@ fn compute_fingerprint(
         ),
         (String::from("env"), JsonValue::Object(env_pairs)),
         (String::from("versions"), JsonValue::Array(versions)),
+        (String::from("tools"), JsonValue::Array(tools)),
     ]);
     sha256_hex(format_sorted_json_pretty(&body).as_bytes())
 }
@@ -487,6 +581,19 @@ fn serialize_stat_entries(stat_map: BTreeMap<String, FileStatEntry>) -> Vec<(Str
         .collect()
 }
 
+fn write_ok_marker(root: &Path, write_ok: Option<&Path>) {
+    let Some(path) = write_ok else {
+        return;
+    };
+    let target = resolve_under_root(root, path);
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&target, "ok\n");
+}
+
 #[must_use]
 pub fn run_gate_cache_with_bypass(
     opts: &GateCacheOptions,
@@ -497,6 +604,9 @@ pub fn run_gate_cache_with_bypass(
     let started = Instant::now();
     if bypass {
         let (code, _, _) = run_streaming_capture(&opts.command, &opts.root, stdout, stderr);
+        if code == 0 {
+            write_ok_marker(&opts.root, opts.write_ok.as_deref());
+        }
         record_timing(opts, "bypass", started.elapsed().as_secs_f64(), code);
         return code;
     }
@@ -508,8 +618,14 @@ pub fn run_gate_cache_with_bypass(
     let prior_stat = load_prior_stat(&cached);
     let (inputs_hash, next_stat) = compute_inputs_digest(&opts.root, &opts.inputs, &prior_stat);
     let versions = version_stamps(&opts.root, &opts.version_cmds);
-    let fp = compute_fingerprint(opts, &inputs_hash, versions);
-    if cached.get("fingerprint").and_then(JsonValue::as_str) == Some(fp.as_str()) {
+    let tools = tool_stamps(&opts.root, &opts.tools);
+    let fp = compute_fingerprint(opts, &inputs_hash, versions, tools);
+    let outputs_present = opts
+        .required_outputs
+        .iter()
+        .all(|p| resolve_under_root(&opts.root, p).exists());
+    if cached.get("fingerprint").and_then(JsonValue::as_str) == Some(fp.as_str()) && outputs_present
+    {
         if let Some(out_s) = cached.get("stdout").and_then(JsonValue::as_str)
             && !out_s.is_empty()
         {
@@ -522,6 +638,7 @@ pub fn run_gate_cache_with_bypass(
             let _ = stderr.write_all(err_s.as_bytes());
             let _ = stderr.flush();
         }
+        write_ok_marker(&opts.root, opts.write_ok.as_deref());
         record_timing(opts, "hit", started.elapsed().as_secs_f64(), 0);
         return 0;
     }
@@ -542,6 +659,7 @@ pub fn run_gate_cache_with_bypass(
             (String::from("stat"), JsonValue::Object(stat_pairs)),
         ]);
         write_cache_atomic(&cache_path, &payload);
+        write_ok_marker(&opts.root, opts.write_ok.as_deref());
     } else {
         let _ = fs::remove_file(&cache_path);
     }
@@ -612,6 +730,9 @@ mod tests {
                 String::from("__ratchet_no_such_ver__"),
                 String::new(),
             ],
+            tools: Vec::new(),
+            required_outputs: Vec::new(),
+            write_ok: None,
             report: Some(report.clone()),
             command: vec![
                 String::from("sh"),
@@ -762,6 +883,193 @@ mod tests {
         assert!(timing.contains("\"outcome\":\"bypass\""));
         assert!(timing.contains("\"outcome\":\"miss\""));
         assert!(timing.contains("\"outcome\":\"hit\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_cache_input_macros_and_tool_stamps() {
+        let dir = temp_dir("macros-tools");
+        let _ = fs::create_dir_all(dir.join("crates/demo/src"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("tests"));
+        let _ = fs::write(dir.join("Cargo.toml"), "[workspace]\n");
+        let _ = fs::write(dir.join("Cargo.lock"), "version = 3\n");
+        let _ = fs::write(dir.join("crates/demo/Cargo.toml"), "[package]\n");
+        let _ = fs::write(
+            dir.join("crates/demo/src/lib.rs"),
+            "pub fn v() -> i32 { 1 }\n",
+        );
+        let _ = fs::write(dir.join("src/main.rs"), "fn main() {}\n");
+        let _ = fs::write(dir.join("package.json"), "{}\n");
+        let _ = fs::write(dir.join("tsconfig.json"), "{}\n");
+        let _ = fs::write(dir.join("src/app.ts"), "export const x = 1;\n");
+        let _ = fs::write(dir.join("tests/app.test.tsx"), "export const t = 1;\n");
+
+        assert_eq!(
+            expand_input_specs(
+                &dir,
+                &[
+                    String::from("@rust-workspace"),
+                    String::from("@ts-check"),
+                    String::from("README.md"),
+                ]
+            ),
+            vec![
+                String::from("Cargo.toml"),
+                String::from("Cargo.lock"),
+                String::from("crates:.rs,.toml"),
+                String::from("src:.rs"),
+                String::from("package.json"),
+                String::from("tsconfig.json"),
+                String::from("src:.ts,.tsx"),
+                String::from("tests:.ts,.tsx"),
+                String::from("README.md"),
+            ]
+        );
+        let empty_dir = temp_dir("macros-empty");
+        assert_eq!(
+            expand_input_specs(
+                &empty_dir,
+                &[String::from("@rust-workspace"), String::from("@ts-check")]
+            ),
+            vec![
+                String::from("Cargo.toml"),
+                String::from("Cargo.lock"),
+                String::from("package.json"),
+                String::from("tsconfig.json"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        let (d1, _) =
+            compute_inputs_digest(&dir, &[String::from("@rust-workspace")], &BTreeMap::new());
+        let _ = fs::write(
+            dir.join("crates/demo/src/lib.rs"),
+            "pub fn v() -> i32 { 2 }\n",
+        );
+        let (d2, _) =
+            compute_inputs_digest(&dir, &[String::from("@rust-workspace")], &BTreeMap::new());
+        assert_ne!(d1, d2);
+
+        let (ts1, _) = compute_inputs_digest(&dir, &[String::from("@ts-check")], &BTreeMap::new());
+        let _ = fs::write(dir.join("tests/app.test.tsx"), "export const t = 2;\n");
+        let (ts2, _) = compute_inputs_digest(&dir, &[String::from("@ts-check")], &BTreeMap::new());
+        assert_ne!(ts1, ts2);
+
+        let tool_script = dir.join("bin/mytool.sh");
+        let _ = fs::create_dir_all(dir.join("bin"));
+        let _ = fs::write(&tool_script, "#!/bin/sh\necho mytool 1.0\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tool_script, fs::Permissions::from_mode(0o755));
+        }
+
+        let specs = [
+            String::from("@sh"),
+            String::from("bin/mytool.sh"),
+            tool_script.to_string_lossy().into_owned(),
+            String::from("@__ratchet_no_such_tool__"),
+            String::new(),
+        ];
+        let stamps_v1 = tool_stamps(&dir, &specs);
+        assert_eq!(stamps_v1.len(), 5);
+        let _ = fs::write(&tool_script, "#!/bin/sh\necho mytool 2.0-upgraded\n");
+        let stamps_v2 = tool_stamps(&dir, &specs);
+        assert_ne!(stamps_v1, stamps_v2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_cache_required_outputs_write_ok_and_tool_invalidation() {
+        let dir = temp_dir("ext-flow");
+        let tool_script = dir.join("bin/mytool.sh");
+        let _ = fs::create_dir_all(dir.join("bin"));
+        let _ = fs::write(&tool_script, "#!/bin/sh\necho mytool 1.0\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tool_script, fs::Permissions::from_mode(0o755));
+        }
+
+        let report = dir.join("ext-timing.jsonl");
+        let counter_file = dir.join("runs.txt");
+        let req_rel = PathBuf::from("dist/out.txt");
+        let req_abs = dir.join("abs-out.txt");
+        let ok_rel = PathBuf::from("markers/pass.ok");
+        let opts = GateCacheOptions {
+            root: dir.clone(),
+            cache_dir: dir.join(DEFAULT_CACHE_DIR),
+            key: String::from("ext-gate"),
+            inputs: vec![String::from("@rust-workspace")],
+            env_vars: Vec::new(),
+            version_cmds: Vec::new(),
+            tools: vec![String::from("bin/mytool.sh")],
+            required_outputs: vec![req_rel.clone(), req_abs.clone()],
+            write_ok: Some(ok_rel.clone()),
+            report: Some(report),
+            command: vec![
+                String::from("sh"),
+                String::from("-c"),
+                format!(
+                    "mkdir -p dist && echo built > dist/out.txt && echo built > '{}' && echo run >> '{}'",
+                    req_abs.display(),
+                    counter_file.display()
+                ),
+            ],
+        };
+
+        let run_count = || {
+            fs::read_to_string(&counter_file)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_gate_cache_with_bypass(&opts, false, &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(&ok_rel)).unwrap_or_default(),
+            "ok\n"
+        );
+        assert_eq!(run_count(), 1);
+
+        let _ = fs::remove_file(dir.join(&ok_rel));
+        assert_eq!(
+            run_gate_cache_with_bypass(&opts, false, &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(&ok_rel)).unwrap_or_default(),
+            "ok\n"
+        );
+        assert_eq!(run_count(), 1);
+
+        let _ = fs::remove_file(dir.join(&req_rel));
+        assert_eq!(
+            run_gate_cache_with_bypass(&opts, false, &mut out, &mut err),
+            0
+        );
+        assert!(dir.join(&req_rel).is_file());
+        assert_eq!(run_count(), 2);
+
+        let _ = fs::write(&tool_script, "#!/bin/sh\necho mytool 3.0-next\n");
+        assert_eq!(
+            run_gate_cache_with_bypass(&opts, false, &mut out, &mut err),
+            0
+        );
+        assert_eq!(run_count(), 3);
+
+        let ok_abs = dir.join("abs-bypass.ok");
+        let mut bypass_opts = opts;
+        bypass_opts.write_ok = Some(ok_abs.clone());
+        assert_eq!(
+            run_gate_cache_with_bypass(&bypass_opts, true, &mut out, &mut err),
+            0
+        );
+        assert_eq!(fs::read_to_string(&ok_abs).unwrap_or_default(), "ok\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }

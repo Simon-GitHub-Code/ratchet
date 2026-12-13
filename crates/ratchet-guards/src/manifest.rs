@@ -22,7 +22,7 @@ pub const MANIFEST_REASON: &str = "The guards are read from this file as the def
 
 const HOME_PREFIX: &str = "~/";
 
-const PLUGIN_HOME_PATTERNS: [&str; 25] = [
+const PLUGIN_HOME_PATTERNS: [&str; 27] = [
     "~/.claude/plugins",
     "~/.claude/plugins/**",
     "~/.claude/settings.json",
@@ -46,6 +46,8 @@ const PLUGIN_HOME_PATTERNS: [&str; 25] = [
     "~/.gemini/config/plugins/**",
     "~/.gemini/config/hooks.json",
     "~/.gemini/config/config.json",
+    "~/.ratchet/bin",
+    "~/.ratchet/bin/**",
     "~/.ratchet/versions",
     "~/.ratchet/versions/**",
 ];
@@ -982,6 +984,18 @@ on = "removal"
                 .len(),
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_group_locks_ratchet_bin_cache() -> Result<(), String> {
+        let manifest = parse_manifest(SAMPLE)?.with_plugin_group(None);
+        let bin_file = manifest.group_of(".ratchet/bin/1.0.3/linux-x86_64/ratchet", Scope::Home);
+        assert_eq!(bin_file.map(|g| g.name.as_str()), Some("plugin"));
+        assert!(bin_file.is_some_and(super::Group::is_locked));
+        let bin_dir = manifest.group_of(".ratchet/bin", Scope::Home);
+        assert_eq!(bin_dir.map(|g| g.name.as_str()), Some("plugin"));
+        assert!(bin_dir.is_some_and(super::Group::is_locked));
         Ok(())
     }
 }

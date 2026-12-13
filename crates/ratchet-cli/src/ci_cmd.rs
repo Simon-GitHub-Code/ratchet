@@ -1342,6 +1342,9 @@ fn run_gate_cache_cmd(
     let mut inputs = Vec::new();
     let mut env_vars = Vec::new();
     let mut version_cmds = Vec::new();
+    let mut tools = Vec::new();
+    let mut required_outputs = Vec::new();
+    let mut write_ok: Option<PathBuf> = None;
     let mut i = 0;
     while i < flag_args.len() {
         let (flag, inline) = split_opt(flag_args[i]);
@@ -1360,6 +1363,12 @@ fn run_gate_cache_cmd(
                 .map(|v| env_vars.push(v.to_owned())),
             "--version-cmd" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
                 .map(|v| version_cmds.push(v.to_owned())),
+            "--tool" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| tools.push(v.to_owned())),
+            "--required-output" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| required_outputs.push(PathBuf::from(v))),
+            "--write-ok" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
+                .map(|v| write_ok = Some(PathBuf::from(v))),
             other => {
                 let _ = writeln!(
                     stderr,
@@ -1398,6 +1407,9 @@ fn run_gate_cache_cmd(
             inputs,
             env_vars,
             version_cmds,
+            tools,
+            required_outputs,
+            write_ok,
             report,
             command,
         },
@@ -2322,6 +2334,32 @@ mod tests {
         assert_eq!(gc_rel, ExitCode::Ok);
         let (gc_def, _, _) = run_ci(&["gate-cache", "--key", "demo3", "--", "true"], &dir, "");
         assert_eq!(gc_def, ExitCode::Ok);
+        let req_out = dir.join("artifact.txt");
+        write_ok(&req_out, "present\n");
+        let (gc_ext, _, _) = run_ci(
+            &[
+                "gate-cache",
+                "--key",
+                "demo-ext",
+                "--root",
+                &dir.to_string_lossy(),
+                "--tool",
+                "@sh",
+                "--required-output",
+                "artifact.txt",
+                "--write-ok",
+                "done/ok.stamp",
+                "--",
+                "true",
+            ],
+            &dir,
+            "",
+        );
+        assert_eq!(gc_ext, ExitCode::Ok);
+        assert_eq!(
+            fs::read_to_string(dir.join("done/ok.stamp")).unwrap_or_default(),
+            "ok\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
