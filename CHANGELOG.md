@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.7
+
+Patch release fixing the final three `ratchet bite` sandbox isolation and `remove` pruning defects exposed by live `morpheus` and `engram` CI runs.
+
+Upgrade from `1.0.6` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Isolated `node_modules/.bin`, `.pnpm` metadata, and root dotfiles plus `npm_config_verify_deps_before_run=false` (`crates/ratchet-core/src/runner.rs`).** Builds real `sandbox/node_modules/.bin` and `sandbox/node_modules/.pnpm` directories (recreating `.bin` symlinks and copying shims, copying regular root dotfiles such as `.modules.yaml`, `.pnpm-workspace-state-v1.json`, and `.ratchet-lock.sha256`, copying `.pnpm` metadata files like `lock.yaml`, isolating `.pnpm/node_modules`, and symlinking `.pnpm` package stores) and exports `npm_config_verify_deps_before_run=false` so pnpm never relinks or mutates the host `node_modules`.
+- **Per-sandbox `.venv` / `venv` isolation with rewritten script shebangs (`crates/ratchet-core/src/runner.rs`).** Replaces the direct `sandbox/.venv -> root/.venv` symlink with a real per-sandbox `.venv` tree that copies top-level files (`pyvenv.cfg`, `.lock`), recreates `bin/` symlinks while copying regular scripts with `#!` shebangs rewritten to the sandbox `.venv`, preserves relative `lib64 -> lib` symlinks, and builds real `lib/python*/site-packages` directories with copied `.pth`/`.egg-link` files and editable `*.dist-info` metadata while symlinking third-party package directories so concurrent `uv run` / `uv sync` workers never corrupt host or sibling virtualenvs.
+- **Preserved static directory prefixes in `BiteFault::Remove` (`crates/ratchet-core/src/runner.rs`).** Stops empty-parent pruning at each remove pattern's static directory prefix (such as `tests/oracle` for `tests/oracle/**`, `src/engram` for `src/engram/**`, and `tests/a` for `tests/a/b.py`) so targeted suites become empty directories instead of missing paths.
+
 ## 1.0.6
 
 Patch release fixing five `ratchet bite` and `ratchet ci with-service` parity defects exposed by live CI runs on `engram` and `morpheus`.
