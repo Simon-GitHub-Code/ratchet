@@ -5819,9 +5819,7 @@ fn write_atomic_marker(path: &Path, content: &str) {
     let mut pending = path.as_os_str().to_os_string();
     pending.push(".pending");
     let pending_path = PathBuf::from(pending);
-    if fs::write(&pending_path, content).is_ok() {
-        let _ = fs::rename(&pending_path, path);
-    }
+    let _ = fs::write(&pending_path, content).and_then(|()| fs::rename(&pending_path, path));
 }
 
 fn open_held_request(sending_path: &Path, timeout: Duration) -> Option<HeldRequest> {
@@ -5885,10 +5883,7 @@ fn run_graceful_command(
     grace: Duration,
 ) -> (i32, Vec<String>) {
     let Some((prog, args)) = plan.command.split_first() else {
-        let mut problems = Vec::new();
-        if let Err(err) = guard.stop_group_graceful(grace) {
-            problems.push(err);
-        }
+        let problems: Vec<String> = guard.stop_group_graceful(grace).err().into_iter().collect();
         return (i32::from(!problems.is_empty()), problems);
     };
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
