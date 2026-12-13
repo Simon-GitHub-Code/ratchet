@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.9
+
+Patch release adding top-level `setup = [...]` support and materialized `*.dist-info` metadata for `ratchet bite`, raising the `ratchet ci report` lock wait timeout to 900 seconds, and excluding plugin install caches from `ratchet fleet` discovery.
+
+Upgrade from `1.0.8` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Top-level `setup = [...]`, materialized `*.dist-info`, and actionable `[MISS]` output in `ratchet bite` (`crates/ratchet-core/src/runner.rs`).** Parses and validates optional top-level `setup = [...]` commands in `quality/bites.toml` and runs them inside each clean bite sandbox before planting faults, failing with the failing command, exit code, and trimmed output tail on error. Materializes every `*.dist-info` directory as a real directory in isolated virtualenvs (still symlinking package code and rewriting `direct_url.json` when present) so `uv` recognizes installed packages without reinstalling dependencies. Appends the last 5 non-empty lines of actual combined output (trimmed and clipped) to `output missing expected diagnostic` misses.
+- **900-second default lock wait timeout in `ratchet ci report` (`crates/ratchet-core/src/ci_ops.rs`).** Raises the default shared report lock wait timeout from 300s to 900s so cold-worktree builds do not time out parallel readers while the producer PID is still alive.
+- **Plugin install cache exclusion in `ratchet fleet` (`crates/ratchet-core/src/fleet.rs`).** Skips `.grok`, `.claude`, `.gemini`, `.codex`, `.ratchet`, `installed-plugins`, and `plugins/cache` directories during repository discovery so installed plugin copies are not reported as user repositories.
+
 ## 1.0.8
 
 Patch release restoring full `v0.29.0` parity across Rust guards, `merge-ready`, `conformance`, `status`, `bite` sandboxes, `gate-cache`, triggers, gates, `merge`, `drain`, and pipeline commands across pull requests #673, #674, and #675.
