@@ -480,13 +480,17 @@ fn check_harness_command(head: &str, args: &[String], verdicts: &mut Vec<Verdict
     }
 }
 
-fn extract_string_literals(code: &str) -> Vec<String> {
+fn extract_string_literals_filtered(code: &str, skip_brackets: bool) -> Vec<String> {
     let bytes = code.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut bracket_depth: usize = 0;
     while i < bytes.len() {
         let q = bytes[i];
-        if q == b'\'' || q == b'"' || q == b'`' {
+        if q == b'\\' && i + 1 < bytes.len() {
+            let ch = code[i + 1..].chars().next().unwrap_or('\0');
+            i += 1 + ch.len_utf8();
+        } else if q == b'\'' || q == b'"' || q == b'`' {
             i += 1;
             let mut buf = String::new();
             while i < bytes.len() && bytes[i] != q {
@@ -500,14 +504,23 @@ fn extract_string_literals(code: &str) -> Vec<String> {
             if i < bytes.len() {
                 i += 1;
             }
-            if !buf.is_empty() {
+            if (!skip_brackets || bracket_depth == 0) && !buf.is_empty() {
                 out.push(buf);
             }
         } else {
+            if q == b'[' {
+                bracket_depth += 1;
+            } else if q == b']' {
+                bracket_depth = bracket_depth.saturating_sub(1);
+            }
             i += 1;
         }
     }
     out
+}
+
+fn extract_string_literals(code: &str) -> Vec<String> {
+    extract_string_literals_filtered(code, false)
 }
 
 fn is_python_write_mode(lit: &str) -> bool {
@@ -540,19 +553,41 @@ fn has_python_write_open(code: &str) -> bool {
     false
 }
 
-fn extract_embedded_commands(code: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = code;
-    while let Some(pos) = rest.find('[') {
-        let after = &rest[pos + 1..];
-        if let Some(end) = after.find(']') {
-            let lits = extract_string_literals(&after[..end]);
-            if !lits.is_empty() {
-                out.push(lits.join(" "));
+struct EmbeddedCommands {
+    argvs: Vec<Vec<String>>,
+    scripts: Vec<String>,
+}
+
+fn has_python_process_spawn(code: &str) -> bool {
+    [
+        "subprocess",
+        "os.exec",
+        "os.spawn",
+        "Popen",
+        "check_call",
+        "check_output",
+        "run(",
+    ]
+    .iter()
+    .any(|pat| code.contains(pat))
+}
+
+fn extract_embedded_commands(code: &str) -> EmbeddedCommands {
+    let mut argvs = Vec::new();
+    if has_python_process_spawn(code) {
+        let mut rest = code;
+        while let Some(pos) = rest.find('[') {
+            let after = &rest[pos + 1..];
+            if let Some(end) = after.find(']') {
+                let lits = extract_string_literals(&after[..end]);
+                if !lits.is_empty() {
+                    argvs.push(lits);
+                }
             }
+            rest = after;
         }
-        rest = after;
     }
+    let mut scripts = Vec::new();
     for call_pat in [
         "os.system(",
         "os.popen(",
@@ -568,15 +603,18 @@ fn extract_embedded_commands(code: &str) -> Vec<String> {
         while let Some(pos) = scan.find(call_pat) {
             let after = &scan[pos + call_pat.len()..];
             let end = after.find(')').unwrap_or(after.len());
-            for lit in extract_string_literals(&after[..end]) {
-                if lit.contains(' ') {
-                    out.push(lit);
+            let args_slice = after[..end].trim_start();
+            if !args_slice.starts_with('[') {
+                for lit in extract_string_literals_filtered(args_slice, true) {
+                    if lit.contains(' ') {
+                        scripts.push(lit);
+                    }
                 }
             }
             scan = after;
         }
     }
-    out
+    EmbeddedCommands { argvs, scripts }
 }
 
 fn inline_script_mutates(head: &str, code: &str) -> Option<bool> {
@@ -689,8 +727,13 @@ fn check_interpreter_program(
     verdicts: &mut Vec<Verdict>,
 ) {
     if is_python_interpreter(head) && depth < MAX_DEPTH {
-        for embedded in extract_embedded_commands(code) {
-            check_script_with_state(&embedded, state, ctx, depth + 1, verdicts);
+        let embedded = extract_embedded_commands(code);
+        for argv in &embedded.argvs {
+            let mut sub_state = state.clone();
+            check_words(argv, &[], &[], &mut sub_state, ctx, depth + 1, verdicts);
+        }
+        for script in &embedded.scripts {
+            check_script_with_state(script, state, ctx, depth + 1, verdicts);
         }
     }
     let Some(destructive) = inline_script_mutates(head, code) else {
@@ -1571,8 +1614,107 @@ mod tests {
             .any(|v| v.rule == "guard-path-default")
         );
         assert_eq!(
-            check_bash("python3 -c 'x = [123]; y = \"[\"'", &repo, &ctx).len(),
+            check_bash(
+                "python3 -c 'import subprocess; x = [123]; y = \"[\"'",
+                &repo,
+                &ctx
+            )
+            .len(),
             0
+        );
+        assert_eq!(
+            check_bash(
+                "gh run list | python3 -c '\nimport json, sys\nfor r in json.load(sys.stdin):\n    print(f\"{r[\\\"databaseId\\\"]}\")\n'",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "python3 -c 'x = [\"don\\\"t\", \"can'\\''t\"]; print(x)'",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "python3 -c 'x = [\"don\\\"t\", \"can\\x27t\"]; print(x)'",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "python3 -c 'import subprocess; subprocess.run([\"echo\", \"it'\\''s fine\"])'",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "python3 -c 'import subprocess; subprocess.run([\"echo\", \"it\\x27s fine\"])'",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "python3 -c 'import subprocess; subprocess.run(args=[\"echo\", \"it'\\''s fine\"])'",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "python3 -c 'import subprocess; r = {}; print(r[\\\"databaseId\\\"])'",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert!(
+            check_bash(
+                "python3 -c 'import subprocess; cmd = [\"git\", \"push\", \"--force\"]; subprocess.run(cmd)'",
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "force-push")
+        );
+        assert!(
+            check_bash(
+                "python3 -c 'import subprocess; subprocess.run([\"bash\", \"-c\", \"git push origin main\"])'",
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "push-main")
+        );
+        assert_eq!(
+            check_bash("python3 -c 'import os; os.system(\"ls\")'", &repo, &ctx).len(),
+            0
+        );
+        assert!(
+            check_bash(
+                "python3 -c 'import subprocess; subprocess.run(\"git push --force origin feat/x\", shell=True)'",
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "force-push")
         );
         let mut deep_verdicts = Vec::new();
         super::check_script_with_state(

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.10
+
+Patch release fixing false `[ratchet:unreadable]` bash-guard prompts on inline Python scripts containing bracket indexing, escaped quotes, or apostrophes inside `subprocess` argv lists.
+
+Upgrade from `1.0.9` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Split argv-list and shell-string extraction for inline Python (`crates/ratchet-guards/src/bash.rs`).** `extract_embedded_commands` now returns separate argv lists (`Vec<Vec<String>>`) and shell-string commands (`Vec<String>`). Bracket lists `[...]` are scanned only when the Python snippet references a process-spawning API (`subprocess`, `os.exec`, `os.spawn`, `Popen`, `check_call`, `check_output`, `run(`) and are checked directly via `check_words` instead of being joined into a string and re-parsed by the shell lexer. Direct shell-string calls (`os.system`, `os.popen`, `subprocess.*`) skip string literals nested inside `[...]` list arguments, and `extract_string_literals_filtered` skips backslash-escaped characters outside string literals so escaped quotes such as `r[\"databaseId\"]` do not create unmatched quotes. Dangerous `subprocess.run(["git", ...])`, variable-held argv lists (`cmd = [...]; subprocess.run(cmd)`), `os.system(...)`, and `subprocess.run(["bash", "-c", ...])` remain denied.
+
 ## 1.0.9
 
 Patch release adding top-level `setup = [...]` support and materialized `*.dist-info` metadata for `ratchet bite`, raising the `ratchet ci report` lock wait timeout to 900 seconds, and excluding plugin install caches from `ratchet fleet` discovery.
