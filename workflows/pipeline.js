@@ -1,16 +1,16 @@
 export const meta = {
   name: 'pipeline',
   description: 'Build one feature from an agent-ready ticket with the Ratchet method: preflight -> spec -> ticket check (one amend of the spec when it finds a gap) -> implement -> adversarial critique -> fix loop (up to two rounds when the project is depended-on or high-consequence, one pass on a review blocker before that) -> independent review',
-  whenToUse: 'Run by the /ratchet:feature skill with args { ref, branch, base?, root?, preflight?, namedGates?, ticketFindings?, designApproved?, resume?, checkpoint?, ciFix? } after its own preflight is green; not by hand. ticketFindings are the last run\'s, when its review found the build lost a promise of the ticket. designApproved is true once the owner has approved a high-leverage ticket\'s Program Design card (ADR 0109). resume is true to continue from the last completed stage checkpoint in .ratchet/runs/<ticket>.json. With args.rejudge = { slug, specPath, conflicts?, checkRed?, dependencies?, namedGates?, assumptions?, settled?, parent?, deployed?, flag? } it judges again a branch that was brought up to date behind another merge: Reconcile when the rebase conflicted or check went red, then Review. With args.ciFix = { slug, specPath, failureCard, maxAttempts?, transient?, guardEdits? } it runs a bounded CI-fix loop consuming watch_ci.py per-job failure cards plus at most 1 automatic retry on transient failures. Never commits, pushes or opens a PR; the orchestrator does that after reading the result.',
+  whenToUse: 'Run by the /ratchet:feature skill with args { ref, branch, base?, root?, ratchetBin?, namedGates?, ticketFindings?, designApproved?, resume?, checkpoint?, ciFix? } after its own preflight is green; not by hand. ticketFindings are the last run\'s, when its review found the build lost a promise of the ticket. designApproved is true once the owner has approved a high-leverage ticket\'s Program Design card (ADR 0109). resume is true to continue from the last completed stage checkpoint in .ratchet/runs/<ticket>.json. With args.rejudge = { slug, specPath, conflicts?, checkRed?, dependencies?, namedGates?, assumptions?, settled?, parent?, deployed?, flag? } it judges again a branch that was brought up to date behind another merge: Reconcile when the rebase conflicted or check went red, then Review. With args.ciFix = { slug, specPath, failureCard, maxAttempts?, transient?, guardEdits? } it runs a bounded CI-fix loop consuming ratchet watch-ci per-job failure cards plus at most 1 automatic retry on transient failures. Never commits, pushes or opens a PR; the orchestrator does that after reading the result.',
   phases: [
-    { title: 'Preflight', detail: 'scripts/feature_preflight.py on the ticket: open, `## Conjecture` stated, agent-ready label, clean tree; stops with verdict "blocked" naming what produces each missing piece' },
+    { title: 'Preflight', detail: 'ratchet feature-preflight on the ticket: open, `## Conjecture` stated, agent-ready label, clean tree; stops with verdict "blocked" naming what produces each missing piece' },
     { title: 'Spec', detail: 'ticket -> docs/features/<slug>/spec.md + failing tests; stops with verdict "blocked" if the ticket leaves open questions; records planned guardEdits to route the finished PR to merge: owner' },
     { title: 'Ticket check', detail: 'one agent reads only the ticket and spec.md: each promise covered, dropped, bent or assumed, each input case decided or not; a gap goes back to the spec role once; a promise the amend still leaves out is built as the ticket says it, and an input case still undecided with the safe answer, each listed with what the run decided; no question to the owner comes from the check' },
     { title: 'Implement', detail: 'make the new tests pass test-first with tdd; check green' },
     { title: 'Critique', detail: 'only when the preflight says critic: true (the binding declares depended-on or Stakes: high-consequence): one adversary with the rule of evidence: properties, edge cases, mutation, fuzz, fitness sabotage, and the 5-class Cross-Boundary Interaction Rubric as binding.md and pipeline.md name them' },
     { title: 'Fix', detail: 'only with the Critique: fresh implementer per blocker/major round (max 2), re-critique after each' },
     { title: 'Reconcile', detail: 'rejudge only: the rebase onto the moved default branch finished and check green again' },
-    { title: 'CI fix', detail: 'ciFix only: bounded CI-fix loop consuming watch_ci.py per-job failure cards with at most 1 automatic retry on transient CI, flake, or rebase failures' },
+    { title: 'CI fix', detail: 'ciFix only: bounded CI-fix loop consuming ratchet watch-ci per-job failure cards with at most 1 automatic retry on transient CI, flake, or rebase failures' },
     { title: 'Review', detail: 'independent code-review of the diff on the spec, standards, guard, ticket and input axes; the script forces the verdict from the evidence' },
   ],
 }
@@ -19,7 +19,6 @@ const AGENTS_AT_MOST = {"young": 9, "dependedOn": 12, "rejudge": 2}
 
 const REVIEW_ROUNDS = []
 const FINDINGS_SO_FAR = { criticFindingsByRound: [], unresolvedBlockingFindings: [], reviewIssues: [], reviewIssuesByRound: REVIEW_ROUNDS }
-const PLUGIN_PY = 'python3 -E -s -B -X pycache_prefix=/nonexistent/ratchet-no-bytecode'
 const ARGS = typeof args === 'string' ? { ref: args } : (args && typeof args === 'object' ? args : {})
 const REF = typeof ARGS.ref === 'string' ? ARGS.ref.trim() : ''
 if (!REF) {
@@ -32,7 +31,7 @@ if (!REF) {
 }
 let BASE = typeof ARGS.base === 'string' && ARGS.base ? ARGS.base : ''
 const ROOT = typeof ARGS.root === 'string' && ARGS.root ? ARGS.root : ''
-const PREFLIGHT_SCRIPT = typeof ARGS.preflight === 'string' && ARGS.preflight ? ARGS.preflight : ''
+const RATCHET_BIN_ARG = typeof ARGS.ratchetBin === 'string' && ARGS.ratchetBin ? ARGS.ratchetBin : ''
 const MAX_FIX_ITERATIONS = 2
 const MAX_CI_FIX_ATTEMPTS = 2
 const YOUNG_FIX_ROUNDS = 1
@@ -131,24 +130,45 @@ function expandHomePath(raw, osMod, pathMod) {
   return trimmed
 }
 
-function resolveCompanionsScript(fsMod, pathMod) {
+function resolveHookResolver(fsMod, pathMod) {
   const candidates = []
-  if (PREFLIGHT_SCRIPT) candidates.push(pathMod.join(pathMod.dirname(PREFLIGHT_SCRIPT), 'companions.py'))
   if (typeof process !== 'undefined' && Array.isArray(process.argv) && process.argv[1]) {
     const argvPath = String(process.argv[1])
     if (argvPath.endsWith('pipeline.js')) {
-      candidates.push(pathMod.resolve(pathMod.dirname(argvPath), '..', 'scripts', 'companions.py'))
+      candidates.push(pathMod.resolve(pathMod.dirname(argvPath), '..', 'hooks', 'ratchet-hook.sh'))
     }
   }
   if (typeof process !== 'undefined' && process.env) {
     if (process.env.CLAUDE_PLUGIN_ROOT) {
-      candidates.push(pathMod.join(process.env.CLAUDE_PLUGIN_ROOT, 'scripts', 'companions.py'))
+      candidates.push(pathMod.join(process.env.CLAUDE_PLUGIN_ROOT, 'hooks', 'ratchet-hook.sh'))
     }
     if (process.env.RATCHET_PLUGIN) {
-      candidates.push(pathMod.join(process.env.RATCHET_PLUGIN, 'scripts', 'companions.py'))
+      candidates.push(pathMod.join(process.env.RATCHET_PLUGIN, 'hooks', 'ratchet-hook.sh'))
     }
   }
   return candidates.find(candidate => candidate && fsMod.existsSync(candidate)) || ''
+}
+
+function resolveRatchetBin(fsMod, pathMod, cpMod) {
+  if (RATCHET_BIN_ARG && fsMod.existsSync(RATCHET_BIN_ARG)) return RATCHET_BIN_ARG
+  const envBin = typeof process !== 'undefined' && process.env ? String(process.env.RATCHET_BIN || '').trim() : ''
+  if (envBin && fsMod.existsSync(envBin)) return envBin
+  const hookScript = resolveHookResolver(fsMod, pathMod)
+  if (hookScript) {
+    try {
+      const resolved = cpMod.execFileSync(hookScript, ['--resolve'], { encoding: 'utf8', timeout: 5000 }).trim()
+      if (resolved && fsMod.existsSync(resolved)) return resolved
+    } catch (_error) {
+    }
+  }
+  return 'ratchet'
+}
+
+function ratchetCommand() {
+  if (RATCHET_BIN_ARG) return shellWord(RATCHET_BIN_ARG)
+  const envBin = typeof process !== 'undefined' && process.env ? String(process.env.RATCHET_BIN || '').trim() : ''
+  if (envBin) return shellWord(envBin)
+  return 'ratchet'
 }
 
 function loadLocalCompanionConfig() {
@@ -165,12 +185,11 @@ function loadLocalCompanionConfig() {
   if (!fsMod.existsSync(userPath) && !(repoPath && fsMod.existsSync(repoPath))) {
     return EMPTY_COMPANION_CONFIG
   }
-  const script = resolveCompanionsScript(fsMod, pathMod)
-  if (!script) return EMPTY_COMPANION_CONFIG
-  const argv = ['-E', '-s', '-B', script, '--config']
+  const bin = resolveRatchetBin(fsMod, pathMod, cpMod)
+  const argv = ['companions', '--config']
   if (ROOT) argv.push('--root', ROOT)
   try {
-    const stdout = cpMod.execFileSync('python3', argv, { encoding: 'utf8', timeout: 5000 })
+    const stdout = cpMod.execFileSync(bin, argv, { encoding: 'utf8', timeout: 5000 })
     const parsed = JSON.parse(stdout)
     return parsed && typeof parsed === 'object' ? parsed : EMPTY_COMPANION_CONFIG
   } catch (_error) {
@@ -229,7 +248,7 @@ function unfitArgument() {
   const slots = [
     ['ticket', REF, PATH_RULES, PATH_PRODUCE],
     ['root', ROOT, ROOT_RULES, ROOT_PRODUCE],
-    ['preflight', PREFLIGHT_SCRIPT, PATH_RULES, PATH_PRODUCE],
+    ['ratchetBin', RATCHET_BIN_ARG, PATH_RULES, PATH_PRODUCE],
     ['base', BASE, REF_NAME_RULES, REF_NAME_PRODUCE],
     ['branch', BRANCH, BRANCH_RULES, BRANCH_PRODUCE],
     ['parent', PARENT, PATH_RULES, PATH_PRODUCE],
@@ -417,11 +436,8 @@ function shellWord(value) {
 }
 
 function quoteRule(spec, list, ticketFile) {
-  const script = PREFLIGHT_SCRIPT ? shellWord(PREFLIGHT_SCRIPT.replace(/[^/]*$/, 'quotes.py')) : '<quotes.py>'
   const named = ['<that file> its path']
   if (ticketFile) named.push('<ticket file> a file holding the ticket text')
-  if (!PREFLIGHT_SCRIPT) named.push(`<quotes.py> the path of the ratchet plugin's \`scripts/quotes.py\` as one
-  shell word (beside \`feature_preflight.py\`; \`find\` it, do not write one)`)
   const last = named.pop()
   const placeholders = named.length ? `${named.join(',\n  ')}\n  and ${last}` : last
   const record = ticketFile ? ' --record ticket=<ticket file>' : ''
@@ -435,7 +451,7 @@ function quoteRule(spec, list, ticketFile) {
 - Before you return, write \`${list}\` as the JSON list you return, in that order, to a file in a
   \`mktemp -d\` directory outside the repository. Run this, with ${placeholders}:
 
-      ${PLUGIN_PY} ${script} <that file> --root .${record}
+      ${ratchetCommand()} quotes <that file> --root .${record}
 
   Return what it printed, verbatim, as \`quoteOutput\`. Correct every quote it reports not found, and
   run it again, before you return.`
@@ -1297,31 +1313,23 @@ script, not a human: return only the structured object.`
 }
 
 function preflightPrompt() {
-  const script = PREFLIGHT_SCRIPT ? shellWord(PREFLIGHT_SCRIPT) : '<feature_preflight.py>'
-  const found = PREFLIGHT_SCRIPT ? '' : `
-In the command below, put in place of <feature_preflight.py> the path of the ratchet plugin's
-\`scripts/feature_preflight.py\` as one shell word: the newest version under
-\`~/.claude/plugins/cache/*/ratchet/*/scripts/\`, or wherever the plugin is installed. \`find\` it,
-do not write one.
-`
   const branchFlag = BRANCH ? ` --branch ${shellWord(BRANCH)}` : ''
   const baseFlag = BASE ? ` --base ${shellWord(BASE)}` : ''
   const where = ROOT ? `these two lines: the first enters ${ROOT_HINT}, the second runs the check` : `this line in ${ROOT_HINT}`
   const enter = ROOT ? `    cd ${shellWord(ROOT)}\n` : ''
   return `You run one check and relay its output. You decide nothing.
-${found}
+
 Run, in a single Bash call, ${where}:
 
-${enter}    ${PLUGIN_PY} ${script} ${shellWord(REF)} --root .${baseFlag}${branchFlag}
+${enter}    ${ratchetCommand()} feature-preflight ${shellWord(REF)} --root .${baseFlag}${branchFlag}
 
 It prints a JSON object on stdout ({ ok, ref, failures: [{ check, detail, produce }], number,
 title, slug, branch, base, label, critic, critic_reason, parent, deployed, flag, companions, worker_preamble, role_skills }) and a verdict line on stderr. Return that JSON's fields in the
 structured result, verbatim (including "companions", "worker_preamble", and "role_skills"), plus the full output. Do not fix, label, edit or commit anything,
 and do not re-run with different arguments. If it prints no JSON object, return ok: false with
 one failure { check: "script", detail: <what it printed, verbatim>, produce: <one of these two> }.
-When Python cannot open the script itself, produce is "install the ratchet plugin; the skill
-passes the script path as args.preflight". When anything else went wrong (a usage error from
-the script, a file other than the script that cannot be opened), the command line is at fault,
+When the ratchet binary cannot be found or executed, produce is "install the compiled ratchet CLI binary (or run hooks/ratchet-hook.sh --resolve)". When anything else went wrong (a usage error from
+the command, a file other than the binary that cannot be opened), the command line is at fault,
 not the install: produce is "the pipeline built a wrong preflight command; report this command
 line and its output against the ratchet plugin".`
 }
@@ -1889,7 +1897,7 @@ ${parentInput()}- The spec: \`${spec.specPath}\`
 
 - AGENTS.md, GLOSSARY.md, docs/adr/, docs/process/binding.md, docs/disputes/, DESIGN.md
 - Any generated contract artefacts that binding.md names
-- Recorded outputs recorded by implement/fix with the tool: ${JSON.stringify(recordedOutputs || [])} (plus any recorded output added or altered in the diff, which the plugin's \`scripts/expect_outputs.py\` lists against the base branch)
+- Recorded outputs recorded by implement/fix with the tool: ${JSON.stringify(recordedOutputs || [])} (plus any recorded output added or altered in the diff, which \`ratchet expect-outputs\` lists against the base branch)
 - Visual verification reported by implement/fix (\`spec.touchesUI=${spec.touchesUI === true}\`): ${JSON.stringify(visualVerification)}
 - Program Design from spec.md: ${JSON.stringify(spec.programDesign || null)}
 ${outsideInputs(CRITIC)} are outside your inputs:
@@ -2136,7 +2144,7 @@ function tooLarge(stop, spec, extra) {
     ...extra,
     requiredByOrchestrator: [
       'Commit nothing and open no PR. The ticket is too large to build as one change; splitting it is no product decision, so the orchestrator splits it and the owner is not asked',
-      'Write a plan from `tooLarge.proposedSplit` (each part\'s `title` and `promises`, `summary` from its `criteria`) and run `drain.py split <ticket> --plan <file>`, which files the parts with the parent\'s label, each waiting on the one before, and closes the parent as split with its text untouched. It refuses a plan that adds, drops, rewords or doubles one of the ticket\'s `- [ ]` promises, and names the line; with no `proposedSplit`, divide the ticket\'s promises yourself, by what a person can use, and the spec at `specPath` says which criteria and tests there are to divide',
+      'Write a plan from `tooLarge.proposedSplit` (each part\'s `title` and `promises`, `summary` from its `criteria`) and run `ratchet drain split <ticket> --plan <file>`, which files the parts with the parent\'s label, each waiting on the one before, and closes the parent as split with its text untouched. It refuses a plan that adds, drops, rewords or doubles one of the ticket\'s `- [ ]` promises, and names the line; with no `proposedSplit`, divide the ticket\'s promises yourself, by what a person can use, and the spec at `specPath` says which criteria and tests there are to divide',
     ],
   }
 }
@@ -2708,7 +2716,7 @@ You are the CI FIX agent (attempt ${attempt} of ${maxAttempts}) for feature \`${
 ${commonRules('fix')}
 ${retryGuidance}${roleSkillsNote('fix')}
 
-Per-job failure cards from \`scripts/watch_ci.py\`:
+Per-job failure cards from \`ratchet watch-ci\`:
 ${JSON.stringify(cards, null, 2)}
 
 Raw failure output:
@@ -3088,7 +3096,7 @@ const HOLDOUT_SCHEMA = {
     digests: { type: 'object', additionalProperties: { type: 'string' }, description: 'SHA-256 hex digest per holdout file' },
     provedRed: { type: 'boolean', description: 'true only when holdout tests failed red before implementation with the predicted error' },
     redOutput: { type: 'string', description: 'exact red-proof failure output excerpt' },
-    locked: { type: 'boolean', description: 'true when scripts/holdout.py lock wrote .ratchet/holdout-lock.json' },
+    locked: { type: 'boolean', description: 'true when ratchet quality holdout lock wrote .ratchet/holdout-lock.json' },
     lockPath: { type: 'string', description: 'path of the active lockfile (.ratchet/holdout-lock.json)' },
   },
 }
@@ -3103,11 +3111,6 @@ const HOLDOUT_VERIFY_SCHEMA = {
     mismatches: { type: 'array', items: { type: 'object' } },
     output: { type: 'string' },
   },
-}
-
-function holdoutScriptPath() {
-  if (PREFLIGHT_SCRIPT) return PREFLIGHT_SCRIPT.replace(/feature_preflight\.py$/, 'holdout.py')
-  return '${CLAUDE_PLUGIN_ROOT}/scripts/holdout.py'
 }
 
 function holdoutPrompt(spec) {
@@ -3125,7 +3128,7 @@ function holdoutPrompt(spec) {
   const ifaceArgs = configuredInterfaces.length
     ? ` --interfaces ${configuredInterfaces.map(shellWord).join(' ')}`
     : ''
-  const holdoutScript = holdoutScriptPath()
+  const cli = ratchetCommand()
   return `${PREAMBLE}
 You are the BLIND SPEC-TEST AUTHOR for feature \`${spec.slug}\` on branch \`${BRANCH}\`.
 ${commonRules('holdout')}
@@ -3139,10 +3142,10 @@ ${interfaceLines.length ? interfaceLines.join('\n') : '- Declared public interfa
 
 Steps:
 1. Build the blind context bundle with:
-   \`${PLUGIN_PY} ${shellWord(holdoutScript)} context --ticket ${shellWord(REF)}${ifaceArgs}${rootArg}\`
+   \`${cli} quality holdout context --ticket ${shellWord(REF)}${ifaceArgs}${rootArg}\`
 2. Write black-box behavioral holdout tests into \`tests/acceptance/\` or \`tests/spec/\` testing every promised behavior and edge case through public interfaces only.
 3. Prove the holdout tests fail red against \`${BASE}\` with the predicted missing-behavior error, and write-lock them with:
-   \`${PLUGIN_PY} ${shellWord(holdoutScript)} lock --slug ${shellWord(spec.slug)} --paths <holdout-test-files...> --prove-red-cmd "<test-command>" --expect "<predicted-error>"${rootArg} --json\`
+   \`${cli} quality holdout lock --slug ${shellWord(spec.slug)} --paths <holdout-test-files...> --prove-red-cmd "<test-command>" --expect "<predicted-error>"${rootArg} --json\`
    The lock command refuses to lock if tests already pass green. Once locked, \`.ratchet/holdout-lock.json\` activates the PreToolUse \`[ratchet:holdout-lock]\` write-lock.
 4. Return the locked holdout files, their SHA-256 digests, red-proof excerpt, and lock status.`
 }
@@ -3154,10 +3157,9 @@ function holdoutImplementNote(holdout) {
 
 function holdoutVerifyPrompt(spec) {
   const rootArg = ROOT ? ` --root ${shellWord(ROOT)}` : ''
-  const holdoutScript = holdoutScriptPath()
   return `${PREAMBLE}
 Verify blind holdout SHA-256 integrity for feature \`${spec.slug}\` by running:
-\`${PLUGIN_PY} ${shellWord(holdoutScript)} verify --slug ${shellWord(spec.slug)}${rootArg} --json\`
+\`${ratchetCommand()} quality holdout verify --slug ${shellWord(spec.slug)}${rootArg} --json\`
 Return the exact JSON fields (\`ok\`, \`slug\`, \`verified\`, \`mismatches\`) plus the command output in \`output\`.`
 }
 
@@ -3169,7 +3171,7 @@ function holdoutStop(holdout) {
     ...FINDINGS_SO_FAR,
     holdout: holdout || null,
     requiredByOrchestrator: [
-      'Blind holdout tests must fail red before implementation and be locked via scripts/holdout.py lock (.ratchet/holdout-lock.json)',
+      'Blind holdout tests must fail red before implementation and be locked via ratchet quality holdout lock (.ratchet/holdout-lock.json)',
     ],
   }
 }

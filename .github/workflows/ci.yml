@@ -27,12 +27,17 @@ jobs:
       actions: read
       pull-requests: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       skip: ${{ steps.check.outputs.skip }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 2026-11-15
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked --bin ratchet
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,7 +53,7 @@ jobs:
           fi
           [ -n "$head" ] || exit 0
           gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${head}&event=pull_request&status=completed&per_page=100" > "$tmp/runs.json" || exit 0
-          python3 scripts/already_proven.py select \
+          ./target/release/ratchet ci already-proven select \
             --root . \
             --repository "$GITHUB_REPOSITORY" \
             --base-branch "$GITHUB_REF_NAME" \
@@ -62,7 +67,7 @@ jobs:
           mkdir -p "$tmp/proven" "$tmp/timings" || exit 0
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name proven --dir "$tmp/proven" || exit 0
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --pattern "timing-*" --dir "$tmp/timings" || exit 0
-          python3 scripts/already_proven.py judge \
+          ./target/release/ratchet ci already-proven judge \
             --root . \
             --repository "$GITHUB_REPOSITORY" \
             --attempt "$GITHUB_RUN_ATTEMPT" \
@@ -75,14 +80,13 @@ jobs:
             skip=true
           fi
   # Why: a pull request of records and pages alone runs only the tests that read the pages it
-  # changes (`scripts/lane.py` holds the mapping), under the same job names, so a required check
-  # still reports. The classifier is read from the base, so a change to it cannot pick its own
-  # lane; a base without it, or any doubt, is the full lane.
+  # changes (`ratchet lane` holds the mapping), under the same job names, so a required check still
+  # reports. Any change touching `crates/` or `.github/workflows/ci.yml` forces the full lane.
   lane:
     if: ${{ !cancelled() && (needs.proven.result == 'skipped' || needs.proven.outputs.skip != 'true') }}
     needs: proven
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 10
     outputs:
       lane: ${{ steps.lane.outputs.lane }}
       tests: ${{ steps.lane.outputs.tests }}
@@ -93,13 +97,24 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { fetch-depth: 0 }
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 2026-11-15
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked --bin ratchet
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ratchet-bin
+          path: target/release/ratchet
       - id: lane
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
         run: |
           said=full
-          if [ -n "$BASE" ] && git show "$BASE:scripts/lane.py" > "$RUNNER_TEMP/lane.py"; then
-            said="$(python3 "$RUNNER_TEMP/lane.py" "$BASE" || echo full)"
+          if [ -n "$BASE" ]; then
+            if ! git diff --name-only "$BASE...HEAD" | grep -qE '^crates/|^\.github/workflows/ci\.yml$'; then
+              said="$(./target/release/ratchet lane "$BASE" || echo full)"
+            fi
           fi
           case "$said" in
             pages | pages\ hooks/tests/test_*.py*) lane=pages tests="${said#pages}" ;;
@@ -110,8 +125,6 @@ jobs:
       - id: matrix
         env:
           LANE: ${{ steps.lane.outputs.lane }}
-          EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
         run: |
           if [ "$LANE" = "pages" ]; then
             {
@@ -144,6 +157,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with: { node-version: 24 }
         if: needs.lane.outputs.lane == 'full'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: ratchet-bin, path: target/release }
+        if: needs.lane.outputs.lane == 'full'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -153,11 +169,15 @@ jobs:
           restore-keys: |
             tools-${{ runner.os }}-gates-
         if: needs.lane.outputs.lane == 'full'
-      - run: uv sync --frozen
+      - run: |
+          chmod +x target/release/ratchet
+          uv sync --frozen
         if: needs.lane.outputs.lane == 'full'
-      - run: python3 scripts/budget.py tier0 --over report --report .ratchet/timing.jsonl -- python3 scripts/parallel.py --runner just --report .ratchet/timing.jsonl -- lint types leaks parse-workflow parse-adapters
-        if: needs.lane.outputs.lane == 'full'
-      - run: python3 scripts/budget.py gates --over report --report .ratchet/timing.jsonl -- python3 scripts/parallel.py --runner just --report .ratchet/timing.jsonl -- conformance-self-test lowered-smoke bite
+      - env:
+          RATCHET_BIN: ${{ github.workspace }}/target/release/ratchet
+        run: |
+          "$RATCHET_BIN" ci budget tier0 --over report --report .ratchet/timing.jsonl -- bash -euo pipefail -c "just lint && just types && just leaks && just parse-workflow && just parse-adapters"
+          "$RATCHET_BIN" ci budget gates --over report --report .ratchet/timing.jsonl -- bash -euo pipefail -c "just conformance-self-test && just lowered-smoke && just bite"
         if: needs.lane.outputs.lane == 'full'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'
@@ -189,6 +209,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with: { node-version: 24 }
         if: needs.lane.outputs.lane == 'full'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: ratchet-bin, path: target/release }
+        if: needs.lane.outputs.lane == 'full'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .hypothesis
@@ -196,9 +219,13 @@ jobs:
           restore-keys: |
             tools-${{ runner.os }}-${{ matrix.gate }}-
         if: needs.lane.outputs.lane == 'full'
-      - run: uv sync --frozen
+      - run: |
+          chmod +x target/release/ratchet
+          uv sync --frozen
         if: needs.lane.outputs.lane == 'full' && matrix.gate == 'test'
-      - run: python3 scripts/budget.py "${{ matrix.gate }}" --over report --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"
+      - env:
+          RATCHET_BIN: ${{ github.workspace }}/target/release/ratchet
+        run: '"$RATCHET_BIN" ci budget "${{ matrix.gate }}" --over report --report .ratchet/timing.jsonl -- just "${{ matrix.gate }}"'
         if: needs.lane.outputs.lane == 'full'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'
@@ -221,17 +248,23 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with: { enable-cache: true, cache-dependency-glob: uv.lock }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: ratchet-bin, path: target/release }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { pattern: "coverage-*", path: coverage-shards, merge-multiple: true }
         if: needs.lane.outputs.lane == 'full'
-      - run: uv sync --frozen
+      - run: |
+          chmod +x target/release/ratchet
+          uv sync --frozen
       - run: just coverage-combine
         if: needs.lane.outputs.lane == 'full'
-      - run: uv run --frozen pytest -n auto $TESTS
+      - run: |
+          read -r -a test_files <<< "$TESTS"
+          RATCHET_BIN="${{ github.workspace }}/target/release/ratchet" uv run --frozen pytest -n auto "${test_files[@]}"
         if: needs.lane.outputs.lane == 'pages' && needs.lane.outputs.tests != ''
         env:
           TESTS: ${{ needs.lane.outputs.tests }}
       - if: github.event_name == 'pull_request' && needs.lane.outputs.lane == 'full'
-        run: python3 scripts/already_proven.py record --out .ratchet/proven.json
+        run: ./target/release/ratchet ci already-proven record --out .ratchet/proven.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name == 'pull_request' && needs.lane.outputs.lane == 'full'
         with: { name: proven, path: .ratchet/proven.json }
@@ -261,19 +294,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_plugin.py') || contains(needs.lane.outputs.tests, 'test_conformance_companions.py')
+        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_cli_templates_and_skills.py')
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with: { node-version: 24 }
-        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_plugin.py') || contains(needs.lane.outputs.tests, 'test_conformance_companions.py')
+        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_cli_templates_and_skills.py')
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.npm
           key: npm-claude-${{ runner.os }}-2.1.337
-        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_plugin.py') || contains(needs.lane.outputs.tests, 'test_conformance_companions.py')
+        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_cli_templates_and_skills.py')
       - run: npm install -g @anthropic-ai/claude-code@2.1.337
-        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_plugin.py') || contains(needs.lane.outputs.tests, 'test_conformance_companions.py')
+        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_cli_templates_and_skills.py')
       - run: claude plugin validate .
-        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_plugin.py') || contains(needs.lane.outputs.tests, 'test_conformance_companions.py')
+        if: needs.lane.outputs.lane == 'full' || contains(needs.lane.outputs.tests, 'test_cli_templates_and_skills.py')
   rust:
     if: ${{ !cancelled() && needs.lane.result == 'success' }}
     needs: lane
@@ -296,42 +329,35 @@ jobs:
         with:
           tool: cargo-llvm-cov
         if: needs.lane.outputs.lane == 'full'
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with: { enable-cache: true, cache-dependency-glob: uv.lock }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: ratchet-bin, path: target/release }
         if: needs.lane.outputs.lane == 'full'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with: { node-version: 24 }
+      - run: chmod +x target/release/ratchet
         if: needs.lane.outputs.lane == 'full'
-      - run: uv sync --frozen
-        if: needs.lane.outputs.lane == 'full'
-      - run: python3 scripts/budget.py rust-lint --over report --report .ratchet/timing.jsonl -- just rust-lint
-        if: needs.lane.outputs.lane == 'full'
-      - run: python3 scripts/budget.py rust-test --over report --report .ratchet/timing.jsonl -- just rust-test
-        if: needs.lane.outputs.lane == 'full'
-      - run: python3 scripts/budget.py rust-cov --over report --report .ratchet/timing.jsonl -- just rust-cov
+      - env:
+          RATCHET_BIN: ${{ github.workspace }}/target/release/ratchet
+        run: |
+          "$RATCHET_BIN" ci budget rust-lint --over report --report .ratchet/timing.jsonl -- just rust-lint
+          "$RATCHET_BIN" ci budget rust-test --over report --report .ratchet/timing.jsonl -- just rust-test
+          "$RATCHET_BIN" ci budget rust-cov --over report --report .ratchet/timing.jsonl -- just rust-cov
         if: needs.lane.outputs.lane == 'full'
       - run: |
           set -euo pipefail
-          cargo build --release --locked --bin ratchet
           cargo build --release --locked --target x86_64-unknown-linux-musl --bin ratchet
-          ./target/x86_64-unknown-linux-musl/release/ratchet --version
-          ./target/x86_64-unknown-linux-musl/release/ratchet self-check
-          python3 - <<'PY'
-          import functools
-          import hashlib
-          import http.server
+          musl_bin="$(pwd)/target/x86_64-unknown-linux-musl/release/ratchet"
+          "$musl_bin" --version
+          "$musl_bin" self-check
+          RATCHET_BIN="$musl_bin" hooks/ratchet-hook.sh --resolve
+          python3 - "$musl_bin" <<'PY'
           import json
-          import os
           import statistics
           import subprocess
           import sys
-          import tarfile
           import tempfile
-          import threading
           import time
           from pathlib import Path
 
-          binary = Path("target/release/ratchet").resolve()
+          binary = Path(sys.argv[1]).resolve()
           samples = []
           for _ in range(20):
               start = time.perf_counter()
@@ -368,52 +394,7 @@ jobs:
               sess_median = statistics.median(sess_samples)
               print(f"ratchet hook session-start median={sess_median:.2f}ms")
               assert sess_median < 20.0, f"session-start median {sess_median:.2f}ms exceeded 20ms"
-
-          version = json.loads(Path(".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
-          asset = f"ratchet-{version}-linux-x86_64.tar.gz"
-          with tempfile.TemporaryDirectory() as tmp:
-              root = Path(tmp)
-              release_dir = root / "www" / f"v{version}"
-              release_dir.mkdir(parents=True)
-              tar_path = release_dir / asset
-              with tarfile.open(tar_path, "w:gz") as tar:
-                  tar.add("target/x86_64-unknown-linux-musl/release/ratchet", arcname="ratchet")
-              digest = hashlib.sha256(tar_path.read_bytes()).hexdigest()
-              sums_path = release_dir / "SHA256SUMS"
-              sums_path.write_text(f"{digest}  {asset}\n", encoding="utf-8")
-              subprocess.run(
-                  [sys.executable, "scripts/ratchet_bin.py", "verify", str(tar_path), str(sums_path), asset],
-                  check=True,
-              )
-
-              class Quiet(http.server.SimpleHTTPRequestHandler):
-                  def log_message(self, _fmt, *_args):
-                      return
-
-              handler = functools.partial(Quiet, directory=str(root / "www"))
-              server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-              thread = threading.Thread(target=server.serve_forever, daemon=True)
-              thread.start()
-              try:
-                  port = server.server_address[1]
-                  cache = root / "cache"
-                  env = {**os.environ, "RATCHET_RELEASE_BASE_URL": f"http://127.0.0.1:{port}"}
-                  resolved = subprocess.run(
-                      [sys.executable, "scripts/ratchet_bin.py", "resolve", "--cache-dir", str(cache)],
-                      capture_output=True,
-                      text=True,
-                      env=env,
-                      check=True,
-                  ).stdout.strip()
-                  verified = subprocess.run([resolved, "version", "--json"], capture_output=True, text=True, check=True)
-                  info = json.loads(verified.stdout)
-                  assert info["version"] == version and info["protocol"] == 2
-              finally:
-                  server.shutdown()
-                  server.server_close()
-                  thread.join(timeout=5)
           PY
-          RATCHET_REQUIRE_RUST_PARITY=1 RATCHET_BIN="$(pwd)/target/release/ratchet" uv run --frozen pytest hooks/tests/test_golden_parity.py
         if: needs.lane.outputs.lane == 'full'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && needs.lane.outputs.lane == 'full'

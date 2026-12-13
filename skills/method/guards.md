@@ -48,7 +48,7 @@ The manifest is locked against loss and open to additions. The hook and the merg
 
 ## The hook
 
-The rules live once, in `hooks/ratchet_guards`. The hook checks an agent's ordinary writes. It is not a boundary against an agent that sets out to get round it, and ADR 0033 lists the writes it does not read.
+The rules live once, in `crates/ratchet-guards`. The hook checks an agent's ordinary writes. It is not a boundary against an agent that sets out to get round it, and ADR 0033 lists the writes it does not read.
 
 ### A guard path: pass on a branch, deny on the default branch
 

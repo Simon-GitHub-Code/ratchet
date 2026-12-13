@@ -1,17 +1,22 @@
 import os
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from hypothesis import settings
 
-import acceptance
+ROOT = Path(__file__).resolve().parents[2]
 
-settings.register_profile(
-    "default", derandomize=True, print_blob=True, max_examples=200, deadline=None
-)
-settings.register_profile("ci", derandomize=True, print_blob=True, max_examples=2000, deadline=None)
-settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
+
+def find_ratchet_bin() -> Path:
+    configured = os.environ.get("RATCHET_BIN", "").strip()
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file():
+            return candidate
+    for candidate in (ROOT / "target/release/ratchet", ROOT / "target/debug/ratchet"):
+        if candidate.is_file():
+            return candidate
+    msg = "compiled ratchet binary not found; build with `just rust-build` or set RATCHET_BIN"
+    raise AssertionError(msg)
 
 
 @pytest.fixture(autouse=True)
@@ -26,9 +31,6 @@ def isolated_git_config(
     monkeypatch.delenv("RATCHET_HOOK_PROBE", raising=False)
 
 
-@pytest.fixture
-def sessions_ended(tmp_path: Path) -> Iterator[None]:
-    yield
-    for found in sorted(tmp_path.glob("**/ratchet/acceptance/*/*/*/session.json")):
-        if acceptance.state(found.parent) in (acceptance.State.LIVE, acceptance.State.STARTING):
-            acceptance.end(found.parent)
+@pytest.fixture(scope="session")
+def ratchet_bin() -> Path:
+    return find_ratchet_bin()
