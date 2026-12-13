@@ -1689,8 +1689,19 @@ fn comments_files_table_and_lister_records_evaluation() {
     assert!(!listed.contains(&String::from("README.md")));
     assert!(!listed.contains(&String::from("src/bin.py")));
 
-    // Positional files scan directly
-    assert!(!run_comments_files(&dir, &[String::from("src/internal.py")], None).passed);
+    // Positional files scan directly (including non-existent file skipped cleanly)
+    assert!(
+        !run_comments_files(
+            &dir,
+            &[String::from("src/internal.py"), String::from("missing.py")],
+            None
+        )
+        .passed
+    );
+    assert_eq!(
+        super::prose::parse_grep_matched_lines("a.py\x0012\0x\nmalformed\n").len(),
+        1
+    );
 
     // Malformed / line-0 / unexpected path refusals
     assert!(!run_comments_records(&dir, "bad_line\n", &CommentsRecordsOptions::default()).passed);

@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::attest::{
@@ -420,37 +420,38 @@ fn run_phase_units(
     };
     let next_idx = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
-    let results: Mutex<Vec<GateRunResult>> = Mutex::new(Vec::new());
+    let (next_ref, stopped_ref) = (&next_idx, &stopped);
+    let (tx, rx) = mpsc::channel();
     let workers = jobs.max(1).min(units.len());
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
+            let worker_tx = tx.clone();
+            scope.spawn(move || {
                 loop {
-                    if fail_fast && stopped.load(Ordering::Relaxed) {
+                    if fail_fast && stopped_ref.load(Ordering::Relaxed) {
                         break;
                     }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                     if idx >= units.len() {
                         break;
                     }
                     for recipe in &units[idx] {
-                        if fail_fast && stopped.load(Ordering::Relaxed) {
+                        if fail_fast && stopped_ref.load(Ordering::Relaxed) {
                             break;
                         }
                         let wj = wide_set.contains(recipe.as_str()).then_some(wide_share);
                         let res = run_one_recipe(root, runner_words, recipe, wj);
                         if !res.passed {
-                            stopped.store(true, Ordering::Relaxed);
+                            stopped_ref.store(true, Ordering::Relaxed);
                         }
-                        if let Ok(mut guard) = results.lock() {
-                            guard.push(res);
-                        }
+                        let _ = worker_tx.send(res);
                     }
                 }
             });
         }
     });
-    results.into_inner().unwrap_or_default()
+    drop(tx);
+    rx.into_iter().collect()
 }
 
 #[must_use]

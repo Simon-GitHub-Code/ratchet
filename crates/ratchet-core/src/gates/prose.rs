@@ -729,14 +729,26 @@ fn binding_suppression_patterns(binding: &str) -> Vec<String> {
     patterns
 }
 
+pub(super) fn parse_grep_matched_lines(out: &str) -> BTreeSet<(String, usize)> {
+    let mut matched = BTreeSet::new();
+    for line in out.lines() {
+        let mut parts = line.splitn(3, '\0');
+        if let (Some(p), Some(num)) = (parts.next(), parts.next())
+            && let Ok(n) = num.parse::<usize>()
+        {
+            matched.insert((p.to_owned(), n));
+        }
+    }
+    matched
+}
+
 fn suppression_matched_lines(
     root: &Path,
     paths: &[String],
     patterns: &[String],
 ) -> BTreeSet<(String, usize)> {
-    let mut matched = BTreeSet::new();
     if paths.is_empty() || patterns.is_empty() {
-        return matched;
+        return BTreeSet::new();
     }
     let mut args: Vec<String> = vec![
         String::from("grep"),
@@ -753,17 +765,7 @@ fn suppression_matched_lines(
     args.push(String::from("--"));
     args.extend(paths.iter().cloned());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    if let Some(out) = git_raw(root, &arg_refs) {
-        for line in out.lines() {
-            let mut parts = line.splitn(3, '\0');
-            if let (Some(p), Some(num)) = (parts.next(), parts.next())
-                && let Ok(n) = num.parse::<usize>()
-            {
-                matched.insert((p.to_owned(), n));
-            }
-        }
-    }
-    matched
+    git_raw(root, &arg_refs).map_or_else(BTreeSet::new, |out| parse_grep_matched_lines(&out))
 }
 
 #[must_use]
