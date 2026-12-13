@@ -9,7 +9,7 @@
       "source": {
         "source": "url",
         "url": "https://github.com/Simon-GitHub-Code/ratchet.git",
-        "ref": "v1.0.1"
+        "ref": "v1.0.2"
       },
       "description": "Ratchet: compiled zero-dependency Rust CLI and coding-agent plugin for deterministic quality gates, rising thresholds, harness-enforced guards, executable formal verification, signed assurance certificates, and automated merge judgement; runs standalone in Claude Code, Grok, Codex, Antigravity, pi and OpenCode, and optionally composes with mattpocock-skills, pstack and impeccable."
     }

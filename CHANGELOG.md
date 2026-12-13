@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.2
+
+Patch release completing the mid-flight graceful-shutdown handshake between `ratchet ci with-service --graceful` and `ratchet quality load-smoke --until-stopped` surfaced during live Morpheus `v1.0.1` CI verification.
+
+Upgrade from `1.0.1` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Mid-flight graceful-shutdown protocol in `ratchet ci with-service --graceful` (`crates/ratchet-cli/src/{ci_cmd,help}.rs`, `crates/ratchet-core/src/ci_ops.rs`).** Adds `--signal-after <secs>` (default `1.0`), exports `RATCHET_STOPPING`, `RATCHET_SENDING`, and `RATCHET_HOLD_WITHIN` to the wrapped command, holds a body-bearing target request across `SIGTERM` by withholding its final byte until after the signal is delivered, verifies the service answers the held request and exits `0` within `--graceful`, and fails red when the command never starts sending or the service drops the held request.
+- **Full `--until-stopped` lifecycle and JSON body `Content-Type` in `ratchet quality load-smoke` (`crates/ratchet-cli/src/quality_cmd.rs`, `crates/ratchet-core/src/quality_ops.rs`).** Announces targets to `RATCHET_SENDING`, waits for the gate's hold release, sends `Content-Type: application/json` on body-bearing probes, exits workers cleanly on post-stop `ConnectionRefused` or late connection close once `RATCHET_STOPPING` appears, and keeps early pre-stop drops red.
+
 ## 1.0.1
 
 Patch release fixing CLI and conformance parity gaps surfaced during live `v1.0.0` fleet dry-runs against adopted repositories (`morpheus` and `engram`).

@@ -163,7 +163,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "ci with-service",
-        "--boot <cmd> --ready <url> [--timeout <secs>] [--graceful <secs>] [--listens <spec>] [--env <k=v>...] [--refuses <name[=val]>...] [--root <dir>] [-- <cmd...>]",
+        "--boot <cmd> --ready <url> [--timeout <secs>] [--graceful <secs>] [--signal-after <secs>] [--listens <spec>] [--env <k=v>...] [--refuses <name[=val]>...] [--root <dir>] [-- <cmd...>]",
         "Boot a service in its own process group, wait for readiness, run probe, and tear down cleanly",
     ),
     ("next", "", "Recommend the single next repository action"),

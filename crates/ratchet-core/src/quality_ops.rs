@@ -6598,6 +6598,18 @@ impl LoadTarget {
     }
 
     #[must_use]
+    pub fn announcement_line(&self) -> String {
+        let mut line = format!("{} {}", self.method, self.url);
+        if let Some(status) = self.expected_status {
+            let _ = write!(line, " {status}");
+            if let Some(body) = &self.body {
+                let _ = write!(line, " {}", String::from_utf8_lossy(body));
+            }
+        }
+        line
+    }
+
+    #[must_use]
     pub const fn accepts(&self, status: u16) -> bool {
         match self.expected_status {
             Some(exp) => status == exp,
@@ -6639,11 +6651,42 @@ pub fn parse_load_target(spec: &str) -> Result<LoadTarget, String> {
     })
 }
 
-fn send_http_probe(target: &LoadTarget, timeout: Duration) -> Result<(f64, u16), String> {
+enum ProbeError {
+    Refused(String),
+    ConnectionLost(String),
+    Other(String),
+}
+
+impl ProbeError {
+    fn message(self) -> String {
+        match self {
+            Self::Refused(m) | Self::ConnectionLost(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+fn classify_io_error(phase: &str, err: &std::io::Error) -> ProbeError {
+    let msg = format!("{phase} error: {err}");
+    if err.kind() == std::io::ErrorKind::ConnectionRefused {
+        ProbeError::Refused(msg)
+    } else if matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionAborted
+    ) {
+        ProbeError::ConnectionLost(msg)
+    } else {
+        ProbeError::Other(msg)
+    }
+}
+
+fn send_http_probe(target: &LoadTarget, timeout: Duration) -> Result<(f64, u16), ProbeError> {
     let rest = target
         .url
         .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported scheme in '{}'", target.url))?;
+        .ok_or_else(|| ProbeError::Other(format!("unsupported scheme in '{}'", target.url)))?;
     let (auth, path) = rest
         .find('/')
         .map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
@@ -6655,10 +6698,10 @@ fn send_http_probe(target: &LoadTarget, timeout: Duration) -> Result<(f64, u16),
         .to_socket_addrs()
         .ok()
         .and_then(|mut it| it.next())
-        .ok_or_else(|| format!("unable to resolve {host}:{port}"))?;
+        .ok_or_else(|| ProbeError::Other(format!("unable to resolve {host}:{port}")))?;
     let started = Instant::now();
     let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect error: {e}"))?;
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| classify_io_error("connect", &e))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let body = target.body.as_deref().unwrap_or(&[]);
@@ -6667,6 +6710,7 @@ fn send_http_probe(target: &LoadTarget, timeout: Duration) -> Result<(f64, u16),
         target.method
     );
     if !body.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
         let _ = write!(req, "Content-Length: {}\r\n", body.len());
     }
     req.push_str("\r\n");
@@ -6674,7 +6718,15 @@ fn send_http_probe(target: &LoadTarget, timeout: Duration) -> Result<(f64, u16),
     raw_req.extend_from_slice(body);
     let _ = stream.write_all(&raw_req);
     let mut response = Vec::new();
-    let _ = stream.read_to_end(&mut response);
+    let read_res = stream.read_to_end(&mut response);
+    if response.is_empty() {
+        if let Err(e) = read_res {
+            return Err(classify_io_error("read", &e));
+        }
+        return Err(ProbeError::ConnectionLost(String::from(
+            "connection closed before response",
+        )));
+    }
     let elapsed = started.elapsed().as_secs_f64();
     let first_line = String::from_utf8_lossy(&response)
         .lines()
@@ -6685,7 +6737,7 @@ fn send_http_probe(target: &LoadTarget, timeout: Duration) -> Result<(f64, u16),
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed HTTP response: '{first_line}'"))?;
+        .ok_or_else(|| ProbeError::Other(format!("malformed HTTP response: '{first_line}'")))?;
     Ok((elapsed, status))
 }
 
@@ -6763,6 +6815,46 @@ pub fn resolve_load_smoke_targets(
     Ok((targets, None))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct UntilStoppedConfig {
+    pub stopping: PathBuf,
+    pub sending: PathBuf,
+    pub hold_within_secs: f64,
+}
+
+#[must_use]
+pub fn holding_marker_path(sending: &Path) -> PathBuf {
+    let mut os = sending.as_os_str().to_os_string();
+    os.push(".holding");
+    PathBuf::from(os)
+}
+
+fn announce_and_wait_hold(cfg: &UntilStoppedConfig, targets: &[LoadTarget]) -> Result<(), String> {
+    let body = targets
+        .iter()
+        .map(LoadTarget::announcement_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut pending = cfg.sending.as_os_str().to_os_string();
+    pending.push(".pending");
+    let pending_path = PathBuf::from(pending);
+    fs::write(&pending_path, format!("{body}\n"))
+        .and_then(|()| fs::rename(&pending_path, &cfg.sending))
+        .map_err(|e| format!("cannot announce sending targets: {e}"))?;
+    let holding = holding_marker_path(&cfg.sending);
+    let deadline = Instant::now() + Duration::from_secs_f64(cfg.hold_within_secs.max(0.01));
+    while !holding.exists() && !cfg.stopping.exists() {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the gate did not release load-smoke within {}s",
+                cfg.hold_within_secs
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadSmokeOptions {
     pub targets: Vec<LoadTarget>,
@@ -6771,6 +6863,7 @@ pub struct LoadSmokeOptions {
     pub seconds: f64,
     pub min_requests: usize,
     pub timeout_secs: f64,
+    pub until_stopped: Option<UntilStoppedConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -6848,52 +6941,107 @@ fn latency_percentile(sorted: &[f64], frac: f64) -> f64 {
     }
 }
 
+fn run_load_worker(
+    wid: usize,
+    targets: &[LoadTarget],
+    max_reqs: Option<usize>,
+    issued: &AtomicUsize,
+    stopping: Option<&Path>,
+    timeout: Duration,
+    deadline: Instant,
+) -> (Vec<f64>, BTreeMap<String, usize>) {
+    let (mut lats, mut errs, mut turn) = (Vec::new(), BTreeMap::new(), wid);
+    loop {
+        if let Some(lim) = max_reqs {
+            let prev = issued.fetch_add(1, Ordering::Relaxed);
+            if prev >= lim {
+                break;
+            }
+            turn = prev;
+        }
+        let after_stop = stopping.is_some_and(Path::exists);
+        let goal = &targets[turn % targets.len()];
+        match send_http_probe(goal, timeout) {
+            Ok((secs, status)) => {
+                lats.push(secs);
+                if !goal.accepts(status) {
+                    *errs
+                        .entry(format!("{}: HTTP {status}", goal.label()))
+                        .or_insert(0) += 1;
+                }
+            }
+            Err(e) => {
+                let stopped = stopping.is_some_and(Path::exists);
+                if stopped {
+                    match e {
+                        ProbeError::Refused(_) => break,
+                        ProbeError::ConnectionLost(_) if after_stop => break,
+                        other => {
+                            *errs
+                                .entry(format!("{}: {}", goal.label(), other.message()))
+                                .or_insert(0) += 1;
+                            break;
+                        }
+                    }
+                }
+                *errs
+                    .entry(format!("{}: {}", goal.label(), e.message()))
+                    .or_insert(0) += 1;
+            }
+        }
+        turn += 1;
+        if stopping.is_some_and(Path::exists) {
+            break;
+        }
+        if max_reqs.is_none() && Instant::now() >= deadline {
+            break;
+        }
+    }
+    (lats, errs)
+}
+
 #[must_use]
 pub fn run_load_smoke(options: &LoadSmokeOptions) -> LoadSmokeReport {
+    if let Some(cfg) = &options.until_stopped
+        && let Err(problem) = announce_and_wait_hold(cfg, &options.targets)
+    {
+        return LoadSmokeReport {
+            ok: false,
+            answered: 0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+            max_ms: 0.0,
+            problems: vec![problem],
+        };
+    }
     let targets = Arc::new(options.targets.clone());
     let latencies_acc: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
     let errors_acc: Arc<Mutex<BTreeMap<String, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let issued = Arc::new(AtomicUsize::new(0));
+    let stopping_path = options.until_stopped.as_ref().map(|c| c.stopping.clone());
     let timeout = Duration::from_secs_f64(options.timeout_secs.max(0.05));
     let deadline = Instant::now() + Duration::from_secs_f64(options.seconds.max(0.01));
     let max_reqs = options.requests;
     let handles: Vec<_> = (0..options.concurrency.max(1))
         .map(|wid| {
-            let (targets_arc, lats_arc, errs_arc, issued_arc) = (
+            let (targets_arc, lats_arc, errs_arc, issued_arc, stopping_arc) = (
                 Arc::clone(&targets),
                 Arc::clone(&latencies_acc),
                 Arc::clone(&errors_acc),
                 Arc::clone(&issued),
+                stopping_path.clone(),
             );
             thread::spawn(move || {
-                let (mut lats, mut errs, mut turn) = (Vec::new(), BTreeMap::new(), wid);
-                loop {
-                    if let Some(lim) = max_reqs {
-                        let prev = issued_arc.fetch_add(1, Ordering::Relaxed);
-                        if prev >= lim {
-                            break;
-                        }
-                        turn = prev;
-                    }
-                    let goal = &targets_arc[turn % targets_arc.len()];
-                    match send_http_probe(goal, timeout) {
-                        Ok((secs, status)) => {
-                            lats.push(secs);
-                            if !goal.accepts(status) {
-                                *errs
-                                    .entry(format!("{}: HTTP {status}", goal.label()))
-                                    .or_insert(0) += 1;
-                            }
-                        }
-                        Err(e) => {
-                            *errs.entry(format!("{}: {e}", goal.label())).or_insert(0) += 1;
-                        }
-                    }
-                    turn += 1;
-                    if max_reqs.is_none() && Instant::now() >= deadline {
-                        break;
-                    }
-                }
+                let (lats, errs) = run_load_worker(
+                    wid,
+                    &targets_arc,
+                    max_reqs,
+                    &issued_arc,
+                    stopping_arc.as_deref(),
+                    timeout,
+                    deadline,
+                );
                 lats_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8546,6 +8694,7 @@ fn test_panic() {
             seconds: 0.1,
             min_requests: 1,
             timeout_secs: 0.1,
+            until_stopped: None,
         });
         assert!(!bad_smoke.ok);
         assert!(bad_smoke.format_text().contains("load-smoke: red:"));
@@ -8580,6 +8729,7 @@ fn test_panic() {
             seconds: 0.02,
             min_requests: 1,
             timeout_secs: 1.0,
+            until_stopped: None,
         });
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(addr);
@@ -9186,6 +9336,7 @@ def test_self_var():
             seconds: 0.1,
             min_requests: 1,
             timeout_secs: 0.2,
+            until_stopped: None,
         });
         assert!(!bad_host.ok);
         let closed_l = TcpListener::bind("127.0.0.1:0")?;
@@ -9203,6 +9354,7 @@ def test_self_var():
             seconds: 0.1,
             min_requests: 1,
             timeout_secs: 0.2,
+            until_stopped: None,
         });
         assert!(!conn_ref.ok);
 
@@ -9231,6 +9383,7 @@ def test_self_var():
             seconds: 1.0,
             min_requests: 1,
             timeout_secs: 1.0,
+            until_stopped: None,
         });
         let _ = err_srv.join();
         assert!(!bad_resp.ok);
@@ -10101,6 +10254,237 @@ def test_self_var():
             .format_text()
             .contains("parser-fuzz: green")
         );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn load_smoke_until_stopped_and_probe_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("load-smoke-until-stopped");
+        let target_body = LoadTarget {
+            method: String::from("POST"),
+            url: String::from("http://127.0.0.1:9/auth"),
+            expected_status: Some(422),
+            body: Some(b"{}".to_vec()),
+        };
+        assert_eq!(
+            target_body.announcement_line(),
+            "POST http://127.0.0.1:9/auth 422 {}"
+        );
+        assert_eq!(
+            LoadTarget {
+                method: String::from("GET"),
+                url: String::from("http://127.0.0.1:9/h"),
+                expected_status: None,
+                body: None,
+            }
+            .announcement_line(),
+            "GET http://127.0.0.1:9/h"
+        );
+        assert!(matches!(
+            classify_io_error(
+                "c",
+                &std::io::Error::from(std::io::ErrorKind::ConnectionRefused)
+            ),
+            ProbeError::Refused(_)
+        ));
+        assert!(matches!(
+            classify_io_error(
+                "r",
+                &std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            ),
+            ProbeError::ConnectionLost(_)
+        ));
+        assert!(matches!(
+            classify_io_error("r", &std::io::Error::from(std::io::ErrorKind::TimedOut)),
+            ProbeError::Other(_)
+        ));
+
+        // Nonexistent parent dir fails announcement cleanly
+        assert!(
+            announce_and_wait_hold(
+                &UntilStoppedConfig {
+                    stopping: root.join("missing/dir/stopping"),
+                    sending: root.join("missing/dir/sending"),
+                    hold_within_secs: 0.1,
+                },
+                std::slice::from_ref(&target_body),
+            )
+            .is_err()
+        );
+
+        // Gate never releases -> timeout failure
+        let no_release = run_load_smoke(&LoadSmokeOptions {
+            targets: vec![target_body.clone()],
+            concurrency: 1,
+            requests: Some(1),
+            seconds: 0.1,
+            min_requests: 0,
+            timeout_secs: 0.1,
+            until_stopped: Some(UntilStoppedConfig {
+                stopping: root.join("never.stopping"),
+                sending: root.join("never.sending"),
+                hold_within_secs: 0.03,
+            }),
+        });
+        assert!(!no_release.ok);
+        assert!(no_release.problems[0].contains("did not release"));
+
+        // Post-stopping refused connection exits cleanly
+        let closed = TcpListener::bind("127.0.0.1:0")?;
+        let closed_addr = closed.local_addr()?;
+        drop(closed);
+        let stopping_ref = root.join("ref.stopping");
+        let sending_ref = root.join("ref.sending");
+        fs::write(&stopping_ref, "stopping\n")?;
+        let ref_ok = run_load_smoke(&LoadSmokeOptions {
+            targets: vec![LoadTarget {
+                method: String::from("GET"),
+                url: format!("http://{closed_addr}/h"),
+                expected_status: Some(200),
+                body: None,
+            }],
+            concurrency: 1,
+            requests: None,
+            seconds: 1.0,
+            min_requests: 0,
+            timeout_secs: 0.2,
+            until_stopped: Some(UntilStoppedConfig {
+                stopping: stopping_ref,
+                sending: sending_ref,
+                hold_within_secs: 0.2,
+            }),
+        });
+        assert!(ref_ok.ok, "{:?}", ref_ok.problems);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn load_smoke_until_stopped_cutoffs_and_timeout() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("load-smoke-until-stopped-cutoffs");
+
+        // Post-stopping late connection closed cleanly -> excused; early close -> error
+        let drop_l = TcpListener::bind("127.0.0.1:0")?;
+        let drop_addr = drop_l.local_addr()?;
+        let stopping_late = root.join("late.stopping");
+        let stopping_early = root.join("early.stopping");
+        let stopping_early_srv = stopping_early.clone();
+        let drop_srv = thread::spawn(move || {
+            for (i, mut stream) in drop_l.incoming().take(2).flatten().enumerate() {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                if i == 1 {
+                    let _ = fs::write(&stopping_early_srv, "stopping\n");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                drop(stream);
+            }
+        });
+        fs::write(&stopping_late, "stopping\n")?;
+        let late_res = run_load_smoke(&LoadSmokeOptions {
+            targets: vec![LoadTarget {
+                method: String::from("GET"),
+                url: format!("http://{drop_addr}/h"),
+                expected_status: Some(200),
+                body: None,
+            }],
+            concurrency: 1,
+            requests: None,
+            seconds: 1.0,
+            min_requests: 0,
+            timeout_secs: 0.5,
+            until_stopped: Some(UntilStoppedConfig {
+                stopping: stopping_late,
+                sending: root.join("late.sending"),
+                hold_within_secs: 0.2,
+            }),
+        });
+        assert!(late_res.ok, "{:?}", late_res.problems);
+
+        let sending_early = root.join("early.sending");
+        fs::write(holding_marker_path(&sending_early), "held")?;
+        let early_res = run_load_smoke(&LoadSmokeOptions {
+            targets: vec![LoadTarget {
+                method: String::from("GET"),
+                url: format!("http://{drop_addr}/h"),
+                expected_status: Some(200),
+                body: None,
+            }],
+            concurrency: 1,
+            requests: None,
+            seconds: 1.0,
+            min_requests: 0,
+            timeout_secs: 0.5,
+            until_stopped: Some(UntilStoppedConfig {
+                stopping: stopping_early,
+                sending: sending_early,
+                hold_within_secs: 0.2,
+            }),
+        });
+        let _ = drop_srv.join();
+        assert!(!early_res.ok);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn load_smoke_until_stopped_timeout_and_ok() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("load-smoke-until-stopped-timeout");
+
+        // Read timeout (non-connection-lost error) + clean exit when stopping appears after OK
+        let slow_l = TcpListener::bind("127.0.0.1:0")?;
+        let slow_addr = slow_l.local_addr()?;
+        let stopping_ok = root.join("ok.stopping");
+        let stopping_ok_srv = stopping_ok.clone();
+        let slow_srv = thread::spawn(move || {
+            for (i, mut stream) in slow_l.incoming().take(2).flatten().enumerate() {
+                let mut b = [0u8; 256];
+                let _ = stream.read(&mut b);
+                if i == 0 {
+                    thread::sleep(Duration::from_millis(120));
+                } else {
+                    let _ = fs::write(&stopping_ok_srv, "stopping\n");
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
+            }
+        });
+        let timeout_res = send_http_probe(
+            &LoadTarget {
+                method: String::from("GET"),
+                url: format!("http://{slow_addr}/slow"),
+                expected_status: Some(200),
+                body: None,
+            },
+            Duration::from_millis(40),
+        );
+        assert!(matches!(timeout_res, Err(ProbeError::Other(_))));
+
+        let sending_ok = root.join("ok.sending");
+        fs::write(holding_marker_path(&sending_ok), "held")?;
+        let ok_res = run_load_smoke(&LoadSmokeOptions {
+            targets: vec![LoadTarget {
+                method: String::from("GET"),
+                url: format!("http://{slow_addr}/ok"),
+                expected_status: Some(200),
+                body: None,
+            }],
+            concurrency: 1,
+            requests: None,
+            seconds: 2.0,
+            min_requests: 1,
+            timeout_secs: 1.0,
+            until_stopped: Some(UntilStoppedConfig {
+                stopping: stopping_ok,
+                sending: sending_ok,
+                hold_within_secs: 0.2,
+            }),
+        });
+        let _ = slow_srv.join();
+        assert!(ok_res.ok, "{:?}", ok_res.problems);
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
