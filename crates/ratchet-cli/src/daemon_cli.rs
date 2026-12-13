@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use ratchet_core::daemon::{
     DAEMON_AUTO_ENV, DEFAULT_POLL_MS, DaemonCheckRequest, DaemonConfig, DaemonError,
-    check_via_daemon, default_socket_path, ping, query_status, query_workspace,
-    run_daemon_foreground, send_invalidate, send_shutdown,
+    check_via_daemon, default_socket_path, pid_path_for_socket, ping, query_status,
+    query_workspace, run_daemon_foreground, send_invalidate, send_shutdown,
 };
 use ratchet_core::tui::{TuiOptions, run_tui_loop};
 use ratchet_core::workspace::{WorkspaceGraph, list_workspace_files};
@@ -345,6 +345,10 @@ fn run_daemon_stop(
     } else {
         if sock.exists() {
             let _ = fs::remove_file(&sock);
+        }
+        let pid = pid_path_for_socket(&sock);
+        if pid.exists() {
+            let _ = fs::remove_file(&pid);
         }
         write_line(stdout, "ratchetd: not running")
     }
@@ -857,6 +861,34 @@ mod tests {
             assert_eq!(parts[0], parts[1]);
             assert_ne!(parts[2], "");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_removes_stale_socket_and_sibling_pid_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("ratchet-dcli-stop-{}-{nanos}", std::process::id()));
+        let sock = dir.join(".ratchet/ratchetd.sock");
+        let pid = ratchet_core::daemon::pid_path_for_socket(&sock);
+        fs::create_dir_all(dir.join(".ratchet"))?;
+        fs::write(&sock, "stale-sock")?;
+        fs::write(&pid, "999999\n")?;
+
+        let sock_s = sock.to_string_lossy().into_owned();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code =
+            super::run_daemon_command(&["stop", "--socket", &sock_s], &dir, &mut out, &mut err);
+        assert_eq!(code, ExitCode::Ok);
+        assert!(String::from_utf8(out)?.contains("not running"));
+        assert!(!sock.exists());
+        assert!(!pid.exists());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
