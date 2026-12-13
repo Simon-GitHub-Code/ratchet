@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.3
+
+Patch release eliminating the TCP listen-backlog `ECONNRESET` race during `ratchet ci with-service --graceful` + `ratchet quality load-smoke --until-stopped`.
+
+Upgrade from `1.0.2` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Zero-flake backlog drain before `SIGTERM` on the held-request path (`crates/ratchet-core/src/ci_ops.rs`).** When `with-service --graceful` holds an accepted body-bearing request across `SIGTERM`, it now writes `RATCHET_STOPPING` and lets the load-smoke workers drain their active requests and exit before delivering `SIGTERM` to the service — eliminating unaccepted kernel TCP listen-backlog `ECONNRESET` false positives while keeping the held body request guaranteed in-flight across `SIGTERM`.
+
 ## 1.0.2
 
 Patch release completing the mid-flight graceful-shutdown handshake between `ratchet ci with-service --graceful` and `ratchet quality load-smoke --until-stopped` surfaced during live Morpheus `v1.0.1` CI verification.

@@ -5943,8 +5943,11 @@ fn run_graceful_command(
             Duration::from_secs_f64(opts.timeout_secs.max(0.5)),
         );
         write_atomic_marker(&holding, if held.is_some() { "held" } else { "" });
-        let exited_code = wait_until_signal_or_exit(&mut child, opts.signal_after_secs);
+        let mut exited_code = wait_until_signal_or_exit(&mut child, opts.signal_after_secs);
         write_atomic_marker(&stopping, "stopping\n");
+        if held.is_some() && exited_code.is_none() {
+            exited_code = wait_until_signal_or_exit(&mut child, opts.timeout_secs.min(1.0));
+        }
         match guard.send_sigterm() {
             Ok(signalled) => {
                 let deadline = signalled + grace;
