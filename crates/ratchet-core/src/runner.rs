@@ -23,6 +23,7 @@ use crate::git::{git_dirs, read_head};
 use crate::json::{JsonValue, parse_json};
 use crate::telemetry::emit_gate_run_telemetry;
 use crate::toml::{TomlValue, parse_toml};
+use crate::triggers::{BINDING_REL, extract_markdown_section, parse_binding_gate_rows};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -826,8 +827,9 @@ fn posix_shell_quote(value: &str) -> String {
 }
 
 fn build_bite_shell_command(root: &Path, gate_command: &str, args: &[String]) -> String {
-    let mut cmd =
-        String::from("export RATCHET_BITING=1; export npm_config_verify_deps_before_run=false; ");
+    let mut cmd = String::from(
+        "export RATCHET_BITING=1; export npm_config_verify_deps_before_run=false; unset SHARD SHARDS VIRTUAL_ENV RATCHET_RUN; ",
+    );
     let target_dir = root.join("target");
     if target_dir.is_dir() {
         let abs_target = fs::canonicalize(&target_dir).unwrap_or(target_dir);
@@ -1017,7 +1019,25 @@ fn isolate_venv_bin(src_bin: &Path, dst_bin: &Path, src_raw: &str, src_abs: &str
 }
 
 #[cfg(unix)]
-fn isolate_site_packages(src_sp: &Path, dst_sp: &Path) {
+fn rewrite_repo_paths_in_file(path: &Path, repo_raw: &str, repo_abs: &str, sandbox_abs: &str) {
+    if let Ok(text) = fs::read_to_string(path) {
+        let updated = text
+            .replace(repo_abs, sandbox_abs)
+            .replace(repo_raw, sandbox_abs);
+        if updated != text {
+            let _ = fs::write(path, updated);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn isolate_site_packages(
+    src_sp: &Path,
+    dst_sp: &Path,
+    repo_raw: &str,
+    repo_abs: &str,
+    sandbox_abs: &str,
+) {
     let _ = fs::create_dir_all(dst_sp);
     for entry in fs::read_dir(src_sp).into_iter().flatten().flatten() {
         let file_name = entry.file_name();
@@ -1026,11 +1046,22 @@ fn isolate_site_packages(src_sp: &Path, dst_sp: &Path) {
         let ft = entry.file_type().ok();
         if ft.is_some_and(|t| t.is_file()) {
             let _ = fs::copy(&from, &to);
+            if Path::new(&file_name).extension().is_some_and(|e| {
+                e.eq_ignore_ascii_case("pth") || e.eq_ignore_ascii_case("egg-link")
+            }) {
+                rewrite_repo_paths_in_file(&to, repo_raw, repo_abs, sandbox_abs);
+            }
         } else if ft.is_some_and(|t| t.is_dir())
             && file_name.to_string_lossy().ends_with(".dist-info")
             && from.join("direct_url.json").is_file()
         {
             let _ = copy_tree(&from, &to);
+            rewrite_repo_paths_in_file(
+                &to.join("direct_url.json"),
+                repo_raw,
+                repo_abs,
+                sandbox_abs,
+            );
         } else {
             let _ = std::os::unix::fs::symlink(&from, &to);
         }
@@ -1038,7 +1069,13 @@ fn isolate_site_packages(src_sp: &Path, dst_sp: &Path) {
 }
 
 #[cfg(unix)]
-fn isolate_venv_lib(src_lib: &Path, dst_lib: &Path) {
+fn isolate_venv_lib(
+    src_lib: &Path,
+    dst_lib: &Path,
+    repo_raw: &str,
+    repo_abs: &str,
+    sandbox_abs: &str,
+) {
     let _ = fs::create_dir_all(dst_lib);
     for entry in fs::read_dir(src_lib).into_iter().flatten().flatten() {
         let file_name = entry.file_name();
@@ -1053,7 +1090,7 @@ fn isolate_venv_lib(src_lib: &Path, dst_lib: &Path) {
                 let cfrom = from.join(&cname);
                 let cto = to.join(&cname);
                 if cname == "site-packages" && child.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    isolate_site_packages(&cfrom, &cto);
+                    isolate_site_packages(&cfrom, &cto, repo_raw, repo_abs, sandbox_abs);
                 } else {
                     let _ = std::os::unix::fs::symlink(&cfrom, &cto);
                 }
@@ -1065,7 +1102,20 @@ fn isolate_venv_lib(src_lib: &Path, dst_lib: &Path) {
 }
 
 #[cfg(unix)]
-fn isolate_sandbox_venv(src_venv: PathBuf, dst_venv: PathBuf) {
+fn isolate_sandbox_venv(
+    repo_root: &Path,
+    sandbox_root: &Path,
+    src_venv: PathBuf,
+    dst_venv: PathBuf,
+) {
+    let repo_raw = repo_root.to_string_lossy().into_owned();
+    let canon_repo = fs::canonicalize(repo_root).ok();
+    let canon_sandbox = fs::canonicalize(sandbox_root).ok();
+    let repo_abs = canon_repo.as_deref().unwrap_or(repo_root).to_string_lossy();
+    let sandbox_abs = canon_sandbox
+        .as_deref()
+        .unwrap_or(sandbox_root)
+        .to_string_lossy();
     let src_raw = src_venv.to_string_lossy().into_owned();
     let abs_src = fs::canonicalize(&src_venv).unwrap_or(src_venv);
     let _ = fs::create_dir_all(&dst_venv);
@@ -1086,7 +1136,7 @@ fn isolate_sandbox_venv(src_venv: PathBuf, dst_venv: PathBuf) {
         } else if matches!(name.as_ref(), "bin" | "Scripts") && ft.is_some_and(|t| t.is_dir()) {
             isolate_venv_bin(&from, &to, &src_raw, &src_abs, &dst_abs);
         } else if matches!(name.as_ref(), "lib" | "lib64") && ft.is_some_and(|t| t.is_dir()) {
-            isolate_venv_lib(&from, &to);
+            isolate_venv_lib(&from, &to, &repo_raw, &repo_abs, &sandbox_abs);
         } else {
             let _ = std::os::unix::fs::symlink(&from, &to);
         }
@@ -1103,7 +1153,7 @@ fn link_sandbox_env_dirs(root: &Path, sandbox: &Path) {
         for dir_name in [".venv", "venv"] {
             let src = root.join(dir_name);
             if src.is_dir() {
-                isolate_sandbox_venv(src, sandbox.join(dir_name));
+                isolate_sandbox_venv(root, sandbox, src, sandbox.join(dir_name));
             }
         }
     }
@@ -2437,6 +2487,923 @@ fn check_review_attestation(
     }
 }
 
+struct MrGuardGroup {
+    name: String,
+    paths: Vec<String>,
+    exclude: Vec<String>,
+    additive: bool,
+}
+
+impl MrGuardGroup {
+    fn matches(&self, path: &str, fold_case: bool) -> bool {
+        let candidate = if fold_case {
+            path.to_ascii_lowercase()
+        } else {
+            path.to_owned()
+        };
+        let included = self.paths.iter().any(|p| {
+            let pat = if fold_case {
+                p.to_ascii_lowercase()
+            } else {
+                p.clone()
+            };
+            glob_matches(&pat, &candidate)
+        });
+        let excluded = self.exclude.iter().any(|p| {
+            let pat = if fold_case {
+                p.to_ascii_lowercase()
+            } else {
+                p.clone()
+            };
+            glob_matches(&pat, &candidate)
+        });
+        included && !excluded
+    }
+}
+
+struct MrDoor {
+    name: String,
+    reason: String,
+    paths: Vec<String>,
+    on: String,
+}
+
+impl MrDoor {
+    fn matches(&self, path: &str) -> bool {
+        let lower = path.to_ascii_lowercase();
+        self.paths
+            .iter()
+            .any(|p| glob_matches(p, path) || glob_matches(&p.to_ascii_lowercase(), &lower))
+    }
+}
+
+struct MrManifest {
+    groups: Vec<MrGuardGroup>,
+    doors: Vec<MrDoor>,
+}
+
+fn mr_git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn mr_git_show(root: &Path, rev: &str, path: &str) -> Option<String> {
+    mr_git(root, &["show", &format!("{rev}:{path}")])
+}
+
+fn mr_path_exists_at(root: &Path, rev: &str, path: &str) -> bool {
+    Command::new("git")
+        .args(["cat-file", "-e", &format!("{rev}:{path}")])
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+static MR_IDX_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn mr_reviewed_tree(root: &Path, head: &str, record_rel: &str) -> Option<String> {
+    let seq = MR_IDX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let idx_path =
+        std::env::temp_dir().join(format!("ratchet-mr-idx-{}-{seq}", std::process::id()));
+    let run_step = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git")
+            .args(args)
+            .env("GIT_INDEX_FILE", &idx_path)
+            .current_dir(root)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let read_ok = run_step(&["read-tree", head]).is_some();
+    let rm_ok =
+        read_ok && run_step(&["update-index", "--force-remove", "--", record_rel]).is_some();
+    let tree = if rm_ok {
+        run_step(&["write-tree"])
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&idx_path);
+    tree.filter(|t| !t.is_empty())
+}
+
+fn load_mr_manifest(root: &Path, base_sha: &str, config: &RatchetConfig) -> MrManifest {
+    if let Some(raw) = mr_git_show(root, base_sha, "guards/manifest.toml")
+        && let Ok(parsed) = parse_toml(&raw)
+    {
+        let groups = parsed
+            .get("group")
+            .and_then(TomlValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(TomlValue::as_table)
+                    .map(|tbl| {
+                        let edit = tbl
+                            .get("edit")
+                            .and_then(TomlValue::as_str)
+                            .unwrap_or("deny");
+                        MrGuardGroup {
+                            name: tbl
+                                .get("name")
+                                .and_then(TomlValue::as_str)
+                                .unwrap_or("guard")
+                                .to_owned(),
+                            paths: tbl
+                                .get("paths")
+                                .and_then(TomlValue::as_string_list)
+                                .unwrap_or_default(),
+                            exclude: tbl
+                                .get("exclude")
+                                .and_then(TomlValue::as_string_list)
+                                .unwrap_or_default(),
+                            additive: edit == "append",
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let doors = parsed
+            .get("door")
+            .and_then(TomlValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(TomlValue::as_table)
+                    .map(|tbl| MrDoor {
+                        name: tbl
+                            .get("name")
+                            .and_then(TomlValue::as_str)
+                            .unwrap_or("door")
+                            .to_owned(),
+                        reason: tbl
+                            .get("reason")
+                            .and_then(TomlValue::as_str)
+                            .unwrap_or("one-way door")
+                            .to_owned(),
+                        paths: tbl
+                            .get("paths")
+                            .and_then(TomlValue::as_string_list)
+                            .unwrap_or_default(),
+                        on: tbl
+                            .get("on")
+                            .or_else(|| tbl.get("kind"))
+                            .and_then(TomlValue::as_str)
+                            .unwrap_or("change")
+                            .to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return MrManifest { groups, doors };
+    }
+    let groups = config
+        .guards
+        .iter()
+        .map(|g| MrGuardGroup {
+            name: g.name.clone(),
+            paths: g.paths.clone(),
+            exclude: Vec::new(),
+            additive: matches!(g.mode.as_str(), "additive" | "append"),
+        })
+        .collect();
+    MrManifest {
+        groups,
+        doors: Vec::new(),
+    }
+}
+
+fn mr_diff_removes_lines(root: &Path, fork_sha: &str, head_sha: &str, path: &str) -> bool {
+    let diff = mr_git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "-U0",
+            "--no-renames",
+            fork_sha,
+            head_sha,
+            "--",
+            path,
+        ],
+    )
+    .unwrap_or_default();
+    diff.lines()
+        .any(|l| l.starts_with('-') && !l.starts_with("---"))
+}
+
+fn mr_is_valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && !slug.contains("--")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn mr_verdict_slug(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("docs/features/")?;
+    let slug = rest.strip_suffix("/verdict.json")?;
+    mr_is_valid_slug(slug).then_some(slug)
+}
+
+fn mr_is_dispute_path(path: &str) -> bool {
+    let Some(name) = path.strip_prefix("docs/disputes/") else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".md") else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    bytes.len() > 5
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn mr_is_adr_path(path: &str) -> bool {
+    let Some(name) = path.strip_prefix("docs/adr/") else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".md") else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    bytes.len() > 5
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && mr_is_valid_slug(&stem[5..])
+}
+
+fn mr_is_pure_record_path(path: &str) -> bool {
+    path == "GLOSSARY.md"
+        || path == "docs/design-brief.md"
+        || mr_is_adr_path(path)
+        || (path.starts_with(".scratch/")
+            && Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md")))
+        || (path.starts_with("docs/features/") && path.ends_with("/spec.md"))
+}
+
+fn mr_extract_backticks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let item = after[..end].trim();
+        if !item.is_empty() {
+            out.push(item.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn mr_binding_stakes_and_events(binding: &str) -> (bool, Option<BTreeSet<String>>) {
+    let mut high_consequence = false;
+    let mut events: Option<BTreeSet<String>> = None;
+    for line in binding.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- Stakes:")
+            && rest.trim().trim_matches('`').trim() == "high-consequence"
+        {
+            high_consequence = true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- Life events:") {
+            let mut set = BTreeSet::new();
+            for part in rest.split(',') {
+                let tok = part.trim().trim_matches('`').trim();
+                if !tok.is_empty() && tok != "none" {
+                    set.insert(tok.to_owned());
+                }
+            }
+            events = Some(set);
+        }
+    }
+    (high_consequence, events)
+}
+
+fn mr_test_path_globs(binding: &str) -> Vec<String> {
+    let Some(section) = extract_markdown_section(binding, "## Test paths") else {
+        return Vec::new();
+    };
+    for line in section.lines() {
+        if let Some(rest) = line.trim().strip_prefix("- Tests:") {
+            let plain = rest.trim().trim_matches('`').trim();
+            if plain.to_ascii_lowercase().starts_with("none:") {
+                return Vec::new();
+            }
+            return mr_extract_backticks(rest);
+        }
+    }
+    Vec::new()
+}
+
+fn mr_guard_reasons(
+    root: &Path,
+    fork_sha: &str,
+    head_sha: &str,
+    changed_files: &[String],
+    manifest: &MrManifest,
+    touched_guards: &mut BTreeSet<String>,
+    reasons: &mut Vec<String>,
+) {
+    for path in changed_files {
+        let direct = manifest.groups.iter().find(|g| g.matches(path, false));
+        let group_info = if let Some(g) = direct {
+            Some((g.name.as_str(), g.additive))
+        } else if path == "guards/manifest.toml" {
+            Some(("harness", false))
+        } else {
+            None
+        };
+        if let Some((name, additive)) = group_info {
+            if additive {
+                let kept = mr_path_exists_at(root, head_sha, path);
+                let held = mr_path_exists_at(root, fork_sha, path);
+                if !kept || (held && mr_diff_removes_lines(root, fork_sha, head_sha, path)) {
+                    touched_guards.insert(format!("{name}:{path}"));
+                    reasons.push(format!(
+                        "guard: {path} ({name}): removes or modifies existing lines in an append-only guard path"
+                    ));
+                }
+            } else {
+                touched_guards.insert(format!("{name}:{path}"));
+                reasons.push(format!("guard: {path} ({name})"));
+            }
+        } else if let Some(folded) = manifest.groups.iter().find(|g| g.matches(path, true)) {
+            touched_guards.insert(format!("{}:{path}", folded.name));
+            reasons.push(format!(
+                "guard: {path} ({}): matches a guard pattern but for its case",
+                folded.name
+            ));
+        }
+    }
+}
+
+fn mr_stakes_reasons(
+    changed_files: &[String],
+    binding_before: Option<&str>,
+    binding_tip: Option<&str>,
+    thresh_before: Option<&str>,
+    thresh_tip: Option<&str>,
+    reasons: &mut Vec<String>,
+) {
+    let high = [binding_before, binding_tip]
+        .into_iter()
+        .flatten()
+        .any(|b| mr_binding_stakes_and_events(b).0);
+    if !high {
+        return;
+    }
+    let mut globs = Vec::new();
+    for text in [binding_before, binding_tip].into_iter().flatten() {
+        if let Some(section) = extract_markdown_section(text, "## Absolute paths") {
+            globs.extend(mr_extract_backticks(&section));
+        }
+    }
+    for text in [thresh_before, thresh_tip].into_iter().flatten() {
+        if let Ok(parsed) = parse_toml(text) {
+            for (lang, val) in &parsed {
+                if lang == "ceilings" {
+                    continue;
+                }
+                if let Some(cov) = val
+                    .as_table()
+                    .and_then(|t| t.get("coverage"))
+                    .and_then(TomlValue::as_table)
+                {
+                    for group in cov.values().filter_map(TomlValue::as_table) {
+                        if group.get("absolute").and_then(TomlValue::as_bool) == Some(true)
+                            && let Some(paths) =
+                                group.get("paths").and_then(TomlValue::as_string_list)
+                        {
+                            globs.extend(paths);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let hits: Vec<&str> = changed_files
+        .iter()
+        .filter(|path| globs.iter().any(|g| glob_matches(g, path)))
+        .map(String::as_str)
+        .collect();
+    if !hits.is_empty() {
+        reasons.push(format!(
+            "stakes: {}: touches an absolute path in a high-consequence repository, which is the owner's merge (ADR 0101)",
+            hits.join(", ")
+        ));
+    }
+}
+
+fn mr_door_reasons(
+    root: &Path,
+    fork_sha: &str,
+    head_sha: &str,
+    changed_files: &[String],
+    manifest: &MrManifest,
+    doors_active: bool,
+    reasons: &mut Vec<String>,
+) {
+    if !doors_active {
+        return;
+    }
+    for path in changed_files {
+        for door in manifest.doors.iter().filter(|d| d.matches(path)) {
+            match door.on.as_str() {
+                "rewrite" => {
+                    if mr_path_exists_at(root, fork_sha, path) {
+                        reasons.push(format!(
+                            "door: {path} ({}): rewrites or deletes a file the default branch holds. {}",
+                            door.name, door.reason
+                        ));
+                    }
+                }
+                "removal" => {
+                    if mr_path_exists_at(root, fork_sha, path)
+                        && (!mr_path_exists_at(root, head_sha, path)
+                            || mr_diff_removes_lines(root, fork_sha, head_sha, path))
+                    {
+                        reasons.push(format!(
+                            "door: {path} ({}): removes or alters content the default branch holds. {}",
+                            door.name, door.reason
+                        ));
+                    }
+                }
+                _ => {
+                    reasons.push(format!("door: {path} ({}): {}", door.name, door.reason));
+                }
+            }
+        }
+    }
+}
+
+fn mr_size_reasons(
+    root: &Path,
+    fork_sha: &str,
+    head_sha: &str,
+    binding_before: Option<&str>,
+    binding_tip: Option<&str>,
+    thresh_before: Option<&str>,
+    reasons: &mut Vec<String>,
+) {
+    let deployed = [binding_before, binding_tip]
+        .into_iter()
+        .flatten()
+        .any(|b| {
+            mr_binding_stakes_and_events(b)
+                .1
+                .is_some_and(|e| e.contains("deployed"))
+        });
+    if !deployed {
+        return;
+    }
+    let Some(parsed) = thresh_before.and_then(|t| parse_toml(t).ok()) else {
+        return;
+    };
+    let Some(change_tbl) = parsed
+        .get("ceilings")
+        .and_then(TomlValue::as_table)
+        .and_then(|c| c.get("change"))
+        .and_then(TomlValue::as_table)
+    else {
+        return;
+    };
+    let max_files = change_tbl
+        .get("product_files")
+        .and_then(TomlValue::as_i64)
+        .and_then(|n| usize::try_from(n).ok());
+    let max_lines = change_tbl
+        .get("product_lines")
+        .and_then(TomlValue::as_i64)
+        .and_then(|n| usize::try_from(n).ok());
+    if max_files.is_none() && max_lines.is_none() {
+        return;
+    }
+    let test_globs = binding_before.map(mr_test_path_globs).unwrap_or_default();
+    let numstat = mr_git(
+        root,
+        &["diff", "--numstat", "--no-renames", fork_sha, head_sha],
+    )
+    .unwrap_or_default();
+    let mut product_files = 0usize;
+    let mut product_added = 0usize;
+    let mut product_deleted = 0usize;
+    for (a, d, path) in numstat.lines().filter_map(|line| {
+        let mut parts = line.splitn(3, '\t');
+        Some((parts.next()?, parts.next()?, parts.next()?))
+    }) {
+        if mr_verdict_slug(path).is_some()
+            || mr_is_pure_record_path(path)
+            || mr_is_dispute_path(path)
+            || test_globs.iter().any(|g| glob_matches(g, path))
+        {
+            continue;
+        }
+        product_files += 1;
+        product_added += a.parse::<usize>().unwrap_or(0);
+        product_deleted += d.parse::<usize>().unwrap_or(0);
+    }
+    if product_files > 0 && product_added <= product_deleted {
+        return;
+    }
+    if let Some(limit) = max_files
+        && product_files > limit
+    {
+        reasons.push(format!(
+            "size: product files: {product_files} changed, over autonomous ceiling {limit}; the owner merges changes past the autonomous ceiling (ADR 0124)"
+        ));
+    }
+    if let Some(limit) = max_lines
+        && product_added > limit
+    {
+        reasons.push(format!(
+            "size: product lines: {product_added} added, over autonomous ceiling {limit}; the owner merges changes past the autonomous ceiling (ADR 0124)"
+        ));
+    }
+}
+
+fn mr_dispute_reasons(
+    root: &Path,
+    head_sha: &str,
+    changed_files: &[String],
+    reasons: &mut Vec<String>,
+) {
+    let changed_set: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
+    for path in changed_files {
+        if mr_is_dispute_path(path) {
+            reasons.push(format!(
+                "dispute: {path}: the change adds or edits a dispute, and the owner decides one"
+            ));
+        }
+    }
+    let listed = mr_git(
+        root,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            head_sha,
+            "--",
+            "docs/disputes",
+        ],
+    )
+    .unwrap_or_default();
+    for path in listed.lines().map(str::trim).filter(|p| !p.is_empty()) {
+        if !mr_is_dispute_path(path) || changed_set.contains(path) {
+            continue;
+        }
+        let text = mr_git_show(root, head_sha, path).unwrap_or_default();
+        let status = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("- Status:").map(str::trim))
+            .unwrap_or("open");
+        if matches!(status, "upheld" | "rejected") {
+            continue;
+        }
+        let named: Vec<&str> = changed_files
+            .iter()
+            .filter(|touched| text.contains(touched.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !named.is_empty() {
+            reasons.push(format!(
+                "dispute: {path} is open and names {}",
+                named.join(", ")
+            ));
+        }
+    }
+}
+
+fn mr_json_string_list(val: Option<&JsonValue>) -> Option<Vec<&str>> {
+    let arr = val?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(item.as_str()?);
+    }
+    Some(out)
+}
+
+fn mr_verdict_reasons(
+    root: &Path,
+    head_sha: &str,
+    changed_files: &[String],
+    require_verdict: bool,
+    reasons: &mut Vec<String>,
+) {
+    let found: Vec<(&str, &str)> = changed_files
+        .iter()
+        .filter_map(|p| mr_verdict_slug(p).map(|slug| (p.as_str(), slug)))
+        .collect();
+    if found.is_empty() {
+        if !require_verdict {
+            return;
+        }
+        let all_records =
+            !changed_files.is_empty() && changed_files.iter().all(|p| mr_is_pure_record_path(p));
+        if all_records {
+            for path in changed_files.iter().filter(|p| mr_is_adr_path(p)) {
+                reasons.push(format!(
+                    "record: {path} records a decision. Yours to agree."
+                ));
+            }
+        } else {
+            reasons.push(String::from(
+                "record: no verdict record (docs/features/<slug>/verdict.json) is part of the change, so it is not the product of the pipeline",
+            ));
+        }
+        return;
+    }
+    if found.len() > 1 {
+        let names: Vec<&str> = found.iter().map(|(p, _)| *p).collect();
+        reasons.push(format!(
+            "record: the change touches {} verdict records ({}), and one change carries one",
+            found.len(),
+            names.join(", ")
+        ));
+        return;
+    }
+    let (vpath, expected_slug) = found[0];
+    let parsed = mr_git_show(root, head_sha, vpath)
+        .and_then(|raw| parse_json(&raw).ok())
+        .filter(|v| v.as_object().is_some());
+    let Some(data) = parsed else {
+        reasons.push(format!("record: {vpath} is gone or is not a JSON object"));
+        return;
+    };
+    if data.get("slug").and_then(JsonValue::as_str) != Some(expected_slug) {
+        reasons.push(format!(
+            "record: {vpath}: it names the feature {:?} and sits under '{expected_slug}'",
+            data.get("slug").and_then(JsonValue::as_str)
+        ));
+    }
+    let actual_tree = mr_reviewed_tree(root, head_sha, vpath);
+    if actual_tree.is_none()
+        || data.get("tree").and_then(JsonValue::as_str) != actual_tree.as_deref()
+    {
+        reasons.push(format!(
+            "record: {vpath}: tree hash does not match the head's tree without the record: a commit came after the review, or the record is another change's"
+        ));
+    }
+    if data.get("verdict").and_then(JsonValue::as_str) != Some("approve") {
+        reasons.push(format!(
+            "record: {vpath}: its verdict is {:?}, not 'approve'",
+            data.get("verdict").and_then(JsonValue::as_str)
+        ));
+    }
+    for (key, what) in [
+        ("unresolved", "unresolved blocker or major finding"),
+        ("openQuestions", "open question"),
+    ] {
+        match mr_json_string_list(data.get(key)) {
+            None => reasons.push(format!(
+                "record: {vpath}: its `{key}` is not a list of texts"
+            )),
+            Some(items) if !items.is_empty() => reasons.push(format!(
+                "record: {vpath}: {} {what}(s): {}",
+                items.len(),
+                items.join("; ")
+            )),
+            Some(_) => {}
+        }
+    }
+    let planned_guards = mr_json_string_list(data.get("guardEdits")).unwrap_or_default();
+    if data.get("mergeRoute").and_then(JsonValue::as_str) == Some("owner")
+        || !planned_guards.is_empty()
+    {
+        reasons.push(format!(
+            "record: {vpath}: routed to merge: owner for planned guard edits"
+        ));
+    }
+}
+
+fn mr_is_assertion_line(line: &str) -> bool {
+    let s = line.trim();
+    if s.is_empty()
+        || s.starts_with('#')
+        || s.starts_with("//")
+        || s.starts_with("/*")
+        || s.starts_with('*')
+        || s.starts_with("import ")
+        || s.starts_with("from ")
+        || s.starts_with("use ")
+    {
+        return false;
+    }
+    s.contains("assert")
+        || s.contains("expect(")
+        || s.contains("toBe")
+        || s.contains("toEqual")
+        || s.contains("toThrow")
+        || s.contains("==")
+        || s.contains("!=")
+}
+
+fn mr_test_tamper_reasons(
+    root: &Path,
+    fork_sha: &str,
+    head_sha: &str,
+    changed_files: &[String],
+    binding_before: Option<&str>,
+    reasons: &mut Vec<String>,
+) {
+    let globs = binding_before.map(mr_test_path_globs).unwrap_or_default();
+    if globs.is_empty() {
+        return;
+    }
+    let mut tampered = Vec::new();
+    for path in changed_files {
+        if !globs.iter().any(|g| glob_matches(g, path)) || !mr_path_exists_at(root, fork_sha, path)
+        {
+            continue;
+        }
+        if !mr_path_exists_at(root, head_sha, path) {
+            tampered.push(path.as_str());
+            continue;
+        }
+        let diff = mr_git(
+            root,
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "-U0",
+                "--no-renames",
+                fork_sha,
+                head_sha,
+                "--",
+                path,
+            ],
+        )
+        .unwrap_or_default();
+        if diff
+            .lines()
+            .any(|l| l.starts_with('-') && !l.starts_with("---") && mr_is_assertion_line(&l[1..]))
+        {
+            tampered.push(path.as_str());
+        }
+    }
+    if !tampered.is_empty() {
+        reasons.push(format!(
+            "test-contract-change: {}: modifies or deletes pre-existing test assertion(s) or test file(s); the owner merges test-contract changes (ADR 0125)",
+            tampered.join(", ")
+        ));
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_merge_ready_real_git(
+    config: &RatchetConfig,
+    root: &Path,
+    base: &str,
+    head: &str,
+    touched_guards: &mut BTreeSet<String>,
+    reasons: &mut Vec<String>,
+) {
+    let Some(base_sha) = mr_git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base}^{{commit}}"),
+        ],
+    )
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty()) else {
+        reasons.push(format!(
+            "refs: `{base}` names no commit here, so there is nothing to judge"
+        ));
+        return;
+    };
+    let Some(head_sha) = mr_git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{head}^{{commit}}"),
+        ],
+    )
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty()) else {
+        reasons.push(format!(
+            "refs: `{head}` names no commit here, so there is nothing to judge"
+        ));
+        return;
+    };
+    let Some(fork_sha) = mr_git(root, &["merge-base", &base_sha, &head_sha])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        reasons.push(format!(
+            "refs: `{base}` and `{head}` share no history the judge can read"
+        ));
+        return;
+    };
+    let listed = mr_git(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &fork_sha,
+            &head_sha,
+        ],
+    )
+    .unwrap_or_default();
+    let mut changed_files: Vec<String> = listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    changed_files.sort();
+
+    let manifest = load_mr_manifest(root, &base_sha, config);
+    let binding_before = mr_git_show(root, &fork_sha, BINDING_REL);
+    let binding_tip = mr_git_show(root, &base_sha, BINDING_REL);
+    let thresh_before = mr_git_show(root, &fork_sha, "quality/thresholds.toml");
+    let thresh_tip = mr_git_show(root, &base_sha, "quality/thresholds.toml");
+
+    let high_consequence = [binding_before.as_deref(), binding_tip.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|b| mr_binding_stakes_and_events(b).0);
+    let doors_active = high_consequence
+        || [binding_before.as_deref(), binding_tip.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|b| {
+                mr_binding_stakes_and_events(b)
+                    .1
+                    .is_none_or(|e| e.contains("deployed") || e.contains("irreplaceable-data"))
+            });
+    let require_verdict =
+        binding_tip.is_some() || mr_path_exists_at(root, &base_sha, CONFIG_FILENAME);
+
+    mr_guard_reasons(
+        root,
+        &fork_sha,
+        &head_sha,
+        &changed_files,
+        &manifest,
+        touched_guards,
+        reasons,
+    );
+    mr_stakes_reasons(
+        &changed_files,
+        binding_before.as_deref(),
+        binding_tip.as_deref(),
+        thresh_before.as_deref(),
+        thresh_tip.as_deref(),
+        reasons,
+    );
+    mr_size_reasons(
+        root,
+        &fork_sha,
+        &head_sha,
+        binding_before.as_deref(),
+        binding_tip.as_deref(),
+        thresh_before.as_deref(),
+        reasons,
+    );
+    mr_door_reasons(
+        root,
+        &fork_sha,
+        &head_sha,
+        &changed_files,
+        &manifest,
+        doors_active,
+        reasons,
+    );
+    mr_dispute_reasons(root, &head_sha, &changed_files, reasons);
+    mr_verdict_reasons(root, &head_sha, &changed_files, require_verdict, reasons);
+    mr_test_tamper_reasons(
+        root,
+        &fork_sha,
+        &head_sha,
+        &changed_files,
+        binding_before.as_deref(),
+        reasons,
+    );
+}
+
 #[must_use]
 pub fn evaluate_merge_ready_with_options(
     config: &RatchetConfig,
@@ -2446,48 +3413,50 @@ pub fn evaluate_merge_ready_with_options(
     opts: &MergeReadyOptions,
     executor: &dyn CommandExecutor,
 ) -> MergeReadyReport {
-    let range = format!("{base}...{head}");
-    let diff = executor.run_program("git", &["diff", "--name-only", &range], root);
-    let mut changed_files: Vec<String> = if diff.exit_code == 0 {
-        diff.stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect()
-    } else {
-        let fallback = executor.run_program("git", &["diff", "--name-only", base, head], root);
-        fallback
-            .stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    changed_files.sort();
-
     let mut touched_guards = BTreeSet::new();
-    for file in &changed_files {
-        for guard in &config.guards {
-            if guard.paths.iter().any(|p| glob_matches(p, file)) {
-                touched_guards.insert(format!("{}:{file}", guard.name));
-            }
-        }
-    }
-
     let mut reasons = Vec::new();
     if config.project.merge == "owner" {
         reasons.push(String::from("project.merge policy is set to 'owner'"));
     }
-    if !touched_guards.is_empty() {
-        reasons.push(format!(
-            "diff touches {} guarded path(s)",
-            touched_guards.len()
-        ));
-    }
     if config.gates.is_empty() {
         reasons.push(String::from("no gates defined in ratchet.toml"));
+    }
+    if git_dirs(root).is_some() {
+        evaluate_merge_ready_real_git(config, root, base, head, &mut touched_guards, &mut reasons);
+    } else {
+        let range = format!("{base}...{head}");
+        let diff = executor.run_program("git", &["diff", "--name-only", &range], root);
+        let mut changed_files: Vec<String> = if diff.exit_code == 0 {
+            diff.stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            let fallback = executor.run_program("git", &["diff", "--name-only", base, head], root);
+            fallback
+                .stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        changed_files.sort();
+        for file in &changed_files {
+            for guard in &config.guards {
+                if guard.paths.iter().any(|p| glob_matches(p, file)) {
+                    touched_guards.insert(format!("{}:{file}", guard.name));
+                }
+            }
+        }
+        if !touched_guards.is_empty() {
+            reasons.push(format!(
+                "diff touches {} guarded path(s)",
+                touched_guards.len()
+            ));
+        }
     }
     if let Some(target) = opts.target.as_deref() {
         let expected_base = base.strip_prefix("origin/").unwrap_or(base);
@@ -3261,7 +4230,7 @@ fn count_owed_items(root: &Path) -> usize {
         return 0;
     };
     parsed
-        .get("item")
+        .get("owed")
         .and_then(TomlValue::as_array)
         .map_or(0, <[TomlValue]>::len)
 }
@@ -3466,23 +4435,65 @@ impl StatusReport {
 
 #[allow(clippy::missing_errors_doc)]
 pub fn run_status(root: &Path) -> Result<StatusReport, String> {
-    let cfg = RatchetConfig::load(&root.join(CONFIG_FILENAME)).map_err(|e| e.to_string())?;
     let branch = git_dirs(root)
         .and_then(|d| read_head(&d.git_dir))
         .and_then(|h| h.branch().map(str::to_owned))
         .unwrap_or_else(|| String::from("detached"));
-    let count_tier = |t: &str| cfg.gates.iter().filter(|g| g.tier == t).count();
+    let owed = count_owed_items(root);
+    let warnings = collect_coverage_headroom_warnings(root);
+    let config_path = root.join(CONFIG_FILENAME);
+    if config_path.is_file() {
+        let cfg = RatchetConfig::load(&config_path).map_err(|e| e.to_string())?;
+        let count_tier = |t: &str| cfg.gates.iter().filter(|g| g.tier == t).count();
+        return Ok(StatusReport {
+            project: cfg.project.name,
+            schema_version: cfg.project.schema_version,
+            branch,
+            tier0_gates: count_tier("0"),
+            tier1_gates: count_tier("1"),
+            tier2_gates: count_tier("2"),
+            off_ci_gates: count_tier("off-ci"),
+            guards: cfg.guards.len(),
+            owed,
+            warnings,
+        });
+    }
+    let binding_path = root.join(BINDING_REL);
+    let manifest_path = root.join("guards/manifest.toml");
+    if !binding_path.is_file() && !manifest_path.is_file() && git_dirs(root).is_none() {
+        return Err(format!(
+            "no {CONFIG_FILENAME} or {BINDING_REL} found in {}",
+            root.display()
+        ));
+    }
+    let binding_text = fs::read_to_string(&binding_path).unwrap_or_default();
+    let gate_rows = parse_binding_gate_rows(&binding_text);
+    let count_tier = |t: &str| gate_rows.iter().filter(|g| g.tier == t).count();
+    let guards = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|t| parse_toml(&t).ok())
+        .and_then(|tbl| {
+            tbl.get("group")
+                .and_then(TomlValue::as_array)
+                .map(<[TomlValue]>::len)
+        })
+        .unwrap_or(0);
+    let project = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo")
+        .to_owned();
     Ok(StatusReport {
-        project: cfg.project.name,
-        schema_version: cfg.project.schema_version,
+        project,
+        schema_version: 0,
         branch,
         tier0_gates: count_tier("0"),
         tier1_gates: count_tier("1"),
         tier2_gates: count_tier("2"),
         off_ci_gates: count_tier("off-ci"),
-        guards: cfg.guards.len(),
-        owed: count_owed_items(root),
-        warnings: collect_coverage_headroom_warnings(root),
+        guards,
+        owed,
+        warnings,
     })
 }
 
@@ -4133,7 +5144,10 @@ write = { path = "src/crash.txt", content = "c" }
 
         assert!(recommend_next(&dir).format_text().contains("adopt ratchet"));
         let _ = fs::create_dir_all(dir.join("docs/process"));
-        let _ = fs::write(dir.join("docs/process/binding.md"), "# Binding\n");
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "# Binding\n\n## Gates\n\n| Question | Tool | Tier | Threshold source | Entry point |\n| --- | --- | --- | --- | --- |\n| lint | ruff | 0 | `x` | `just lint` |\n",
+        );
         assert!(recommend_next(&dir).action.contains("migrate"));
 
         let doc_fail = run_doctor(
@@ -4154,7 +5168,18 @@ write = { path = "src/crash.txt", content = "c" }
                 .format_text()
                 .contains("ratchet audit: failed")
         );
-        assert!(run_status(&dir).is_err());
+        let empty_status_dir = temp_dir("status-empty");
+        assert!(run_status(&empty_status_dir).is_err());
+        let _ = fs::write(empty_status_dir.join(CONFIG_FILENAME), "bad = [\n");
+        assert!(run_status(&empty_status_dir).is_err());
+        let _ = fs::remove_dir_all(&empty_status_dir);
+        let _ = fs::create_dir_all(dir.join("guards"));
+        let _ = fs::write(
+            dir.join("guards/manifest.toml"),
+            "[[group]]\nname = \"g\"\npaths = [\"guards/**\"]\n",
+        );
+        assert_eq!(run_status(&dir).ok().map(|s| s.guards), Some(1));
+        let _ = fs::remove_dir_all(dir.join("guards"));
 
         let _ = fs::write(dir.join(CONFIG_FILENAME), cfg.to_toml());
         assert_eq!(
@@ -4175,7 +5200,7 @@ write = { path = "src/crash.txt", content = "c" }
         let _ = fs::create_dir_all(dir.join("quality"));
         let _ = fs::write(dir.join("quality/owed.toml"), "invalid = [\n");
         assert_eq!(recommend_next(&dir).action, "ratchet check");
-        let _ = fs::write(dir.join("quality/owed.toml"), "[[item]]\nrule = \"x\"\n");
+        let _ = fs::write(dir.join("quality/owed.toml"), "[[owed]]\nrule = \"x\"\n");
         assert!(recommend_next(&dir).action.contains("owed"));
 
         assert!(create_dispute(&dir, "---", "bad").is_err());
@@ -6107,13 +7132,31 @@ paths = ["src/**"]
         );
         let _ = fs::write(dir.join(".venv/bin/sh-tool"), "#!/bin/sh\necho tool\n");
         let _ = fs::write(dir.join(".venv/bin/activate"), "export VIRTUAL_ENV=1\n");
+        let canon_dir = fs::canonicalize(&dir).ok();
+        let abs_dir_str = canon_dir
+            .as_deref()
+            .unwrap_or(&dir)
+            .to_string_lossy()
+            .into_owned();
         let _ = fs::write(
             dir.join(".venv/lib/python3.12/site-packages/_engram.pth"),
-            format!("{}/src\n", dir.to_string_lossy()),
+            format!("{abs_dir_str}/src\n"),
+        );
+        let _ = fs::write(
+            dir.join(".venv/lib/python3.12/site-packages/engram.egg-link"),
+            format!("{abs_dir_str}/src\n.\n"),
+        );
+        let _ = fs::write(
+            dir.join(".venv/lib/python3.12/site-packages/plain.pth"),
+            "no-repo-path\n",
+        );
+        let _ = fs::write(
+            dir.join(".venv/lib/python3.12/site-packages/plain.txt"),
+            "untouched-text\n",
         );
         let _ = fs::write(
             dir.join(".venv/lib/python3.12/site-packages/engram-0.1.0.dist-info/direct_url.json"),
-            "{\"url\":\"file:///orig\"}\n",
+            format!("{{\"url\":\"file://{abs_dir_str}\"}}\n"),
         );
         let _ = fs::write(
             dir.join(".venv/lib/python3.12/site-packages/vendor/mod.py"),
@@ -6126,6 +7169,7 @@ paths = ["src/**"]
             let _ = std::os::unix::fs::symlink("/usr/bin/env", dir.join(".venv/bin/python"));
             let _ = std::os::unix::fs::symlink("lib", dir.join(".venv/lib64"));
 
+            super::rewrite_repo_paths_in_file(&dir.join("nonexistent.pth"), "/a", "/a", "/b");
             assert_eq!(
                 super::rewrite_venv_shebang(b"plain text\n", "/raw", "/abs", "/dst"),
                 None
@@ -6160,6 +7204,7 @@ paths = ["src/**"]
 
         let cmd = super::build_bite_shell_command(&dir, "pnpm exec knip", &[]);
         assert!(cmd.contains("npm_config_verify_deps_before_run=false"));
+        assert!(cmd.contains("unset SHARD SHARDS VIRTUAL_ENV RATCHET_RUN;"));
 
         let protected = super::protected_remove_dirs(
             &dir,
@@ -6187,6 +7232,11 @@ paths = ["src/**"]
             "sb_abs=\"$(pwd -P)\"; ",
             "shebang=\"$(head -n 1 .venv/bin/pytest)\"; ",
             "if [ \"$shebang\" = \"#!${sb_abs}/.venv/bin/python\" ]; then echo 'SHEBANG=ok'; else echo \"SHEBANG=bad:${shebang}\"; fi; ",
+            "pth=\"$(cat .venv/lib/python3.12/site-packages/_engram.pth)\"; ",
+            "egg=\"$(head -n 1 .venv/lib/python3.12/site-packages/engram.egg-link)\"; ",
+            "durl=\"$(cat .venv/lib/python3.12/site-packages/engram-0.1.0.dist-info/direct_url.json)\"; ",
+            "if [ \"$pth\" = \"${sb_abs}/src\" ] && [ \"$egg\" = \"${sb_abs}/src\" ] && [ \"$durl\" = \"{\\\"url\\\":\\\"file://${sb_abs}\\\"}\" ]; then echo 'EDITABLE_REWRITTEN=ok'; else echo \"EDITABLE_REWRITTEN=bad\"; fi; ",
+            "printf 'ENV_CLEARED=%s%s%s%s\\n' \"${SHARD:-}\" \"${SHARDS:-}\" \"${VIRTUAL_ENV:-}\" \"${RATCHET_RUN:-}\"; ",
             "printf 'mutated-knip\\n' > node_modules/.bin/knip; ",
             "printf 'mutated-modules\\n' > node_modules/.modules.yaml; ",
             "printf 'mutated-lock\\n' > node_modules/.pnpm/lock.yaml; ",
@@ -6212,7 +7262,7 @@ paths = ["src/**"]
                 "gate = \"lint\"\n",
                 "name = \"remove-oracle\"\n",
                 "args = [\"oracle\"]\n",
-                "expect = [\"VERIFY_DEPS=false\", \"BIN_REAL=yes\", \"PNPM_REAL=yes\", \"VENV_REAL=yes\", \"SHEBANG=ok\", \"ORACLE_EMPTY=yes\"]\n",
+                "expect = [\"VERIFY_DEPS=false\", \"BIN_REAL=yes\", \"PNPM_REAL=yes\", \"VENV_REAL=yes\", \"SHEBANG=ok\", \"EDITABLE_REWRITTEN=ok\", \"ENV_CLEARED=\", \"ORACLE_EMPTY=yes\"]\n",
                 "remove = [\"tests/oracle/**\"]\n\n",
                 "[[bite]]\n",
                 "gate = \"lint\"\n",
@@ -6267,7 +7317,7 @@ paths = ["src/**"]
         );
         assert_eq!(
             fs::read_to_string(dir.join(".venv/lib/python3.12/site-packages/_engram.pth")).ok(),
-            Some(format!("{}/src\n", dir.to_string_lossy()))
+            Some(format!("{abs_dir_str}/src\n"))
         );
         assert_eq!(
             fs::read_to_string(
@@ -6276,12 +7326,413 @@ paths = ["src/**"]
                 )
             )
             .ok(),
-            Some(String::from("{\"url\":\"file:///orig\"}\n"))
+            Some(format!("{{\"url\":\"file://{abs_dir_str}\"}}\n"))
         );
         assert_eq!(
             fs::read_to_string(dir.join(".venv/pyvenv.cfg")).ok(),
             Some(String::from("home = /usr/bin\n"))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn merge_ready_real_git_enforces_verdict_guards_doors_stakes_size_disputes_and_tamper() {
+        let dir = temp_dir("mr-real-git");
+        let git_run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status();
+            assert!(status.is_ok_and(|s| s.success()), "git {args:?} failed");
+        };
+        let git_out = |args: &[&str]| -> String {
+            std::process::Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args(args)
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default()
+        };
+        let write_f = |rel: &str, body: &str| {
+            let p = dir.join(rel);
+            let _ = fs::create_dir_all(p.parent().unwrap_or(&dir));
+            let _ = fs::write(p, body);
+        };
+        let write_verdict = |slug: &str, verdict: &str, extra: &str| {
+            let tree = git_out(&["rev-parse", "HEAD^{tree}"]);
+            write_f(
+                &format!("docs/features/{slug}/verdict.json"),
+                &format!(
+                    "{{\"schema\":1,\"slug\":\"{slug}\",\"tree\":\"{tree}\",\"verdict\":\"{verdict}\",\"unresolved\":[],\"openQuestions\":[]{extra}}}\n"
+                ),
+            );
+        };
+
+        git_run(&["init", "-q", "-b", "main"]);
+        let manifest = concat!(
+            "[[group]]\nname = \"core\"\npaths = [\"guards/**\", \"ratchet.toml\"]\nexclude = [\"guards/allowed.txt\"]\n\n",
+            "[[group]]\nname = \"contracts\"\nedit = \"append\"\npaths = [\"tests/contracts/**\"]\n\n",
+            "[[door]]\nname = \"mig\"\nkind = \"change\"\npaths = [\"migrations/**\"]\nreason = \"irreversible migration\"\n\n",
+            "[[door]]\nname = \"golden\"\non = \"rewrite\"\npaths = [\"golden/**\"]\nreason = \"immutable fixture\"\n\n",
+            "[[door]]\nname = \"api\"\non = \"removal\"\npaths = [\"api/**\"]\nreason = \"public schema\"\n",
+        );
+        let binding = concat!(
+            "# Binding\n\n",
+            "- Life events: deployed, depended-on\n",
+            "- Stakes: high-consequence\n\n",
+            "## Test paths\n\n- Tests: `tests/unit/**`\n\n",
+            "## Absolute paths\n\n- `src/critical/**`\n",
+        );
+        let thresholds = concat!(
+            "[ceilings.change]\nproduct_files = 5\nproduct_lines = 10\n\n",
+            "[rust.coverage.core]\npaths = [\"src/abs_cov/**\"]\nabsolute = true\nline = 100.0\n",
+        );
+        let ratchet_toml = concat!(
+            "[project]\nname = \"demo\"\nschema_version = 1\nmerge = \"agent\"\n\n",
+            "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"true\"\n",
+        );
+        write_f("guards/manifest.toml", manifest);
+        write_f("docs/process/binding.md", binding);
+        write_f("quality/thresholds.toml", thresholds);
+        write_f("ratchet.toml", ratchet_toml);
+        write_f("src/app.py", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n");
+        write_f("tests/contracts/c.py", "def test_c():\n    assert True\n");
+        write_f(
+            "tests/unit/u.py",
+            "import os\n# comment\ndef test_u():\n    assert 1 == 1\n",
+        );
+        write_f("golden/g.txt", "keep\n");
+        write_f("api/schema.txt", "v1\nv2\n");
+        write_f(
+            "docs/disputes/0001-open.md",
+            "# Open\n\n- Status: open\n\nMentions src/disputed.py\n",
+        );
+        write_f(
+            "docs/disputes/0002-closed.md",
+            "# Closed\n\n- Status: upheld\n\nMentions src/app.py\n",
+        );
+        write_f("docs/disputes/note.txt", "not md\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "init"]);
+
+        let cfg = load_config_or_manifest(&dir).unwrap_or_default();
+        let exec = SystemExecutor;
+        let eval = |head: &str| {
+            evaluate_merge_ready_with_options(
+                &cfg,
+                &dir,
+                "main",
+                head,
+                &MergeReadyOptions::default(),
+                &exec,
+            )
+        };
+
+        // Bad refs
+        assert!(
+            !evaluate_merge_ready_with_options(
+                &cfg,
+                &dir,
+                "no-such-base",
+                "HEAD",
+                &MergeReadyOptions::default(),
+                &exec
+            )
+            .ready
+        );
+        assert!(!eval("no-such-head").ready);
+
+        // 1. Clean feature + pure append on additive guard + new door files (rewrite/removal) + pure test addition -> ready
+        git_run(&["checkout", "-q", "-b", "feat/clean"]);
+        write_f("src/util.py", "x = 1\n");
+        write_f(
+            "tests/contracts/c.py",
+            "def test_c():\n    assert True\n\ndef test_c2():\n    assert 2 == 2\n",
+        );
+        write_f(
+            "tests/unit/u.py",
+            "import os\n# comment\ndef test_u():\n    assert 1 == 1\n\ndef test_u2():\n    assert 2 == 2\n",
+        );
+        write_f("guards/allowed.txt", "excluded\n");
+        write_f("golden/new.txt", "brand new\n");
+        write_f("api/new.txt", "brand new\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "feat: clean"]);
+        write_verdict("clean", "approve", "");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: verdict"]);
+        let r_clean = eval("HEAD");
+        assert!(r_clean.ready, "{:?}", r_clean.reasons);
+
+        // 2. Missing verdict on code change -> blocked
+        git_run(&["checkout", "-q", "main"]);
+        git_run(&["checkout", "-q", "-b", "feat/noverdict"]);
+        write_f("src/u.py", "x = 1\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "feat: u"]);
+        assert!(
+            eval("HEAD")
+                .reasons
+                .iter()
+                .any(|r| r.contains("no verdict record"))
+        );
+
+        // 3. Pure records-only with ADR -> ADR decision reason; without ADR -> ready
+        git_run(&["checkout", "-q", "main"]);
+        git_run(&["checkout", "-q", "-b", "feat/rec-only"]);
+        write_f("GLOSSARY.md", "# Glossary\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: glossary"]);
+        assert!(eval("HEAD").ready);
+        write_f("docs/adr/0001-choice.md", "# Choice\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: adr"]);
+        assert!(
+            eval("HEAD")
+                .reasons
+                .iter()
+                .any(|r| r.contains("records a decision"))
+        );
+
+        // 4. Bad verdict (wrong slug, stale tree, reject, non-list unresolved, openQuestions, mergeRoute=owner), multiple verdicts, invalid JSON
+        git_run(&["checkout", "-q", "main"]);
+        git_run(&["checkout", "-q", "-b", "feat/badv"]);
+        write_f("src/u.py", "x = 1\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "feat: u"]);
+        write_f(
+            "docs/features/badv/verdict.json",
+            "{\"slug\":\"other\",\"tree\":\"0000\",\"verdict\":\"reject\",\"unresolved\":123,\"openQuestions\":[\"q1\"],\"mergeRoute\":\"owner\",\"guardEdits\":[\"g\"]}\n",
+        );
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: bad verdict"]);
+        let r_badv = eval("HEAD");
+        assert!(r_badv.reasons.len() >= 5, "{:?}", r_badv.reasons);
+        write_f("docs/features/second/verdict.json", "{}\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: two verdicts"]);
+        assert!(
+            eval("HEAD")
+                .reasons
+                .iter()
+                .any(|r| r.contains("2 verdict records"))
+        );
+
+        git_run(&["checkout", "-q", "main"]);
+        git_run(&["checkout", "-q", "-b", "feat/notjson"]);
+        write_f("docs/features/notjson/verdict.json", "not-json\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: notjson"]);
+        assert!(
+            eval("HEAD")
+                .reasons
+                .iter()
+                .any(|r| r.contains("not a JSON object"))
+        );
+
+        // 5. Additive guard violation (deletion), immutable guard, case-folded guard, doors (change/rewrite/removal), stakes (binding + thresholds), size ceiling, open dispute (new & existing), test tamper (modified + deleted)
+        git_run(&["checkout", "-q", "main"]);
+        git_run(&["checkout", "-q", "-b", "feat/all-violations"]);
+        write_f("tests/contracts/c.py", "def test_c():\n    pass\n");
+        write_f("guards/manifest.toml", &format!("{manifest}\n# mod\n"));
+        write_f("GUARDS/case.txt", "case\n");
+        write_f("migrations/001.sql", "CREATE TABLE t(id INT);\n");
+        write_f("golden/g.txt", "rewritten\n");
+        write_f("api/schema.txt", "v1\n");
+        write_f("src/critical/a.py", "1\n2\n3\n4\n5\n6\n");
+        write_f("src/abs_cov/b.py", "1\n");
+        write_f("src/disputed.py", "1\n");
+        write_f("docs/disputes/0003-new.md", "# New\n- Status: open\n");
+        write_f(
+            "tests/unit/u.py",
+            "import os\n# comment\ndef test_u():\n    pass\n",
+        );
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "feat: violations"]);
+        write_verdict("allv", "approve", "");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: verdict"]);
+        let r_all = eval("HEAD");
+        for needle in [
+            "append-only guard path",
+            "guard: guards/manifest.toml",
+            "but for its case",
+            "stakes:",
+            "product files:",
+            "product lines:",
+            "door: migrations/001.sql",
+            "door: golden/g.txt",
+            "door: api/schema.txt",
+            "adds or edits a dispute",
+            "is open and names src/disputed.py",
+            "test-contract-change:",
+        ] {
+            assert!(
+                r_all.reasons.iter().any(|r| r.contains(needle)),
+                "missing '{needle}' in {:?}",
+                r_all.reasons
+            );
+        }
+
+        // Net-negative refactor + deleted test file + non-deployed binding + manifest-less config fallback
+        git_run(&["checkout", "-q", "main"]);
+        git_run(&["checkout", "-q", "-b", "feat/neg-del"]);
+        write_f("src/app.py", "a = 1\n");
+        let _ = fs::remove_file(dir.join("tests/unit/u.py"));
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "refactor: shrink and delete test"]);
+        write_verdict("negdel", "approve", "");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: verdict"]);
+        let r_neg = eval("HEAD");
+        assert!(!r_neg.reasons.iter().any(|r| r.starts_with("size:")));
+        assert!(
+            r_neg
+                .reasons
+                .iter()
+                .any(|r| r.starts_with("test-contract-change:"))
+        );
+
+        // Disjoint orphan branch (no merge-base) + manifest-less config fallback + non-deployed binding
+        git_run(&["checkout", "-q", "--orphan", "orphan-branch"]);
+        git_run(&["rm", "-rf", "-q", "."]);
+        write_f("o.txt", "orphan\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "orphan"]);
+        assert!(
+            eval("orphan-branch")
+                .reasons
+                .iter()
+                .any(|r| r.contains("share no history"))
+        );
+
+        // Helper edge cases
+        assert!(!super::mr_is_dispute_path("other.md"));
+        assert!(!super::mr_is_adr_path("docs/adr/notmd"));
+        assert!(super::mr_is_pure_record_path(".scratch/feat/spec.md"));
+        assert!(super::mr_is_pure_record_path("docs/features/feat/spec.md"));
+        assert!(!super::mr_is_assertion_line("# comment"));
+        assert!(!super::mr_is_assertion_line("x = 1"));
+        assert!(super::mr_is_assertion_line("expect(x)"));
+        assert!(super::mr_is_assertion_line("a.toBe(1)"));
+        assert!(super::mr_is_assertion_line("a.toEqual(1)"));
+        assert!(super::mr_is_assertion_line("a.toThrow()"));
+        assert!(super::mr_is_assertion_line("a == b"));
+        assert!(super::mr_is_assertion_line("a != b"));
+        let mut harness_guards = std::collections::BTreeSet::new();
+        let mut harness_reasons = Vec::new();
+        super::mr_guard_reasons(
+            &dir,
+            "main",
+            "HEAD",
+            &[String::from("guards/manifest.toml")],
+            &super::MrManifest {
+                groups: Vec::new(),
+                doors: Vec::new(),
+            },
+            &mut harness_guards,
+            &mut harness_reasons,
+        );
+        assert!(harness_guards.contains("harness:guards/manifest.toml"));
+        let mut stakes_edge = Vec::new();
+        super::mr_stakes_reasons(
+            &[String::from("src/a.rs")],
+            Some("- Stakes: high-consequence\n"),
+            None,
+            Some("bad = [\n"),
+            Some("[other]\nfoo = 1\n[rust.coverage.other]\npaths = [\"x/**\"]\nabsolute = false\n"),
+            &mut stakes_edge,
+        );
+        assert_eq!(stakes_edge, Vec::<String>::new());
+        assert_eq!(
+            super::mr_extract_backticks("`` `x` `unclosed"),
+            vec![String::from("x")]
+        );
+        assert_eq!(
+            super::mr_test_path_globs("# B\n\n## Test paths\n\n- Tests: none: no tests\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::mr_test_path_globs("# B\n\n## Test paths\n\n- other\n"),
+            Vec::<String>::new()
+        );
+        assert!(super::mr_reviewed_tree(&dir, "no-such-ref", "x").is_none());
+        let mut fallback_cfg = cfg.clone();
+        fallback_cfg.guards.push(super::GuardConfig {
+            name: String::from("g"),
+            reason: String::new(),
+            paths: vec![String::from("x/**")],
+            mode: String::from("additive"),
+        });
+        let _ = super::load_mr_manifest(&dir, "orphan-branch", &fallback_cfg);
+
+        // Non-deployed + no-change-ceiling branches + no-doors-active branch
+        git_run(&["checkout", "-q", "main"]);
+        git_run(&["checkout", "-q", "-b", "feat/predeploy"]);
+        write_f(
+            "docs/process/binding.md",
+            "# Binding\n\n- Life events: none\n",
+        );
+        write_f("quality/thresholds.toml", "[other]\nx = 1\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "chore: predeploy"]);
+        let pre_sha = git_out(&["rev-parse", "HEAD"]);
+        git_run(&["checkout", "-q", "-b", "feat/predeploy-child"]);
+        write_f("migrations/002.sql", "SELECT 1;\n");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "feat: mig"]);
+        write_verdict("prechild", "approve", "");
+        git_run(&["add", "-A"]);
+        git_run(&["commit", "-q", "-m", "docs: verdict"]);
+        let r_pre = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            &pre_sha,
+            "HEAD",
+            &MergeReadyOptions::default(),
+            &exec,
+        );
+        assert!(r_pre.ready, "{:?}", r_pre.reasons);
+
+        // Deployed with empty ceilings.change table
+        let mut r_empty = Vec::new();
+        super::mr_size_reasons(
+            &dir,
+            &pre_sha,
+            "HEAD",
+            Some("- Life events: deployed\n"),
+            None,
+            Some("[ceilings.change]\n"),
+            &mut r_empty,
+        );
+        assert_eq!(r_empty, Vec::<String>::new());
+        super::mr_size_reasons(
+            &dir,
+            &pre_sha,
+            "HEAD",
+            Some("- Life events: deployed\n"),
+            None,
+            Some("[other]\nx = 1\n"),
+            &mut r_empty,
+        );
+        assert_eq!(r_empty, Vec::<String>::new());
+        super::mr_size_reasons(
+            &dir,
+            &pre_sha,
+            "HEAD",
+            Some("- Life events: deployed\n"),
+            None,
+            None,
+            &mut r_empty,
+        );
+        assert_eq!(r_empty, Vec::<String>::new());
 
         let _ = fs::remove_dir_all(&dir);
     }
