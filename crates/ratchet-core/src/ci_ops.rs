@@ -1748,6 +1748,27 @@ fn execute_parallel_gates(
     )
 }
 
+fn append_gate_timing_record(
+    root: &Path,
+    rep: &Path,
+    key: &str,
+    secs: f64,
+    code: i32,
+    stamp: &[(String, JsonValue)],
+) {
+    let mut fields = vec![
+        (String::from("key"), JsonValue::Str(key.to_owned())),
+        (String::from("seconds"), json_f64(secs)),
+        (
+            String::from("status"),
+            JsonValue::Str(String::from(if code == 0 { "green" } else { "failed" })),
+        ),
+        (String::from("exit"), JsonValue::I64(i64::from(code))),
+    ];
+    fields.extend(stamp.iter().cloned());
+    let _ = append_jsonl(&root.join(rep), &JsonValue::Object(fields));
+}
+
 /// # Errors
 /// Returns an error if the requested job name is unknown or cannot be executed.
 pub fn run_ci_job(opts: &CiRunJobOptions) -> Result<CiRunJobOutcome, String> {
@@ -1757,18 +1778,25 @@ pub fn run_ci_job(opts: &CiRunJobOptions) -> Result<CiRunJobOutcome, String> {
         return Err(String::from("ci jobs: --runner is empty"));
     };
     if job.alone() {
+        let started = Instant::now();
         let output = Command::new(prog)
             .args(base_args)
             .arg(&job.name)
             .current_dir(&opts.root)
             .output()
             .map_err(|e| format!("ci jobs: failed to run {prog}: {e}"))?;
+        let secs = started.elapsed().as_secs_f64();
+        let code = output.status.code().unwrap_or(1);
         let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
         if !output.stderr.is_empty() {
             combined.push_str(&String::from_utf8_lossy(&output.stderr));
         }
+        if let Some(ref rep) = opts.report {
+            let stamp = run_stamp(&opts.root, None);
+            append_gate_timing_record(&opts.root, rep, &job.name, secs, code, &stamp);
+        }
         return Ok(CiRunJobOutcome {
-            exit_code: output.status.code().unwrap_or(1),
+            exit_code: code,
             stdout: combined,
         });
     }
@@ -1794,21 +1822,7 @@ pub fn run_ci_job(opts: &CiRunJobOptions) -> Result<CiRunJobOutcome, String> {
             item.gate, item.secs
         );
         if let Some(ref rep) = opts.report {
-            let mut fields = vec![
-                (String::from("key"), JsonValue::Str(item.gate.clone())),
-                (String::from("seconds"), json_f64(item.secs)),
-                (
-                    String::from("status"),
-                    JsonValue::Str(String::from(if item.code == 0 {
-                        "green"
-                    } else {
-                        "failed"
-                    })),
-                ),
-                (String::from("exit"), JsonValue::I64(i64::from(item.code))),
-            ];
-            fields.extend(stamp.clone());
-            let _ = append_jsonl(&opts.root.join(rep), &JsonValue::Object(fields));
+            append_gate_timing_record(&opts.root, rep, &item.gate, item.secs, item.code, &stamp);
         }
     }
     if let Some(ref rep) = opts.report {
@@ -4662,24 +4676,155 @@ pub struct ReportOutcome {
     pub stderr: String,
 }
 
+const DEFAULT_LOCK_EMPTY_GRACE: Duration = Duration::from_secs(2);
+static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingLockState {
+    Live,
+    StaleEmpty,
+    StaleDeadPid,
+}
+
+#[cfg(target_os = "linux")]
+fn pid_is_alive(pid: u32) -> bool {
+    pid != 0 && Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_or(true, |s| s.success())
+}
+
+fn classify_existing_lock(
+    lock_path: &Path,
+    now: SystemTime,
+    empty_grace: Duration,
+) -> ExistingLockState {
+    let Ok(meta) = fs::metadata(lock_path) else {
+        return ExistingLockState::Live;
+    };
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return ExistingLockState::Live;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= empty_grace);
+        return if expired {
+            ExistingLockState::StaleEmpty
+        } else {
+            ExistingLockState::Live
+        };
+    }
+    if let Ok(pid) = trimmed.parse::<u32>()
+        && !pid_is_alive(pid)
+    {
+        return ExistingLockState::StaleDeadPid;
+    }
+    ExistingLockState::Live
+}
+
+fn sibling_lock_path(lock_path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = lock_path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+fn write_lock_tmp(tmp_path: &Path) -> std::io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)?;
+    writeln!(f, "{}", std::process::id())
+}
+
+fn try_acquire_atomic(lock_path: &Path) -> std::io::Result<()> {
+    let seq = LOCK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = sibling_lock_path(lock_path, &format!(".tmp.{}.{seq}", std::process::id()));
+    let res = write_lock_tmp(&tmp_path).and_then(|()| fs::hard_link(&tmp_path, lock_path));
+    let _ = fs::remove_file(&tmp_path);
+    res
+}
+
+fn acquire_reclaim_lock(reclaim_path: &Path, empty_grace: Duration) -> Option<FileLockGuard> {
+    if OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(reclaim_path)
+        .is_ok()
+    {
+        return Some(FileLockGuard {
+            lock_path: reclaim_path.to_path_buf(),
+        });
+    }
+    let expired = fs::metadata(reclaim_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age >= empty_grace);
+    if !expired {
+        return None;
+    }
+    let _ = fs::remove_file(reclaim_path);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(reclaim_path)
+        .ok()
+        .map(|_| FileLockGuard {
+            lock_path: reclaim_path.to_path_buf(),
+        })
+}
+
+fn try_reclaim_stale_lock(lock_path: &Path, empty_grace: Duration) -> bool {
+    let reclaim_path = sibling_lock_path(lock_path, ".reclaim");
+    let Some(_reclaim_guard) = acquire_reclaim_lock(&reclaim_path, empty_grace) else {
+        return false;
+    };
+    let still_stale = classify_existing_lock(lock_path, SystemTime::now(), empty_grace)
+        != ExistingLockState::Live;
+    still_stale && fs::remove_file(lock_path).is_ok()
+}
+
 struct FileLockGuard {
     lock_path: PathBuf,
 }
 
 impl FileLockGuard {
     fn acquire(lock_path: PathBuf, timeout: Duration) -> Result<(Self, f64), String> {
+        Self::acquire_with_stale_grace(lock_path, timeout, DEFAULT_LOCK_EMPTY_GRACE)
+    }
+
+    fn acquire_with_stale_grace(
+        lock_path: PathBuf,
+        timeout: Duration,
+        empty_grace: Duration,
+    ) -> Result<(Self, f64), String> {
         let started = Instant::now();
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
+            match try_acquire_atomic(&lock_path) {
+                Ok(()) => {
                     return Ok((Self { lock_path }, started.elapsed().as_secs_f64()));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let state = classify_existing_lock(&lock_path, SystemTime::now(), empty_grace);
+                    if state != ExistingLockState::Live
+                        && try_reclaim_stale_lock(&lock_path, empty_grace)
+                    {
+                        continue;
+                    }
                     if started.elapsed() >= timeout {
                         return Err(format!(
                             "timed out waiting for lock {}",
@@ -8601,7 +8746,7 @@ jobs:
         );
 
         let dir = TempDir::new("cov-report");
-        let existing_lock = dir.write("held.lock", "999\n");
+        let existing_lock = dir.write("held.lock", &format!("{}\n", std::process::id()));
         assert!(FileLockGuard::acquire(existing_lock, Duration::from_millis(30)).is_err());
         assert!(
             FileLockGuard::acquire(dir.path().join("no_dir/a.lock"), Duration::from_millis(10))
@@ -8722,7 +8867,10 @@ jobs:
         );
 
         let locked_dir = TempDir::new("cov-rep-locked");
-        locked_dir.write(".ratchet/reports/r-1of1.lock", "123\n");
+        locked_dir.write(
+            ".ratchet/reports/r-1of1.lock",
+            &format!("{}\n", std::process::id()),
+        );
         let timed_out = run_shared_report_with(
             &ReportOptions {
                 root: locked_dir.path().to_path_buf(),
@@ -10197,5 +10345,187 @@ if sys.argv[2] == 'wait':
                 .iter()
                 .any(|p| p.contains("exited with code 7"))
         );
+    }
+
+    #[test]
+    fn run_ci_job_alone_writes_stamped_timing_report() {
+        let dir = TempDir::new("alone-report");
+        dir.write(
+            "justfile",
+            "tier1_gates := \"g1\"\ntier1_sharded := \"\"\ntier1_jobs := \"g1\"\n",
+        );
+        let rep_rel = PathBuf::from("alone-timing.jsonl");
+        let ok_res = run_ci_job(&CiRunJobOptions {
+            root: dir.path().to_path_buf(),
+            name: String::from("g1"),
+            deep: false,
+            runner: String::from("sh -c 'echo ok' --"),
+            jobs: None,
+            report: Some(rep_rel.clone()),
+        });
+        assert!(ok_res.is_ok_and(|o| o.exit_code == 0));
+
+        let fail_res = run_ci_job(&CiRunJobOptions {
+            root: dir.path().to_path_buf(),
+            name: String::from("g1"),
+            deep: false,
+            runner: String::from("sh -c 'exit 4' --"),
+            jobs: None,
+            report: Some(rep_rel.clone()),
+        });
+        assert!(fail_res.is_ok_and(|o| o.exit_code == 4));
+
+        let raw = fs::read_to_string(dir.path().join(&rep_rel)).unwrap_or_default();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let first = parse_json(lines[0]).ok();
+        assert_eq!(
+            first
+                .as_ref()
+                .and_then(|v| v.get("key"))
+                .and_then(JsonValue::as_str),
+            Some("g1")
+        );
+        assert_eq!(
+            first
+                .as_ref()
+                .and_then(|v| v.get("exit"))
+                .and_then(JsonValue::as_i64),
+            Some(0)
+        );
+        assert_eq!(
+            first
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("green")
+        );
+        assert!(
+            first
+                .as_ref()
+                .and_then(|v| v.get("at"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| !s.is_empty())
+        );
+        let second = parse_json(lines[1]).ok();
+        assert_eq!(
+            second
+                .as_ref()
+                .and_then(|v| v.get("exit"))
+                .and_then(JsonValue::as_i64),
+            Some(4)
+        );
+        assert_eq!(
+            second
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("failed")
+        );
+    }
+
+    #[test]
+    fn file_lock_reclaims_stale_locks_and_respects_live_and_grace() {
+        let dir = TempDir::new("lock-reclaim");
+        let my_pid = std::process::id();
+        assert!(pid_is_alive(my_pid));
+        assert!(!pid_is_alive(0));
+
+        let mut child = Command::new("true").spawn().ok();
+        let dead_pid = child.as_mut().map_or(0, |c| {
+            let id = c.id();
+            let _ = c.wait();
+            id
+        });
+        assert!(!pid_is_alive(dead_pid));
+
+        let dead_lock = dir.write("dead.lock", &format!("{dead_pid}\n"));
+        assert_eq!(
+            classify_existing_lock(&dead_lock, SystemTime::now(), Duration::from_secs(2)),
+            ExistingLockState::StaleDeadPid
+        );
+        let acquired = FileLockGuard::acquire(dead_lock.clone(), Duration::from_millis(200));
+        assert!(acquired.is_ok());
+        assert_eq!(
+            fs::read_to_string(&dead_lock).unwrap_or_default().trim(),
+            my_pid.to_string()
+        );
+        drop(acquired);
+        assert!(!dead_lock.exists());
+
+        let legacy_empty = dir.write("legacy.lock", "");
+        let future = SystemTime::now() + Duration::from_secs(5);
+        assert_eq!(
+            classify_existing_lock(&legacy_empty, future, Duration::from_secs(2)),
+            ExistingLockState::StaleEmpty
+        );
+        let reclaimed = FileLockGuard::acquire_with_stale_grace(
+            legacy_empty.clone(),
+            Duration::from_millis(200),
+            Duration::ZERO,
+        );
+        assert!(reclaimed.is_ok());
+        assert_eq!(
+            fs::read_to_string(&legacy_empty).unwrap_or_default().trim(),
+            my_pid.to_string()
+        );
+        drop(reclaimed);
+
+        let fresh_empty = dir.write("fresh.lock", "");
+        assert_eq!(
+            classify_existing_lock(&fresh_empty, SystemTime::now(), Duration::from_secs(60)),
+            ExistingLockState::Live
+        );
+        assert!(
+            FileLockGuard::acquire_with_stale_grace(
+                fresh_empty,
+                Duration::from_millis(40),
+                Duration::from_secs(60),
+            )
+            .is_err()
+        );
+
+        let live_lock = dir.write("live.lock", &format!("{my_pid}\n"));
+        assert_eq!(
+            classify_existing_lock(&live_lock, SystemTime::now(), Duration::ZERO),
+            ExistingLockState::Live
+        );
+        assert!(!try_reclaim_stale_lock(&live_lock, Duration::ZERO));
+        assert!(live_lock.exists());
+        assert!(
+            FileLockGuard::acquire_with_stale_grace(
+                live_lock,
+                Duration::from_millis(40),
+                Duration::ZERO,
+            )
+            .is_err()
+        );
+
+        let garbage = dir.write("garbage.lock", "not-a-pid\n");
+        assert_eq!(
+            classify_existing_lock(&garbage, SystemTime::now(), Duration::ZERO),
+            ExistingLockState::Live
+        );
+        assert_eq!(
+            classify_existing_lock(
+                &dir.path().join("missing.lock"),
+                SystemTime::now(),
+                Duration::ZERO
+            ),
+            ExistingLockState::Live
+        );
+        assert_eq!(
+            classify_existing_lock(dir.path(), SystemTime::now(), Duration::ZERO),
+            ExistingLockState::Live
+        );
+
+        let contended = dir.write("contended.lock", "0\n");
+        let reclaim_file = sibling_lock_path(&contended, ".reclaim");
+        let _ = fs::write(&reclaim_file, "");
+        assert!(!try_reclaim_stale_lock(&contended, Duration::from_secs(60)));
+        assert!(contended.exists());
+        assert!(try_reclaim_stale_lock(&contended, Duration::ZERO));
+        assert!(!contended.exists());
+        assert!(!reclaim_file.exists());
     }
 }
