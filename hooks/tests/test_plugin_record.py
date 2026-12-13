@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import shlex
@@ -36,7 +37,7 @@ def clean_path(root: Path, extra: str | None = None) -> str:
     just_link_dir = root.parent / ".just-bin"
     just_link_dir.mkdir(parents=True, exist_ok=True)
     link = just_link_dir / "just"
-    if not link.exists():
+    with contextlib.suppress(FileExistsError):
         link.symlink_to(needs_just())
     base = [p for p in ("/usr/bin", "/bin") if Path(p).is_dir()]
     parts: list[str] = []

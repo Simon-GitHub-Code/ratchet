@@ -7532,6 +7532,19 @@ top: true
                     true
                 })
             );
+            assert!(
+                spawn_boot_service(
+                    "trap '' TERM; sleep 10",
+                    dir.path(),
+                    &BTreeMap::new(),
+                    &dir.path().join("sigkill-loop.log"),
+                )
+                .is_ok_and(|mut guard| {
+                    thread::sleep(Duration::from_millis(50));
+                    guard.stop_group_with_grace(Duration::from_millis(40));
+                    true
+                })
+            );
         }
     }
 

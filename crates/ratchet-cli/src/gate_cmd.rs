@@ -685,6 +685,69 @@ fn run_hooks_install_cmd(
     emit_outcome(&run_hooks_install(&root, force), json_mode, stdout)
 }
 
+fn run_comments_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("comments", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut opts = DiffGateOptions::default();
+    let mut json_mode = false;
+    let mut list_files = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = take_val(args, i, "--root", "comments", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = take_val(args, i, "--base", "comments", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.base = Some(val.to_owned());
+                i += 2;
+            }
+            "--staged" => {
+                opts.staged = true;
+                i += 1;
+            }
+            "--changed" => {
+                i += 1;
+            }
+            "--files" => {
+                list_files = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet gate comments: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    if list_files {
+        for path in ratchet_core::triggers::list_tracked_files(&root) {
+            let _ = write!(stdout, "{path}\0");
+        }
+        return ExitCode::Ok;
+    }
+    emit_outcome(&run_comments(&root, &opts), json_mode, stdout)
+}
+
 #[must_use]
 pub fn run_gate_command(
     args: &[&str],
@@ -738,9 +801,7 @@ pub fn run_gate_command(
             run_hooks_installed,
         ),
         ["hooks-install", rest @ ..] => run_hooks_install_cmd(rest, cwd, stdout, stderr),
-        ["comments", rest @ ..] => {
-            run_diff_gate_cmd("comments", rest, cwd, stdout, stderr, run_comments)
-        }
+        ["comments", rest @ ..] => run_comments_cmd(rest, cwd, stdout, stderr),
         [other, ..] => {
             let _ = writeln!(
                 stderr,
@@ -1038,7 +1099,7 @@ mod tests {
     #[test]
     fn gate_cli_reports_usage_and_write_errors() {
         let dir = temp_repo("usage");
-        let usage_cases: [&[&str]; 39] = [
+        let usage_cases: [&[&str]; 42] = [
             &["commits", "--root"],
             &["commits", "--base"],
             &["commits", "--message-file"],
@@ -1078,10 +1139,30 @@ mod tests {
             &["settings", "--bad"],
             &["hooks-install", "--root"],
             &["hooks-install", "--bad"],
+            &["comments", "--root"],
+            &["comments", "--base"],
+            &["comments", "--bad"],
         ];
         for case in usage_cases {
             assert_eq!(invoke(case, &dir).0, ExitCode::Usage, "case {case:?}");
         }
+        let _ = fs::write(dir.join("tracked.rs"), "fn f() {}\n");
+        assert_eq!(
+            invoke(
+                &["comments", "--files", "--root", &dir.to_string_lossy()],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &["comments", "--changed", "--root", &dir.to_string_lossy()],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
 
         let mut broken = BrokenWriter;
         let _ = broken.flush();

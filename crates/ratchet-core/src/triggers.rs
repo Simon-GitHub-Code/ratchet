@@ -1528,6 +1528,164 @@ pub fn scan_repo_triggers(root: &Path) -> TriggersReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedArchitectureReview {
+    pub question: String,
+    pub trigger: String,
+    pub name: String,
+    pub count: usize,
+    pub reopens: String,
+}
+
+const REVIEW_QUESTION: &str = "architecture reviewed when its shape changes";
+
+fn is_iso_date(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn section_has_content(text: &str, heading: &str) -> bool {
+    extract_markdown_section(text, heading).is_some_and(|s| !s.trim().is_empty())
+}
+
+fn count_option_bullets(section: &str) -> usize {
+    section
+        .lines()
+        .filter(|line| {
+            if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                return rest.chars().next().is_some_and(|c| !c.is_whitespace());
+            }
+            let digits_end = line.bytes().take_while(u8::is_ascii_digit).count();
+            digits_end > 0
+                && line[digits_end..]
+                    .strip_prefix(". ")
+                    .is_some_and(|r| r.chars().next().is_some_and(|c| !c.is_whitespace()))
+        })
+        .count()
+}
+
+fn settled_review_keys(root: &Path, tracked: &[String]) -> BTreeSet<String> {
+    let mut settled = BTreeSet::new();
+    for path in tracked {
+        if !path.starts_with("docs/adr/")
+            || !Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        let Some(review_line) = text
+            .lines()
+            .find_map(|l| l.strip_prefix("- Architecture review:"))
+        else {
+            continue;
+        };
+        let outcome = text
+            .lines()
+            .find_map(|l| l.strip_prefix("- Outcome:"))
+            .map(unwrap_cell);
+        let decided_ok = text
+            .lines()
+            .find_map(|l| l.strip_prefix("- Decided:"))
+            .is_some_and(|d| is_iso_date(d.trim()));
+        let valid_outcome = matches!(outcome.as_deref(), Some("holds" | "changes"));
+        let options_ok = outcome.as_deref() != Some("changes")
+            || extract_markdown_section(&text, "## Considered options")
+                .is_some_and(|s| count_option_bullets(&s) >= 2);
+        if valid_outcome
+            && decided_ok
+            && section_has_content(&text, "## Decision")
+            && section_has_content(&text, "## Refutation criterion")
+            && options_ok
+        {
+            for key in review_line.split(',').map(unwrap_cell) {
+                if !key.is_empty() {
+                    settled.insert(key);
+                }
+            }
+        }
+    }
+    settled
+}
+
+#[must_use]
+pub fn scan_owed_reviews(root: &Path) -> Vec<OwedArchitectureReview> {
+    let binding_text = fs::read_to_string(root.join(BINDING_REL)).unwrap_or_default();
+    let gate_rows = parse_binding_gate_rows(&binding_text);
+    let bound = gate_rows
+        .iter()
+        .any(|row| row.question == REVIEW_QUESTION && row.is_shipped());
+    if !bound {
+        return Vec::new();
+    }
+    let (kinds, _) = parse_triggers_table(&binding_text);
+    let tracked = list_tracked_files(root);
+    let matches = scan_kinds(root, &kinds, &tracked);
+    let counts: BTreeMap<&str, usize> =
+        matches.iter().map(|m| (m.name.as_str(), m.count)).collect();
+    let life_events = parse_life_events(&binding_text);
+    let settled = settled_review_keys(root, &tracked);
+    let reopening = crate::application_types::load_catalogue().architecture;
+    let mut owed = Vec::new();
+    for (key, reopens) in reopening {
+        if settled.contains(&key) {
+            continue;
+        }
+        if let Some(kind_name) = key.strip_prefix("code:") {
+            let count = counts.get(kind_name).copied().unwrap_or(0);
+            if count > 0 {
+                let name = kind_name.to_owned();
+                owed.push(OwedArchitectureReview {
+                    question: String::from("architecture review"),
+                    trigger: key,
+                    name,
+                    count,
+                    reopens,
+                });
+            }
+        } else if let Some(event_name) = key.strip_prefix("life:")
+            && life_events.contains(event_name)
+        {
+            let name = event_name.to_owned();
+            owed.push(OwedArchitectureReview {
+                question: String::from("architecture review"),
+                trigger: key,
+                name,
+                count: 0,
+                reopens,
+            });
+        }
+    }
+    owed
+}
+
+#[must_use]
+pub fn format_owed_reviews_json(reviews: &[OwedArchitectureReview]) -> String {
+    JsonValue::Array(
+        reviews
+            .iter()
+            .map(|r| {
+                JsonValue::Object(vec![
+                    (String::from("question"), JsonValue::Str(r.question.clone())),
+                    (String::from("trigger"), JsonValue::Str(r.trigger.clone())),
+                    (String::from("name"), JsonValue::Str(r.name.clone())),
+                    (String::from("count"), JsonValue::U64(r.count as u64)),
+                    (String::from("reopens"), JsonValue::Str(r.reopens.clone())),
+                ])
+            })
+            .collect(),
+    )
+    .to_json()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1866,6 +2024,82 @@ ignored
         assert!(git_files.contains(&String::from("Dockerfile")));
         let missing_files = super::list_tracked_files(&dir.join("does-not-exist"));
         assert_eq!(missing_files.len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_owed_architecture_reviews_and_respects_settled_adrs() {
+        let dir = temp_dir("reviews");
+        assert_eq!(super::scan_owed_reviews(&dir).len(), 0);
+
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::create_dir_all(dir.join("docs/adr"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(dir.join("src/server.rs"), "TcpListener::bind();\n");
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n",
+                "- Life events: `deployed`, `irreplaceable-data`\n\n",
+                "## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| architecture reviewed when its shape changes | `ratchet` plugin `ratchet triggers` | 1 | Triggers | `just triggers` |\n\n",
+                "## Triggers\n\n",
+                "| Kind | Paths | Pattern |\n",
+                "| --- | --- | --- |\n",
+                "| listener | `src/**/*.rs` | `TcpListener::bind` |\n",
+            ),
+        );
+        // Unrelated ADR (no review line) and valid ADR settling life:deployed and code:listener?
+        // First settle only life:deployed (with Outcome: changes + 2 options) and leave listener + irreplaceable-data owed.
+        let _ = fs::write(dir.join("docs/adr/0001-plain.md"), "# Plain ADR\n");
+        let _ = fs::write(
+            dir.join("docs/adr/0002-deployed.md"),
+            concat!(
+                "# ADR 0002\n",
+                "- Architecture review: `life:deployed`, , \n",
+                "- Outcome: changes\n",
+                "- Decided: 2026-01-01\n\n",
+                "## Considered options\n",
+                "1. First option\n",
+                "- Second option\n\n",
+                "## Decision\nWe chose option 1.\n\n",
+                "## Refutation criterion\nBreaks under load.\n",
+            ),
+        );
+        // Also an invalid ADR (missing options for changes) that must NOT settle life:irreplaceable-data
+        let _ = fs::write(
+            dir.join("docs/adr/0003-incomplete.md"),
+            concat!(
+                "# ADR 0003\n",
+                "- Architecture review: `life:irreplaceable-data`\n",
+                "- Outcome: changes\n",
+                "- Decided: 2026-01-01\n\n",
+                "## Considered options\n- Only one\n\n",
+                "## Decision\nX\n\n",
+                "## Refutation criterion\nY\n",
+            ),
+        );
+        let owed = super::scan_owed_reviews(&dir);
+        assert!(
+            owed.iter()
+                .any(|r| r.trigger == "code:listener" && r.count == 1)
+        );
+        assert!(
+            owed.iter()
+                .any(|r| r.trigger == "life:irreplaceable-data" && r.count == 0)
+        );
+        assert!(!owed.iter().any(|r| r.trigger == "life:deployed"));
+        let json = super::format_owed_reviews_json(&owed);
+        assert!(parse_json(&json).is_ok());
+        assert!(json.contains("\"reopens\""));
+
+        // Non-existent file in tracked list skips cleanly
+        let settled_missing =
+            super::settled_review_keys(&dir, &[String::from("docs/adr/missing.md")]);
+        assert!(settled_missing.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

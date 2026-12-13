@@ -17,29 +17,9 @@ use ratchet_core::quality_ops::{
     holdout_status, holdout_unlock, holdout_verify, load_bundle_budget_config,
     load_mutation_weights, parse_budget_spec, parse_load_target, parse_shard_spec,
     parse_weight_spec, parser_fuzz_corpus, render_loop_breaker_text,
-    render_tripwire_evaluations_text, run_changed_tests, run_load_smoke, run_mutation_plan,
-    run_parser_fuzz, run_test_stability, verify_oracle,
+    render_tripwire_evaluations_text, resolve_load_smoke_targets, run_changed_tests,
+    run_load_smoke, run_mutation_plan, run_parser_fuzz, run_test_stability, verify_oracle,
 };
-
-const QUALITY_HELP: &str = "\
-Usage: ratchet quality <subcommand> [args...]
-
-Subcommands:
-  coverage-groups --report <path> [--write] [--check-unrecorded] [--only <g>] [--ignore <g>] [--root <d>] [--json]
-  mutation-plan [--shard <k/n>] [--input <p>] [--glob <g>] [--exclude <g>] [--weights <p>] [--weight <t=c>] [--balance] [--format <lines|csv|diff>] [items...]
-  mutation-survivors [--register <p>] [--tool <n>] [--mutants <p>] [--only <t>] [--changed] [--ranges] [--base <r>] [--black-box-prefix <p>] [--min-black-box-kill-rate <f>] [--root <d>] [--json]
-  changed-tests [all] [--base <r>] [--include-tier1] [--root <d>] [--json]
-  test-counts [--head <n>] [--base-count <n>] [--report <p>] [--base <r>] [--write] [--root <d>] [--json]
-  test-stability [--runs <n>] [--seed <n>] [--changed] [--base <r>] [--root <d>] -- <command...>
-  junit-slice --report <p> [--match <pat>] [--allow-skipped|--no-skipped] [--check-skipped] [--allow-skipped-prefix <p>] [--allow-skipped-reason <r>] [--json]
-  high-assurance <check-error-envelope|check-wire-compat|check-ssrf|check-ssrf-target|check-bundle-budget> [args...]
-  anti-tautology <check|oracle-independence|verify-oracle> [args...]
-  test-tamper [--base <r>] [--head <r>] [--fail] [--root <d>] [--json]
-  holdout <lock|verify|status|unlock|context> [args...]
-  universe [--root <d>] [--json]
-  adr-tripwires [--run-commands] [--check-loop-breaker] [--gate <n>] [--root <d>] [--json]
-  load-smoke --url <spec> [--concurrency <n>] [--requests <n>] [--seconds <f>] [--min-requests <n>] [--timeout <f>] [--json]
-  parser-fuzz [--mode <parser|lister>] [--timeout <f>] [--extension <ext>] [--list-corpus] [--json] -- <command...>";
 
 struct ArgCursor<'a> {
     args: &'a [&'a str],
@@ -1331,23 +1311,57 @@ fn run_adr_tripwires_cmd(
     )
 }
 
+fn missing_until_stopped_env(
+    stopping: Option<&str>,
+    sending: Option<&str>,
+    hold_within: Option<&str>,
+) -> bool {
+    stopping.is_none()
+        || sending.is_none()
+        || hold_within.and_then(|v| v.parse::<f64>().ok()).is_none()
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_load_smoke_cmd(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
     let mut cur = ArgCursor::new(args, "load-smoke");
     let (
         mut targets,
+        mut ready_arg,
+        mut health_only,
+        mut until_stopped,
         mut concurrency,
         mut requests,
         mut seconds,
         mut min_requests,
         mut timeout,
         mut json,
-    ) = (Vec::new(), 8usize, None, 5.0f64, None, 5.0f64, false);
+    ) = (
+        Vec::new(),
+        None::<String>,
+        false,
+        false,
+        8usize,
+        None,
+        5.0f64,
+        None,
+        5.0f64,
+        false,
+    );
     while let Some(arg) = cur.next() {
         let res: Result<(), String> = match arg {
             "--url" => cur
                 .val("--url")
                 .and_then(parse_load_target)
                 .map(|t| targets.push(t)),
+            "--ready" => cur.val("--ready").map(|v| ready_arg = Some(v.to_owned())),
+            "--health-only" => {
+                health_only = true;
+                Ok(())
+            }
+            "--until-stopped" => {
+                until_stopped = true;
+                Ok(())
+            }
             "--concurrency" => cur
                 .parse_pos_usize("--concurrency")
                 .map(|n| concurrency = n),
@@ -1369,14 +1383,49 @@ fn run_load_smoke_cmd(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Wr
             return usage_err(stderr, &m);
         }
     }
-    if targets.is_empty() {
+    if until_stopped
+        && missing_until_stopped_env(
+            std::env::var("RATCHET_STOPPING").ok().as_deref(),
+            std::env::var("RATCHET_SENDING").ok().as_deref(),
+            std::env::var("RATCHET_HOLD_WITHIN").ok().as_deref(),
+        )
+    {
         return usage_err(
             stderr,
-            "ratchet quality load-smoke: at least one --url is required",
+            "ratchet quality load-smoke: --until-stopped needs RATCHET_STOPPING, RATCHET_SENDING and RATCHET_HOLD_WITHIN in seconds",
         );
     }
+    let ready_raw = ready_arg
+        .or_else(|| std::env::var("RATCHET_READY").ok())
+        .and_then(|v| (!v.trim().is_empty()).then_some(v));
+    let ready = match ready_raw {
+        Some(raw) => match parse_load_target(&raw) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                return usage_err(
+                    stderr,
+                    &format!("ratchet quality load-smoke: --ready: {err}"),
+                );
+            }
+        },
+        None => None,
+    };
+    let (resolved_targets, note) =
+        match resolve_load_smoke_targets(targets, ready.as_ref(), health_only) {
+            Ok(ok) => ok,
+            Err((true, msg)) => return usage_err(stderr, &msg),
+            Err((false, msg)) => {
+                let _ = writeln!(stdout, "load-smoke: red: {msg}");
+                return ExitCode::Error;
+            }
+        };
+    if let Some(msg) = note
+        && !json
+    {
+        let _ = writeln!(stdout, "{msg}");
+    }
     let rep = run_load_smoke(&LoadSmokeOptions {
-        targets,
+        targets: resolved_targets,
         concurrency,
         requests,
         seconds,
@@ -1495,8 +1544,8 @@ pub fn run_quality_command(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     match args {
-        [] | ["-h" | "--help" | "help"] => {
-            let _ = writeln!(stdout, "{QUALITY_HELP}");
+        [] => {
+            let _ = writeln!(stdout, "{}", crate::help::usage("quality"));
             ExitCode::Ok
         }
         ["coverage-groups", rest @ ..] => run_coverage_groups_cmd(rest, cwd, stdout, stderr),
@@ -1587,10 +1636,11 @@ mod tests {
         assert_eq!(c0, ExitCode::Ok);
         assert!(out0.contains("quality <subcommand>"));
 
-        let (c1, out1, _) = invoke(&cwd, &["quality", "--help"], "");
+        let (c1, out1, _) = invoke(&cwd, &["quality"], "");
         assert_eq!(c1, ExitCode::Ok);
-        assert!(out1.contains("coverage-groups"));
-        assert!(out1.contains("parser-fuzz"));
+        assert!(out1.starts_with("Usage: ratchet quality <subcommand>"));
+        assert!(out1.contains("\n  coverage-groups --report <path>"));
+        assert!(out1.contains("\n  parser-fuzz [--mode <parser|lister>]"));
 
         let (c2, _, _) = invoke(&cwd, &["quality", "unknown-cmd"], "");
         assert_eq!(c2, ExitCode::Usage);
@@ -2790,6 +2840,89 @@ mod tests {
             invoke(&cwd, &["quality", "parser-fuzz", "--bad"], "").0,
             ExitCode::Usage
         );
+
+        // load-smoke --health-only / --ready / --until-stopped branches
+        assert!(super::missing_until_stopped_env(None, None, None));
+        assert!(super::missing_until_stopped_env(Some("a"), None, None));
+        assert!(super::missing_until_stopped_env(
+            Some("a"),
+            Some("b"),
+            Some("bad")
+        ));
+        assert!(!super::missing_until_stopped_env(
+            Some("a"),
+            Some("b"),
+            Some("1.5")
+        ));
+        assert_eq!(
+            invoke(&cwd, &["quality", "load-smoke", "--health-only"], "").0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "load-smoke",
+                    "--ready",
+                    "not-a-url",
+                    "--health-only"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "load-smoke",
+                    "--url",
+                    "http://127.0.0.1:1/health",
+                    "--ready",
+                    "http://127.0.0.1:1/health",
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Error
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "load-smoke",
+                    "--until-stopped",
+                    "--url",
+                    "http://127.0.0.1:1/a"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Usage
+        );
+        let (ho_code, ho_out, _) = invoke(
+            &cwd,
+            &[
+                "quality",
+                "load-smoke",
+                "--ready",
+                "http://127.0.0.1:1/health",
+                "--health-only",
+                "--requests",
+                "1",
+                "--min-requests",
+                "0",
+                "--timeout",
+                "0.05",
+            ],
+            "",
+        );
+        assert_eq!(ho_code, ExitCode::Error);
+        assert!(ho_out.contains("load-smoke: health only:"));
 
         let _ = fs::remove_dir_all(&cwd);
         Ok(())

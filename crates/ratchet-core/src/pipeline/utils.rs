@@ -1245,6 +1245,9 @@ except urllib.error.HTTPError as e:
 
         let (term_code, _) = run_timed(&[String::from("sleep"), String::from("5")], 0.05, 1.0);
         assert_eq!(term_code, 124);
+        let (zero_grace_code, _) =
+            run_timed(&[String::from("sleep"), String::from("5")], 0.02, 0.0);
+        assert_eq!(zero_grace_code, 124);
         let (kcode, _) = run_timed(
             &[
                 String::from("sh"),
