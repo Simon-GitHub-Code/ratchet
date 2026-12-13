@@ -766,9 +766,7 @@ fn collect_stdin_texts(pipeline: &[&SimpleCommand], heredocs: &[String]) -> Vec<
     let mut texts = Vec::new();
     for cmd in pipeline {
         for &idx in &cmd.heredocs {
-            if let Some(body) = heredocs.get(idx) {
-                texts.push(body.clone());
-            }
+            texts.extend(heredocs.get(idx).cloned());
         }
         for hs in &cmd.herestrings {
             texts.push(hs.clone());
@@ -792,9 +790,7 @@ fn extract_find_exec_commands(args: &[String]) -> Vec<Vec<String>> {
             current = Some(Vec::new());
         } else if let Some(ref mut buf) = current {
             if matches!(arg.as_str(), ";" | "+") {
-                if let Some(finished) = current.take() {
-                    commands.push(finished);
-                }
+                commands.extend(current.take());
             } else {
                 buf.push(arg.clone());
             }
@@ -1588,6 +1584,30 @@ mod tests {
         );
         assert_eq!(deep_verdicts.len(), 0);
         assert_eq!(check_bash("echo $(git status)", &repo, &ctx).len(), 0);
+        assert!(
+            check_bash("echo x | tee quality/thresholds.toml", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "guard-path-default")
+        );
+        assert!(
+            check_bash("echo x | sponge quality/thresholds.toml", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "guard-path-default")
+        );
+        assert_eq!(check_bash("pre-commit run", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("pi list", &repo, &ctx).len(), 0);
+        assert_eq!(
+            check_bash("python3 -c 'Path(\"\").write_text(\"x\")'", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("python3 -c 'os.remove(\"unclosed'", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("env -i git status", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("sh -c", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("python3 -c", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("echo hi )", &repo, &ctx).len(), 0);
 
         let _ = fs::remove_dir_all(&base);
     }

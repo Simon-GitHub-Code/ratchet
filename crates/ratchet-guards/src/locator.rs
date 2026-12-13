@@ -225,10 +225,6 @@ fn walk_glob_segments(base: &Path, first: &str, rest: &[String], out: &mut Vec<P
 
 #[must_use]
 pub fn expand_globs(path: &Path) -> Vec<PathBuf> {
-    let raw = path.to_string_lossy();
-    if !has_glob_meta(&raw) {
-        return vec![path.to_path_buf()];
-    }
     let mut base = PathBuf::new();
     let mut rest: Vec<String> = Vec::new();
     let mut seen_glob = false;
@@ -789,6 +785,17 @@ mod tests {
         let _ = fs::write(repo.join("quality/sub/deep.toml"), "x = 1\n");
         let deep_glob = expand_globs(&repo.join("q*/sub/*.toml"));
         assert_eq!(deep_glob.len(), 1);
+        assert_eq!(
+            expand_globs(&repo.join("q*/thresholds.toml/*.toml")),
+            vec![repo.join("q*/thresholds.toml/*.toml")]
+        );
+        assert_eq!(
+            expand_globs(&repo.join("q*/missing.toml")),
+            vec![repo.join("q*/missing.toml")]
+        );
+        let mixed_glob = expand_globs(&repo.join("quality/*/*.toml"));
+        assert_eq!(mixed_glob.len(), 1);
+        assert!(mixed_glob[0].ends_with("quality/sub/deep.toml"));
         assert_eq!(
             expand_globs(Path::new("/tmp/no-such-glob-root-xyz/*.toml")).len(),
             1

@@ -1028,6 +1028,9 @@ mod tests {
             format!("{pure_cyr_base}\n**\u{0410}\u{041E}**:\nPure Cyrillic lookalike.\n");
         assert!(check_additions("GLOSSARY.md", &pure_cyr_before, Some(&bad_lookalike)).is_err());
 
+        let ok_num = format!("{base_glossary}\n**Order-2**:\nAn order.\n");
+        assert!(check_additions("GLOSSARY.md", &before_g, Some(&ok_num)).is_ok());
+
         let bad_avoid_conflict = format!("{base_glossary}\n**Customer**:\nSneaky conflict.\n");
         assert!(check_additions("GLOSSARY.md", &before_g, Some(&bad_avoid_conflict)).is_err());
 
@@ -1159,7 +1162,7 @@ mod tests {
         let ticket = base.join(".scratch/feat-a/issues/001.md");
         assert!(is_local_ticket_path(&ticket));
         assert!(
-            extract_ticket_statuses("Other line\nStatus: agent-ready\nStatus plain\n")
+            extract_ticket_statuses("Other line\nStatus: agent-ready\nStatus plain\nStatus: ``\n")
                 .contains("agent-ready")
         );
         assert!(

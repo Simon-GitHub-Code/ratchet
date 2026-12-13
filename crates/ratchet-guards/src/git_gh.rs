@@ -1092,6 +1092,7 @@ pub fn check_gh_command(
     verdicts: &mut Vec<Verdict>,
 ) {
     let mut operands: Vec<&str> = Vec::new();
+    let mut first_operand_next: usize = 0;
     let mut applied_labels: Vec<String> = Vec::new();
     let mut title: Option<String> = None;
     let mut has_repo_or_force = false;
@@ -1138,14 +1139,15 @@ pub fn check_gh_command(
                 }
             }
         } else if !w.starts_with('-') {
+            if operands.is_empty() {
+                first_operand_next = i;
+            }
             operands.push(w);
         }
     }
     let group = operands.first().copied().unwrap_or("");
     if group == "api" {
-        if let Some(pos) = words.iter().position(|w| w == "api") {
-            check_gh_api(&words[pos + 1..], cwd, ctx, verdicts);
-        }
+        check_gh_api(&words[first_operand_next..], cwd, ctx, verdicts);
         return;
     }
     let action = operands.get(1).copied().unwrap_or("");
@@ -1615,6 +1617,92 @@ mod tests {
         );
         assert_eq!(
             check_bash("gh pr create --title 'bad.'", &base, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("git diff --stat=80 HEAD", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git diff --output", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git archive -o", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git reset -p HEAD", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git reset -q HEAD", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("git merge --no-ff feat/x", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git rebase -i main", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("switch"),
+                String::from("-c"),
+            ]),
+            None
+        );
+        assert_eq!(
+            extract_git_switch_branch(&[
+                String::from("git"),
+                String::from("switch"),
+                String::from("--quiet"),
+                String::from("feat/x"),
+            ]),
+            Some(String::from("feat/x"))
+        );
+        assert_eq!(check_bash("git -C", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git -c", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("git -c user.name=Test status", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git read-tree HEAD", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("git branch -d feat/other", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "git update-ref refs/heads/feat/other HEAD",
+                &repo,
+                &feat_ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash("git symbolic-ref HEAD", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("git fetch origin feat/other", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git rebase main", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git remote -v", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("git reflog show", &repo, &feat_ctx).len(), 0);
+        assert_eq!(check_bash("gh api -X", &repo, &feat_ctx).len(), 0);
+        assert_eq!(
+            check_bash("gh api repos/o/r/issues --field=title=hi", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh api --paginate repos/o/r/issues", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh pr create --title", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh issue edit 1 -l 'bug, ,'", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh issue edit 1 --label=bug,,", &repo, &feat_ctx).len(),
+            0
+        );
+        assert_eq!(
+            check_bash("gh release create v1.0.0", &repo, &feat_ctx).len(),
             0
         );
 

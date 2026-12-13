@@ -225,9 +225,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
                 if !item.quoted {
                     scan_unquoted_heredoc_nested(&body, &mut nested, &mut unclosed);
                 }
-                if let Some(slot) = heredocs.get_mut(item.index) {
-                    *slot = body;
-                }
+                heredocs[item.index] = body;
             }
             continue;
         }
@@ -601,6 +599,10 @@ mod tests {
 
         let esc_hd = parse_shell("cat << \\END\nbody\nEND");
         assert_eq!(esc_hd.heredocs, vec!["body"]);
+
+        assert_eq!(parse_shell("cat << 'EOF").heredocs.len(), 1);
+        assert_eq!(parse_shell("cat << \"EOF").heredocs.len(), 1);
+        assert_eq!(parse_shell("cat << ''\n").heredocs.len(), 0);
 
         let pipe_err = parse_shell("echo a |& bash");
         assert!(pipe_err.commands[0].piped);

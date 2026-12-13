@@ -1510,7 +1510,25 @@ mod tests {
         };
         let pr_view_bad = |_prog: &str, _args: &[&str], _cwd: &Path| Some(String::from("{bad"));
         let pr_view_none = |_prog: &str, _args: &[&str], _cwd: &Path| None;
+        let pr_ready_42_no_repo = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("Bash")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("command"),
+                    JsonValue::Str(String::from("gh pr ready 42")),
+                )]),
+            ),
+            (
+                String::from("session_id"),
+                JsonValue::Str(String::from("s-pr42-local")),
+            ),
+        ]);
         handle_post_tool_with(&pr_ready_42, &repo, 4001, &pr_view_ok);
+        handle_post_tool_with(&pr_ready_42_no_repo, &repo, 4001, &pr_view_ok);
         handle_post_tool_with(&pr_ready_42, &repo, 4002, &pr_view_bad);
         handle_post_tool_with(&pr_ready_42, &repo, 4003, &pr_view_none);
 
