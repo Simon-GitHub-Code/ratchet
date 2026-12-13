@@ -5009,6 +5009,8 @@ fn obtain_shared_report(
     run_status
 }
 
+const DEFAULT_REPORT_LOCK_TIMEOUT_SECS: u64 = 900;
+
 #[must_use]
 pub fn run_shared_report(opts: &ReportOptions) -> ReportOutcome {
     let run_id = env::var(RUN_ENV).unwrap_or_default();
@@ -5016,7 +5018,7 @@ pub fn run_shared_report(opts: &ReportOptions) -> ReportOutcome {
     let lock_wait = env::var(LOCK_WAIT_ENV).ok();
     run_shared_report_with(
         opts,
-        Duration::from_secs(300),
+        Duration::from_secs(DEFAULT_REPORT_LOCK_TIMEOUT_SECS),
         &run_id,
         reuse_disabled,
         lock_wait.as_deref(),
@@ -10857,5 +10859,6 @@ if sys.argv[2] == 'wait':
             Vec::<String>::new()
         );
         let _ = check_loopback_only(std::process::id(), "http://127.0.0.1:1/", &[], true);
+        assert_eq!(DEFAULT_REPORT_LOCK_TIMEOUT_SECS, 900);
     }
 }

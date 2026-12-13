@@ -385,14 +385,36 @@ fn is_adopted_repo(dir: &Path) -> bool {
         || dir.join("guards/manifest.toml").is_file()
 }
 
-fn should_skip_dir(name: &str) -> bool {
-    matches!(
+fn should_skip_dir(path: &Path) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(
         name,
-        ".git" | "node_modules" | "target" | ".venv" | "__pycache__" | ".ratchet"
-    )
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".venv"
+            | "__pycache__"
+            | ".ratchet"
+            | ".grok"
+            | ".claude"
+            | ".gemini"
+            | ".codex"
+            | "installed-plugins"
+    ) {
+        return true;
+    }
+    name == "cache"
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            == Some("plugins")
 }
 
 fn walk_for_repos(dir: &Path, depth: usize, found: &mut BTreeSet<PathBuf>) {
+    if should_skip_dir(dir) {
+        return;
+    }
     if is_adopted_repo(dir) {
         found.insert(dir.to_path_buf());
         return;
@@ -408,10 +430,6 @@ fn walk_for_repos(dir: &Path, depth: usize, found: &mut BTreeSet<PathBuf>) {
             .collect();
         children.sort();
         for child in children {
-            let name = child.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if should_skip_dir(name) {
-                continue;
-            }
             walk_for_repos(&child, depth + 1, found);
         }
     }
@@ -1361,6 +1379,42 @@ mod tests {
         assert_eq!(merged_status.recent_failed_gates, Vec::<String>::new());
         assert!(merged_status.healthy);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excludes_plugin_install_caches_from_discovery() {
+        let dir = temp_dir("plugin-caches");
+        for excluded in [
+            ".grok/installed-plugins/ratchet-65a6d567",
+            ".claude/plugins/cache/ratchet",
+            ".gemini/config/plugins/ratchet",
+            ".codex/plugins/ratchet",
+            ".ratchet/versions/1.0.8",
+            "installed-plugins/ratchet-abc",
+            "plugins/cache/ratchet-xyz",
+        ] {
+            let repo = dir.join(excluded);
+            let _ = fs::create_dir_all(&repo);
+            let _ = fs::write(
+                repo.join("ratchet.toml"),
+                "[project]\nname = \"plugin-copy\"\nschema_version = 1\n",
+            );
+        }
+        for included in ["src/real-app", "data/cache/cached-app"] {
+            let repo = dir.join(included);
+            let _ = fs::create_dir_all(&repo);
+            let _ = fs::write(
+                repo.join("ratchet.toml"),
+                "[project]\nname = \"real\"\nschema_version = 1\n",
+            );
+        }
+
+        let found = discover_repos(std::slice::from_ref(&dir));
+        assert_eq!(
+            found,
+            vec![dir.join("data/cache/cached-app"), dir.join("src/real-app")]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

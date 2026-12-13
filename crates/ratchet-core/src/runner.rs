@@ -661,6 +661,12 @@ pub struct BiteSpec {
     pub fault: BiteFault,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BitesConfig {
+    pub setup: Vec<String>,
+    pub bites: Vec<BiteSpec>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BiteOutcome {
     pub gate: String,
@@ -749,17 +755,38 @@ fn io_err(err: std::io::Error) -> String {
     err.to_string()
 }
 
+fn parse_bite_setup(parsed: &BTreeMap<String, TomlValue>) -> Result<Vec<String>, String> {
+    let Some(val) = parsed.get("setup") else {
+        return Ok(Vec::new());
+    };
+    let Some(cmds) = val.as_string_list() else {
+        return Err(String::from(
+            "quality/bites.toml: setup must be an array of non-empty strings",
+        ));
+    };
+    if cmds.iter().any(|cmd| cmd.trim().is_empty()) {
+        return Err(String::from(
+            "quality/bites.toml: setup must be an array of non-empty strings",
+        ));
+    }
+    Ok(cmds)
+}
+
 #[allow(clippy::missing_errors_doc)]
-pub fn load_bites(root: &Path) -> Result<Vec<BiteSpec>, String> {
+pub fn load_bites_config(root: &Path) -> Result<BitesConfig, String> {
     let path = root.join("quality/bites.toml");
     if !path.is_file() {
-        return Ok(Vec::new());
+        return Ok(BitesConfig::default());
     }
     let text = fs::read_to_string(&path).map_err(io_err)?;
     let parsed = parse_toml(&text).map_err(|e| format!("quality/bites.toml: {e}"))?;
+    let setup = parse_bite_setup(&parsed)?;
     let mut specs = Vec::new();
     let Some(items) = parsed.get("bite").and_then(TomlValue::as_array) else {
-        return Ok(specs);
+        return Ok(BitesConfig {
+            setup,
+            bites: specs,
+        });
     };
     for item in items {
         let Some(tbl) = item.as_table() else {
@@ -819,7 +846,15 @@ pub fn load_bites(root: &Path) -> Result<Vec<BiteSpec>, String> {
             fault,
         });
     }
-    Ok(specs)
+    Ok(BitesConfig {
+        setup,
+        bites: specs,
+    })
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn load_bites(root: &Path) -> Result<Vec<BiteSpec>, String> {
+    load_bites_config(root).map(|cfg| cfg.bites)
 }
 
 fn posix_shell_quote(value: &str) -> String {
@@ -1053,7 +1088,6 @@ fn isolate_site_packages(
             }
         } else if ft.is_some_and(|t| t.is_dir())
             && file_name.to_string_lossy().ends_with(".dist-info")
-            && from.join("direct_url.json").is_file()
         {
             let _ = copy_tree(&from, &to);
             rewrite_repo_paths_in_file(
@@ -1271,7 +1305,7 @@ fn init_sandbox_git(sandbox: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn prepare_bite_sandbox(root: &Path, sandbox: &Path, bite: &BiteSpec) -> Result<(), String> {
+fn create_bite_sandbox(root: &Path, sandbox: &Path) -> Result<(), String> {
     if root.join(".git").exists() {
         if git_has_head_commit(root) {
             clone_sandbox_git(root, sandbox)?;
@@ -1283,6 +1317,31 @@ fn prepare_bite_sandbox(root: &Path, sandbox: &Path, bite: &BiteSpec) -> Result<
         copy_tree(root, sandbox)?;
     }
     link_sandbox_env_dirs(root, sandbox);
+    Ok(())
+}
+
+fn run_bite_setup(
+    root: &Path,
+    sandbox: &Path,
+    setup: &[String],
+    executor: &dyn CommandExecutor,
+) -> Result<(), String> {
+    for setup_cmd in setup {
+        let shell_cmd = build_bite_shell_command(root, setup_cmd, &[]);
+        let res = executor.run_shell(&shell_cmd, sandbox);
+        if res.exit_code != 0 {
+            let combined = format!("{}\n{}", res.stdout, res.stderr);
+            let tail = format_bite_output_tail(&combined);
+            return Err(format!(
+                "setup command '{setup_cmd}' failed with exit code {}{tail}",
+                res.exit_code
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn plant_bite_fault(sandbox: &Path, bite: &BiteSpec) -> Result<(), String> {
     apply_fault(sandbox, &bite.fault)?;
     if (bite.stage || bite.commit) && sandbox.join(".git").exists() {
         run_sandbox_git(sandbox, &["add", "-A"])?;
@@ -1711,14 +1770,16 @@ fn execute_single_bite(
     idx: usize,
     bite: &BiteSpec,
     gate: Option<&GateConfig>,
+    setup: &[String],
     root: &Path,
     check_plantable: bool,
     executor: &dyn CommandExecutor,
 ) -> BiteRunRecord {
     let sandbox = make_temp_sandbox(&format!("{idx}"));
-    let setup = prepare_bite_sandbox(root, &sandbox, bite);
     let (outcome, dur_ms, exit_code) = if check_plantable {
-        match setup {
+        let prep =
+            create_bite_sandbox(root, &sandbox).and_then(|()| plant_bite_fault(&sandbox, bite));
+        match prep {
             Ok(()) => (
                 BiteOutcome {
                     gate: bite.gate.clone(),
@@ -1743,7 +1804,10 @@ fn execute_single_bite(
             ),
         }
     } else if let Some(gate) = gate {
-        if let Err(err) = setup {
+        let prep = create_bite_sandbox(root, &sandbox)
+            .and_then(|()| run_bite_setup(root, &sandbox, setup, executor))
+            .and_then(|()| plant_bite_fault(&sandbox, bite));
+        if let Err(err) = prep {
             (
                 BiteOutcome {
                     gate: bite.gate.clone(),
@@ -1807,7 +1871,9 @@ pub fn run_bites_with_options(
     opts: &BiteOptions,
     executor: &dyn CommandExecutor,
 ) -> Result<BiteReport, String> {
-    let bites = load_bites(root)?;
+    let bites_cfg = load_bites_config(root)?;
+    let setup = bites_cfg.setup;
+    let bites = bites_cfg.bites;
     let pr_gates: BTreeSet<&str> = config
         .gates
         .iter()
@@ -1873,6 +1939,7 @@ pub fn run_bites_with_options(
                 let tx_w = tx.clone();
                 let items_ref = &parallel_items;
                 let gate_map_ref = &gate_map;
+                let setup_ref = &setup;
                 let next_ref = &next_idx;
                 s.spawn(move || {
                     let sys = SystemExecutor;
@@ -1882,8 +1949,15 @@ pub fn run_bites_with_options(
                             break;
                         };
                         let gate = gate_map_ref.get(bite.gate.as_str()).copied();
-                        let rec =
-                            execute_single_bite(idx, bite, gate, root, opts.check_plantable, &sys);
+                        let rec = execute_single_bite(
+                            idx,
+                            bite,
+                            gate,
+                            setup_ref,
+                            root,
+                            opts.check_plantable,
+                            &sys,
+                        );
                         let _ = tx_w.send(rec);
                     }
                 });
@@ -1900,6 +1974,7 @@ pub fn run_bites_with_options(
                 idx,
                 bite,
                 gate,
+                &setup,
                 root,
                 opts.check_plantable,
                 executor,
@@ -1912,6 +1987,7 @@ pub fn run_bites_with_options(
             idx,
             bite,
             gate,
+            &setup,
             root,
             opts.check_plantable,
             executor,
@@ -2079,6 +2155,26 @@ pub fn run_self_bites() -> BiteReport {
     BiteReport { passed, outcomes }
 }
 
+fn format_bite_output_tail(combined: &str) -> String {
+    const MAX_LINES: usize = 5;
+    const MAX_CHARS: usize = 240;
+    let non_empty: Vec<&str> = combined
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+    let start = non_empty.len().saturating_sub(MAX_LINES);
+    let joined = non_empty[start..].join(" | ");
+    let mut clipped: String = joined.chars().take(MAX_CHARS).collect();
+    if joined.chars().count() > MAX_CHARS {
+        clipped.push_str("...");
+    }
+    format!(" (output tail: {clipped})")
+}
+
 fn evaluate_bite_output(bite: &BiteSpec, exit_code: i32, combined: &str) -> (bool, String) {
     if exit_code == 0 {
         return (
@@ -2106,9 +2202,10 @@ fn evaluate_bite_output(bite: &BiteSpec, exit_code: i32, combined: &str) -> (boo
     }
     for expected in &bite.expect {
         if !combined.contains(expected.as_str()) {
+            let tail = format_bite_output_tail(combined);
             return (
                 false,
-                format!("output missing expected diagnostic '{expected}'"),
+                format!("output missing expected diagnostic '{expected}'{tail}"),
             );
         }
     }
@@ -7090,6 +7187,9 @@ paths = ["src/**"]
         let _ = fs::create_dir_all(
             dir.join(".venv/lib/python3.12/site-packages/engram-0.1.0.dist-info"),
         );
+        let _ = fs::create_dir_all(
+            dir.join(".venv/lib/python3.12/site-packages/vendor-1.0.0.dist-info"),
+        );
         let _ = fs::create_dir_all(dir.join(".venv/lib/python3.12/site-packages/vendor"));
 
         let _ = fs::write(dir.join("src/engram/core.py"), "x = 1\n");
@@ -7157,6 +7257,10 @@ paths = ["src/**"]
         let _ = fs::write(
             dir.join(".venv/lib/python3.12/site-packages/engram-0.1.0.dist-info/direct_url.json"),
             format!("{{\"url\":\"file://{abs_dir_str}\"}}\n"),
+        );
+        let _ = fs::write(
+            dir.join(".venv/lib/python3.12/site-packages/vendor-1.0.0.dist-info/METADATA"),
+            "Name: vendor\nVersion: 1.0.0\n",
         );
         let _ = fs::write(
             dir.join(".venv/lib/python3.12/site-packages/vendor/mod.py"),
@@ -7229,6 +7333,7 @@ paths = ["src/**"]
             "printf 'BIN_REAL=%s\\n' \"$(test -d node_modules/.bin && test ! -L node_modules/.bin && test -L node_modules/.bin/tsc && echo yes || echo no)\"; ",
             "printf 'PNPM_REAL=%s\\n' \"$(test -d node_modules/.pnpm && test ! -L node_modules/.pnpm && test -d node_modules/.pnpm/node_modules && test ! -L node_modules/.pnpm/node_modules && echo yes || echo no)\"; ",
             "printf 'VENV_REAL=%s\\n' \"$(test -d .venv && test ! -L .venv && test -d .venv/bin && test ! -L .venv/bin && test -L .venv/bin/python && test -L .venv/lib64 && echo yes || echo no)\"; ",
+            "printf 'DISTINFO_REAL=%s\\n' \"$(test -d .venv/lib/python3.12/site-packages/vendor-1.0.0.dist-info && test ! -L .venv/lib/python3.12/site-packages/vendor-1.0.0.dist-info && test -L .venv/lib/python3.12/site-packages/vendor && echo yes || echo no)\"; ",
             "sb_abs=\"$(pwd -P)\"; ",
             "shebang=\"$(head -n 1 .venv/bin/pytest)\"; ",
             "if [ \"$shebang\" = \"#!${sb_abs}/.venv/bin/python\" ]; then echo 'SHEBANG=ok'; else echo \"SHEBANG=bad:${shebang}\"; fi; ",
@@ -7262,7 +7367,7 @@ paths = ["src/**"]
                 "gate = \"lint\"\n",
                 "name = \"remove-oracle\"\n",
                 "args = [\"oracle\"]\n",
-                "expect = [\"VERIFY_DEPS=false\", \"BIN_REAL=yes\", \"PNPM_REAL=yes\", \"VENV_REAL=yes\", \"SHEBANG=ok\", \"EDITABLE_REWRITTEN=ok\", \"ENV_CLEARED=\", \"ORACLE_EMPTY=yes\"]\n",
+                "expect = [\"VERIFY_DEPS=false\", \"BIN_REAL=yes\", \"PNPM_REAL=yes\", \"VENV_REAL=yes\", \"DISTINFO_REAL=yes\", \"SHEBANG=ok\", \"EDITABLE_REWRITTEN=ok\", \"ENV_CLEARED=\", \"ORACLE_EMPTY=yes\"]\n",
                 "remove = [\"tests/oracle/**\"]\n\n",
                 "[[bite]]\n",
                 "gate = \"lint\"\n",
@@ -7733,6 +7838,141 @@ paths = ["src/**"]
             &mut r_empty,
         );
         assert_eq!(r_empty, Vec::<String>::new());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bite_setup_runs_before_fault_and_miss_reports_trimmed_output_tail() {
+        let dir = temp_dir("bite-setup-tail");
+        let _ = fs::create_dir_all(dir.join("src/engram"));
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::write(dir.join("src/engram/core.py"), "x = 1\n");
+
+        for bad_setup in [
+            "setup = \"just install\"\n",
+            "setup = [1]\n",
+            "setup = [\"\"]\n",
+            "setup = [\"   \"]\n",
+        ] {
+            let _ = fs::write(dir.join("quality/bites.toml"), bad_setup);
+            assert!(super::load_bites_config(&dir).is_err());
+            assert!(load_bites(&dir).is_err());
+        }
+
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "setup = [\n",
+                "  \"test -f src/engram/core.py && printf 'BITING=%s;SHARD=%s;VENV=%s\\n' \\\"${RATCHET_BITING:-}\\\" \\\"${SHARD:-}\\\" \\\"${VIRTUAL_ENV:-}\\\" > .setup_marker\"\n",
+                "]\n\n",
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"remove-after-setup\"\n",
+                "expect = [\"SETUP_SEEN=yes\", \"SRC_GONE=yes\"]\n",
+                "remove = [\"src/engram/**\"]\n",
+            ),
+        );
+        let loaded = super::load_bites_config(&dir);
+        assert!(loaded.is_ok());
+        assert_eq!(loaded.as_ref().map(|c| c.setup.len()), Ok(1));
+
+        let mut cfg = sample_config();
+        cfg.gates[0].command = String::from(
+            "grep -q 'BITING=1;SHARD=;VENV=' .setup_marker && echo SETUP_SEEN=yes; test ! -f src/engram/core.py && echo SRC_GONE=yes; exit 1",
+        );
+
+        let plantable = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                gates: vec![String::from("lint")],
+                check_plantable: true,
+                ..BiteOptions::default()
+            },
+            &MockExecutor::new(vec![]),
+        );
+        assert_eq!(plantable.as_ref().map(|r| r.passed), Ok(true));
+
+        let ran = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                gates: vec![String::from("lint")],
+                jobs: Some(1),
+                ..BiteOptions::default()
+            },
+            &SystemExecutor,
+        );
+        assert_eq!(ran.as_ref().map(|r| r.passed), Ok(true), "{ran:?}");
+
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "setup = [\"echo boom-line >&2; exit 2\"]\n\n",
+                "[[bite]]\n",
+                "gate = \"lint\"\n",
+                "name = \"setup-fails\"\n",
+                "expect = [\"never\"]\n",
+                "remove = [\"src/engram/**\"]\n",
+            ),
+        );
+        let setup_failed = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                gates: vec![String::from("lint")],
+                jobs: Some(1),
+                ..BiteOptions::default()
+            },
+            &SystemExecutor,
+        );
+        assert!(setup_failed.is_ok());
+        let sf_rep = setup_failed.ok();
+        assert_eq!(sf_rep.as_ref().map(|r| r.passed), Some(false));
+        let detail = sf_rep
+            .as_ref()
+            .and_then(|r| r.outcomes.first())
+            .map_or("", |o| o.detail.as_str());
+        assert!(
+            detail.contains("setup command 'echo boom-line >&2; exit 2' failed with exit code 2")
+        );
+        assert!(detail.contains("boom-line"));
+
+        assert_eq!(super::format_bite_output_tail("   \n\t\n"), "");
+        let six_lines = "l1\n\nl2\nl3\nl4\nl5\nl6\n";
+        let tail_six = super::format_bite_output_tail(six_lines);
+        assert_eq!(tail_six, " (output tail: l2 | l3 | l4 | l5 | l6)");
+        let long_line = "x".repeat(300);
+        let tail_long = super::format_bite_output_tail(&long_line);
+        assert!(tail_long.starts_with(" (output tail: "));
+        assert!(tail_long.ends_with("...)"));
+
+        let bite = super::BiteSpec {
+            gate: String::from("lint"),
+            name: String::from("miss-tail"),
+            expect: vec![String::from("EXPECTED_TOKEN")],
+            forbid: Vec::new(),
+            args: Vec::new(),
+            reads: Vec::new(),
+            allow_crash: false,
+            stage: false,
+            commit: false,
+            alone: false,
+            fault: BiteFault::Remove(vec![String::from("src/a")]),
+        };
+        let (ok_empty, msg_empty) = super::evaluate_bite_output(&bite, 1, " \n ");
+        assert!(!ok_empty);
+        assert_eq!(
+            msg_empty,
+            "output missing expected diagnostic 'EXPECTED_TOKEN'"
+        );
+        let (ok_tail, msg_tail) = super::evaluate_bite_output(&bite, 1, "err line 1\nerr line 2\n");
+        assert!(!ok_tail);
+        assert_eq!(
+            msg_tail,
+            "output missing expected diagnostic 'EXPECTED_TOKEN' (output tail: err line 1 | err line 2)"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
