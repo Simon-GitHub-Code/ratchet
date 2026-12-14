@@ -160,7 +160,12 @@ fn emit_write_verdicts(
         } else {
             continue;
         };
-        let detail = format!("{by} {} ({})", hit.path, hit.group.name);
+        let display_path = if hit.path.is_empty() {
+            "."
+        } else {
+            hit.path.as_str()
+        };
+        let detail = format!("{by} {display_path} ({})", hit.group.name);
         verdicts.push(make_verdict(rule, &detail, &hit.group.source));
     }
 }
@@ -480,47 +485,154 @@ fn check_harness_command(head: &str, args: &[String], verdicts: &mut Vec<Verdict
     }
 }
 
-fn extract_string_literals_filtered(code: &str, skip_brackets: bool) -> Vec<String> {
+fn scan_quoted_literal(code: &str, start: usize) -> (String, usize, bool) {
+    let bytes = code.as_bytes();
+    let q = bytes[start];
+    let triple =
+        q != b'`' && start + 2 < bytes.len() && bytes[start + 1] == q && bytes[start + 2] == q;
+    let mut i = start + if triple { 3 } else { 1 };
+    let mut buf = String::new();
+    while i < bytes.len() {
+        if triple {
+            if bytes[i] == q && i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q {
+                return (buf, i + 3, true);
+            }
+        } else if bytes[i] == q {
+            return (buf, i + 1, true);
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+        }
+        let ch = code[i..].chars().next().unwrap_or('\0');
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    (buf, i, false)
+}
+
+fn extract_string_literals(code: &str) -> Vec<String> {
     let bytes = code.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    let mut bracket_depth: usize = 0;
     while i < bytes.len() {
         let q = bytes[i];
         if q == b'\\' && i + 1 < bytes.len() {
             let ch = code[i + 1..].chars().next().unwrap_or('\0');
             i += 1 + ch.len_utf8();
         } else if q == b'\'' || q == b'"' || q == b'`' {
-            i += 1;
-            let mut buf = String::new();
-            while i < bytes.len() && bytes[i] != q {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                }
-                let ch = code[i..].chars().next().unwrap_or('\0');
-                buf.push(ch);
-                i += ch.len_utf8();
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            if (!skip_brackets || bracket_depth == 0) && !buf.is_empty() {
+            let (buf, next, _) = scan_quoted_literal(code, i);
+            i = next;
+            if !buf.is_empty() {
                 out.push(buf);
             }
         } else {
-            if q == b'[' {
-                bracket_depth += 1;
-            } else if q == b']' {
-                bracket_depth = bracket_depth.saturating_sub(1);
-            }
             i += 1;
         }
     }
     out
 }
 
-fn extract_string_literals(code: &str) -> Vec<String> {
-    extract_string_literals_filtered(code, false)
+fn find_matching_delim(after: &str, open: u8, close: u8) -> Option<usize> {
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let (_, next, _) = scan_quoted_literal(after, i);
+            i = next;
+        } else if b == open {
+            depth += 1;
+            i += 1;
+        } else if b == close {
+            if depth == 0 {
+                return Some(i);
+            }
+            depth -= 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut depth: usize = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let (_, next, _) = scan_quoted_literal(s, i);
+                i = next;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                parts.push(s[start..i].trim());
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn has_python_path_replace(code: &str) -> bool {
+    let mut rest = code;
+    while let Some(pos) = rest.find(".replace(") {
+        let after = &rest[pos + ".replace(".len()..];
+        let end = find_matching_delim(after, b'(', b')').unwrap_or(after.len());
+        if split_top_level_args(&after[..end]).len() == 1 {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn parse_python_plain_string(expr: &str) -> Option<String> {
+    let s = expr.trim();
+    let bytes = s.as_bytes();
+    let start = if bytes.first().is_some_and(|b| matches!(b, b'\'' | b'"')) {
+        0
+    } else if bytes.len() >= 2
+        && matches!(bytes[0], b'r' | b'R')
+        && matches!(bytes[1], b'\'' | b'"')
+    {
+        1
+    } else {
+        return None;
+    };
+    let (val, end, closed) = scan_quoted_literal(s, start);
+    (closed && end == bytes.len()).then_some(val)
+}
+
+fn parse_python_string_list(expr: &str) -> Option<Vec<String>> {
+    let inner = expr.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let items = split_top_level_args(inner);
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(parse_python_plain_string(item)?);
+    }
+    Some(out)
 }
 
 fn is_python_write_mode(lit: &str) -> bool {
@@ -556,89 +668,181 @@ fn has_python_write_open(code: &str) -> bool {
 struct EmbeddedCommands {
     argvs: Vec<Vec<String>>,
     scripts: Vec<String>,
+    has_opaque_spawn: bool,
 }
 
-fn has_python_process_spawn(code: &str) -> bool {
+const SPAWN_CALLS: [(&str, bool); 12] = [
+    ("os.system(", false),
+    ("os.popen(", false),
+    ("subprocess.run(", true),
+    ("subprocess.Popen(", true),
+    ("subprocess.call(", true),
+    ("subprocess.check_call(", true),
+    ("subprocess.check_output(", true),
+    ("subprocess.getoutput(", true),
+    ("subprocess.getstatusoutput(", true),
+    ("Popen(", true),
+    ("check_call(", true),
+    ("check_output(", true),
+];
+
+enum StaticSpawn {
+    Argv(Vec<String>),
+    Script(String),
+}
+
+fn references_process_spawn(code: &str) -> bool {
     [
         "subprocess",
+        "os.system",
+        "os.popen",
         "os.exec",
         "os.spawn",
         "Popen",
         "check_call",
         "check_output",
-        "run(",
     ]
     .iter()
     .any(|pat| code.contains(pat))
 }
 
-fn extract_embedded_commands(code: &str) -> EmbeddedCommands {
-    let mut argvs = Vec::new();
-    if has_python_process_spawn(code) {
-        let mut rest = code;
-        while let Some(pos) = rest.find('[') {
-            let after = &rest[pos + 1..];
-            if let Some(end) = after.find(']') {
+fn has_always_opaque_spawn(code: &str) -> bool {
+    ["os.exec", "os.spawn"].iter().any(|pat| code.contains(pat))
+}
+
+fn extract_spawn_target_arg<'a>(args: &[&'a str], allow_args_kw: bool) -> Option<&'a str> {
+    if allow_args_kw {
+        for arg in args {
+            if let Some(after_name) = arg.strip_prefix("args")
+                && let Some(val) = after_name.trim_start().strip_prefix('=')
+            {
+                return Some(val.trim());
+            }
+        }
+    }
+    args.first().copied()
+}
+
+fn parse_static_spawn(call_args: &str, allow_list: bool) -> Option<StaticSpawn> {
+    let args = split_top_level_args(call_args);
+    let expr = extract_spawn_target_arg(&args, allow_list)?;
+    if allow_list && let Some(argv) = parse_python_string_list(expr) {
+        return Some(StaticSpawn::Argv(argv));
+    }
+    let script = parse_python_plain_string(expr)?;
+    Some(StaticSpawn::Script(script))
+}
+
+fn scan_spawn_calls(
+    code: &str,
+    argvs: &mut Vec<Vec<String>>,
+    scripts: &mut Vec<String>,
+) -> (usize, bool) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    let mut recognized = 0usize;
+    let mut opaque = false;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"') {
+            let (_, next, _) = scan_quoted_literal(code, i);
+            i = next;
+            continue;
+        }
+        let rest = &code[i..];
+        if let Some(&(pat, allow_list)) = SPAWN_CALLS.iter().find(|(p, _)| rest.starts_with(p)) {
+            recognized += 1;
+            let after = &rest[pat.len()..];
+            let parsed = find_matching_delim(after, b'(', b')')
+                .and_then(|end| parse_static_spawn(&after[..end], allow_list).map(|s| (end, s)));
+            match parsed {
+                Some((end, StaticSpawn::Argv(argv))) => {
+                    argvs.push(argv);
+                    i += pat.len() + end + 1;
+                }
+                Some((end, StaticSpawn::Script(script))) => {
+                    scripts.push(script);
+                    i += pat.len() + end + 1;
+                }
+                None => {
+                    opaque = true;
+                    i += pat.len();
+                }
+            }
+        } else {
+            let ch = rest.chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+        }
+    }
+    (recognized, opaque)
+}
+
+fn extract_bracket_argvs(code: &str, argvs: &mut Vec<Vec<String>>) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"') {
+            let (_, next, _) = scan_quoted_literal(code, i);
+            i = next;
+        } else if bytes[i] == b'[' {
+            let after = &code[i + 1..];
+            if let Some(end) = find_matching_delim(after, b'[', b']') {
                 let lits = extract_string_literals(&after[..end]);
                 if !lits.is_empty() {
                     argvs.push(lits);
                 }
             }
-            rest = after;
+            i += 1;
+        } else {
+            i += 1;
         }
     }
-    let mut scripts = Vec::new();
-    for call_pat in [
-        "os.system(",
-        "os.popen(",
-        "subprocess.run(",
-        "subprocess.Popen(",
-        "subprocess.call(",
-        "subprocess.check_call(",
-        "subprocess.check_output(",
-        "subprocess.getoutput(",
-        "subprocess.getstatusoutput(",
-    ] {
-        let mut scan = code;
-        while let Some(pos) = scan.find(call_pat) {
-            let after = &scan[pos + call_pat.len()..];
-            let end = after.find(')').unwrap_or(after.len());
-            let args_slice = after[..end].trim_start();
-            if !args_slice.starts_with('[') {
-                for lit in extract_string_literals_filtered(args_slice, true) {
-                    if lit.contains(' ') {
-                        scripts.push(lit);
-                    }
-                }
-            }
-            scan = after;
-        }
-    }
-    EmbeddedCommands { argvs, scripts }
 }
 
-fn inline_script_mutates(head: &str, code: &str) -> Option<bool> {
+fn extract_embedded_commands(code: &str) -> EmbeddedCommands {
+    let mut argvs = Vec::new();
+    let mut scripts = Vec::new();
+    if !references_process_spawn(code) {
+        return EmbeddedCommands {
+            argvs,
+            scripts,
+            has_opaque_spawn: false,
+        };
+    }
+    let (recognized, call_opaque) = scan_spawn_calls(code, &mut argvs, &mut scripts);
+    let has_opaque_spawn = has_always_opaque_spawn(code) || call_opaque || recognized == 0;
+    if has_opaque_spawn {
+        extract_bracket_argvs(code, &mut argvs);
+    }
+    EmbeddedCommands {
+        argvs,
+        scripts,
+        has_opaque_spawn,
+    }
+}
+
+fn inline_script_mutates(head: &str, code: &str, has_opaque_spawn: bool) -> Option<bool> {
     if is_python_interpreter(head) {
-        let removes = [
-            ".unlink(",
-            ".rmdir(",
-            ".rename(",
-            ".replace(",
-            "os.remove",
-            "os.unlink",
-            "os.rename",
-            "os.replace",
-            "os.rmdir",
-            "os.removedirs",
-            "shutil.rmtree",
-            "shutil.move",
-        ]
-        .iter()
-        .any(|pat| code.contains(pat));
+        let removes = has_python_path_replace(code)
+            || [
+                ".unlink(",
+                ".rmdir(",
+                ".rename(",
+                "os.remove",
+                "os.unlink",
+                "os.rename",
+                "os.replace",
+                "os.rmdir",
+                "os.removedirs",
+                "shutil.rmtree",
+                "shutil.move",
+            ]
+            .iter()
+            .any(|pat| code.contains(pat));
         if removes {
             return Some(true);
         }
-        let writes = has_python_write_open(code)
+        let writes = has_opaque_spawn
+            || has_python_write_open(code)
             || [
                 ".write_text(",
                 ".write_bytes(",
@@ -652,10 +856,7 @@ fn inline_script_mutates(head: &str, code: &str) -> Option<bool> {
                 "os.chmod",
                 "os.chown",
                 "os.truncate",
-                "os.system",
-                "os.popen",
                 "shutil.",
-                "subprocess",
             ]
             .iter()
             .any(|pat| code.contains(pat));
@@ -726,8 +927,10 @@ fn check_interpreter_program(
     depth: usize,
     verdicts: &mut Vec<Verdict>,
 ) {
+    let mut has_opaque_spawn = false;
     if is_python_interpreter(head) && depth < MAX_DEPTH {
         let embedded = extract_embedded_commands(code);
+        has_opaque_spawn = embedded.has_opaque_spawn;
         for argv in &embedded.argvs {
             let mut sub_state = state.clone();
             check_words(argv, &[], &[], &mut sub_state, ctx, depth + 1, verdicts);
@@ -736,7 +939,7 @@ fn check_interpreter_program(
             check_script_with_state(script, state, ctx, depth + 1, verdicts);
         }
     }
-    let Some(destructive) = inline_script_mutates(head, code) else {
+    let Some(destructive) = inline_script_mutates(head, code, has_opaque_spawn) else {
         return;
     };
     let literals = extract_string_literals(code);
@@ -1750,6 +1953,146 @@ mod tests {
         assert_eq!(check_bash("sh -c", &repo, &ctx).len(), 0);
         assert_eq!(check_bash("python3 -c", &repo, &ctx).len(), 0);
         assert_eq!(check_bash("echo hi )", &repo, &ctx).len(), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn python_str_replace_and_static_subprocess_false_positives() {
+        let (base, repo) = setup_repo("py-fp");
+        let manifest = "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\npaths = [\"quality/**\"]\n\n[[group]]\nname = \"scripts\"\nreason = \"Guarded scripts.\"\npaths = [\"scripts/**\"]\n";
+        let _ = fs::write(repo.join("guards/manifest.toml"), manifest);
+        let _ = fs::create_dir_all(repo.join("scripts"));
+        let _ = fs::write(repo.join("scripts/with_pg.py"), "print('ok')\n");
+        let _ = fs::create_dir_all(repo.join("src"));
+        let _ = fs::write(repo.join("src/app.py"), "x = 'a'\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "add scripts"]);
+        let ctx = RepoGuardContext::new(&repo, None);
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        assert_eq!(
+            check_bash(
+                &format!(
+                    "python3 -c \"p = '{repo_str}/src/app.py'; print(p.replace('{repo_str}/', ''))\""
+                ),
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                &format!(
+                    "python3 -c \"p = '{repo_str}/src/app.py'; print(p.replace('a', 'b', 1)); print(p.replace())\""
+                ),
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                &format!(
+                    "python3 - <<'PY'\nfrom pathlib import Path\nROOT = Path('{repo_str}')\np = ROOT / 'src/app.py'\np.write_text(p.read_text().replace('a', 'b'))\nPY"
+                ),
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert!(
+            check_bash(
+                &format!(
+                    "python3 - <<'PY'\nfrom pathlib import Path\nROOT = Path('{repo_str}')\np = ROOT / 'guards/manifest.toml'\np.write_text(p.read_text().replace('a', 'b'))\nPY"
+                ),
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-write")
+        );
+
+        for replace_cmd in [
+            "python3 -c 'from pathlib import Path; Path(\"guards/manifest.toml\").replace(\"x\")'",
+            "python3 -c 'from pathlib import Path; Path(\"guards/manifest.toml\").replace(Path(\"x\"))'",
+            "python3 -c 'from pathlib import Path; Path(\"guards/manifest.toml\").replace(\"a,b\")'",
+            "python3 -c 'from pathlib import Path; s = \"ab\".replace(\"a\", \"b\"); Path(\"guards/manifest.toml\").replace(\"\"\"y,z\"\"\")'",
+        ] {
+            let verdicts = check_bash(replace_cmd, &repo, &ctx);
+            assert!(
+                verdicts
+                    .iter()
+                    .any(|v| v.rule == "guard-path-write" && v.message.contains("manifest-file")),
+                "expected manifest-file guard-path-write for `{replace_cmd}`, got {verdicts:?}"
+            );
+        }
+
+        let rmtree_verdicts = check_bash(
+            &format!("python3 -c \"import shutil; shutil.rmtree('{repo_str}')\""),
+            &repo,
+            &ctx,
+        );
+        assert!(
+            rmtree_verdicts.iter().any(|v| v.rule == "guard-path-write"
+                && v.message.contains("python3 -c . (manifest-file)")
+                && !v.message.contains("python3 -c  ")),
+            "expected dot display path for repo root, got {rmtree_verdicts:?}"
+        );
+
+        assert_eq!(
+            check_bash(
+                "python3 -c \"import subprocess; subprocess.run(['python3', 'scripts/with_pg.py', 'bash', '-c', '''SELECT 1'''], capture_output=True)\"",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                "python3 -c \"import subprocess; subprocess.run([r'echo', 'scripts/with_pg.py'])\"",
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert!(
+            check_bash(
+                "python3 -c \"import subprocess; subprocess.run(['cp', 'a', 'scripts/with_pg.py'])\"",
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-default")
+        );
+        for opaque_cmd in [
+            "python3 -c \"import subprocess; p = 'guards/manifest.toml'; subprocess.run(['rm', p])\"",
+            "python3 -c \"import os; p = 'guards/manifest.toml'; os.system('rm ' + p)\"",
+            "python3 -c \"import subprocess; subprocess.run(('rm', 'guards/manifest.toml'))\"",
+            "python3 -c \"import subprocess; p = 'guards/manifest.toml'; subprocess.run(f'rm {p}', shell=True)\"",
+            "python3 -c \"import subprocess; p = 'guards/manifest.toml'; subprocess.run(rf'rm {p}', shell=True)\"",
+            "python3 -c \"import subprocess; p = ['guards/manifest.toml']; subprocess.run(['rm'] + p)\"",
+            "python3 -c \"import subprocess; p = 'guards/manifest.toml'; subprocess.run([])\"",
+            "python3 -c \"import os; os.execvp('rm', ['rm', 'guards/manifest.toml'])\"",
+            "python3 -c \"import subprocess; p = 'guards/manifest.toml'; subprocess.run('rm'\"",
+            "python3 -c \"import subprocess; subprocess.run()\" && echo ok",
+        ] {
+            let verdicts = check_bash(opaque_cmd, &repo, &ctx);
+            if opaque_cmd.contains("guards/manifest.toml") {
+                assert!(
+                    verdicts.iter().any(|v| v.rule == "guard-path-write"),
+                    "expected guard-path-write for `{opaque_cmd}`, got {verdicts:?}"
+                );
+            } else {
+                assert_eq!(verdicts.len(), 0);
+            }
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

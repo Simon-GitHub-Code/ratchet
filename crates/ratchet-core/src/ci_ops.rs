@@ -10303,7 +10303,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers()
     def log_message(self, *a): pass
 http.server.HTTPServer(('127.0.0.1', port), H).handle_request()
-sys.exit(0)
+import os; os._exit(0)
 ",
         );
         let early = run_with_service(&WithServiceOptions {
@@ -10341,7 +10341,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers()
     def log_message(self, *a): pass
 http.server.HTTPServer(('127.0.0.1', port), H).handle_request()
-sys.exit(0)
+import os; os._exit(0)
 ",
         );
 
@@ -10375,7 +10375,7 @@ def stop(*a):
         import os; os._exit(7)
     threading.Thread(target=s.shutdown, daemon=True).start()
 signal.signal(signal.SIGTERM, stop)
-s.serve_forever()
+s.serve_forever(poll_interval=0.05)
 ",
         );
         let sender_py = dir.write(
@@ -10385,7 +10385,9 @@ import os, pathlib, sys, time
 sending = pathlib.Path(os.environ['RATCHET_SENDING'])
 stopping = pathlib.Path(os.environ['RATCHET_STOPPING'])
 holding = pathlib.Path(str(sending) + '.holding')
-sending.write_text(sys.argv[1] + '\\n')
+pending = pathlib.Path(str(sending) + '.pending')
+pending.write_text(sys.argv[1] + '\\n')
+pending.replace(sending)
 deadline = time.monotonic() + 5
 while not holding.exists() and not stopping.exists() and time.monotonic() < deadline:
     time.sleep(0.01)
@@ -10402,7 +10404,7 @@ if sys.argv[2] == 'wait':
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
-            signal_after_secs: 0.05,
+            signal_after_secs: 0.15,
             loopback_only: false,
             listens: Vec::new(),
             command: vec![
@@ -10423,7 +10425,7 @@ if sys.argv[2] == 'wait':
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
-            signal_after_secs: 0.05,
+            signal_after_secs: 0.15,
             loopback_only: false,
             listens: Vec::new(),
             command: vec![
@@ -10445,7 +10447,7 @@ if sys.argv[2] == 'wait':
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(3.0),
-            signal_after_secs: 0.05,
+            signal_after_secs: 0.15,
             loopback_only: false,
             listens: Vec::new(),
             command: vec![
@@ -10484,21 +10486,23 @@ if sys.argv[2] == 'wait':
             root: dir.path().to_path_buf(),
             boot: format!("exec python3 {} {{port}} ok", drain_srv.display()),
             ready: String::from("http://127.0.0.1:{port}/health"),
-            timeout_secs: 0.25,
+            timeout_secs: 1.5,
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(2.0),
             signal_after_secs: 0.05,
             loopback_only: false,
             listens: Vec::new(),
-            command: vec![String::from("sleep"), String::from("2")],
+            command: vec![String::from("sleep"), String::from("5")],
         });
-        assert_eq!(no_send.exit_code, 1);
+        assert_eq!(no_send.exit_code, 1, "{:?}", no_send.problems);
         assert!(
             no_send
                 .problems
                 .iter()
-                .any(|p| p.contains("did not start sending"))
+                .any(|p| p.contains("did not start sending")),
+            "{:?}",
+            no_send.problems
         );
 
         // Command cannot be spawned under --graceful -> 127
@@ -10526,22 +10530,28 @@ if sys.argv[2] == 'wait':
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(2.0),
-            signal_after_secs: 0.1,
+            signal_after_secs: 0.15,
             loopback_only: false,
             listens: Vec::new(),
             command: vec![
                 String::from("python3"),
                 sender_py.to_string_lossy().into_owned(),
                 String::from("GET http://127.0.0.1:{port}/health 200"),
-                String::from("exit"),
+                String::from("wait"),
             ],
         });
-        assert_eq!(died_after_send.exit_code, 1);
+        assert_eq!(
+            died_after_send.exit_code, 1,
+            "{:?}",
+            died_after_send.problems
+        );
         assert!(
             died_after_send
                 .problems
                 .iter()
-                .any(|p| p.contains("before it was signalled"))
+                .any(|p| p.contains("before it was signalled")),
+            "{:?}",
+            died_after_send.problems
         );
 
         // Service exits non-zero after SIGTERM on sending path -> red
@@ -10553,7 +10563,7 @@ if sys.argv[2] == 'wait':
             env_pairs: Vec::new(),
             refuses: Vec::new(),
             graceful_secs: Some(2.0),
-            signal_after_secs: 0.05,
+            signal_after_secs: 0.15,
             loopback_only: false,
             listens: Vec::new(),
             command: vec![

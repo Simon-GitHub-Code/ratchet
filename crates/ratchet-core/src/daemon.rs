@@ -2292,13 +2292,13 @@ command = "echo ran > '{}'"
 
         let mut saw_prewarm = false;
         for _ in 0..150 {
+            thread::sleep(Duration::from_millis(20));
             if let Ok(st) = query_status(&sock)
                 && st.prewarmed > 0
             {
                 saw_prewarm = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(20));
         }
         assert!(saw_prewarm);
 
