@@ -1167,8 +1167,8 @@ fn check_trigger_kinds_consistency(binding: &str, findings: &mut Vec<Conformance
     let declared: BTreeSet<&str> = kinds.iter().map(|k| k.name.as_str()).collect();
     for row in parse_binding_gate_rows(binding) {
         if let Some(expr) = row.later_trigger() {
-            for part in expr.split(" and ") {
-                if let Some(code_kind) = part.trim().strip_prefix("code:")
+            for token in expr.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')')) {
+                if let Some(code_kind) = token.strip_prefix("code:")
                     && !code_kind.is_empty()
                     && !declared.contains(code_kind)
                 {
@@ -5142,5 +5142,51 @@ jobs:
         super::check_workflows(&dir, None, false, &mut findings);
         assert_eq!(findings, Vec::new());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_trigger_kinds_consistency_handles_parenthesized_boolean_expressions() {
+        let declared_binding = "\
+# Binding
+
+## Triggers
+
+| Kind | Where it lives | How to spot it |
+| --- | --- | --- |
+| scheduled-work | `src/` | cron |
+| concurrency | `src/` | lock |
+| outbound-call | `src/` | http |
+
+## Gates
+
+| Question | Tool | Tier | Config | Entry |
+| --- | --- | --- | --- | --- |
+| idempotent retries | later: code:scheduled-work or (code:concurrency and code:outbound-call) | 1 | `none` | `just retry` |
+";
+        let mut ok_findings = Vec::new();
+        super::check_trigger_kinds_consistency(declared_binding, &mut ok_findings);
+        assert_eq!(ok_findings, Vec::new());
+
+        let undeclared_binding = "\
+# Binding
+
+## Triggers
+
+| Kind | Where it lives | How to spot it |
+| --- | --- | --- |
+| scheduled-work | `src/` | cron |
+| concurrency | `src/` | lock |
+
+## Gates
+
+| Question | Tool | Tier | Config | Entry |
+| --- | --- | --- | --- | --- |
+| idempotent retries | later: code:scheduled-work or (code:concurrency and not (code:outbound-call)) | 1 | `none` | `just retry` |
+";
+        let mut bad_findings = Vec::new();
+        super::check_trigger_kinds_consistency(undeclared_binding, &mut bad_findings);
+        assert_eq!(bad_findings.len(), 1);
+        assert_eq!(bad_findings[0].rule, "trigger_kinds");
+        assert!(bad_findings[0].problem.contains("code:outbound-call"));
     }
 }

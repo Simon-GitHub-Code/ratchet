@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.11
+
+Patch release fixing false-positive bash-guard denials on Python `str.replace(...)` and static `subprocess`/`os.system`/`os.popen` calls, fixing parenthesized `and`/`or` trigger validation in `ratchet conformance`, and stabilizing two CI test races.
+
+Upgrade from `1.0.10` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Distinguish `Path.replace(target)` from `str.replace(old, new)` and format repo-root paths as `.` (`crates/ratchet-guards/src/bash.rs`).** Replaces the bare `".replace("` substring match in `inline_script_mutates` with `has_python_path_replace`, which scans balanced parentheses/brackets/braces and quoted strings (including triple-quoted strings and escapes) and marks `.replace(` destructive only when called with a single argument. Formats empty repo-root `hit.path` values as `"."` in `emit_write_verdicts` so diagnostics read `python3 . (manifest-file)` instead of a double space.
+- **Avoid blanket write-denies on cleanly parsed static Python spawns (`crates/ratchet-guards/src/bash.rs`).** Adds `has_opaque_spawn` to `EmbeddedCommands`, supports Python triple-quoted strings (`'''...'''` / `"""..."""`), and removes unconditional `"subprocess"` / `"os.system"` / `"os.popen"` write triggers from `inline_script_mutates`. Static string-list `subprocess.*` calls and plain string-literal `os.system` / `os.popen` / `subprocess.*` calls are verified directly via `check_words` / `check_script_with_state`, while opaque spawns (`os.exec*`, `os.spawn*`, variables, tuples, f-strings, concatenation, non-literal list elements, or unrecognized spawn mentions) remain fail-closed.
+- **Handle parenthesized `and`/`or`/`not` expressions in `ratchet conformance` trigger checks (`crates/ratchet-core/src/conformance.rs`).** Splits `later_trigger` expressions on whitespace and parentheses in `check_trigger_kinds_consistency` so expressions such as `code:scheduled-work or (code:concurrency and code:outbound-call)` validate every `code:<kind>` token and still report undeclared kinds inside parentheses.
+- **Stabilize daemon prewarm coverage and graceful-stop test timing (`crates/ratchet-core/src/{daemon,ci_ops}.rs`).** Moves `thread::sleep(Duration::from_millis(20))` to the start of the `daemon.rs` prewarm polling loop so the line executes deterministically on iteration 0, and eliminates atomic-marker, shutdown-exit, and server-boot timing races in `with_service_graceful_held_request_protocol`.
+
 ## 1.0.10
 
 Patch release fixing false `[ratchet:unreadable]` bash-guard prompts on inline Python scripts containing bracket indexing, escaped quotes, or apostrophes inside `subprocess` argv lists.
