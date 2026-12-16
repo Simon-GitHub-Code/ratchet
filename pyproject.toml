@@ -1,6 +1,6 @@
 [project]
 name = "ratchet"
-version = "1.0.11"
+version = "1.0.12"
 description = "The Ratchet method: compiled zero-dependency Rust CLI and coding-agent plugin for deterministic quality gates and harness-enforced guards."
 requires-python = ">=3.11"
 license = "MIT"

@@ -340,6 +340,15 @@ pub fn defines_just_recipe(justfile: &str, name: &str) -> bool {
     false
 }
 
+#[must_use]
+pub fn read_forge_check_push_justfile(root: &Path) -> Option<String> {
+    if !root.join(".github/workflows/ci.yml").is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(root.join("justfile")).ok()?;
+    defines_just_recipe(&text, "check-push").then_some(text)
+}
+
 #[derive(Debug, Clone)]
 pub struct RepoGuardContext {
     pub session_root: PathBuf,

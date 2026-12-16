@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 #[cfg(unix)]
@@ -861,19 +862,139 @@ fn posix_shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn build_bite_shell_command(root: &Path, gate_command: &str, args: &[String]) -> String {
+fn resolve_bite_cargo_target_with(
+    root: &Path,
+    sandbox: &Path,
+    slot: usize,
+    env_target: Option<&OsStr>,
+) -> (PathBuf, bool) {
+    let slot_name = format!("slot-{slot}");
+    if let Some(val) = env_target.filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(val);
+        let abs = fs::canonicalize(&base).unwrap_or(base);
+        return (abs.join(".ratchet-bite").join(&slot_name), true);
+    }
+    let root_target = root.join("target");
+    if root_target.is_dir() {
+        let abs = fs::canonicalize(&root_target).unwrap_or(root_target);
+        return (abs.join(".ratchet-bite").join(&slot_name), true);
+    }
+    (
+        sandbox
+            .join("target")
+            .join(".ratchet-bite")
+            .join(&slot_name),
+        false,
+    )
+}
+
+fn resolve_bite_cargo_target(root: &Path, sandbox: &Path, slot: usize) -> (PathBuf, bool) {
+    let env_val = std::env::var_os("CARGO_TARGET_DIR");
+    resolve_bite_cargo_target_with(root, sandbox, slot, env_val.as_deref())
+}
+
+fn is_cargo_meta_path(path: &str) -> bool {
+    path.split('/')
+        .any(|seg| matches!(seg, "Cargo.toml" | "Cargo.lock" | "build.rs" | ".cargo"))
+}
+
+fn fault_scrub_scope(fault: &BiteFault) -> (Vec<String>, bool) {
+    let raw: Vec<&str> = match fault {
+        BiteFault::Write { path, .. } => vec![path.as_str()],
+        BiteFault::Replace(swaps) => swaps.iter().map(|(p, _, _)| p.as_str()).collect(),
+        BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
+        BiteFault::Patch(_) => return (Vec::new(), true),
+    };
+    let mutated: Vec<String> = raw
+        .into_iter()
+        .map(|p| p.trim_start_matches("./").replace('\\', "/"))
+        .collect();
+    let full_workspace = mutated.iter().any(|p| is_cargo_meta_path(p));
+    (mutated, full_workspace)
+}
+
+fn extract_cargo_dep_hash(file_name: &str) -> Option<&str> {
+    let stem = file_name.strip_suffix(".d")?;
+    let (_, hash) = stem.rsplit_once('-')?;
+    (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+}
+
+fn dep_file_matches_fault(text: &str, mutated: &[String], full_workspace: bool) -> bool {
+    for line in text.lines() {
+        let Some((_, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        for raw in rhs.split_whitespace() {
+            let dep = raw.trim_start_matches("./").replace('\\', "/");
+            if dep.starts_with('/') {
+                continue;
+            }
+            if full_workspace || mutated.iter().any(|m| m == &dep || glob_matches(m, &dep)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scrub_cargo_profile_dir(profile_dir: &Path, mutated: &[String], full_workspace: bool) {
+    let deps_dir = profile_dir.join("deps");
+    let Ok(entries) = fs::read_dir(&deps_dir) else {
+        return;
+    };
+    let mut hashes = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Some(hash) = extract_cargo_dep_hash(&name_str) else {
+            continue;
+        };
+        if let Ok(text) = fs::read_to_string(entry.path())
+            && dep_file_matches_fault(&text, mutated, full_workspace)
+        {
+            hashes.insert(hash.to_owned());
+        }
+    }
+    if hashes.is_empty() {
+        return;
+    }
+    let suffixes: Vec<String> = hashes.iter().map(|h| format!("-{h}")).collect();
+    for entry in fs::read_dir(&deps_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if suffixes.iter().any(|s| name_str.contains(s.as_str())) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let fp_dir = profile_dir.join(".fingerprint");
+    for entry in fs::read_dir(&fp_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if suffixes.iter().any(|s| name_str.ends_with(s.as_str())) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn scrub_cargo_target_artifacts(target_dir: &Path, fault: &BiteFault) {
+    let Ok(profiles) = fs::read_dir(target_dir) else {
+        return;
+    };
+    let (mutated, full_workspace) = fault_scrub_scope(fault);
+    for entry in profiles.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scrub_cargo_profile_dir(&path, &mutated, full_workspace);
+        }
+    }
+}
+
+fn build_bite_shell_command(cargo_target: &Path, gate_command: &str, args: &[String]) -> String {
     let mut cmd = String::from(
         "export RATCHET_BITING=1; export npm_config_verify_deps_before_run=false; unset SHARD SHARDS VIRTUAL_ENV RATCHET_RUN; ",
     );
-    let target_dir = root.join("target");
-    if target_dir.is_dir() {
-        let abs_target = fs::canonicalize(&target_dir).unwrap_or(target_dir);
-        let quoted_target = posix_shell_quote(&abs_target.to_string_lossy());
-        let _ = write!(
-            cmd,
-            "[ -n \"${{CARGO_TARGET_DIR:-}}\" ] || export CARGO_TARGET_DIR={quoted_target}; "
-        );
-    }
+    let quoted_target = posix_shell_quote(&cargo_target.to_string_lossy());
+    let _ = write!(cmd, "export CARGO_TARGET_DIR={quoted_target}; ");
     cmd.push_str(gate_command);
     for arg in args {
         cmd.push(' ');
@@ -1321,13 +1442,13 @@ fn create_bite_sandbox(root: &Path, sandbox: &Path) -> Result<(), String> {
 }
 
 fn run_bite_setup(
-    root: &Path,
+    cargo_target: &Path,
     sandbox: &Path,
     setup: &[String],
     executor: &dyn CommandExecutor,
 ) -> Result<(), String> {
     for setup_cmd in setup {
-        let shell_cmd = build_bite_shell_command(root, setup_cmd, &[]);
+        let shell_cmd = build_bite_shell_command(cargo_target, setup_cmd, &[]);
         let res = executor.run_shell(&shell_cmd, sandbox);
         if res.exit_code != 0 {
             let combined = format!("{}\n{}", res.stdout, res.stderr);
@@ -1766,8 +1887,10 @@ struct BiteRunRecord {
     exit_code: i32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_single_bite(
     idx: usize,
+    slot: usize,
     bite: &BiteSpec,
     gate: Option<&GateConfig>,
     setup: &[String],
@@ -1776,6 +1899,7 @@ fn execute_single_bite(
     executor: &dyn CommandExecutor,
 ) -> BiteRunRecord {
     let sandbox = make_temp_sandbox(&format!("{idx}"));
+    let (cargo_target, persistent_target) = resolve_bite_cargo_target(root, &sandbox, slot);
     let (outcome, dur_ms, exit_code) = if check_plantable {
         let prep =
             create_bite_sandbox(root, &sandbox).and_then(|()| plant_bite_fault(&sandbox, bite));
@@ -1804,8 +1928,11 @@ fn execute_single_bite(
             ),
         }
     } else if let Some(gate) = gate {
+        if persistent_target {
+            let _ = fs::create_dir_all(&cargo_target);
+        }
         let prep = create_bite_sandbox(root, &sandbox)
-            .and_then(|()| run_bite_setup(root, &sandbox, setup, executor))
+            .and_then(|()| run_bite_setup(&cargo_target, &sandbox, setup, executor))
             .and_then(|()| plant_bite_fault(&sandbox, bite));
         if let Err(err) = prep {
             (
@@ -1820,7 +1947,7 @@ fn execute_single_bite(
                 1,
             )
         } else {
-            let bite_cmd = build_bite_shell_command(root, &gate.command, &bite.args);
+            let bite_cmd = build_bite_shell_command(&cargo_target, &gate.command, &bite.args);
             let res = executor.run_shell(&bite_cmd, &sandbox);
             let combined = format!("{}\n{}", res.stdout, res.stderr);
             let (passed, detail) = evaluate_bite_output(bite, res.exit_code, &combined);
@@ -1849,6 +1976,9 @@ fn execute_single_bite(
             1,
         )
     };
+    if !check_plantable && persistent_target {
+        scrub_cargo_target_artifacts(&cargo_target, &bite.fault);
+    }
     let _ = fs::remove_dir_all(&sandbox);
     BiteRunRecord {
         idx,
@@ -1935,7 +2065,7 @@ pub fn run_bites_with_options(
         let pool_size = workers.min(parallel_items.len());
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|s| {
-            for _ in 0..pool_size {
+            for slot in 0..pool_size {
                 let tx_w = tx.clone();
                 let items_ref = &parallel_items;
                 let gate_map_ref = &gate_map;
@@ -1951,6 +2081,7 @@ pub fn run_bites_with_options(
                         let gate = gate_map_ref.get(bite.gate.as_str()).copied();
                         let rec = execute_single_bite(
                             idx,
+                            slot,
                             bite,
                             gate,
                             setup_ref,
@@ -1972,6 +2103,7 @@ pub fn run_bites_with_options(
             let gate = gate_map.get(bite.gate.as_str()).copied();
             records.push(execute_single_bite(
                 idx,
+                0,
                 bite,
                 gate,
                 &setup,
@@ -1985,6 +2117,7 @@ pub fn run_bites_with_options(
         let gate = gate_map.get(bite.gate.as_str()).copied();
         records.push(execute_single_bite(
             idx,
+            0,
             bite,
             gate,
             &setup,
@@ -3948,9 +4081,62 @@ pub fn run_audit(root: &Path) -> AuditReport {
 pub struct DoctorOptions {
     pub repair_pins: bool,
     pub prune_pins: bool,
+    pub repair_locks: bool,
     pub versions_dir: Option<PathBuf>,
     pub bin_cache_dir: Option<PathBuf>,
     pub sibling_roots: Vec<PathBuf>,
+}
+
+fn check_stale_locks(root: &Path, repair: bool) -> DoctorCheck {
+    let state_dir = root.join(".ratchet");
+    let mut stale: Vec<(String, PathBuf)> = Vec::new();
+    let pid_path = state_dir.join("ratchetd.pid");
+    if pid_path.is_file() && !crate::fleet::pid_file_is_alive(&pid_path) {
+        stale.push((String::from("ratchetd.pid"), pid_path));
+    }
+    for entry in fs::read_dir(state_dir.join("reports"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_file()
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+            && !crate::fleet::pid_file_is_alive(&path)
+        {
+            stale.push((format!("reports/{name}"), path));
+        }
+    }
+    stale.sort_by(|a, b| a.0.cmp(&b.0));
+    if stale.is_empty() {
+        return DoctorCheck {
+            name: String::from("stale-locks"),
+            ok: true,
+            detail: String::from("no stale lock or pid files"),
+        };
+    }
+    let labels: Vec<String> = stale.iter().map(|(label, _)| label.clone()).collect();
+    if repair {
+        for (_, path) in stale {
+            let _ = fs::remove_file(path);
+        }
+        return DoctorCheck {
+            name: String::from("stale-locks"),
+            ok: true,
+            detail: format!("reaped stale lock/pid files: [{}]", labels.join(", ")),
+        };
+    }
+    DoctorCheck {
+        name: String::from("stale-locks"),
+        ok: false,
+        detail: format!(
+            "stale lock/pid files: [{}]; run `ratchet doctor --repair-locks` to remove",
+            labels.join(", ")
+        ),
+    }
 }
 
 fn resolve_cache_dir(env_val: Option<&str>, home: Option<&str>, leaf: &str) -> PathBuf {
@@ -4288,6 +4474,7 @@ pub fn run_doctor_with_options(
         .clone()
         .unwrap_or_else(default_bin_cache_dir);
     checks.push(check_pin_cache(root, &versions_dir, &bin_cache_dir));
+    checks.push(check_stale_locks(root, opts.repair_locks));
 
     if opts.repair_pins {
         let active = std::env::var("RATCHET_PLUGIN_ROOT")
@@ -6306,6 +6493,7 @@ write = { path = "src/crash.txt", content = "c" }
             &super::DoctorOptions {
                 repair_pins: true,
                 prune_pins: false,
+                repair_locks: false,
                 versions_dir: Some(versions.clone()),
                 bin_cache_dir: Some(bin_cache.clone()),
                 sibling_roots: Vec::new(),
@@ -6336,6 +6524,7 @@ write = { path = "src/crash.txt", content = "c" }
             &super::DoctorOptions {
                 repair_pins: true,
                 prune_pins: false,
+                repair_locks: false,
                 versions_dir: Some(versions.clone()),
                 bin_cache_dir: Some(bin_cache.clone()),
                 sibling_roots: Vec::new(),
@@ -6366,6 +6555,7 @@ write = { path = "src/crash.txt", content = "c" }
             &super::DoctorOptions {
                 repair_pins: true,
                 prune_pins: false,
+                repair_locks: false,
                 versions_dir: Some(versions.clone()),
                 bin_cache_dir: Some(bin_cache.clone()),
                 sibling_roots: Vec::new(),
@@ -6430,6 +6620,7 @@ write = { path = "src/crash.txt", content = "c" }
             &super::DoctorOptions {
                 repair_pins: false,
                 prune_pins: true,
+                repair_locks: false,
                 versions_dir: Some(versions.clone()),
                 bin_cache_dir: Some(bin_cache.clone()),
                 sibling_roots: vec![
@@ -6668,8 +6859,11 @@ write = { path = "src/crash.txt", content = "c" }
         assert!(dir.join("node_modules/pkg/index.js").is_file());
         assert!(dir.join(".venv/bin/tool").is_file());
 
+        let (isolated_target, persistent) =
+            super::resolve_bite_cargo_target_with(&dir, &dir.join("sb"), 0, None);
+        assert!(persistent);
         let cmd_with_target =
-            super::build_bite_shell_command(&dir, "just check", &[String::from("a'b")]);
+            super::build_bite_shell_command(&isolated_target, "just check", &[String::from("a'b")]);
         assert!(cmd_with_target.starts_with("export RATCHET_BITING=1; "));
         assert!(cmd_with_target.contains("CARGO_TARGET_DIR="));
         assert!(cmd_with_target.ends_with("just check 'a'\\''b'"));
@@ -6677,7 +6871,7 @@ write = { path = "src/crash.txt", content = "c" }
         let target_out = SystemExecutor.run_shell(
             &format!(
                 "unset CARGO_TARGET_DIR; {}; printf '%s' \"$CARGO_TARGET_DIR\"",
-                super::build_bite_shell_command(&dir, "true", &[])
+                super::build_bite_shell_command(&isolated_target, "true", &[])
             ),
             &dir,
         );
@@ -6685,6 +6879,7 @@ write = { path = "src/crash.txt", content = "c" }
         let target_dir = dir.join("target");
         let expected_target = fs::canonicalize(&target_dir)
             .unwrap_or(target_dir)
+            .join(".ratchet-bite/slot-0")
             .to_string_lossy()
             .into_owned();
         assert_eq!(target_out.stdout, expected_target);
@@ -6692,12 +6887,12 @@ write = { path = "src/crash.txt", content = "c" }
         let preset_out = SystemExecutor.run_shell(
             &format!(
                 "export CARGO_TARGET_DIR='/custom/target'; {}; printf '%s' \"$CARGO_TARGET_DIR\"",
-                super::build_bite_shell_command(&dir, "true", &[])
+                super::build_bite_shell_command(&isolated_target, "true", &[])
             ),
             &dir,
         );
         assert_eq!(preset_out.exit_code, 0);
-        assert_eq!(preset_out.stdout, "/custom/target");
+        assert_eq!(preset_out.stdout, expected_target);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7306,7 +7501,7 @@ paths = ["src/**"]
             );
         }
 
-        let cmd = super::build_bite_shell_command(&dir, "pnpm exec knip", &[]);
+        let cmd = super::build_bite_shell_command(&dir.join("target"), "pnpm exec knip", &[]);
         assert!(cmd.contains("npm_config_verify_deps_before_run=false"));
         assert!(cmd.contains("unset SHARD SHARDS VIRTUAL_ENV RATCHET_RUN;"));
 
@@ -7973,6 +8168,245 @@ paths = ["src/**"]
             msg_tail,
             "output missing expected diagnostic 'EXPECTED_TOKEN' (output tail: err line 1 | err line 2)"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bite_isolates_cargo_target_dir_and_scrubs_mutated_artifacts() {
+        let dir = temp_dir("bite-cargo-iso");
+        let sb = dir.join("sb");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("quality"));
+
+        let (no_target_path, no_target_persist) =
+            super::resolve_bite_cargo_target_with(&dir, &sb, 2, None);
+        assert!(!no_target_persist);
+        assert_eq!(no_target_path, sb.join("target/.ratchet-bite/slot-2"));
+
+        let custom_base = dir.join("custom-target");
+        let _ = fs::create_dir_all(&custom_base);
+        let (env_path, env_persist) =
+            super::resolve_bite_cargo_target_with(&dir, &sb, 1, Some(custom_base.as_os_str()));
+        assert!(env_persist);
+        let canon_custom = fs::canonicalize(&custom_base).unwrap_or(custom_base);
+        assert_eq!(env_path, canon_custom.join(".ratchet-bite/slot-1"));
+
+        let (empty_env_path, empty_env_persist) =
+            super::resolve_bite_cargo_target_with(&dir, &sb, 0, Some(std::ffi::OsStr::new("")));
+        assert!(!empty_env_persist);
+        assert_eq!(empty_env_path, sb.join("target/.ratchet-bite/slot-0"));
+
+        assert!(super::is_cargo_meta_path("Cargo.toml"));
+        assert!(super::is_cargo_meta_path("crates/a/Cargo.toml"));
+        assert!(super::is_cargo_meta_path("Cargo.lock"));
+        assert!(super::is_cargo_meta_path("crates/a/build.rs"));
+        assert!(super::is_cargo_meta_path(".cargo/config.toml"));
+        assert!(!super::is_cargo_meta_path("src/lib.rs"));
+
+        assert_eq!(
+            super::extract_cargo_dep_hash("demo-0123456789abcdef.d"),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(super::extract_cargo_dep_hash("demo.rlib"), None);
+        assert_eq!(super::extract_cargo_dep_hash("plain.d"), None);
+        assert_eq!(super::extract_cargo_dep_hash("demo-short.d"), None);
+        assert_eq!(
+            super::extract_cargo_dep_hash("demo-zzzzzzzzzzzzzzzz.d"),
+            None
+        );
+
+        let fake_target = dir.join("fake-target");
+        super::scrub_cargo_target_artifacts(
+            &fake_target,
+            &BiteFault::Patch(String::from("p.patch")),
+        );
+        let dbg = fake_target.join("debug");
+        let deps = dbg.join("deps");
+        let fp = dbg.join(".fingerprint");
+        let _ = fs::create_dir_all(&deps);
+        let _ = fs::create_dir_all(fake_target.join("empty-profile"));
+        let _ = fs::write(fake_target.join("CACHEDIR.TAG"), "sig\n");
+        let _ = fs::create_dir_all(fp.join("demo-aaaaaaaaaaaaaaaa"));
+        let _ = fs::create_dir_all(fp.join("other-bbbbbbbbbbbbbbbb"));
+        let _ = fs::create_dir_all(fp.join("vendor-cccccccccccccccc"));
+        let _ = fs::write(
+            deps.join("demo-aaaaaaaaaaaaaaaa.d"),
+            "/t/demo: src/lib.rs\n\nsrc/lib.rs:\nno_colon_line\n",
+        );
+        let _ = fs::write(deps.join("libdemo-aaaaaaaaaaaaaaaa.rlib"), "rlib");
+        let _ = fs::write(
+            deps.join("other-bbbbbbbbbbbbbbbb.d"),
+            "/t/other: src/other.rs\n",
+        );
+        let _ = fs::write(deps.join("libother-bbbbbbbbbbbbbbbb.rlib"), "rlib");
+        let _ = fs::write(
+            deps.join("vendor-cccccccccccccccc.d"),
+            "/t/vendor: /cargo/registry/src/vendor/lib.rs\n",
+        );
+        let _ = fs::write(deps.join("libvendor-cccccccccccccccc.rlib"), "rlib");
+        let _ = fs::write(deps.join("ignored.txt"), "x");
+
+        super::scrub_cargo_target_artifacts(
+            &fake_target,
+            &BiteFault::Write {
+                path: String::from("src/unrelated.rs"),
+                content: String::new(),
+            },
+        );
+        assert!(deps.join("libdemo-aaaaaaaaaaaaaaaa.rlib").is_file());
+
+        super::scrub_cargo_target_artifacts(
+            &fake_target,
+            &BiteFault::Replace(vec![(
+                String::from("./src/lib.rs"),
+                String::from("a"),
+                String::from("b"),
+            )]),
+        );
+        assert!(!deps.join("libdemo-aaaaaaaaaaaaaaaa.rlib").exists());
+        assert!(!fp.join("demo-aaaaaaaaaaaaaaaa").exists());
+        assert!(deps.join("libother-bbbbbbbbbbbbbbbb.rlib").is_file());
+        assert!(deps.join("libvendor-cccccccccccccccc.rlib").is_file());
+
+        super::scrub_cargo_target_artifacts(
+            &fake_target,
+            &BiteFault::Remove(vec![String::from("Cargo.toml")]),
+        );
+        assert!(!deps.join("libother-bbbbbbbbbbbbbbbb.rlib").exists());
+        assert!(!fp.join("other-bbbbbbbbbbbbbbbb").exists());
+        assert!(deps.join("libvendor-cccccccccccccccc.rlib").is_file());
+        assert!(fp.join("vendor-cccccccccccccccc").is_dir());
+
+        let _ = fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"bite_iso_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        let _ = fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(2, 3), 5); }\n}\n",
+        );
+        let host_target = dir.join("target");
+        let _ = fs::create_dir_all(&host_target);
+        let host_target_q = super::posix_shell_quote(&host_target.to_string_lossy());
+        let clean_before = SystemExecutor.run_shell(
+            &format!(
+                "unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS LLVM_PROFILE_FILE; CARGO_TARGET_DIR={host_target_q} cargo test --quiet"
+            ),
+            &dir,
+        );
+        assert_eq!(
+            clean_before.exit_code, 0,
+            "{}\n{}",
+            clean_before.stdout, clean_before.stderr
+        );
+
+        let cfg = RatchetConfig::parse(concat!(
+            "[project]\nname = \"bite_iso_demo\"\nschema_version = 1\n",
+            "[[gate]]\nname = \"unit\"\ntier = \"1\"\ncommand = \"unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS LLVM_PROFILE_FILE; cargo test\"\n",
+            "[[gate]]\nname = \"clean-probe\"\ntier = \"1\"\ncommand = \"unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS LLVM_PROFILE_FILE; cargo test && exit 1\"\n",
+        ))
+        .unwrap_or_default();
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "[[bite]]\n",
+                "gate = \"unit\"\n",
+                "name = \"break-add\"\n",
+                "expect = [\"FAILED\"]\n",
+                "replace = [{ path = \"src/lib.rs\", old = \"a + b\", new = \"a - b\" }]\n\n",
+                "[[bite]]\n",
+                "gate = \"clean-probe\"\n",
+                "name = \"clean-after-scrub\"\n",
+                "expect = [\"test result: ok\"]\n",
+                "write = { path = \"notes.txt\", content = \"ok\\n\" }\n",
+            ),
+        );
+        let rep = run_bites_with_options(
+            &cfg,
+            &dir,
+            &BiteOptions {
+                jobs: Some(1),
+                ..BiteOptions::default()
+            },
+            &SystemExecutor,
+        );
+        assert!(rep.is_ok(), "{rep:?}");
+        let outcomes = rep.map(|r| r.outcomes).unwrap_or_default();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].passed);
+        assert!(outcomes[1].passed);
+
+        let clean_after = SystemExecutor.run_shell(
+            &format!(
+                "unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS LLVM_PROFILE_FILE; CARGO_TARGET_DIR={host_target_q} cargo test --quiet"
+            ),
+            &dir,
+        );
+        assert_eq!(
+            clean_after.exit_code, 0,
+            "{}\n{}",
+            clean_after.stdout, clean_after.stderr
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_detects_and_reaps_stale_locks_and_pid_files() {
+        let dir = temp_dir("doctor-stale-locks");
+        let _ = fs::create_dir_all(dir.join(".ratchet/reports"));
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            "[project]\nname = \"locks\"\nschema_version = 1\n\n[[guard]]\nname = \"g\"\npaths = [\"ratchet.toml\"]\n",
+        );
+        let stale_lock = dir.join(".ratchet/reports/suite-1of1.lock");
+        let dead_pid = dir.join(".ratchet/ratchetd.pid");
+        let live_lock = dir.join(".ratchet/reports/live-1of1.lock");
+        let ignored_log = dir.join(".ratchet/reports/suite-1of1.log");
+        let _ = fs::write(&stale_lock, "");
+        let _ = fs::write(&dead_pid, "999999999\n");
+        let _ = fs::write(&live_lock, format!("{}\n", std::process::id()));
+        let _ = fs::write(&ignored_log, "ok\n");
+
+        let git_ok_out = || CommandOutput {
+            exit_code: 0,
+            stdout: String::from("git version 2.45.0\n"),
+            stderr: String::new(),
+            duration_ms: 1,
+        };
+        let exec = MockExecutor::new(vec![git_ok_out()]);
+        let check_only =
+            super::run_doctor_with_options(&dir, &exec, &super::DoctorOptions::default());
+        assert!(!check_only.ok);
+        let stale_check = check_only.checks.iter().find(|c| c.name == "stale-locks");
+        assert!(stale_check.is_some_and(|c| {
+            !c.ok
+                && c.detail.contains("ratchetd.pid")
+                && c.detail.contains("reports/suite-1of1.lock")
+                && !c.detail.contains("live-1of1.lock")
+                && c.detail.contains("--repair-locks")
+        }));
+        assert!(stale_lock.is_file());
+        assert!(dead_pid.is_file());
+
+        let exec2 = MockExecutor::new(vec![git_ok_out()]);
+        let repaired = super::run_doctor_with_options(
+            &dir,
+            &exec2,
+            &super::DoctorOptions {
+                repair_locks: true,
+                ..super::DoctorOptions::default()
+            },
+        );
+        assert!(repaired.ok, "{:?}", repaired.checks);
+        let reaped = repaired.checks.iter().find(|c| c.name == "stale-locks");
+        assert!(reaped.is_some_and(|c| c.ok && c.detail.contains("reaped")));
+        assert!(!stale_lock.exists());
+        assert!(!dead_pid.exists());
+        assert!(live_lock.is_file());
+        assert!(ignored_log.is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

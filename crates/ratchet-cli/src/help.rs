@@ -194,7 +194,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "doctor",
-        "[--root <d>] [--repair-pins] [--prune-pins] [--json]",
+        "[--root <d>] [--repair-pins] [--prune-pins] [--repair-locks] [--json]",
         "Check environment and configuration health",
     ),
     (

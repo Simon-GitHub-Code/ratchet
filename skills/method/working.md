@@ -10,7 +10,7 @@ Done when you can name the project's parts and what each may depend on, its decl
 
 1. Branch from the default branch.
 2. Work the red-green-refactor loop (using `mattpocock-skills:tdd` when `mattpocock-skills` is installed): the test goes red for the right reason, then green, then refactor.
-3. Run `check` — or on a forge-backed repository that defines `check-push` (ADR 0113), run `just check-push` locally (covering `tier0` and `conformance`) and let forge CI run sharded `mutation-changed`, `bite`, and `test-stability-changed` in parallel.
+3. Run `check` — or on a forge-backed repository that defines `check-push` (ADR 0113), run `just check-push` locally (covering `tier0` and `conformance`) and let forge CI run sharded `mutation-changed`, `bite`, and `test-stability-changed` in parallel. Forge-backed repositories that define `check-push` enforce ADR 0113 via the `[ratchet:ci-sharded-local]` PreToolUse guard.
 4. Hand the change over:
    - **With a forge:** open one pull request with every section of the template filled and the tail of `check` pasted, then watch the forge CI run for `HEAD` to completion (`ratchet watch-ci` or `gh run list` + `gh run watch`, never `gh pr checks`). If CI goes red, inspect `gh run view <id> --log-failed` and fix + push (then re-watch) or report the external blocker/dispute to the owner.
    - **With no forge:** write the change description at `.scratch/changes/<branch>.md` (the branch's `/` written as `-`) with every section of the template filled and the tail of `check` pasted, then run `just merge <branch>`.

@@ -238,6 +238,12 @@ fn rule_spec(rule: &str) -> RuleSpec {
             way_out: ALLOW,
             owner_ask: true,
         },
+        "ci-sharded-local" => RuleSpec {
+            decision: Decision::Deny,
+            because: "runs a sharded heavy gate locally in a forge-backed repository that runs it in CI (`ci.yml`)",
+            way_out: "Run `just check-push`, push the branch, and watch CI (`gh run list --branch <branch>` / `gh run watch <id>`), or narrow to a single file/test when debugging a CI failure.",
+            owner_ask: false,
+        },
         _ => RuleSpec {
             decision: Decision::Ask,
             because: "The guard could not check this tool call",
@@ -352,6 +358,7 @@ mod tests {
             "plugin-removal",
             "workflow-write",
             "instructions-write",
+            "ci-sharded-local",
             "unreadable",
         ];
         for rule in rules {

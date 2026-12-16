@@ -74,7 +74,7 @@ Commands:
   triggers [--count] [--reviews] [--json]  Scan repository code:* capability triggers or owed architecture reviews
   owed [--fill-first] [--comments] [--json]  Inspect and prioritize quality/owed.toml ledger
   upgrade [--apply] [--version <v>] [--ref <sha>] [--json]  Upgrade Ratchet pins, workflows, and owed ledger
-  doctor [--root <d>] [--repair-pins] [--prune-pins] [--json]  Check environment and configuration health
+  doctor [--root <d>] [--repair-pins] [--prune-pins] [--repair-locks] [--json]  Check environment and configuration health
   status [--json]                          Show concise repository ratchet status
   dispute [--list | --new <s> --reason <t>]  List or create dispute records
   docs [--write]                           Render read-only binding.md from ratchet.toml
@@ -1200,6 +1200,10 @@ fn run_doctor_command_with(
             }
             "--prune-pins" => {
                 opts.prune_pins = true;
+                i += 1;
+            }
+            "--repair-locks" => {
+                opts.repair_locks = true;
                 i += 1;
             }
             "--json" => {
@@ -6373,12 +6377,15 @@ expect = "ERR"
 
         let mut out = Vec::new();
         let mut err = Vec::new();
+        let _ = fs::create_dir_all(repo.join(".ratchet/reports"));
+        let _ = fs::write(repo.join(".ratchet/reports/stale.lock"), "");
         let code = super::run_doctor_command_with(
             &[
                 "--root",
                 &repo_str,
                 "--repair-pins",
                 "--prune-pins",
+                "--repair-locks",
                 "--json",
             ],
             &parent,
@@ -6395,6 +6402,8 @@ expect = "ERR"
         assert_eq!(code, ExitCode::Ok, "{doc_json}");
         assert!(doc_json.contains("\"name\":\"repair-pins\",\"ok\":true"));
         assert!(doc_json.contains("\"name\":\"prune-pins\",\"ok\":true"));
+        assert!(doc_json.contains("\"name\":\"stale-locks\",\"ok\":true"));
+        assert!(!repo.join(".ratchet/reports/stale.lock").exists());
         assert!(!versions.join("0.1.0").exists());
         assert!(versions.join(VERSION).is_dir());
 
