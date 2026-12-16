@@ -508,23 +508,112 @@ pub fn parse_shell(input: &str) -> ParsedScript {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan_command_sub(input: &str, start: usize) -> Option<(String, usize)> {
     let bytes = input.as_bytes();
     let mut pos = start;
     let mut depth = 1usize;
+    let mut at_word_start = true;
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new();
     while pos < bytes.len() {
         match bytes[pos] {
-            b'(' => depth += 1,
+            b'\'' => {
+                at_word_start = false;
+                pos += 1;
+                while pos < bytes.len() && bytes[pos] != b'\'' {
+                    pos += 1;
+                }
+                if pos >= bytes.len() {
+                    return None;
+                }
+                pos += 1;
+            }
+            b'"' => {
+                at_word_start = false;
+                pos += 1;
+                while pos < bytes.len() && bytes[pos] != b'"' {
+                    if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                        pos += 2;
+                    } else if bytes[pos] == b'$' && bytes.get(pos + 1) == Some(&b'(') {
+                        let (_, next) = scan_command_sub(input, pos + 2)?;
+                        pos = next;
+                    } else if bytes[pos] == b'`' {
+                        let (_, next) = scan_backtick(input, pos + 1)?;
+                        pos = next;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if pos >= bytes.len() {
+                    return None;
+                }
+                pos += 1;
+            }
+            b'`' => {
+                at_word_start = false;
+                let (_, next) = scan_backtick(input, pos + 1)?;
+                pos = next;
+            }
+            b'\\' => {
+                at_word_start = false;
+                pos = (pos + 2).min(bytes.len());
+            }
+            b'#' if at_word_start => {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            }
+            b'\n' => {
+                pos += 1;
+                at_word_start = true;
+                for (delim, strip_tabs) in pending_heredocs.drain(..) {
+                    let (_, next_pos) = consume_heredoc_body(input, pos, &delim, strip_tabs);
+                    pos = next_pos;
+                }
+            }
+            b'<' => {
+                at_word_start = true;
+                if bytes.get(pos + 1) == Some(&b'<') {
+                    if bytes.get(pos + 2) == Some(&b'<') {
+                        pos += 3;
+                    } else {
+                        pos += 2;
+                        let strip_tabs = bytes.get(pos) == Some(&b'-');
+                        if strip_tabs {
+                            pos += 1;
+                        }
+                        let (delim, _, next_pos) = read_heredoc_delim(input, pos);
+                        pos = next_pos;
+                        if !delim.is_empty() {
+                            pending_heredocs.push((delim, strip_tabs));
+                        }
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                at_word_start = true;
+                pos += 1;
+            }
             b')' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some((String::from(&input[start..pos]), pos + 1));
                 }
+                at_word_start = true;
+                pos += 1;
             }
-            b'\\' if pos + 1 < bytes.len() => pos += 1,
-            _ => {}
+            b' ' | b'\t' | b'\r' | b';' | b'|' | b'&' | b'>' => {
+                at_word_start = true;
+                pos += 1;
+            }
+            _ => {
+                at_word_start = false;
+                pos += 1;
+            }
         }
-        pos += 1;
     }
     None
 }
@@ -619,6 +708,39 @@ mod tests {
         assert!(parse_shell("echo \"`unclosed\"").unclosed);
         assert!(parse_shell("cat <<EOF\n$(unclosed\nEOF").unclosed);
         assert!(parse_shell("cat <<EOF\n`unclosed\nEOF").unclosed);
+    }
+
+    #[test]
+    fn scans_quotes_comments_and_heredocs_inside_command_sub() {
+        let morpheus = "gh issue create --title \"test\" --body \"$(cat <<'EOF'\n... tstzrange('-infinity', 'infinity', '[)') ...\nEOF\n)\"";
+        let parsed = parse_shell(morpheus);
+        assert!(!parsed.unclosed);
+        assert_eq!(parsed.commands.len(), 1);
+        assert_eq!(parsed.nested.len(), 1);
+        assert!(parsed.nested[0].contains("tstzrange('-infinity', 'infinity', '[)')"));
+
+        let tabbed = parse_shell("echo \"$(cat <<-EOF\n\tfoo )\n\tEOF\n)\"");
+        assert!(!tabbed.unclosed);
+        assert_eq!(tabbed.nested.len(), 1);
+
+        let dquoted_hd = parse_shell("echo \"$(cat <<\"EOF\"\n(unmatched\nEOF\n)\"");
+        assert!(!dquoted_hd.unclosed);
+
+        let esc_hd = parse_shell("echo \"$(cat <<\\EOF\n)\nEOF\n)\"");
+        assert!(!esc_hd.unclosed);
+
+        let rich = parse_shell(
+            "echo $(echo 'a)b' \"c\\\") $(echo d) `echo e`\" `echo f` # comment )\n cat < in.txt <<< 'g)' && echo foo#bar; cat <<''\n)",
+        );
+        assert!(!rich.unclosed);
+        assert_eq!(rich.nested.len(), 1);
+
+        assert!(parse_shell("echo $(echo 'unclosed)").unclosed);
+        assert!(parse_shell("echo $(echo \"unclosed)").unclosed);
+        assert!(parse_shell("echo $(echo \"$(unclosed\")").unclosed);
+        assert!(parse_shell("echo $(echo \"`unclosed\")").unclosed);
+        assert!(parse_shell("echo $(echo `unclosed)").unclosed);
+        assert!(parse_shell("echo $(cat <<'EOF'\nno terminator\n)").unclosed);
     }
 
     #[test]

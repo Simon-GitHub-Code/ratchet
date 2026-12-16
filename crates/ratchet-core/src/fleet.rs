@@ -13,6 +13,7 @@ use crate::toml::{TomlValue, parse_toml};
 pub const FLEET_CONFIG_FILENAME: &str = "fleet.toml";
 const MAX_SCAN_DEPTH: usize = 3;
 const SLOW_GATE_THRESHOLD_S: f64 = 30.0;
+const RECENT_TIMING_WINDOW_S: u64 = 24 * 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FleetError {
@@ -589,10 +590,14 @@ fn inspect_recent_timing(repo_root: &Path) -> (Vec<String>, Vec<String>) {
         &mut seq,
         &mut entries,
     );
+    let max_ts = entries.iter().map(|(ts, ..)| *ts).max().unwrap_or(0);
     entries.sort_by_key(|(ts, idx, ..)| (*ts, *idx));
     let mut latest_failed: BTreeMap<String, bool> = BTreeMap::new();
     let mut slow_gates: BTreeSet<String> = BTreeSet::new();
-    for (_, _, key, failed, slow) in entries {
+    for (ts, _, key, failed, slow) in entries {
+        if ts > 0 && max_ts.saturating_sub(ts) > RECENT_TIMING_WINDOW_S {
+            continue;
+        }
         latest_failed.insert(key.clone(), failed);
         if slow {
             slow_gates.insert(key);
@@ -619,7 +624,7 @@ fn is_pid_alive(pid: u32) -> bool {
             .is_ok_and(|s| s.success())
 }
 
-fn pid_file_is_alive(path: &Path) -> bool {
+pub(crate) fn pid_file_is_alive(path: &Path) -> bool {
     fs::read_to_string(path)
         .ok()
         .and_then(|raw| raw.split_whitespace().next()?.parse::<u32>().ok())
@@ -1415,6 +1420,58 @@ mod tests {
             found,
             vec![dir.join("data/cache/cached-app"), dir.join("src/real-app")]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ages_out_stale_failed_and_slow_gates_beyond_24h_window() {
+        let dir = temp_dir("stale-window");
+        let versions = dir.join("versions");
+        let repo = dir.join("aged");
+        let _ = fs::create_dir_all(repo.join(".ratchet"));
+        let _ = fs::write(
+            repo.join("ratchet.toml"),
+            "[project]\nname = \"aged\"\nschema_version = 1\n",
+        );
+        let _ = fs::write(
+            repo.join(".ratchet/timing.jsonl"),
+            concat!(
+                "{\"key\":\"old-fail\",\"seconds\":45.0,\"exit\":1,\"status\":\"fail\",\"ts\":1700000000}\n",
+                "{\"key\":\"boundary-fail\",\"seconds\":35.0,\"exit\":1,\"status\":\"fail\",\"ts\":1700003600}\n",
+                "{\"key\":\"zero-ts-fail\",\"seconds\":1.0,\"exit\":1,\"status\":\"fail\"}\n",
+                "{\"key\":\"latest-ok\",\"seconds\":1.0,\"exit\":0,\"status\":\"pass\",\"ts\":1700090000}\n",
+            ),
+        );
+
+        let status = super::scan_local_repo(&repo, &versions, "1.0.12");
+        assert_eq!(
+            status.recent_failed_gates,
+            vec![String::from("boundary-fail"), String::from("zero-ts-fail")]
+        );
+        assert_eq!(
+            status.recent_slow_gates,
+            vec![String::from("boundary-fail")]
+        );
+        assert!(!status.healthy);
+
+        let repo_clean = dir.join("aged-clean");
+        let _ = fs::create_dir_all(repo_clean.join(".ratchet"));
+        let _ = fs::write(
+            repo_clean.join("ratchet.toml"),
+            "[project]\nname = \"aged-clean\"\nschema_version = 1\n",
+        );
+        let _ = fs::write(
+            repo_clean.join(".ratchet/timing.jsonl"),
+            concat!(
+                "{\"key\":\"old-fail\",\"seconds\":45.0,\"exit\":1,\"status\":\"fail\",\"ts\":1700000000}\n",
+                "{\"key\":\"latest-ok\",\"seconds\":1.0,\"exit\":0,\"status\":\"pass\",\"ts\":1700090000}\n",
+            ),
+        );
+        let clean = super::scan_local_repo(&repo_clean, &versions, "1.0.12");
+        assert_eq!(clean.recent_failed_gates, Vec::<String>::new());
+        assert_eq!(clean.recent_slow_gates, Vec::<String>::new());
+        assert!(clean.healthy);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

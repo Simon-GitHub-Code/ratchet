@@ -7,7 +7,7 @@ use ratchet_core::git::{atomic_write, find_repo_root, git_dirs};
 use ratchet_core::pipeline::workflow::decide_route_step;
 use ratchet_core::{CONFIG_FILENAME, JsonValue, TomlValue, parse_json, parse_toml};
 
-use crate::locator::{defines_just_recipe, home_dir};
+use crate::locator::{home_dir, read_forge_check_push_justfile};
 
 const INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 const STANZA: &str = "ratchet:method";
@@ -210,14 +210,7 @@ fn change_size_note(root: &Path) -> Option<String> {
 }
 
 fn check_push_note(root: &Path) -> Option<String> {
-    let justfile_path = root.join("justfile");
-    if !justfile_path.is_file() || !root.join(".github/workflows/ci.yml").is_file() {
-        return None;
-    }
-    let text = fs::read_to_string(justfile_path).ok()?;
-    if !defines_just_recipe(&text, "check-push") {
-        return None;
-    }
+    let _ = read_forge_check_push_justfile(root)?;
     Some(String::from(
         "Fast local loop (ADR 0113): this forge-backed repository defines `just check-push`. Run `just check-push` (which runs `tier0`, changed Tier-1 and Tier-2 tests, and `conformance`) before pushing, and let forge CI run sharded `mutation-changed`, `bite`, and `test-stability-changed` in parallel instead of duplicating them locally.",
     ))

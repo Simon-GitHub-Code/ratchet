@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.12
+
+Patch release isolating per-slot `CARGO_TARGET_DIR` with post-bite workspace artifact scrubbing in `ratchet bite`, enforcing ADR 0113 locally via `[ratchet:ci-sharded-local]`, fixing heredoc/quote/comment scanning inside `$(...)`, aging out stale `ratchet fleet` gate failures, and adding stale lock reaping to `ratchet doctor`.
+
+Upgrade from `1.0.11` as the README's Upgrading section says (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Per-slot `CARGO_TARGET_DIR` isolation and post-bite workspace artifact scrubbing (`crates/ratchet-core/src/runner.rs`).** Assigns each `ratchet bite` worker slot its own `<base_target>/.ratchet-bite/slot-<slot>` directory and unconditionally exports `CARGO_TARGET_DIR` so mutated Rust bite binaries and `.fingerprint` timestamps never poison the host `target/` directory or cross-contaminate parallel workers. Scrubs mutated workspace crate `.fingerprint/*-<hash>` and `deps/*-<hash>*` entries after every bite while preserving cached third-party crate artifacts, falling back to full workspace-crate invalidation on `Patch` faults or `Cargo.toml`/`Cargo.lock`/`build.rs`/`.cargo` edits.
+- **ADR 0113 `[ratchet:ci-sharded-local]` PreToolUse guard (`crates/ratchet-guards/src/{bash,locator,rules,session}.rs`, `skills/method/working.md`).** Denies broad unsharded local runs of CI-sharded heavy gates (`just check`, `just check-deep`, `just bite`, `just bite-all`, `just mutation`, `just mutation-changed` without a single target, `just test-stability*`, `just e2e`, `just coverage`, `just diff-coverage-changed`, recipes listed in `tier1_sharded`/`tier2_sharded`, broad `ratchet bite`, and broad `cargo mutants`) in forge-backed repositories that define `check-push` (unless `CI` or `RATCHET_BITING` is set), while allowing `just check-push`, inspection flags, `just bite-one`, single-target `mutation-changed`, and single-file `cargo mutants -f <path>`.
+- **Quote, comment, and heredoc tracking in `scan_command_sub` (`crates/ratchet-guards/src/shell.rs`).** Tracks single quotes, double quotes (with escapes and nested substitutions), word-start `#` comments, and heredocs (`<<EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-EOF`) inside `$(...)` so unbalanced parentheses inside quoted strings or heredoc bodies (such as SQL range literals) no longer trigger false `[ratchet:unreadable]` prompts while unclosed substitutions and dangerous nested commands remain caught.
+- **24-hour recency window in `ratchet fleet` and stale lock reaping in `ratchet doctor` (`crates/ratchet-core/src/{fleet,runner}.rs`, `crates/ratchet-cli/src/{lib,help}.rs`).** Ages out `timing.jsonl`/`telemetry.jsonl` gate entries more than 24 hours older than the repository's newest recorded timestamp from `recent_failed_gates` and `recent_slow_gates` (preserving `ts == 0` synthetic entries), reports stale 0-byte or dead-PID `.ratchet/reports/*.lock` and `.ratchet/ratchetd.pid` files in `ratchet doctor`, and removes them with `ratchet doctor --repair-locks`.
+
 ## 1.0.11
 
 Patch release fixing false-positive bash-guard denials on Python `str.replace(...)` and static `subprocess`/`os.system`/`os.popen` calls, fixing parenthesized `and`/`or` trigger validation in `ratchet conformance`, and stabilizing two CI test races.

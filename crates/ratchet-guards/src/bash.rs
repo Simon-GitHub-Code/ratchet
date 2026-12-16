@@ -1,9 +1,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use ratchet_core::ci_ops::justfile_ordered;
+use ratchet_core::git::find_repo_root;
+
 use crate::Verdict;
 use crate::git_gh::{check_gh_command, check_git_command, extract_git_switch_branch};
-use crate::locator::{Hit, RepoGuardContext, expand_globs, expand_word_with_vars, home_dir};
+use crate::locator::{
+    Hit, RepoGuardContext, expand_globs, expand_word_with_vars, home_dir,
+    read_forge_check_push_justfile,
+};
 use crate::manifest::{ATTESTATION_LOCK_GROUP, HOLDOUT_LOCK_GROUP};
 use crate::rules::make_verdict;
 use crate::shell::{SimpleCommand, is_env_assignment, parse_shell};
@@ -26,6 +32,33 @@ const NESTED_SETTINGS: [&str; 6] = [
 ];
 const INTERPRETERS_E: [&str; 5] = ["node", "deno", "bun", "ruby", "perl"];
 const DECLARERS: [&str; 5] = ["export", "declare", "typeset", "readonly", "local"];
+const JUST_INSPECT_FLAGS: [&str; 12] = [
+    "--list",
+    "-l",
+    "--dry-run",
+    "-n",
+    "--evaluate",
+    "--show",
+    "--summary",
+    "--dump",
+    "--variables",
+    "--version",
+    "--help",
+    "-h",
+];
+const JUST_VALUE_FLAGS: [&str; 4] = ["-f", "--justfile", "-d", "--working-directory"];
+const ALWAYS_SHARDED_RECIPES: [&str; 10] = [
+    "check",
+    "check-deep",
+    "bite",
+    "bite-all",
+    "mutation",
+    "test-stability",
+    "test-stability-changed",
+    "e2e",
+    "coverage",
+    "diff-coverage-changed",
+];
 const MAX_DEPTH: usize = 6;
 
 #[derive(Clone)]
@@ -36,10 +69,11 @@ struct ShellState {
     vars: HashMap<String, String>,
     exported_homes: bool,
     active_branch: Option<String>,
+    allow_ci_sharded_local: bool,
 }
 
 impl ShellState {
-    fn new(cwd: &Path) -> Self {
+    fn new(cwd: &Path, allow_ci_sharded_local: bool) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
             cwd_lost: false,
@@ -47,8 +81,20 @@ impl ShellState {
             vars: HashMap::new(),
             exported_homes: false,
             active_branch: None,
+            allow_ci_sharded_local,
         }
     }
+}
+
+fn is_ci_or_biting_with(ci: Option<&str>, biting: Option<&str>) -> bool {
+    ci.is_some_and(|v| !v.is_empty()) || biting.is_some_and(|v| !v.is_empty())
+}
+
+fn is_ci_or_biting() -> bool {
+    is_ci_or_biting_with(
+        std::env::var("CI").ok().as_deref(),
+        std::env::var("RATCHET_BITING").ok().as_deref(),
+    )
 }
 
 #[must_use]
@@ -1219,6 +1265,7 @@ fn check_words(
         return;
     }
     check_harness_command(head, args, verdicts);
+    check_ci_sharded_local(head, args, state, verdicts);
 
     let interp_flag = if is_python_interpreter(head) {
         Some("-c")
@@ -1337,15 +1384,137 @@ fn check_script_with_state(
     }
 }
 
-#[must_use]
-pub fn check_bash(command: &str, cwd: &Path, ctx: &RepoGuardContext) -> Vec<Verdict> {
+fn check_just_ci_sharded(args: &[String], justfile: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if JUST_INSPECT_FLAGS.contains(&arg) {
+            return None;
+        }
+        if JUST_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') || is_env_assignment(arg) {
+            i += 1;
+            continue;
+        }
+        let recipe = arg;
+        let recipe_args = &args[i + 1..];
+        if recipe == "bite" {
+            let allowed = recipe_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--list" | "--check-plantable"));
+            return (!allowed).then(|| String::from("just bite"));
+        }
+        if recipe == "mutation-changed" {
+            let positional = recipe_args.iter().filter(|a| !a.starts_with('-')).count();
+            return (positional != 1).then(|| String::from("just mutation-changed"));
+        }
+        let is_sharded = ALWAYS_SHARDED_RECIPES.contains(&recipe)
+            || justfile_ordered(justfile, "tier1_sharded")
+                .is_some_and(|list| list.iter().any(|r| r == recipe))
+            || justfile_ordered(justfile, "tier2_sharded")
+                .is_some_and(|list| list.iter().any(|r| r == recipe));
+        return is_sharded.then(|| format!("just {recipe}"));
+    }
+    None
+}
+
+fn check_ratchet_bite_ci_sharded(args: &[String]) -> Option<String> {
+    if args.first().map(String::as_str) != Some("bite") {
+        return None;
+    }
+    let allowed = args[1..].iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--list" | "--check-plantable" | "--self" | "--gate"
+        ) || a.starts_with("--gate=")
+    });
+    (!allowed).then(|| String::from("ratchet bite"))
+}
+
+fn check_cargo_mutants_ci_sharded(head: &str, args: &[String]) -> Option<String> {
+    let m_args = if head == "cargo" {
+        if args.first().map(String::as_str) != Some("mutants") {
+            return None;
+        }
+        &args[1..]
+    } else {
+        args
+    };
+    if m_args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--list" | "--list-files" | "-h" | "--help"))
+    {
+        return None;
+    }
+    let mut file_filters = 0usize;
+    let mut i = 0;
+    while i < m_args.len() {
+        let a = m_args[i].as_str();
+        if matches!(a, "-f" | "--file") {
+            file_filters += 1;
+            i += 2;
+        } else if a.starts_with("--file=")
+            || (a.starts_with("-f") && a.len() > 2 && !a.starts_with("--"))
+        {
+            file_filters += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    (file_filters != 1).then(|| String::from("cargo mutants"))
+}
+
+fn check_ci_sharded_local(
+    head: &str,
+    args: &[String],
+    state: &ShellState,
+    verdicts: &mut Vec<Verdict>,
+) {
+    if state.allow_ci_sharded_local
+        || !matches!(head, "just" | "ratchet" | "cargo" | "cargo-mutants")
+    {
+        return;
+    }
+    let Some(root) = find_repo_root(&state.cwd) else {
+        return;
+    };
+    let Some(justfile) = read_forge_check_push_justfile(&root) else {
+        return;
+    };
+    let denied = if head == "just" {
+        check_just_ci_sharded(args, &justfile)
+    } else if head == "ratchet" {
+        check_ratchet_bite_ci_sharded(args)
+    } else {
+        check_cargo_mutants_ci_sharded(head, args)
+    };
+    if let Some(detail) = denied {
+        verdicts.push(make_verdict("ci-sharded-local", &detail, ""));
+    }
+}
+
+fn check_bash_with_bypass(
+    command: &str,
+    cwd: &Path,
+    ctx: &RepoGuardContext,
+    allow_ci_sharded_local: bool,
+) -> Vec<Verdict> {
     if is_trivial_noop(command) {
         return Vec::new();
     }
     let mut verdicts = Vec::new();
-    let initial = ShellState::new(cwd);
+    let initial = ShellState::new(cwd, allow_ci_sharded_local);
     check_script_with_state(command, &initial, ctx, 0, &mut verdicts);
     verdicts
+}
+
+#[must_use]
+pub fn check_bash(command: &str, cwd: &Path, ctx: &RepoGuardContext) -> Vec<Verdict> {
+    check_bash_with_bypass(command, cwd, ctx, is_ci_or_biting())
 }
 
 #[cfg(test)]
@@ -1922,7 +2091,7 @@ mod tests {
         let mut deep_verdicts = Vec::new();
         super::check_script_with_state(
             "echo $(id)",
-            &super::ShellState::new(&repo),
+            &super::ShellState::new(&repo, false),
             &ctx,
             super::MAX_DEPTH,
             &mut deep_verdicts,
@@ -2093,6 +2262,149 @@ mod tests {
                 assert_eq!(verdicts.len(), 0);
             }
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn enforces_ci_sharded_local_guard_and_allows_heredoc_in_command_sub() {
+        let base = temp_dir("ci-sharded-local");
+        let repo = base.join("forge-repo");
+        let _ = fs::create_dir_all(repo.join(".github/workflows"));
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(repo.join(".github/workflows/ci.yml"), "name: ci\n");
+        let _ = fs::write(
+            repo.join("justfile"),
+            concat!(
+                "tier1_sharded := \"bite mutation-changed custom-t1\"\n",
+                "tier2_sharded := \"custom-t2\"\n",
+                "check-push:\n",
+                "    @echo ok\n",
+                "check:\n",
+                "    @echo ok\n",
+            ),
+        );
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+
+        let ctx = RepoGuardContext::new(&repo, None);
+
+        assert!(!super::is_ci_or_biting_with(None, None));
+        assert!(!super::is_ci_or_biting_with(Some(""), Some("")));
+        assert!(super::is_ci_or_biting_with(Some("1"), None));
+        assert!(super::is_ci_or_biting_with(None, Some("1")));
+
+        for denied_cmd in [
+            "just check",
+            "just -q --unsorted -f justfile -d . VAR=1 check-deep",
+            "just bite",
+            "just bite-all",
+            "just mutation",
+            "just mutation-changed",
+            "just mutation-changed crates/a/src/b.rs crates/a/src/c.rs",
+            "just test-stability",
+            "just test-stability-changed",
+            "just e2e",
+            "just coverage",
+            "just diff-coverage-changed",
+            "just custom-t1",
+            "just custom-t2",
+            "ratchet bite",
+            "ratchet bite --changed",
+            "cargo mutants",
+            "cargo mutants -f a.rs -f b.rs",
+            "cargo-mutants --file=a.rs -fb.rs",
+        ] {
+            let verdicts = super::check_bash_with_bypass(denied_cmd, &repo, &ctx, false);
+            assert!(
+                verdicts.iter().any(|v| v.rule == "ci-sharded-local"
+                    && v.message.starts_with("[ratchet:ci-sharded-local]")
+                    && v.message.contains("just check-push")
+                    && v.message.contains("ci.yml")),
+                "expected ci-sharded-local deny for `{denied_cmd}`, got {verdicts:?}"
+            );
+            assert_eq!(
+                super::check_bash_with_bypass(denied_cmd, &repo, &ctx, true).len(),
+                0,
+                "expected CI/biting bypass to allow `{denied_cmd}`"
+            );
+        }
+
+        for allowed_cmd in [
+            "just",
+            "just --list",
+            "just -l",
+            "just --dry-run check",
+            "just -n bite",
+            "just --show check",
+            "just check-push",
+            "just tier0",
+            "just bite --list",
+            "just bite --check-plantable",
+            "just bite-one lint",
+            "just bite-plantable",
+            "just mutation-changed crates/foo/src/bar.rs:10-30",
+            "just diff-coverage crates/foo/src/bar.rs",
+            "ratchet status",
+            "ratchet bite --list",
+            "ratchet bite --check-plantable",
+            "ratchet bite --self",
+            "ratchet bite --gate lint",
+            "ratchet bite --gate=lint",
+            "cargo test",
+            "cargo mutants --list",
+            "cargo mutants --list-files",
+            "cargo mutants -h",
+            "cargo mutants --help",
+            "cargo mutants -f crates/a/src/b.rs",
+            "cargo mutants --timeout 60 -f crates/a/src/b.rs",
+            "cargo mutants --file crates/a/src/b.rs",
+            "cargo mutants --file=crates/a/src/b.rs",
+            "cargo-mutants -fcrates/a/src/b.rs",
+            "gh issue create --title \"test\" --body \"$(cat <<'EOF'\n... tstzrange('-infinity', 'infinity', '[)') ...\nEOF\n)\"",
+        ] {
+            let verdicts = super::check_bash_with_bypass(allowed_cmd, &repo, &ctx, false);
+            assert_eq!(
+                verdicts.len(),
+                0,
+                "expected allow for `{allowed_cmd}`, got {verdicts:?}"
+            );
+        }
+
+        let dangerous_in_sub =
+            "gh issue create --title \"test\" --body \"$(cat <<EOF\n$(git push --force)\nEOF\n)\"";
+        assert!(
+            super::check_bash_with_bypass(dangerous_in_sub, &repo, &ctx, false)
+                .iter()
+                .any(|v| v.rule == "force-push")
+        );
+
+        let no_forge = base.join("no-forge");
+        let _ = fs::create_dir_all(&no_forge);
+        run_git(&no_forge, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(no_forge.join("justfile"), "check-push:\n    @echo ok\n");
+        let nf_ctx = RepoGuardContext::new(&no_forge, None);
+        assert_eq!(
+            super::check_bash_with_bypass("just check", &no_forge, &nf_ctx, false).len(),
+            0
+        );
+
+        let no_justfile = base.join("no-justfile");
+        let _ = fs::create_dir_all(no_justfile.join(".github/workflows"));
+        run_git(&no_justfile, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(no_justfile.join(".github/workflows/ci.yml"), "name: ci\n");
+        assert_eq!(
+            super::check_bash_with_bypass("just check", &no_justfile, &nf_ctx, false).len(),
+            0
+        );
+
+        let outside = base.join("outside");
+        let _ = fs::create_dir_all(&outside);
+        assert_eq!(
+            super::check_bash_with_bypass("just check", &outside, &nf_ctx, false).len(),
+            0
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
