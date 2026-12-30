@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -7,19 +6,22 @@ use ratchet_core::ExitCode;
 use ratchet_core::json::JsonValue;
 use ratchet_core::quality_ops::{
     ChangedTestsOptions, CoverageOptions, DEFAULT_MAX_SIMILARITY, DEFAULT_SHINGLE_SIZE,
-    HoldoutLockOptions, JunitSliceOptions, LoadSmokeOptions, LoopBreakerPrompt, MutationPlanFormat,
-    MutationPlanOptions, MutationSurvivorsOptions, ParserFuzzMode, ParserFuzzOptions,
-    TestCountsOptions, TestStabilityOptions, TripwireEvaluation, UntilStoppedConfig,
-    WireCompatOptions, audit_universe, changed_mutation_scope, check_anti_tautology_paths,
-    check_bundle_budget, check_error_envelopes, check_loop_breaker, check_oracle_independence,
-    check_ssrf_targets, check_wire_compat, detect_test_tamper, evaluate_adr_tripwires,
-    evaluate_coverage_groups, evaluate_junit_slice, evaluate_mutation_survivors,
+    DiffClonesOptions, DiffCoverageOptions, HoldoutLockOptions, HotspotOptions, JunitSliceOptions,
+    LoadSmokeOptions, LoopBreakerPrompt, MetricsCeilingsOverride, MetricsOptions,
+    MutateHunksOptions, MutationPlanFormat, MutationPlanOptions, MutationSurvivorsOptions,
+    ParserFuzzMode, ParserFuzzOptions, TestCountsOptions, TestStabilityOptions, TripwireEvaluation,
+    UntilStoppedConfig, WireCompatOptions, audit_universe, changed_mutation_scope,
+    check_anti_tautology_paths, check_bundle_budget, check_error_envelopes, check_loop_breaker,
+    check_oracle_independence, check_ssrf_targets, check_wire_compat, detect_test_tamper,
+    discover_paired_product_targets, evaluate_adr_tripwires, evaluate_code_metrics,
+    evaluate_coverage_groups, evaluate_diff_clones, evaluate_diff_coverage,
+    evaluate_hotspot_complexity, evaluate_junit_slice, evaluate_mutation_survivors,
     evaluate_test_counts, holdout_context, holdout_lock, holdout_status, holdout_unlock,
     holdout_verify, load_bundle_budget_config, load_mutation_weights, parse_budget_spec,
     parse_load_target, parse_shard_spec, parse_weight_spec, parser_fuzz_corpus,
-    render_loop_breaker_text, render_tripwire_evaluations_text, resolve_load_smoke_targets,
-    run_changed_tests, run_load_smoke, run_mutation_plan, run_parser_fuzz, run_test_stability,
-    verify_oracle,
+    plan_or_run_mutate_hunks, render_loop_breaker_text, render_tripwire_evaluations_text,
+    resolve_load_smoke_targets, run_changed_tests, run_load_smoke, run_mutation_plan,
+    run_parser_fuzz, run_test_stability, verify_oracle,
 };
 
 struct ArgCursor<'a> {
@@ -206,6 +208,18 @@ fn run_coverage_groups_cmd(
     )
 }
 
+fn parse_mutation_plan_format(raw: &str) -> Result<MutationPlanFormat, String> {
+    match raw {
+        "lines" => Ok(MutationPlanFormat::Lines),
+        "csv" => Ok(MutationPlanFormat::Csv),
+        "diff" => Ok(MutationPlanFormat::Diff),
+        "json" => Ok(MutationPlanFormat::Json),
+        _ => Err(format!(
+            "ratchet quality mutation-plan: invalid --format '{raw}'"
+        )),
+    }
+}
+
 fn run_mutation_plan_cmd(
     args: &[&str],
     cwd: &Path,
@@ -214,25 +228,37 @@ fn run_mutation_plan_cmd(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let mut cur = ArgCursor::new(args, "mutation-plan");
-    let (mut root_arg, mut input, mut includes, mut excludes, mut shard) =
-        (None, None, Vec::new(), Vec::new(), (1usize, 1usize));
-    let (mut weights_path, mut cli_weights, mut balance, mut format, mut items) = (
-        None,
-        Vec::new(),
-        false,
-        MutationPlanFormat::Lines,
-        Vec::new(),
-    );
+    let (mut root_arg, mut input, mut weights_path) = (None, None, None);
+    let mut cli_weights = Vec::new();
+    let mut opts = MutationPlanOptions::default();
     while let Some(arg) = cur.next() {
         let res: Result<(), String> = match arg {
             "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--base" => cur.val("--base").map(|v| opts.base = Some(v.to_owned())),
             "--input" => cur.val("--input").map(|v| input = Some(PathBuf::from(v))),
-            "--glob" => cur.val("--glob").map(|v| includes.push(v.to_owned())),
-            "--exclude" => cur.val("--exclude").map(|v| excludes.push(v.to_owned())),
-            "--shard" => cur
-                .val("--shard")
-                .and_then(parse_shard_spec)
-                .map(|s| shard = s),
+            "--glob" => cur.val("--glob").map(|v| opts.includes.push(v.to_owned())),
+            "--exclude" => cur
+                .val("--exclude")
+                .map(|v| opts.excludes.push(v.to_owned())),
+            "--shard" => cur.val("--shard").and_then(parse_shard_spec).map(|s| {
+                opts.shard_index = s.0;
+                opts.shard_total = s.1;
+            }),
+            "--min-per-shard" => cur
+                .parse_pos_usize("--min-per-shard")
+                .map(|n| opts.min_per_shard = n),
+            "--hunk-scoped" => {
+                opts.hunk_scoped = true;
+                Ok(())
+            }
+            "--include-paired-tests" => {
+                opts.include_paired_tests = true;
+                Ok(())
+            }
+            "--escalation" | "--json" => {
+                opts.format = MutationPlanFormat::Json;
+                Ok(())
+            }
             "--weights" => cur
                 .val("--weights")
                 .map(|v| weights_path = Some(PathBuf::from(v))),
@@ -241,25 +267,16 @@ fn run_mutation_plan_cmd(
                 .and_then(parse_weight_spec)
                 .map(|p| cli_weights.push(p)),
             "--balance" => {
-                balance = true;
+                opts.balance = true;
                 Ok(())
             }
-            "--format" => cur.val("--format").and_then(|v| {
-                format = match v {
-                    "lines" => MutationPlanFormat::Lines,
-                    "csv" => MutationPlanFormat::Csv,
-                    "diff" => MutationPlanFormat::Diff,
-                    _ => {
-                        return Err(format!(
-                            "ratchet quality mutation-plan: invalid --format '{v}'"
-                        ));
-                    }
-                };
-                Ok(())
-            }),
+            "--format" => cur
+                .val("--format")
+                .and_then(parse_mutation_plan_format)
+                .map(|f| opts.format = f),
             other if other.starts_with('-') => Err(cur.unexpected(other)),
             pos => {
-                items.push(pos.to_owned());
+                opts.items.push(pos.to_owned());
                 Ok(())
             }
         };
@@ -268,47 +285,59 @@ fn run_mutation_plan_cmd(
         }
     }
     let root = resolve_root(cwd, root_arg);
-    if items.is_empty() {
+    if opts.items.is_empty() {
         if let Some(ip) = input {
             let Ok(text) = fs::read_to_string(resolve_path(&root, &ip.to_string_lossy())) else {
                 let _ = writeln!(stderr, "ratchet quality mutation-plan: cannot read input");
                 return ExitCode::Error;
             };
-            items = text.lines().map(str::to_owned).collect();
-        } else {
+            opts.items = text.lines().map(str::to_owned).collect();
+        } else if !opts.hunk_scoped && !opts.include_paired_tests {
             let mut raw = String::new();
             let _ = stdin.read_to_string(&mut raw);
-            items = raw.lines().map(str::to_owned).collect();
+            opts.items = raw.lines().map(str::to_owned).collect();
         }
     }
-    let mut weights: BTreeMap<String, f64> = if let Some(wp) = weights_path {
+    if let Some(wp) = weights_path {
         match load_mutation_weights(&resolve_path(&root, &wp.to_string_lossy())) {
-            Ok(w) => w,
+            Ok(w) => opts.weights = w,
             Err(e) => {
                 let _ = writeln!(stderr, "ratchet quality mutation-plan: {e}");
                 return ExitCode::Error;
             }
         }
-    } else {
-        BTreeMap::new()
-    };
-    for (k, v) in cli_weights {
-        weights.insert(k, v);
     }
-    let rendered = run_mutation_plan(
-        &root,
-        &MutationPlanOptions {
-            items,
-            includes,
-            excludes,
-            shard_index: shard.0,
-            shard_total: shard.1,
-            weights,
-            balance,
-            format,
-        },
-    );
+    for (k, v) in cli_weights {
+        opts.weights.insert(k, v);
+    }
+    let rendered = run_mutation_plan(&root, &opts);
     let _ = write!(stdout, "{rendered}");
+    ExitCode::Ok
+}
+
+fn emit_changed_mutation_scope(
+    root: &Path,
+    base: Option<&str>,
+    ranges: bool,
+    paired: bool,
+    stdout: &mut dyn Write,
+) -> ExitCode {
+    let mut items = changed_mutation_scope(root, base, ranges);
+    if paired {
+        let changed_files = changed_mutation_scope(root, base, false);
+        let all_files = ratchet_core::workspace::list_workspace_files(root);
+        items.extend(discover_paired_product_targets(
+            root,
+            &changed_files,
+            &all_files,
+            ranges,
+        ));
+        items.sort();
+        items.dedup();
+    }
+    if !items.is_empty() {
+        let _ = writeln!(stdout, "{}", items.join("\n"));
+    }
     ExitCode::Ok
 }
 
@@ -322,8 +351,8 @@ fn run_mutation_survivors_cmd(
     let mut cur = ArgCursor::new(args, "mutation-survivors");
     let (mut root_arg, mut tool, mut mutants, mut register, mut only) =
         (None, None, None, None, Vec::new());
-    let (mut changed, mut ranges, mut base, mut bb_prefs, mut min_bb, mut json) =
-        (false, false, None, Vec::new(), None, false);
+    let (mut changed, mut ranges, mut paired, mut base, mut bb_prefs, mut min_bb, mut json) =
+        (false, false, false, None, Vec::new(), None, false);
     while let Some(arg) = cur.next() {
         let res: Result<(), String> = match arg {
             "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
@@ -350,6 +379,10 @@ fn run_mutation_survivors_cmd(
             }
             "--ranges" => {
                 ranges = true;
+                Ok(())
+            }
+            "--include-paired-tests" => {
+                paired = true;
                 Ok(())
             }
             "--base" => cur.val("--base").map(|v| base = Some(v.to_owned())),
@@ -383,11 +416,7 @@ fn run_mutation_survivors_cmd(
     }
     let root = resolve_root(cwd, root_arg);
     if changed {
-        let items = changed_mutation_scope(&root, base.as_deref(), ranges);
-        if !items.is_empty() {
-            let _ = writeln!(stdout, "{}", items.join("\n"));
-        }
-        return ExitCode::Ok;
+        return emit_changed_mutation_scope(&root, base.as_deref(), ranges, paired, stdout);
     }
     let (mutants_path, mutants_stdin) = match mutants.as_deref() {
         Some("-") => {
@@ -743,10 +772,30 @@ fn run_high_assurance_cmd(
             )
         }
         "check-wire-compat" => {
-            let (mut base_s, mut head_s, mut bv, mut hv, mut cmd, mut payload, mut json) =
-                (None, None, None, None, None, None, false);
+            let (
+                mut root_arg,
+                mut lifecycle,
+                mut base_s,
+                mut head_s,
+                mut bv,
+                mut hv,
+                mut cmd,
+                mut payload,
+                mut json,
+            ) = (None, None, None, None, None, None, None, None, false);
             while let Some(arg) = cur.next() {
                 let res = match arg {
+                    "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+                    "--lifecycle" => cur.val("--lifecycle").and_then(|v| {
+                        if matches!(v, "draft" | "active" | "deployed") {
+                            lifecycle = Some(v.to_owned());
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "ratchet quality check-wire-compat: invalid --lifecycle '{v}' (expected draft|active|deployed)"
+                            ))
+                        }
+                    }),
                     "--base-schema" => cur
                         .val("--base-schema")
                         .map(|v| base_s = Some(resolve_path(cwd, v))),
@@ -783,6 +832,8 @@ fn run_high_assurance_cmd(
                     head_version: hv,
                     reader_cmd: cmd,
                     payload_path: payload,
+                    lifecycle,
+                    root: Some(resolve_root(cwd, root_arg)),
                 },
             );
             emit_high_assurance(
@@ -1598,6 +1649,337 @@ fn run_parser_fuzz_cmd(
     )
 }
 
+fn infer_metrics_root(cwd: &Path, root_arg: Option<&str>, paths: &[PathBuf]) -> PathBuf {
+    if let Some(r) = root_arg {
+        return resolve_root(cwd, Some(r));
+    }
+    if paths.len() == 1 && !paths[0].starts_with(cwd) && paths[0].is_dir() {
+        let mut anc = paths[0].as_path();
+        while let Some(parent) = anc.parent() {
+            if anc.join("ratchet.toml").is_file()
+                || anc.join("docs/process/binding.md").is_file()
+                || anc.join(".git").exists()
+            {
+                return anc.to_path_buf();
+            }
+            anc = parent;
+        }
+        return paths[0].clone();
+    }
+    cwd.to_path_buf()
+}
+
+fn run_metrics_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "metrics");
+    let (mut root_arg, mut include_tests, mut report_only, mut json) = (None, false, false, false);
+    let mut paths = Vec::new();
+    let mut cli = MetricsCeilingsOverride::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--include-tests" => {
+                include_tests = true;
+                Ok(())
+            }
+            "--report-only" => {
+                report_only = true;
+                Ok(())
+            }
+            "--max-cognitive" => cur
+                .parse_pos_usize("--max-cognitive")
+                .map(|v| cli.max_cognitive = Some(v)),
+            "--max-cyclomatic" => cur
+                .parse_pos_usize("--max-cyclomatic")
+                .map(|v| cli.max_cyclomatic = Some(v)),
+            "--max-halstead-volume" => cur
+                .parse_pos_f64("--max-halstead-volume")
+                .map(|v| cli.max_halstead_volume = Some(v)),
+            "--max-halstead-difficulty" => cur
+                .parse_pos_f64("--max-halstead-difficulty")
+                .map(|v| cli.max_halstead_difficulty = Some(v)),
+            "--max-halstead-bugs" => cur
+                .parse_pos_f64("--max-halstead-bugs")
+                .map(|v| cli.max_halstead_bugs = Some(v)),
+            "--max-halstead-effort" => cur
+                .parse_pos_f64("--max-halstead-effort")
+                .map(|v| cli.max_halstead_effort = Some(v)),
+            "--max-nesting" => cur
+                .parse_pos_usize("--max-nesting")
+                .map(|v| cli.max_nesting = Some(v)),
+            "--max-params" => cur
+                .parse_pos_usize("--max-params")
+                .map(|v| cli.max_params = Some(v)),
+            "--max-lcom4" => cur
+                .parse_pos_usize("--max-lcom4")
+                .map(|v| cli.max_lcom4 = Some(v)),
+            "--max-fanout" => cur
+                .parse_pos_usize("--max-fanout")
+                .map(|v| cli.max_fanout = Some(v)),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other if other.starts_with('-') => Err(cur.unexpected(other)),
+            pos => {
+                paths.push(resolve_path(cwd, pos));
+                Ok(())
+            }
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let root = infer_metrics_root(cwd, root_arg, &paths);
+    let rep = evaluate_code_metrics(
+        &root,
+        &MetricsOptions {
+            paths,
+            include_tests,
+            report_only,
+            cli_ceilings: cli,
+        },
+    );
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_hotspot_complexity_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "hotspot-complexity");
+    let mut root_arg = None;
+    let mut json = false;
+    let mut opts = HotspotOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--base" => cur.val("--base").map(|v| opts.base = Some(v.to_owned())),
+            "--top" => cur.parse_pos_usize("--top").map(|n| opts.top_n = n),
+            "--window" => cur.parse_pos_usize("--window").map(|n| opts.window = n),
+            "--min-commits" => cur
+                .parse_pos_usize("--min-commits")
+                .map(|n| opts.min_commits = n),
+            "--min-complexity" => cur
+                .parse_pos_usize("--min-complexity")
+                .map(|n| opts.min_complexity = n),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other if other.starts_with('-') => Err(cur.unexpected(other)),
+            pos => {
+                opts.files.push(pos.to_owned());
+                Ok(())
+            }
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_hotspot_complexity(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_diff_clones_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "diff-clones");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = DiffClonesOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--base" => cur.val("--base").map(|v| opts.base = Some(v.to_owned())),
+            "--min-tokens" => cur
+                .parse_pos_usize("--min-tokens")
+                .map(|n| opts.min_tokens = n),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other if other.starts_with('-') => Err(cur.unexpected(other)),
+            pos => {
+                opts.paths.push(resolve_path(cwd, pos));
+                Ok(())
+            }
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_diff_clones(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_diff_coverage_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "diff-coverage");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = DiffCoverageOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--base" => cur.val("--base").map(|v| opts.base = Some(v.to_owned())),
+            "--report" => cur
+                .val("--report")
+                .map(|v| opts.reports.push(PathBuf::from(v))),
+            "--min-pct" => cur.parse_val::<f64>("--min-pct").and_then(|v| {
+                if v.is_finite() && (0.0..=100.0).contains(&v) {
+                    opts.min_pct = v;
+                    Ok(())
+                } else {
+                    Err(String::from("--min-pct must be in [0.0, 100.0]"))
+                }
+            }),
+            "--files" => {
+                let items = cur.multi_until_flag(&[]);
+                if items.is_empty() {
+                    Err(String::from(
+                        "ratchet quality diff-coverage: --files requires a value",
+                    ))
+                } else {
+                    opts.files.extend(items);
+                    Ok(())
+                }
+            }
+            "--ignore-rust-try-regions" => {
+                opts.ignore_rust_try_regions = true;
+                Ok(())
+            }
+            "--no-branches" => {
+                opts.check_branches = false;
+                Ok(())
+            }
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other if other.starts_with('-') => Err(cur.unexpected(other)),
+            pos => {
+                opts.files.push(pos.to_owned());
+                Ok(())
+            }
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_diff_coverage(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_mutate_hunks_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "mutate-hunks");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = MutateHunksOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--base" => cur.val("--base").map(|v| opts.base = Some(v.to_owned())),
+            "--include-paired-tests" => {
+                opts.include_paired_tests = true;
+                Ok(())
+            }
+            "--glob" => cur.val("--glob").map(|v| opts.includes.push(v.to_owned())),
+            "--exclude" => cur
+                .val("--exclude")
+                .map(|v| opts.excludes.push(v.to_owned())),
+            "--shard" => cur.val("--shard").and_then(parse_shard_spec).map(|s| {
+                opts.shard_index = s.0;
+                opts.shard_total = s.1;
+            }),
+            "--min-per-shard" => cur
+                .parse_pos_usize("--min-per-shard")
+                .map(|n| opts.min_per_shard = n),
+            "--out-diff" => cur
+                .val("--out-diff")
+                .map(|v| opts.out_diff = Some(PathBuf::from(v))),
+            "--out-ranges" => cur
+                .val("--out-ranges")
+                .map(|v| opts.out_ranges = Some(PathBuf::from(v))),
+            "--outcomes" => cur
+                .val("--outcomes")
+                .map(|v| opts.outcomes_path = Some(PathBuf::from(v))),
+            "--mutants-bin" => cur
+                .val("--mutants-bin")
+                .map(|v| opts.run_mutants_bin = Some(v.to_owned())),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other if other.starts_with('-') => Err(cur.unexpected(other)),
+            pos => {
+                opts.items.push(pos.to_owned());
+                Ok(())
+            }
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = plan_or_run_mutate_hunks(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
 pub fn run_quality_command(
     args: &[&str],
     cwd: &Path,
@@ -1610,6 +1992,11 @@ pub fn run_quality_command(
             let _ = writeln!(stdout, "{}", crate::help::usage("quality"));
             ExitCode::Ok
         }
+        ["metrics", rest @ ..] => run_metrics_cmd(rest, cwd, stdout, stderr),
+        ["hotspot-complexity", rest @ ..] => run_hotspot_complexity_cmd(rest, cwd, stdout, stderr),
+        ["diff-clones", rest @ ..] => run_diff_clones_cmd(rest, cwd, stdout, stderr),
+        ["diff-coverage", rest @ ..] => run_diff_coverage_cmd(rest, cwd, stdout, stderr),
+        ["mutate-hunks", rest @ ..] => run_mutate_hunks_cmd(rest, cwd, stdout, stderr),
         ["coverage-groups", rest @ ..] => run_coverage_groups_cmd(rest, cwd, stdout, stderr),
         ["mutation-plan", rest @ ..] => run_mutation_plan_cmd(rest, cwd, stdin, stdout, stderr),
         ["mutation-survivors", rest @ ..] => {
@@ -3032,5 +3419,383 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&cwd);
         Ok(())
+    }
+
+    fn setup_r4_cli_repo(tag: &str) -> PathBuf {
+        let cwd = temp_dir(tag);
+        let _ = Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&cwd)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "user.name", "T"])
+            .current_dir(&cwd)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "user.email", "t@e"])
+            .current_dir(&cwd)
+            .output();
+        write_rel(
+            &cwd,
+            "ratchet.toml",
+            "[project]\nname = \"d\"\nschema_version = 1\nlifecycle = \"draft\"\n",
+        );
+        write_rel(&cwd, "src/a.rs", "pub fn f(x: i32) -> i32 { x + 1 }\n");
+        write_rel(
+            &cwd,
+            "src/a_tests.rs",
+            "#[test]\nfn t() { assert_eq!(2, 2); }\n",
+        );
+        write_rel(&cwd, "lcov.info", "SF:src/a.rs\nDA:1,1\nend_of_record\n");
+        write_rel(
+            &cwd,
+            "s_base.json",
+            r#"{"version":"1.0.0-draft","fields":{"a":"string"}}"#,
+        );
+        write_rel(
+            &cwd,
+            "s_head.json",
+            r#"{"version":"1.0.0-draft","fields":{}}"#,
+        );
+        let _ = Command::new("git")
+            .args(["add", "."])
+            .current_dir(&cwd)
+            .output();
+        let _ = Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&cwd)
+            .output();
+        cwd
+    }
+
+    #[test]
+    fn cli_r4_metrics_hotspots_and_clones_commands() {
+        let cwd = setup_r4_cli_repo("r4-met");
+        let root_s = cwd.to_string_lossy().into_owned();
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "metrics",
+                    "--root",
+                    &root_s,
+                    "--include-tests",
+                    "--report-only",
+                    "--max-cognitive",
+                    "20",
+                    "--max-cyclomatic",
+                    "20",
+                    "--max-halstead-volume",
+                    "1000",
+                    "--max-halstead-difficulty",
+                    "30",
+                    "--max-halstead-bugs",
+                    "0.5",
+                    "--max-halstead-effort",
+                    "50000",
+                    "--max-nesting",
+                    "5",
+                    "--max-params",
+                    "6",
+                    "--max-lcom4",
+                    "4",
+                    "--max-fanout",
+                    "20",
+                    "--json",
+                    "src/a.rs",
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Ok
+        );
+        let outside = temp_dir("r4-outside");
+        assert_eq!(invoke(&cwd, &["quality", "metrics"], "").0, ExitCode::Ok);
+        assert_eq!(
+            invoke(&outside, &["quality", "metrics", &root_s], "").0,
+            ExitCode::Ok
+        );
+        let bare_out = temp_dir("r4-bare-out");
+        write_rel(&bare_out, "x.rs", "pub fn x() -> i32 { 1 }\n");
+        let bare_s = bare_out.to_string_lossy().into_owned();
+        assert_eq!(
+            invoke(&outside, &["quality", "metrics", &bare_s], "").0,
+            ExitCode::Ok
+        );
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&bare_out);
+        assert_eq!(
+            invoke(&cwd, &["quality", "metrics", "--bad"], "").0,
+            ExitCode::Usage
+        );
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn cli_r4_hotspots_and_clones_commands() {
+        let cwd = setup_r4_cli_repo("r4-hc");
+        let root_s = cwd.to_string_lossy().into_owned();
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "hotspot-complexity",
+                    "--root",
+                    &root_s,
+                    "--base",
+                    "HEAD",
+                    "--top",
+                    "10",
+                    "--window",
+                    "50",
+                    "--min-commits",
+                    "1",
+                    "--min-complexity",
+                    "1",
+                    "--json",
+                    "src/a.rs",
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "hotspot-complexity", "--bad"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "diff-clones",
+                    "--root",
+                    &root_s,
+                    "--base",
+                    "HEAD",
+                    "--min-tokens",
+                    "20",
+                    "--json",
+                    "src"
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "diff-clones", "--bad"], "").0,
+            ExitCode::Usage
+        );
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn cli_r4_diff_cov_mutate_hunks_and_wire_lifecycle_commands() {
+        let cwd = setup_r4_cli_repo("r4-mut");
+        let root_s = cwd.to_string_lossy().into_owned();
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "diff-coverage",
+                    "--root",
+                    &root_s,
+                    "--base",
+                    "HEAD",
+                    "--report",
+                    "lcov.info",
+                    "--min-pct",
+                    "90",
+                    "--ignore-rust-try-regions",
+                    "--no-branches",
+                    "--files",
+                    "src/a.rs",
+                    "--json",
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "diff-coverage", "src/a.rs"], "").0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "diff-coverage", "--min-pct", "120"], "").0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "diff-coverage", "--files"], "").0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "diff-coverage", "--bad"], "").0,
+            ExitCode::Usage
+        );
+
+        write_rel(
+            &cwd,
+            "src/a_tests.rs",
+            "#[test]\nfn t() { assert_eq!(3, 3); }\n",
+        );
+        write_rel(
+            &cwd,
+            "outcomes.json",
+            r#"{"outcomes":[{"scenario":{"Mutant":{"file":"src/a.rs","genre":"FnValue","replacement":"0","span":{"start":{"line":1,"column":27},"end":{"line":1,"column":32}}}},"summary":"CaughtMutant"}]}"#,
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "mutate-hunks",
+                    "--root",
+                    &root_s,
+                    "--base",
+                    "HEAD",
+                    "--include-paired-tests",
+                    "--glob",
+                    "src/**",
+                    "--exclude",
+                    "none",
+                    "--shard",
+                    "1/2",
+                    "--min-per-shard",
+                    "10",
+                    "--out-diff",
+                    "h.diff",
+                    "--out-ranges",
+                    "h.ranges",
+                    "--outcomes",
+                    "outcomes.json",
+                    "--mutants-bin",
+                    "true",
+                    "--json",
+                    "src/a.rs",
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "mutate-hunks", "--bad"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "mutation-plan",
+                    "--root",
+                    &root_s,
+                    "--base",
+                    "HEAD",
+                    "--hunk-scoped",
+                    "--include-paired-tests",
+                    "--min-per-shard",
+                    "5",
+                    "--escalation",
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &["quality", "mutation-plan", "--format", "json", "src/a.rs"],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "mutation-survivors",
+                    "--root",
+                    &root_s,
+                    "--changed",
+                    "--ranges",
+                    "--include-paired-tests",
+                    "--base",
+                    "HEAD"
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "high-assurance",
+                    "check-wire-compat",
+                    "--root",
+                    &root_s,
+                    "--base-schema",
+                    "s_base.json",
+                    "--head-schema",
+                    "s_head.json"
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "high-assurance",
+                    "check-wire-compat",
+                    "--lifecycle",
+                    "deployed",
+                    "--base-schema",
+                    "s_base.json",
+                    "--head-schema",
+                    "s_head.json"
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Error
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "high-assurance",
+                    "check-wire-compat",
+                    "--lifecycle",
+                    "bogus",
+                    "--base-schema",
+                    "s_base.json",
+                    "--head-schema",
+                    "s_head.json"
+                ],
+                "",
+            )
+            .0,
+            ExitCode::Usage
+        );
+        let _ = fs::remove_dir_all(&cwd);
     }
 }
