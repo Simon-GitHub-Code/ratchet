@@ -74,6 +74,7 @@ pub struct Token<'a> {
     pub kind: TokKind,
     pub text: &'a str,
     pub line: u32,
+    pub start: usize,
 }
 
 #[must_use]
@@ -159,7 +160,7 @@ fn is_ident_continue(b: u8, lang: SourceLang) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || (lang == SourceLang::TsJs && b == b'$')
 }
 
-fn classify_rust_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+pub(crate) fn classify_rust_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     let mut j = i;
     if matches!(bytes.get(j), Some(b'b' | b'c')) && bytes.get(j + 1) == Some(&b'r') {
         j += 2;
@@ -179,7 +180,7 @@ fn classify_rust_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     Some((j + 1, hashes))
 }
 
-fn consume_rust_raw_string(bytes: &[u8], body_start: usize, hashes: usize) -> usize {
+pub(crate) fn consume_rust_raw_string(bytes: &[u8], body_start: usize, hashes: usize) -> usize {
     let mut j = body_start;
     while j < bytes.len() {
         if bytes[j] == b'"' {
@@ -196,7 +197,7 @@ fn consume_rust_raw_string(bytes: &[u8], body_start: usize, hashes: usize) -> us
     bytes.len()
 }
 
-fn consume_rust_char_literal(src: &str, i: usize) -> Option<usize> {
+pub(crate) fn consume_rust_char_literal(src: &str, i: usize) -> Option<usize> {
     let bytes = src.as_bytes();
     let quote_idx = if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'\'') {
         i + 1
@@ -227,7 +228,12 @@ fn consume_rust_char_literal(src: &str, i: usize) -> Option<usize> {
     (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
 }
 
-fn consume_quoted_string(bytes: &[u8], start: usize, quote: u8, allow_escape: bool) -> usize {
+pub(crate) fn consume_quoted_string(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    allow_escape: bool,
+) -> usize {
     let mut j = start;
     while j < bytes.len() {
         if allow_escape && bytes[j] == b'\\' {
@@ -454,6 +460,7 @@ fn handle_py_line_indent(
             kind: TokKind::OpenBrace,
             text: "{",
             line,
+            start: i,
         });
     } else {
         while indent_stack.last().copied().unwrap_or(0) > indent {
@@ -462,6 +469,7 @@ fn handle_py_line_indent(
                 kind: TokKind::CloseBrace,
                 text: "}",
                 line,
+                start: i,
             });
         }
     }
@@ -484,6 +492,7 @@ fn try_lex_rust_literal<'a>(
                 kind: TokKind::Literal,
                 text: &src[i..end],
                 line: start_line,
+                start: i,
             }),
             end,
         ));
@@ -497,6 +506,7 @@ fn try_lex_rust_literal<'a>(
                 kind: TokKind::Literal,
                 text: &src[i..end],
                 line: start_line,
+                start: i,
             }),
             end,
         ));
@@ -507,6 +517,7 @@ fn try_lex_rust_literal<'a>(
                 kind: TokKind::Literal,
                 text: &src[i..end],
                 line: *line,
+                start: i,
             }),
             end,
         ));
@@ -564,6 +575,7 @@ fn try_lex_string_or_comment<'a>(
                 kind: TokKind::Literal,
                 text: &src[i..end],
                 line: start_line,
+                start: i,
             }),
             end,
         ));
@@ -577,6 +589,7 @@ fn try_lex_string_or_comment<'a>(
                 kind: TokKind::Literal,
                 text: &src[i..end],
                 line: start_line,
+                start: i,
             }),
             end,
         ));
@@ -590,6 +603,7 @@ fn try_lex_string_or_comment<'a>(
                 kind: TokKind::Literal,
                 text: &src[i..end],
                 line: start_line,
+                start: i,
             }),
             end,
         ));
@@ -620,6 +634,7 @@ fn lex_number_or_ident(
                 kind: TokKind::Literal,
                 text: &src[i..j],
                 line,
+                start: i,
             },
             j,
         ));
@@ -643,6 +658,7 @@ fn lex_number_or_ident(
                 kind,
                 text: word,
                 line,
+                start: i,
             },
             j,
         ));
@@ -710,7 +726,12 @@ pub fn lex_source(lang: SourceLang, src: &str) -> Vec<Token<'_>> {
             }
             _ => {}
         }
-        tokens.push(Token { kind, text, line });
+        tokens.push(Token {
+            kind,
+            text,
+            line,
+            start: i,
+        });
         i = next_i;
     }
     if lang == SourceLang::Python {
@@ -720,6 +741,7 @@ pub fn lex_source(lang: SourceLang, src: &str) -> Vec<Token<'_>> {
                 kind: TokKind::CloseBrace,
                 text: "}",
                 line,
+                start: bytes.len(),
             });
         }
     }

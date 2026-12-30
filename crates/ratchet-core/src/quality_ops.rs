@@ -2705,7 +2705,16 @@ fn collect_same_crate_unit_tests(
     }
 }
 
+fn pkg_src_prefix(pkg_root: &str) -> String {
+    if pkg_root == "." {
+        String::from("src")
+    } else {
+        format!("{pkg_root}/src")
+    }
+}
+
 fn expand_cargo_reverse_cone(
+    root: &Path,
     ws: &WorkspaceGraph,
     cone_trigger_paths: &[String],
     all_set: &BTreeSet<&str>,
@@ -2728,6 +2737,34 @@ fn expand_cargo_reverse_cone(
             for &cand in all_set {
                 if is_rust_integration_entrypoint(cand, &tpref) {
                     impacted.insert(cand.to_owned());
+                }
+            }
+            let src_pref = format!("{}/", pkg_src_prefix(&pkg.root));
+            let mut first_unit_test: Option<&str> = None;
+            for &cand in all_set {
+                if cand.starts_with(&src_pref)
+                    && has_ext_ci(cand, "rs")
+                    && (is_test_file_heuristic(cand)
+                        || fs::read_to_string(root.join(cand)).is_ok_and(|c| rust_has_cfg_test(&c)))
+                {
+                    first_unit_test = Some(cand);
+                    break;
+                }
+            }
+            if let Some(found) = first_unit_test {
+                let lib_rs = format!("{src_pref}lib.rs");
+                let main_rs = format!("{src_pref}main.rs");
+                let mut added_entry = false;
+                if all_set.contains(lib_rs.as_str()) {
+                    impacted.insert(lib_rs);
+                    added_entry = true;
+                }
+                if all_set.contains(main_rs.as_str()) {
+                    impacted.insert(main_rs);
+                    added_entry = true;
+                }
+                if !added_entry {
+                    impacted.insert(found.to_owned());
                 }
             }
         }
@@ -2833,7 +2870,7 @@ pub fn map_changed_files_to_tests(
             }
         }
     }
-    expand_cargo_reverse_cone(&ws, &cone_trigger_paths, &all_set, &mut impacted);
+    expand_cargo_reverse_cone(root, &ws, &cone_trigger_paths, &all_set, &mut impacted);
     impacted.into_iter().collect()
 }
 
@@ -2921,6 +2958,7 @@ fn select_suites<'a>(
 }
 
 fn build_batched_cargo_test_args(
+    root: &Path,
     parts: &[String],
     files: &[String],
     ws: &WorkspaceGraph,
@@ -2932,7 +2970,9 @@ fn build_batched_cargo_test_args(
         return None;
     }
     let mut pkgs = BTreeSet::new();
+    let mut all_pkgs_have_lib = true;
     let mut has_unit = false;
+    let mut has_bin_unit = false;
     let mut has_integ = false;
     for f in files {
         let owners: Vec<_> = ws
@@ -2942,26 +2982,51 @@ fn build_batched_cargo_test_args(
             .collect();
         for owner in owners {
             pkgs.insert(owner.name.clone());
+            let src_pref = pkg_src_prefix(&owner.root);
+            if !root.join(format!("{src_pref}/lib.rs")).is_file() {
+                all_pkgs_have_lib = false;
+            }
             let tpref = pkg_tests_prefix(&owner.root);
             if f.starts_with(&format!("{tpref}/")) {
                 has_integ = true;
             } else {
                 has_unit = true;
+                if f == &format!("{src_pref}/main.rs") || f.starts_with(&format!("{src_pref}/bin/"))
+                {
+                    has_bin_unit = true;
+                }
             }
         }
     }
     if pkgs.is_empty() {
         return None;
     }
-    let mut argv = parts.to_vec();
+    let (head, tail) = parts
+        .iter()
+        .position(|p| p == "--")
+        .map_or((parts, &[][..]), |idx| (&parts[..idx], &parts[idx..]));
+    let mut argv: Vec<String> = head
+        .iter()
+        .filter(|p| p.as_str() != "--workspace")
+        .cloned()
+        .collect();
     for pkg in &pkgs {
         argv.push(String::from("-p"));
         argv.push(pkg.clone());
     }
-    if has_unit && !has_integ {
+    if has_unit && !has_integ && all_pkgs_have_lib && !has_bin_unit {
         argv.push(String::from("--lib"));
-    } else {
+    } else if has_integ {
         argv.push(String::from("--tests"));
+    }
+    let trailing: Vec<String> = tail
+        .iter()
+        .skip_while(|p| p.as_str() == "--")
+        .cloned()
+        .collect();
+    if !trailing.is_empty() {
+        argv.push(String::from("--"));
+        argv.extend(trailing);
     }
     Some(argv)
 }
@@ -2988,7 +3053,7 @@ fn execute_suite_files(
         files.len()
     ));
     let mut parts = shlex_split(cmd_str);
-    if let Some(batched) = build_batched_cargo_test_args(&parts, files, ws) {
+    if let Some(batched) = build_batched_cargo_test_args(root, &parts, files, ws) {
         parts = batched;
     } else {
         parts.extend(files.iter().cloned());
@@ -10991,6 +11056,7 @@ def test_self_var():
 
         let ws_graph = WorkspaceGraph::discover_from_files(&ws_dir, &all_files);
         let batched = build_batched_cargo_test_args(
+            &ws_dir,
             &[
                 String::from("cargo"),
                 String::from("nextest"),
@@ -11005,6 +11071,109 @@ def test_self_var():
         assert!(batched.is_some_and(
             |a| a.contains(&String::from("pkg-a")) && a.contains(&String::from("pkg-b"))
         ));
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_changed_tests_includes_src_only_reverse_dependents_and_handles_bin_crates() {
+        let ws_dir = temp_dir("r4-cone-src-bin");
+        git_run(&ws_dir, &["init", "-b", "main"]);
+        git_run(&ws_dir, &["config", "user.email", "t@example.com"]);
+        git_run(&ws_dir, &["config", "user.name", "Test"]);
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/core\", \"crates/guards\", \"crates/cli\"]\n",
+            ),
+            (
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "crates/guards/Cargo.toml",
+                "[package]\nname = \"demo-guards\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            (
+                "crates/cli/Cargo.toml",
+                "[package]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            ("crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n"),
+            (
+                "crates/guards/src/lib.rs",
+                "pub fn check() -> i32 { demo_core::val() }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() { assert_eq!(1, 1); }\n}\n",
+            ),
+            (
+                "crates/cli/src/main.rs",
+                "fn main() { let _ = demo_core::val(); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_cli() { assert_eq!(1, 1); }\n}\n",
+            ),
+        ] {
+            write_rel(&ws_dir, rel, body);
+        }
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "init"]);
+
+        let all_files = git_seen_files(&ws_dir);
+        let mapped = map_changed_files_to_tests(
+            &ws_dir,
+            &[String::from("crates/core/src/lib.rs")],
+            &all_files,
+        );
+        assert!(
+            mapped.contains(&String::from("crates/guards/src/lib.rs")),
+            "{mapped:?}"
+        );
+        assert!(
+            mapped.contains(&String::from("crates/cli/src/main.rs")),
+            "{mapped:?}"
+        );
+
+        let ws_graph = WorkspaceGraph::discover_from_files(&ws_dir, &all_files);
+        let lib_args = build_batched_cargo_test_args(
+            &ws_dir,
+            &[
+                String::from("cargo"),
+                String::from("test"),
+                String::from("--workspace"),
+            ],
+            &[String::from("crates/guards/src/lib.rs")],
+            &ws_graph,
+        );
+        assert_eq!(
+            lib_args,
+            Some(vec![
+                String::from("cargo"),
+                String::from("test"),
+                String::from("-p"),
+                String::from("demo-guards"),
+                String::from("--lib"),
+            ])
+        );
+
+        let bin_args = build_batched_cargo_test_args(
+            &ws_dir,
+            &[
+                String::from("cargo"),
+                String::from("test"),
+                String::from("--workspace"),
+                String::from("--"),
+                String::from("--"),
+                String::from("--nocapture"),
+            ],
+            &[String::from("crates/cli/src/main.rs")],
+            &ws_graph,
+        );
+        assert_eq!(
+            bin_args,
+            Some(vec![
+                String::from("cargo"),
+                String::from("test"),
+                String::from("-p"),
+                String::from("demo-cli"),
+                String::from("--"),
+                String::from("--nocapture"),
+            ])
+        );
+        assert_eq!(pkg_src_prefix("."), "src");
         let _ = fs::remove_dir_all(&ws_dir);
     }
 

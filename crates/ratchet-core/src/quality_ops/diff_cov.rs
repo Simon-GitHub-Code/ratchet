@@ -111,9 +111,7 @@ fn record_llvm_cov_segments(
     let Some(segments) = fobj.get("segments").and_then(JsonValue::as_array) else {
         return;
     };
-    let mut line_max_hits: BTreeMap<usize, u64> = BTreeMap::new();
-    let mut region_entries: Vec<(usize, usize, u64)> = Vec::new();
-    let mut seen_pos: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut parsed: Vec<(usize, usize, u64, bool, bool, bool)> = Vec::with_capacity(segments.len());
     for seg in segments {
         let Some(arr) = seg.as_array() else {
             continue;
@@ -124,6 +122,9 @@ fn record_llvm_cov_segments(
         let Some(ln) = arr[0].as_i64().and_then(|v| usize::try_from(v).ok()) else {
             continue;
         };
+        if ln == 0 {
+            continue;
+        }
         let col = arr[1]
             .as_i64()
             .and_then(|v| usize::try_from(v).ok())
@@ -135,13 +136,26 @@ fn record_llvm_cov_segments(
         let has_count = arr[3].as_bool().unwrap_or(false) || arr[3].as_i64() == Some(1);
         let is_entry = arr[4].as_bool().unwrap_or(false) || arr[4].as_i64() == Some(1);
         let is_gap = arr[5].as_bool().unwrap_or(false) || arr[5].as_i64() == Some(1);
-        if !has_count || is_gap || ln == 0 {
+        parsed.push((ln, col, cnt, has_count, is_entry, is_gap));
+    }
+
+    let mut line_max_hits: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut region_entries: Vec<(usize, usize, u64)> = Vec::new();
+    let mut seen_pos: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (idx, &(ln, col, cnt, has_count, is_entry, is_gap)) in parsed.iter().enumerate() {
+        if !has_count || is_gap {
             continue;
         }
         let cur = line_max_hits.entry(ln).or_insert(0);
         *cur = (*cur).max(cnt);
         if is_entry && seen_pos.insert((ln, col)) {
             region_entries.push((ln, col, cnt));
+        }
+        if let Some(&(next_ln, _, _, _, _, _)) = parsed.get(idx + 1) {
+            for interior in (ln + 1)..next_ln {
+                let entry = line_max_hits.entry(interior).or_insert(0);
+                *entry = (*entry).max(cnt);
+            }
         }
     }
     for (&ln, &hits) in &line_max_hits {
@@ -876,6 +890,55 @@ fn multi(v: i32) -> Result<i32, &'static str> { Ok(v) }
         );
         assert!(empty_scope_diff.ok);
         assert_eq!(empty_scope_diff.executable_changed_lines, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llvm_cov_segments_propagate_across_interior_lines_and_stop_on_uncounted_segment() {
+        let dir = temp_repo("llvm-interior");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn live() -> i32 {\n    1\n}\n\npub fn dead(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    b\n}\n",
+        );
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+
+        let _ = fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn live() -> i32 {\n    1\n}\n\npub fn dead(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 3;\n    b\n}\n",
+        );
+        let llvm_json = r#"{"data":[{"files":[{"filename":"src/lib.rs","segments":[[0,1,1,true,true,false],[1,1,4,true,true,false],[3,2,0,false,false,false],[5,1,0,true,true,false],[9,2,0,false,false,false]]}]}]}"#;
+        let _ = fs::write(dir.join("cov.json"), llvm_json);
+
+        let rep = evaluate_diff_coverage(
+            &dir,
+            &DiffCoverageOptions {
+                base: Some(String::from("HEAD")),
+                reports: vec![PathBuf::from("cov.json")],
+                min_pct: 100.0,
+                files: vec![String::from("src/lib.rs")],
+                ignore_rust_try_regions: true,
+                check_branches: false,
+            },
+        );
+        assert!(!rep.ok);
+        assert_eq!(rep.executable_changed_lines, 1);
+        assert_eq!(rep.covered_lines, 0);
+        assert!(rep.line_pct < 0.01);
+        assert_eq!(rep.uncovered_lines, vec![String::from("src/lib.rs:7")]);
+
+        let mut tallies = BTreeMap::new();
+        assert_eq!(
+            parse_llvm_cov_json(llvm_json, &dir, true, &mut tallies),
+            Ok(1)
+        );
+        let t = &tallies["src/lib.rs"];
+        assert_eq!(t.line_hits.get("2").copied(), Some(true));
+        assert_eq!(t.line_hits.get("4").copied(), None);
+        assert_eq!(t.line_hits.get("6").copied(), Some(false));
+        assert_eq!(t.line_hits.get("7").copied(), Some(false));
+        assert_eq!(t.line_hits.get("8").copied(), Some(false));
         let _ = fs::remove_dir_all(&dir);
     }
 }

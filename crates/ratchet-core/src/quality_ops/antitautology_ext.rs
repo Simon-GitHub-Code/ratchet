@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::lexer::{
-    SourceLang, TokKind, Token, lex_source, skip_balanced, strip_comments_preserving_lines,
+    SourceLang, TokKind, Token, classify_rust_raw_string, consume_quoted_string,
+    consume_rust_char_literal, consume_rust_raw_string, lex_source, skip_balanced,
+    strip_comments_preserving_lines,
 };
 use super::{
     BINDING_REL, DEFAULT_TEST_PATTERNS, KIND_EARLY_RETURN_SKIP, KIND_MOCK_ONLY,
@@ -38,7 +40,85 @@ fn is_bare_ok_or_err_expr(cond: &str) -> bool {
     false
 }
 
-fn classify_rust_macro_assert(line: &str) -> (bool, bool) {
+fn skip_literal_at(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    if !prev_ident {
+        if let Some((body_start, hashes)) = classify_rust_raw_string(bytes, i) {
+            return Some(consume_rust_raw_string(bytes, body_start, hashes));
+        }
+        if let Some(end) = consume_rust_char_literal(text, i) {
+            return Some(end);
+        }
+    }
+    let b = bytes[i];
+    if matches!(b, b'"' | b'`') {
+        return Some(consume_quoted_string(bytes, i + 1, b, true));
+    }
+    None
+}
+
+fn find_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (mut depth, mut i) = (0usize, open_idx);
+    while i < bytes.len() {
+        if let Some(next_i) = skip_literal_at(text, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'(' {
+            depth += 1;
+        } else if bytes[i] == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn count_lf(bytes: &[u8]) -> usize {
+    let mut n = 0usize;
+    for &b in bytes {
+        if b == b'\n' {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn collect_balanced_calls<'a>(body: &'a str, prefixes: &[&str]) -> Vec<(usize, &'a str)> {
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut line_off = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_literal_at(body, i) {
+            line_off += count_lf(&bytes[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary && let Some(pref) = prefixes.iter().find(|&&p| body[i..].starts_with(p)) {
+            let open_paren = i + pref.len() - 1;
+            if let Some(close_paren) = find_matching_paren(body, open_paren) {
+                out.push((line_off, &body[open_paren + 1..close_paren]));
+                line_off += count_lf(&bytes[i..=close_paren]);
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b'\n' {
+            line_off += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn classify_rust_macro_assert(text: &str) -> (bool, bool) {
     let macros = [
         "assert_matches!(",
         "prop_assert_eq!(",
@@ -48,7 +128,7 @@ fn classify_rust_macro_assert(line: &str) -> (bool, bool) {
         "debug_assert_eq!(",
         "debug_assert_ne!(",
     ];
-    if macros.iter().any(|m| line.contains(m)) {
+    if macros.iter().any(|m| text.contains(m)) {
         return (true, true);
     }
     for snap in [
@@ -59,38 +139,33 @@ fn classify_rust_macro_assert(line: &str) -> (bool, bool) {
         "assert_yaml_snapshot!(",
         "assert_compact_json_snapshot!(",
     ] {
-        if line.contains(snap) {
+        if text.contains(snap) {
             return (true, true);
         }
     }
-    for plain in ["prop_assert!(", "assert!(", "debug_assert!("] {
-        if let Some(idx) = line.find(plain) {
-            let rest = &line[idx + plain.len()..];
-            if let Some(end) = rest.rfind(')') {
-                let first = split_top_level_args(&rest[..end])
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default();
-                return (true, !is_bare_ok_or_err_expr(&first));
-            }
-            return (true, true);
+    let plains = ["prop_assert!(", "assert!(", "debug_assert!("];
+    let mut any_obs = plains.iter().any(|p| text.contains(p));
+    let mut any_strong = false;
+    for (_, inner) in collect_balanced_calls(text, &plains) {
+        any_obs = true;
+        let first = split_top_level_args(inner)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if !is_bare_ok_or_err_expr(&collapse_ws(&first)) {
+            any_strong = true;
         }
     }
-    (false, false)
+    (any_obs, any_strong)
 }
 
 fn body_assertion_strength(body: &str, attrs: &str, helpers: &BTreeSet<String>) -> (bool, bool) {
     if attrs.contains("#[should_panic") {
         return (true, true);
     }
-    let (mut any_obs, mut any_strong) = (false, false);
+    let (mut any_obs, mut any_strong) = classify_rust_macro_assert(body);
     for raw in body.lines() {
         let t = raw.trim();
-        let (m_any, m_strong) = classify_rust_macro_assert(t);
-        if m_any {
-            any_obs = true;
-            any_strong |= m_strong;
-        }
         if [
             ".unwrap_err(",
             ".expect_err(",
@@ -149,22 +224,15 @@ fn contains_call(body: &str, fn_name: &str) -> bool {
 
 fn extract_brace_span(text: &str, open_idx: usize) -> (&str, usize) {
     let bytes = text.as_bytes();
-    let (mut depth, mut quote, mut i) = (0usize, None::<u8>, open_idx);
+    let (mut depth, mut i) = (0usize, open_idx);
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-        } else if matches!(b, b'"' | b'`') {
-            quote = Some(b);
-        } else if b == b'{' {
+        if let Some(next_i) = skip_literal_at(text, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'{' {
             depth += 1;
-        } else if b == b'}' {
+        } else if bytes[i] == b'}' {
             depth = depth.saturating_sub(1);
             if depth == 0 {
                 return (&text[open_idx + 1..i], i + 1);
@@ -177,27 +245,18 @@ fn extract_brace_span(text: &str, open_idx: usize) -> (&str, usize) {
 
 fn find_fn_open_brace(text: &str, from: usize) -> Option<usize> {
     let bytes = text.as_bytes();
-    let (mut paren, mut i, mut quote) = (0usize, from, None::<u8>);
+    let (mut nested, mut i) = (0usize, from);
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-        } else if matches!(b, b'"' | b'`') {
-            quote = Some(b);
-        } else if b == b'(' {
-            paren += 1;
-        } else if b == b')' {
-            paren = paren.saturating_sub(1);
-        } else if paren == 0 && b == b';' {
-            return None;
-        } else if paren == 0 && b == b'{' {
-            return Some(i);
+        if let Some(next_i) = skip_literal_at(text, i) {
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => nested += 1,
+            b')' | b']' => nested = nested.saturating_sub(1),
+            b';' if nested == 0 => return None,
+            b'{' if nested == 0 => return Some(i),
+            _ => {}
         }
         i += 1;
     }
@@ -338,6 +397,36 @@ fn block_has_fail_or_assert(block_text: &str, helpers: &BTreeSet<String>) -> boo
         || block_text.contains("unreachable!(")
 }
 
+fn find_if_branch_open_brace(toks: &[Token<'_>], if_idx: usize) -> Option<usize> {
+    let mut j = if_idx + 1;
+    let mut seen_eq = true;
+    while j < toks.len() {
+        match toks[j].kind {
+            TokKind::Ident if toks[j].text == "let" => {
+                seen_eq = false;
+                j += 1;
+            }
+            TokKind::OpenParen => {
+                j = skip_balanced(toks, j, TokKind::OpenParen, TokKind::CloseParen);
+            }
+            TokKind::OpenBracket => {
+                j = skip_balanced(toks, j, TokKind::OpenBracket, TokKind::CloseBracket);
+            }
+            TokKind::OpenBrace if !seen_eq => {
+                j = skip_balanced(toks, j, TokKind::OpenBrace, TokKind::CloseBrace);
+            }
+            TokKind::OpenBrace => return Some(j),
+            TokKind::Op if !seen_eq && toks[j].text == "=" => {
+                seen_eq = true;
+                j += 1;
+            }
+            TokKind::Semi => return None,
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 fn check_unguarded_if_let(
     label: &str,
     fn_name: &str,
@@ -347,39 +436,54 @@ fn check_unguarded_if_let(
     helpers: &BTreeSet<String>,
     findings: &mut Vec<TautologyFinding>,
 ) {
-    if !body.contains("if") || !body.contains("let") {
-        return;
-    }
-    let mut byte_cursor = 0usize;
     let mut i = 0usize;
     while i + 1 < toks.len() {
         if toks[i].text == "if" && toks[i + 1].text == "let" {
-            let abs_if = byte_cursor + body[byte_cursor..].find("if").unwrap_or(0);
-            let mut j = i + 2;
-            while j < toks.len() && toks[j].kind != TokKind::OpenBrace {
-                j += 1;
+            let abs_if = toks[i].start;
+            let Some(open_tok) = find_if_branch_open_brace(toks, i) else {
+                i += 1;
+                continue;
+            };
+            let (then_body, mut chain_end_byte) = extract_brace_span(body, toks[open_tok].start);
+            let mut any_branch_assert = body_assertion_strength(then_body, "", helpers).0;
+            let mut chain_end =
+                skip_balanced(toks, open_tok, TokKind::OpenBrace, TokKind::CloseBrace);
+            let mut has_else_guard = false;
+            while toks.get(chain_end).is_some_and(|t| t.text == "else") {
+                match toks.get(chain_end + 1) {
+                    Some(tok) if tok.kind == TokKind::OpenBrace => {
+                        let (else_body, after_else) = extract_brace_span(body, tok.start);
+                        has_else_guard = block_has_fail_or_assert(else_body, helpers);
+                        chain_end = skip_balanced(
+                            toks,
+                            chain_end + 1,
+                            TokKind::OpenBrace,
+                            TokKind::CloseBrace,
+                        );
+                        chain_end_byte = after_else;
+                        break;
+                    }
+                    Some(tok) if tok.text == "if" => {
+                        let Some(branch_open) = find_if_branch_open_brace(toks, chain_end + 1)
+                        else {
+                            break;
+                        };
+                        let (branch_body, after_branch) =
+                            extract_brace_span(body, toks[branch_open].start);
+                        any_branch_assert |= body_assertion_strength(branch_body, "", helpers).0;
+                        chain_end = skip_balanced(
+                            toks,
+                            branch_open,
+                            TokKind::OpenBrace,
+                            TokKind::CloseBrace,
+                        );
+                        chain_end_byte = after_branch;
+                    }
+                    _ => break,
+                }
             }
-            if j >= toks.len() {
-                break;
-            }
-            let abs_open = abs_if + body[abs_if..].find('{').unwrap_or(0);
-            let (then_body, abs_after_then) = extract_brace_span(body, abs_open);
-            let after_end_tok = skip_balanced(toks, j, TokKind::OpenBrace, TokKind::CloseBrace);
-            let has_else_fail = toks
-                .get(after_end_tok)
-                .filter(|t| t.text == "else")
-                .and_then(|_| body[abs_after_then..].find('{'))
-                .is_some_and(|rel_else_open| {
-                    let (else_body, next_cur) =
-                        extract_brace_span(body, abs_after_then + rel_else_open);
-                    byte_cursor = next_cur;
-                    block_has_fail_or_assert(else_body, helpers)
-                });
-            if !has_else_fail && byte_cursor < abs_after_then {
-                byte_cursor = abs_after_then;
-            }
-            if !has_else_fail && body_assertion_strength(then_body, "", helpers).0 {
-                let outside = format!("{}\n{}", &body[..abs_if], &body[byte_cursor..]);
+            if !has_else_guard && any_branch_assert {
+                let outside = format!("{}\n{}", &body[..abs_if], &body[chain_end_byte..]);
                 if !body_assertion_strength(&outside, "", helpers).0 {
                     let ln = base_line + (toks[i].line as usize).saturating_sub(1);
                     findings.push(TautologyFinding::new(
@@ -391,7 +495,7 @@ fn check_unguarded_if_let(
                     ));
                 }
             }
-            i = after_end_tok;
+            i = chain_end;
             continue;
         }
         i += 1;
@@ -495,16 +599,13 @@ fn try_discover_test_on_line(
 }
 
 fn discover_tests_in_clean(clean: &str) -> Vec<DiscoveredTest> {
-    let lines: Vec<&str> = clean.lines().collect();
-    let mut offsets = Vec::with_capacity(lines.len());
-    let mut acc = 0usize;
-    for l in &lines {
-        offsets.push(acc);
-        acc += l.len() + 1;
-    }
     let mut out = Vec::new();
     let mut pending_attrs = String::new();
-    for (idx, &raw) in lines.iter().enumerate() {
+    let mut offset = 0usize;
+    for (idx, raw) in clean.split('\n').enumerate() {
+        let lead = raw.len() - raw.trim_start().len();
+        let line_start = offset + lead;
+        offset += raw.len() + 1;
         let t = raw.trim();
         if t.starts_with("#[") {
             pending_attrs.push_str(t);
@@ -515,7 +616,7 @@ fn discover_tests_in_clean(clean: &str) -> Vec<DiscoveredTest> {
             continue;
         }
         let attrs = std::mem::take(&mut pending_attrs);
-        if let Some(found) = try_discover_test_on_line(clean, t, offsets[idx], idx, attrs) {
+        if let Some(found) = try_discover_test_on_line(clean, t, line_start, idx, attrs) {
             out.push(found);
         }
     }
@@ -591,6 +692,17 @@ pub fn check_brace_tautologies_upgraded(
     findings
 }
 
+fn is_self_eq_expr(expr: &str) -> bool {
+    let c = collapse_ws(expr);
+    if c.contains("&&") || c.contains("||") {
+        return false;
+    }
+    c.split_once("==").is_some_and(|(lhs, rhs)| {
+        let rhs_clean = rhs.strip_prefix('=').unwrap_or(rhs);
+        !lhs.is_empty() && !rhs_clean.contains('=') && lhs == rhs_clean
+    })
+}
+
 fn check_early_return_and_self_cmp(
     label: &str,
     name: &str,
@@ -618,50 +730,102 @@ fn check_early_return_and_self_cmp(
         depth += isize::try_from(bt.bytes().filter(|&b| b == b'{').count()).unwrap_or(0)
             - isize::try_from(bt.bytes().filter(|&b| b == b'}').count()).unwrap_or(0);
     }
-    for (off, bl) in body.lines().enumerate() {
-        let bt = bl.trim();
-        let line_no = base_line + off;
-        if bt.contains("assert!(true)") || bt.contains("assert(true)") {
+    for (off, inner) in collect_balanced_calls(
+        body,
+        &["prop_assert!(", "assert!(", "debug_assert!(", "assert("],
+    ) {
+        let first = split_top_level_args(inner)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let compact = collapse_ws(&first);
+        if matches!(compact.as_str(), "true" | "True") || is_self_eq_expr(&first) {
             bf.push(TautologyFinding::new(
                 label,
-                line_no,
+                base_line + off,
                 KIND_SELF_COMPARISON,
                 name,
                 "tautological constant assertion",
             ));
-        } else if let Some(inner) = [
+        }
+    }
+    for (off, inner) in collect_balanced_calls(
+        body,
+        &[
             "assert_eq!(",
             "prop_assert_eq!(",
+            "debug_assert_eq!(",
             "assert_eq(",
             "assertEqual(",
-        ]
-        .iter()
-        .find_map(|p| {
-            let i = bt.find(p)?;
-            let c = bt[i + p.len()..].rfind(')')?;
-            Some(&bt[i + p.len()..i + p.len() + c])
-        }) {
-            let args = split_top_level_args(inner);
-            if args.len() >= 2 && collapse_ws(&args[0]) == collapse_ws(&args[1]) {
-                bf.push(TautologyFinding::new(
-                    label,
-                    line_no,
-                    KIND_SELF_COMPARISON,
-                    name,
-                    "self-comparison assertion",
-                ));
-            }
+        ],
+    ) {
+        let args = split_top_level_args(inner);
+        if args.len() >= 2 && collapse_ws(&args[0]) == collapse_ws(&args[1]) {
+            bf.push(TautologyFinding::new(
+                label,
+                base_line + off,
+                KIND_SELF_COMPARISON,
+                name,
+                "self-comparison assertion",
+            ));
         }
     }
 }
 
-fn is_tautological_added_assert(line: &str) -> bool {
-    let compact = collapse_ws(line);
-    compact.contains("assert!(true)")
-        || compact.contains("assert(true)")
-        || compact == "assertTrue"
-        || compact == "assertTrue;"
-        || compact.starts_with("assertTrue#")
+fn is_real_added_assertion(line: &str) -> bool {
+    const COMMENTS: &[&str] = &["#", "//", "/*", "*", "--", "<!--", "'''", "\"\"\""];
+    const IMPORTS: &[&str] = &[
+        "import ",
+        "from ",
+        "use ",
+        "using ",
+        "package ",
+        "#include ",
+        "require '",
+        "require \"",
+    ];
+    const TOKENS: &[&str] = &[
+        "assert", "expect(", "should", "toBe", "toEqual", "toThrow", "raises", "t.Error",
+        "t.Fatal", "require.", "verify", "rejects", "resolves", "check(",
+    ];
+    let t = line.trim();
+    !t.is_empty()
+        && !COMMENTS.iter().any(|p| t.starts_with(p))
+        && !IMPORTS.iter().any(|p| t.starts_with(p))
+        && TOKENS.iter().any(|tok| t.contains(tok))
+}
+
+fn is_tautological_added_assert(stmt: &str) -> bool {
+    for (_, inner) in collect_balanced_calls(
+        stmt,
+        &["prop_assert!(", "assert!(", "debug_assert!(", "assert("],
+    ) {
+        let first = split_top_level_args(inner)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let compact = collapse_ws(&first);
+        if matches!(compact.as_str(), "true" | "True") || is_self_eq_expr(&first) {
+            return true;
+        }
+    }
+    for (_, inner) in collect_balanced_calls(
+        stmt,
+        &[
+            "assert_eq!(",
+            "prop_assert_eq!(",
+            "debug_assert_eq!(",
+            "assert_eq(",
+            "assertEqual(",
+        ],
+    ) {
+        let args = split_top_level_args(inner);
+        if args.len() >= 2 && collapse_ws(&args[0]) == collapse_ws(&args[1]) {
+            return true;
+        }
+    }
+    let compact = collapse_ws(stmt);
+    compact == "assertTrue" || compact == "assertTrue;" || compact.starts_with("assertTrue#")
 }
 
 fn net_paren_delta(line: &str) -> isize {
@@ -676,8 +840,15 @@ fn flush_tamper_hunk(
     path: &str,
     removed_stmts: &mut Vec<(usize, String)>,
     added_count: &mut usize,
+    add_buf: &mut String,
     findings: &mut Vec<TamperFinding>,
 ) {
+    if !add_buf.is_empty() {
+        if !is_tautological_added_assert(add_buf) {
+            *added_count += 1;
+        }
+        add_buf.clear();
+    }
     if !path.is_empty() && *added_count < removed_stmts.len() {
         let drop_from = *added_count;
         for (ln, txt) in removed_stmts.iter().skip(drop_from) {
@@ -698,17 +869,30 @@ fn scan_tamper_diff(diff: &str, findings: &mut Vec<TamperFinding>) {
     let mut old_line = 0usize;
     let mut removed_stmts: Vec<(usize, String)> = Vec::new();
     let mut added_count = 0usize;
+    let mut add_buf = String::new();
     let (mut rem_paren, mut add_paren) = (0isize, 0isize);
 
     for raw in diff.lines() {
         if let Some(p) = raw.strip_prefix("--- a/") {
-            flush_tamper_hunk(&cur, &mut removed_stmts, &mut added_count, findings);
+            flush_tamper_hunk(
+                &cur,
+                &mut removed_stmts,
+                &mut added_count,
+                &mut add_buf,
+                findings,
+            );
             cur.clear();
             cur.push_str(p);
             rem_paren = 0;
             add_paren = 0;
         } else if let Some(rest) = raw.strip_prefix("@@ -") {
-            flush_tamper_hunk(&cur, &mut removed_stmts, &mut added_count, findings);
+            flush_tamper_hunk(
+                &cur,
+                &mut removed_stmts,
+                &mut added_count,
+                &mut add_buf,
+                findings,
+            );
             old_line = rest
                 .split(|c: char| !c.is_ascii_digit())
                 .next()
@@ -729,14 +913,33 @@ fn scan_tamper_diff(diff: &str, findings: &mut Vec<TamperFinding>) {
         } else if !cur.is_empty() && raw.starts_with('+') && !raw.starts_with("+++") {
             let content = &raw[1..];
             if add_paren > 0 {
+                add_buf.push('\n');
+                add_buf.push_str(content);
                 add_paren = (add_paren + net_paren_delta(content)).max(0);
-            } else if is_assertion_line(content) && !is_tautological_added_assert(content) {
-                added_count += 1;
+                if add_paren == 0 {
+                    if !is_tautological_added_assert(&add_buf) {
+                        added_count += 1;
+                    }
+                    add_buf.clear();
+                }
+            } else if is_real_added_assertion(content) {
                 add_paren = net_paren_delta(content).max(0);
+                if add_paren > 0 {
+                    add_buf.clear();
+                    add_buf.push_str(content);
+                } else if !is_tautological_added_assert(content) {
+                    added_count += 1;
+                }
             }
         }
     }
-    flush_tamper_hunk(&cur, &mut removed_stmts, &mut added_count, findings);
+    flush_tamper_hunk(
+        &cur,
+        &mut removed_stmts,
+        &mut added_count,
+        &mut add_buf,
+        findings,
+    );
 }
 
 #[must_use]
@@ -1068,6 +1271,261 @@ fn t3() {
                 .iter()
                 .any(|f| f.text.contains("assert_eq!(c, 3)"))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antitautology_handles_char_raw_literals_and_crlf_utf8() {
+        let char_and_raw = r##"
+#[test]
+fn char_and_raw_strings_do_not_corrupt_braces() {
+    let c = '}';
+    let o = '{';
+    let q = '"';
+    let sq = '\'';
+    let raw = r#" " { "#;
+    assert_eq!(c, '}');
+    assert_ne!(o, q);
+    assert_ne!(sq, 'x');
+    assert!(!raw.is_empty());
+}
+"##;
+        let char_findings =
+            check_brace_tautologies_upgraded("tests/literals.rs", char_and_raw, &[]);
+        assert!(char_findings.is_empty(), "{char_findings:?}");
+
+        let crlf_utf8 = "const LABEL: &str = \"日本語テスト\";\r\nconst MORE: &str = \"🚀✨\";\r\n#[test]\r\nfn crlf_empty_test() {\r\n    let _s = LABEL;\r\n}\r\n";
+        let crlf_findings = check_brace_tautologies_upgraded("tests/crlf.rs", crlf_utf8, &[]);
+        assert!(
+            crlf_findings
+                .iter()
+                .any(|f| f.test_name == "crlf_empty_test" && f.kind == KIND_ZERO_ASSERTION),
+            "{crlf_findings:?}"
+        );
+    }
+
+    #[test]
+    fn antitautology_handles_if_let_edge_cases_and_multiline_macros() {
+        let if_let_edge = r#"
+#[test]
+fn if_let_with_diff_ident_and_struct_pat() {
+    let diff = Foo { x: 1 };
+    if let Event::X { id } = events[0] {
+        assert_eq!(id, 1);
+    }
+}
+
+#[test]
+fn else_if_let_chain_without_unconditional_else() {
+    if let Some(a) = opt_a() {
+        assert_eq!(a, 1);
+    } else if let Some(b) = opt_b() {
+        assert_eq!(b, 2);
+    }
+}
+
+#[test]
+fn else_if_let_chain_with_final_else_panic() {
+    if let Some(a) = opt_a() {
+        assert_eq!(a, 1);
+    } else if let Some(b) = opt_b() {
+        assert_eq!(b, 2);
+    } else {
+        panic!("none matched");
+    }
+}
+
+#[test]
+fn multiline_weak_and_const_macros() {
+    assert!(
+        res.is_err(),
+        "msg"
+    );
+}
+
+#[test]
+fn multiline_assert_true_and_padded() {
+    assert!(
+        true
+    );
+    assert!( true );
+    assert!(1 == 1);
+    assert_eq!(
+        val,
+        val
+    );
+}
+
+#[test]
+fn broken_else_if_no_brace() {
+    if let Some(a) = opt_a() {
+        assert_eq!(a, 1);
+    } else if cond;
+}
+
+#[test]
+fn broken_else_eof() {
+    if let Some(a) = opt_a() {
+        assert_eq!(a, 1);
+    } else
+}
+
+#[test]
+fn broken_if_let_eof() {
+    if let Some(a) = opt_a
+}
+"#;
+        let edge_findings = check_brace_tautologies_upgraded("tests/edges.rs", if_let_edge, &[]);
+        assert!(
+            edge_findings.iter().any(|f| {
+                f.test_name == "if_let_with_diff_ident_and_struct_pat"
+                    && f.kind == KIND_VACUOUS_CONDITION
+            }),
+            "{edge_findings:?}"
+        );
+        assert!(
+            edge_findings.iter().any(|f| {
+                f.test_name == "else_if_let_chain_without_unconditional_else"
+                    && f.kind == KIND_VACUOUS_CONDITION
+            }),
+            "{edge_findings:?}"
+        );
+        assert!(
+            !edge_findings
+                .iter()
+                .any(|f| f.test_name == "else_if_let_chain_with_final_else_panic"),
+            "{edge_findings:?}"
+        );
+        assert!(
+            edge_findings.iter().any(|f| {
+                f.test_name == "multiline_weak_and_const_macros" && f.kind == KIND_WEAK_ASSERTION
+            }),
+            "{edge_findings:?}"
+        );
+        assert_eq!(
+            edge_findings
+                .iter()
+                .filter(|f| {
+                    f.test_name == "multiline_assert_true_and_padded"
+                        && f.kind == KIND_SELF_COMPARISON
+                })
+                .count(),
+            4,
+            "{edge_findings:?}"
+        );
+    }
+
+    #[test]
+    fn tamper_diff_rejects_padded_true_self_eq_and_non_assert_eq_lines() {
+        let dir = temp_repo("tamper-strict");
+        let _ = fs::create_dir_all(dir.join("tests"));
+        let _ = fs::write(
+            dir.join("tests/test_strict.rs"),
+            "\
+#[test]
+fn t1() {
+    assert_eq!(a, 1);
+}
+
+#[test]
+fn t2() {
+    assert_eq!(b, 2);
+}
+
+#[test]
+fn t3() {
+    assert_eq!(c, 3);
+}
+
+#[test]
+fn t4() {
+    assert_eq!(d, 4);
+}
+
+#[test]
+fn t5() {
+    assert_eq!(
+        e,
+        5
+    );
+}
+
+#[test]
+fn t6() {
+    assert_eq!(f, 6);
+}
+",
+        );
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "base"]);
+
+        let _ = fs::write(
+            dir.join("tests/test_strict.rs"),
+            "\
+#[test]
+fn t1() {
+    assert!( true );
+}
+
+#[test]
+fn t2() {
+    assert_eq!(1, 1);
+}
+
+#[test]
+fn t3() {
+    let _ = 1 == 1;
+}
+
+#[test]
+fn t4() {
+    assert!(
+        true
+    );
+}
+
+#[test]
+fn t5() {
+    assert_ne!(
+        e,
+        5
+    );
+}
+
+#[test]
+fn t6() {
+    assert_eq!(f, 7);
+}
+",
+        );
+        let rep = detect_test_tamper_upgraded(&dir, Some("HEAD"), None);
+        assert_eq!(rep.findings.len(), 4, "{:?}", rep.findings);
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.text.contains("assert_eq!(a, 1)"))
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.text.contains("assert_eq!(b, 2)"))
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.text.contains("assert_eq!(c, 3)"))
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.text.contains("assert_eq!(d, 4)"))
+        );
+
+        assert!(!is_self_eq_expr("a == a && b == b"));
+        assert!(is_tautological_added_assert("assert True"));
+        assert!(is_tautological_added_assert("assert!(1 == 1)"));
+        assert!(!is_tautological_added_assert("assert!(a == 1)"));
+        assert!(!is_tautological_added_assert("assert_eq!(a, 1)"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

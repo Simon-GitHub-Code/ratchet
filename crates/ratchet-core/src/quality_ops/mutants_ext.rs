@@ -625,7 +625,8 @@ pub fn plan_or_run_mutate_hunks(root: &Path, options: &MutateHunksOptions) -> Mu
         .map(|it| parse_range_suffix(it).map_or(10, |(_, s, e)| e.saturating_sub(s) + 1))
         .sum();
     let effective_shards =
-        clamp_effective_shards(options.shard_total, work_lines, options.min_per_shard);
+        clamp_effective_shards(options.shard_total, work_lines, options.min_per_shard)
+            .min(normalized.len().max(1));
     if options.shard_index > effective_shards {
         return MutateHunksReport {
             ok: true,
@@ -669,7 +670,14 @@ pub fn plan_or_run_mutate_hunks(root: &Path, options: &MutateHunksOptions) -> Mu
     let mut survivors = None;
     if let Some(ref bin) = options.run_mutants_bin
         && !ranges.is_empty()
-        && let Err(err) = execute_escalated_mutants(root, bin, &packages, &diff_text, &stages)
+        && let Err(err) = execute_escalated_mutants(
+            root,
+            bin,
+            &packages,
+            &diff_text,
+            &stages,
+            options.outcomes_path.is_some(),
+        )
     {
         problems.push(err);
     }
@@ -713,11 +721,15 @@ fn execute_escalated_mutants(
     packages: &[String],
     diff_text: &str,
     stages: &[Vec<String>],
+    has_outcomes: bool,
 ) -> Result<(), String> {
-    let tmp_dir = std::env::temp_dir().join(format!("ratchet-mutate-{}", std::process::id()));
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!("ratchet-mutate-{}-{seq}", std::process::id()));
     let _ = fs::create_dir_all(&tmp_dir);
     let diff_file = tmp_dir.join("hunks.diff");
     let _ = fs::write(&diff_file, diff_text);
+    let mut last_exit: Option<i32> = None;
     for stage in stages {
         let mut argv = vec![
             bin.to_owned(),
@@ -734,7 +746,13 @@ fn execute_escalated_mutants(
         }
         let res = run_process_with_timeout(&argv, root, None, Duration::from_secs(300), &[]);
         match res {
-            Ok(out) if matches!(out.exit_code, Some(0 | 2 | 3)) && !out.timed_out => {}
+            Ok(out) if out.exit_code == Some(0) && !out.timed_out => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Ok(());
+            }
+            Ok(out) if matches!(out.exit_code, Some(2 | 3)) && !out.timed_out => {
+                last_exit = out.exit_code;
+            }
             Ok(out) => {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(format!(
@@ -749,6 +767,11 @@ fn execute_escalated_mutants(
         }
     }
     let _ = fs::remove_dir_all(&tmp_dir);
+    if !has_outcomes && let Some(code) = last_exit {
+        return Err(format!(
+            "mutants runner reported survivors or timeouts (exit {code})"
+        ));
+    }
     Ok(())
 }
 
@@ -1136,6 +1159,153 @@ mod tests {
             fs::read_to_string(dir.join("empty.ranges")).unwrap_or_default(),
             ""
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &Path, name: &str, content: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let p = dir.join(name);
+        let _ = fs::write(&p, content);
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+        p
+    }
+
+    #[cfg(unix)]
+    fn setup_escalation_repo(tag: &str) -> PathBuf {
+        let dir = temp_repo(tag);
+        let _ = fs::create_dir_all(dir.join("crates/demo/src"));
+        let _ = fs::create_dir_all(dir.join("crates/demo/tests"));
+        let _ = fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/demo\"]\n",
+        );
+        let _ = fs::write(
+            dir.join("crates/demo/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let mut body = String::new();
+        for i in 1..=40 {
+            let _ = writeln!(body, "pub fn f{i}() -> i32 {{ {i} }}");
+        }
+        let _ = fs::write(dir.join("crates/demo/src/lib.rs"), &body);
+        let _ = fs::write(
+            dir.join("crates/demo/tests/int.rs"),
+            "#[test]\nfn ti() { assert_eq!(demo::f1(), 1); }\n",
+        );
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutate_hunks_short_circuits_on_stage1_green_and_clamps_shards() {
+        let dir = setup_escalation_repo("mext-esc-ok");
+
+        let idle_single_item = plan_or_run_mutate_hunks(
+            &dir,
+            &MutateHunksOptions {
+                items: vec![String::from("crates/demo/src/lib.rs:1-40")],
+                shard_index: 2,
+                shard_total: 4,
+                min_per_shard: 12,
+                ..MutateHunksOptions::default()
+            },
+        );
+        assert!(idle_single_item.idle);
+        assert_eq!(idle_single_item.effective_shards, 1);
+
+        let log_ok = dir.join("stage1_ok.log");
+        let bin_ok = write_exec_script(
+            &dir,
+            "runner_ok.sh",
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n",
+                log_ok.display()
+            ),
+        );
+        let ok_rep = plan_or_run_mutate_hunks(
+            &dir,
+            &MutateHunksOptions {
+                items: vec![String::from("crates/demo/src/lib.rs:1-5")],
+                run_mutants_bin: Some(bin_ok.to_string_lossy().into_owned()),
+                ..MutateHunksOptions::default()
+            },
+        );
+        assert!(ok_rep.ok, "{:?}", ok_rep.problems);
+        assert_eq!(
+            fs::read_to_string(&log_ok)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+
+        let log_esc = dir.join("stage_esc.log");
+        let bin_esc = write_exec_script(
+            &dir,
+            "runner_esc.sh",
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\ncase \"$*\" in *--lib*) exit 2 ;; *) exit 0 ;; esac\n",
+                log_esc.display()
+            ),
+        );
+        let esc_rep = plan_or_run_mutate_hunks(
+            &dir,
+            &MutateHunksOptions {
+                items: vec![String::from("crates/demo/src/lib.rs:1-5")],
+                run_mutants_bin: Some(bin_esc.to_string_lossy().into_owned()),
+                ..MutateHunksOptions::default()
+            },
+        );
+        assert!(esc_rep.ok, "{:?}", esc_rep.problems);
+        assert_eq!(
+            fs::read_to_string(&log_esc)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            2
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutate_hunks_rejects_final_exit_2_without_outcomes_and_accepts_with_outcomes() {
+        let dir = setup_escalation_repo("mext-esc-surv");
+        let bin_surv = write_exec_script(&dir, "runner_surv.sh", "#!/bin/sh\nexit 2\n");
+        let surv_rep = plan_or_run_mutate_hunks(
+            &dir,
+            &MutateHunksOptions {
+                items: vec![String::from("crates/demo/src/lib.rs:1-5")],
+                run_mutants_bin: Some(bin_surv.to_string_lossy().into_owned()),
+                ..MutateHunksOptions::default()
+            },
+        );
+        assert!(!surv_rep.ok);
+        assert!(
+            surv_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("survivors or timeouts (exit 2)"))
+        );
+
+        let _ = fs::write(
+            dir.join("outcomes_caught.json"),
+            r#"{"outcomes":[{"scenario":{"Mutant":{"file":"crates/demo/src/lib.rs","genre":"FnValue","replacement":"0","span":{"start":{"line":1,"column":1},"end":{"line":1,"column":20}}}},"summary":"CaughtMutant"}]}"#,
+        );
+        let with_outcomes = plan_or_run_mutate_hunks(
+            &dir,
+            &MutateHunksOptions {
+                items: vec![String::from("crates/demo/src/lib.rs:1-5")],
+                run_mutants_bin: Some(bin_surv.to_string_lossy().into_owned()),
+                outcomes_path: Some(PathBuf::from("outcomes_caught.json")),
+                ..MutateHunksOptions::default()
+            },
+        );
+        assert!(with_outcomes.ok, "{:?}", with_outcomes.problems);
         let _ = fs::remove_dir_all(&dir);
     }
 }

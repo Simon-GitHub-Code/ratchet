@@ -388,6 +388,7 @@ fn count_params(lang: SourceLang, param_tokens: &[Token<'_>]) -> usize {
             }
             TokKind::Op if tok.text == "<" => depth += 1,
             TokKind::Op if tok.text == ">" => depth = depth.saturating_sub(1),
+            TokKind::Op if matches!(tok.text, ">>" | ">>=") => depth = depth.saturating_sub(2),
             TokKind::Comma if depth == 0 => {
                 if is_counted_param_segment(lang, &param_tokens[seg_start..idx]) {
                     count += 1;
@@ -547,6 +548,9 @@ fn extract_rust_or_go_fn<'a>(
             TokKind::OpenParen => {
                 k = skip_balanced(tokens, k, TokKind::OpenParen, TokKind::CloseParen);
             }
+            TokKind::OpenBracket => {
+                k = skip_balanced(tokens, k, TokKind::OpenBracket, TokKind::CloseBracket);
+            }
             _ => k += 1,
         }
     }
@@ -607,6 +611,49 @@ fn extract_py_fn<'a>(
     }
 }
 
+fn skip_ts_return_annotation(tokens: &[Token<'_>], start: usize, stop_at_fat_arrow: bool) -> usize {
+    if tokens.get(start).map(|t| t.kind) != Some(TokKind::Colon) {
+        return start;
+    }
+    let mut k = start + 1;
+    let mut angle_depth = 0usize;
+    while k < tokens.len() {
+        match tokens[k].kind {
+            TokKind::OpenParen => {
+                k = skip_balanced(tokens, k, TokKind::OpenParen, TokKind::CloseParen);
+            }
+            TokKind::OpenBracket => {
+                k = skip_balanced(tokens, k, TokKind::OpenBracket, TokKind::CloseBracket);
+            }
+            TokKind::OpenBrace => {
+                let continues_type = angle_depth > 0
+                    || k == start + 1
+                    || matches!(tokens[k - 1].text, "|" | "&" | "=>");
+                if !continues_type {
+                    return k;
+                }
+                k = skip_balanced(tokens, k, TokKind::OpenBrace, TokKind::CloseBrace);
+            }
+            TokKind::Op if tokens[k].text == "<" => {
+                angle_depth += 1;
+                k += 1;
+            }
+            TokKind::Op if tokens[k].text == ">" => {
+                angle_depth = angle_depth.saturating_sub(1);
+                k += 1;
+            }
+            TokKind::Op if matches!(tokens[k].text, ">>" | ">>=") => {
+                angle_depth = angle_depth.saturating_sub(2);
+                k += 1;
+            }
+            TokKind::FatArrow if stop_at_fat_arrow && angle_depth == 0 => return k,
+            TokKind::Semi if angle_depth == 0 => return k,
+            _ => k += 1,
+        }
+    }
+    k
+}
+
 fn extract_ts_arrow_var_fn<'a>(
     tokens: &'a [Token<'a>],
     idx: usize,
@@ -632,15 +679,7 @@ fn extract_ts_arrow_var_fn<'a>(
     }
     let after_p = skip_balanced(tokens, j, TokKind::OpenParen, TokKind::CloseParen);
     let params = count_params(SourceLang::TsJs, &tokens[j + 1..after_p.saturating_sub(1)]);
-    let mut k = after_p;
-    while k < tokens.len()
-        && !matches!(
-            tokens[k].kind,
-            TokKind::FatArrow | TokKind::OpenBrace | TokKind::Semi
-        )
-    {
-        k += 1;
-    }
+    let k = skip_ts_return_annotation(tokens, after_p, true);
     if tokens.get(k).map(|t| t.kind) == Some(TokKind::FatArrow)
         && tokens.get(k + 1).map(|t| t.kind) == Some(TokKind::OpenBrace)
     {
@@ -678,10 +717,7 @@ fn extract_ts_fn<'a>(
         }
         let after_p = skip_balanced(tokens, j, TokKind::OpenParen, TokKind::CloseParen);
         let params = count_params(SourceLang::TsJs, &tokens[j + 1..after_p.saturating_sub(1)]);
-        let mut k = after_p;
-        while k < tokens.len() && !matches!(tokens[k].kind, TokKind::OpenBrace | TokKind::Semi) {
-            k += 1;
-        }
+        let k = skip_ts_return_annotation(tokens, after_p, false);
         if tokens.get(k).map(|t| t.kind) == Some(TokKind::OpenBrace) {
             let end = skip_balanced(tokens, k, TokKind::OpenBrace, TokKind::CloseBrace);
             return Some((
@@ -712,11 +748,7 @@ fn extract_ts_fn<'a>(
         if tokens.get(j).map(|t| t.kind) == Some(TokKind::OpenParen) {
             let after_p = skip_balanced(tokens, j, TokKind::OpenParen, TokKind::CloseParen);
             let params = count_params(SourceLang::TsJs, &tokens[j + 1..after_p.saturating_sub(1)]);
-            let mut k = after_p;
-            while k < tokens.len() && !matches!(tokens[k].kind, TokKind::OpenBrace | TokKind::Semi)
-            {
-                k += 1;
-            }
+            let k = skip_ts_return_annotation(tokens, after_p, false);
             if tokens.get(k).map(|t| t.kind) == Some(TokKind::OpenBrace) {
                 let end = skip_balanced(tokens, k, TokKind::OpenBrace, TokKind::CloseBrace);
                 return Some((
@@ -1245,14 +1277,13 @@ fn compute_lcom4(lang: SourceLang, tokens: &[Token<'_>], fns: &[ExtractedFn<'_>]
 
     for (idx, f) in fns.iter().enumerate() {
         if let Some(recv) = f.receiver_type {
-            link(idx, format!("sym:{recv}"), &mut parent);
-        }
-        if f.receiver_type.is_none() && unique_fns.contains(f.name) {
+            link(idx, format!("method:{recv}.{}", f.name), &mut parent);
+        } else if unique_fns.contains(f.name) {
             link(idx, format!("fn:{}", f.name), &mut parent);
         }
         for tok in f.sig_tokens.iter().chain(f.body_tokens.iter()) {
             if tok.kind == TokKind::Ident {
-                if module_anchors.contains(tok.text) {
+                if module_anchors.contains(tok.text) && f.receiver_type != Some(tok.text) {
                     link(idx, format!("sym:{}", tok.text), &mut parent);
                 }
                 if unique_fns.contains(tok.text) && tok.text != f.name {
@@ -1264,12 +1295,16 @@ fn compute_lcom4(lang: SourceLang, tokens: &[Token<'_>], fns: &[ExtractedFn<'_>]
             if matches!(f.body_tokens[k].text, "self" | "this")
                 && f.body_tokens[k + 1].text == "."
                 && f.body_tokens[k + 2].kind == TokKind::Ident
-                && f.body_tokens.get(k + 3).map(|t| t.kind) != Some(TokKind::OpenParen)
             {
                 let prefix = f.receiver_type.unwrap_or("_");
+                let kind = if f.body_tokens.get(k + 3).map(|t| t.kind) == Some(TokKind::OpenParen) {
+                    "method"
+                } else {
+                    "field"
+                };
                 link(
                     idx,
-                    format!("field:{prefix}.{}", f.body_tokens[k + 2].text),
+                    format!("{kind}:{prefix}.{}", f.body_tokens[k + 2].text),
                     &mut parent,
                 );
             }
@@ -1669,11 +1704,6 @@ fn collect_metrics_targets(
     (targets, exempted)
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 fn compute_summary_stats(files: &[FileMetrics]) -> MetricSummaryStats {
     let mut stats = MetricSummaryStats::default();
     let mut bugs_list: Vec<f64> = Vec::new();
@@ -2771,5 +2801,112 @@ func Unclosed(a int)
         assert!(!same_clones.ok);
         assert_eq!(same_clones.findings[0].match_path, "src/same.rs");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metrics_regression_rust_array_return_nested_generics_god_struct_lcom4_and_ts_object_returns()
+    {
+        let rs_arr_and_gen = "\
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if !data.is_empty() {
+        out[0] = data[0];
+    }
+    out
+}
+
+pub fn res_arr(a: Option<Vec<u8>>, b: u32, c: u32) -> Result<[u8; 32], &'static str> {
+    if a.is_some() && b > c {
+        Ok([0u8; 32])
+    } else {
+        Err(\"bad\")
+    }
+}
+";
+        let fm_rs = analyze_source_metrics("src/hash.rs", SourceLang::Rust, rs_arr_and_gen);
+        assert_eq!(fm_rs.functions.len(), 2, "{:?}", fm_rs.functions);
+        let sha = fm_rs.functions.iter().find(|f| f.name == "sha256");
+        assert!(sha.is_some_and(|f| f.params == 1 && f.cognitive >= 1));
+        let res = fm_rs.functions.iter().find(|f| f.name == "res_arr");
+        assert!(res.is_some_and(|f| f.params == 3 && f.cognitive >= 2));
+
+        let god_struct = "\
+pub struct God {
+    a: i32,
+    b: i32,
+    c: i32,
+}
+
+impl God {
+    pub fn get_a(&self) -> i32 { self.a }
+    pub fn set_a(&mut self, v: i32) { self.a = v; }
+    pub fn get_b(&self) -> i32 { self.b }
+    pub fn double_b(&self) -> i32 { self.get_b() * 2 }
+    pub fn get_c(&self) -> i32 { self.c }
+}
+";
+        let fm_god = analyze_source_metrics("src/god.rs", SourceLang::Rust, god_struct);
+        assert_eq!(fm_god.functions.len(), 5);
+        assert_eq!(fm_god.lcom4, 3);
+
+        let ts_obj_returns = "\
+export function f(x: number): { a: number } {
+    if (x > 0) return { a: x };
+    return { a: 0 };
+}
+
+export const arrowObj = (x: number): { a: number } => {
+    if (x > 0) return { a: x };
+    return { a: 0 };
+};
+
+export async function asyncObj(x: number): Promise<Array<{ a: number }>> {
+    if (x > 0) return [{ a: x }];
+    return [];
+}
+
+export async function singleGenericObj(x: number): Promise<{ a: number }> {
+    if (x > 0) return { a: x };
+    return { a: 0 };
+}
+
+export function unionObj(x: number): ({ a: number } | [number, { b: string }]) {
+    if (x > 0) return { a: x };
+    return [0, { b: \"\" }];
+}
+
+export function tupleObj(x: number): [number, { a: number }] | { a: number } {
+    if (x > 0) return [x, { a: x }];
+    return { a: 0 };
+}
+
+export function overloadDecl(x: number): number;
+
+export class Boxed {
+    unwrapVal(x: number): { a: number } {
+        if (x > 0) return { a: x };
+        return { a: 0 };
+    }
+}
+
+export function truncated(x: number): number
+";
+        let ts_metrics = analyze_source_metrics("src/obj_ret.ts", SourceLang::TsJs, ts_obj_returns);
+        for expected in [
+            "f",
+            "arrowObj",
+            "asyncObj",
+            "singleGenericObj",
+            "unionObj",
+            "tupleObj",
+            "unwrapVal",
+        ] {
+            let found = ts_metrics.functions.iter().find(|f| f.name == expected);
+            assert!(
+                found.is_some_and(|f| f.cognitive > 0 && f.cyclomatic >= 2),
+                "expected {expected} with real complexity, got {:?}",
+                ts_metrics.functions
+            );
+        }
     }
 }
