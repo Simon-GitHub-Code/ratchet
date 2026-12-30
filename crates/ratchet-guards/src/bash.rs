@@ -5,10 +5,10 @@ use ratchet_core::ci_ops::justfile_ordered;
 use ratchet_core::git::find_repo_root;
 
 use crate::Verdict;
-use crate::git_gh::{check_gh_command, check_git_command, extract_git_switch_branch};
+use crate::git_gh::{GitIoContext, check_gh_command, check_git_command, extract_git_switch_branch};
 use crate::locator::{
     Hit, RepoGuardContext, expand_globs, expand_word_with_vars, home_dir,
-    read_forge_check_push_justfile,
+    read_forge_check_push_justfile, resolve_filesystem_target,
 };
 use crate::manifest::{ATTESTATION_LOCK_GROUP, HOLDOUT_LOCK_GROUP};
 use crate::rules::make_verdict;
@@ -47,7 +47,7 @@ const JUST_INSPECT_FLAGS: [&str; 12] = [
     "-h",
 ];
 const JUST_VALUE_FLAGS: [&str; 4] = ["-f", "--justfile", "-d", "--working-directory"];
-const ALWAYS_SHARDED_RECIPES: [&str; 10] = [
+const ALWAYS_SHARDED_RECIPES: [&str; 9] = [
     "check",
     "check-deep",
     "bite",
@@ -57,7 +57,6 @@ const ALWAYS_SHARDED_RECIPES: [&str; 10] = [
     "test-stability-changed",
     "e2e",
     "coverage",
-    "diff-coverage-changed",
 ];
 const MAX_DEPTH: usize = 6;
 
@@ -223,6 +222,7 @@ fn check_targets(
     ctx: &RepoGuardContext,
     state: &ShellState,
     destructive: bool,
+    removing_root: bool,
     removing_from: Option<&Path>,
     by: &str,
     verdicts: &mut Vec<Verdict>,
@@ -233,11 +233,22 @@ fn check_targets(
             continue;
         }
         let expanded = expand_word_with_vars(raw, &state.vars);
-        let joined = cwd.join(&expanded);
+        let Some(fs_target) = resolve_filesystem_target(&expanded) else {
+            continue;
+        };
+        if fs_target == "/dev/null" {
+            continue;
+        }
+        let joined = cwd.join(&fs_target);
         let resolved_paths = expand_globs(&joined);
         let mut matched_any = false;
         for path in &resolved_paths {
-            if let Some(hit) = ctx.classify(path, destructive, removing_from) {
+            if let Some(hit) = ctx.classify_with_root(
+                path,
+                destructive,
+                removing_from,
+                removing_root || removing_from.is_some(),
+            ) {
                 hits.push(hit);
                 matched_any = true;
             }
@@ -245,7 +256,7 @@ fn check_targets(
                 verdicts.push(make_verdict(rule, &rel, ""));
             }
         }
-        if !matched_any && state.cwd_lost && ctx.could_hit(&expanded, destructive) {
+        if !matched_any && state.cwd_lost && ctx.could_hit(&fs_target, destructive) {
             let verb = if destructive { "removed" } else { "changed" };
             verdicts.push(make_verdict(
                 "unresolved-directory",
@@ -638,19 +649,6 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
     parts
 }
 
-fn has_python_path_replace(code: &str) -> bool {
-    let mut rest = code;
-    while let Some(pos) = rest.find(".replace(") {
-        let after = &rest[pos + ".replace(".len()..];
-        let end = find_matching_delim(after, b'(', b')').unwrap_or(after.len());
-        if split_top_level_args(&after[..end]).len() == 1 {
-            return true;
-        }
-        rest = after;
-    }
-    false
-}
-
 fn parse_python_plain_string(expr: &str) -> Option<String> {
     let s = expr.trim();
     let bytes = s.as_bytes();
@@ -668,15 +666,222 @@ fn parse_python_plain_string(expr: &str) -> Option<String> {
     (closed && end == bytes.len()).then_some(val)
 }
 
-fn parse_python_string_list(expr: &str) -> Option<Vec<String>> {
-    let inner = expr.trim().strip_prefix('[')?.strip_suffix(']')?;
+fn is_python_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn split_top_level_slash(expr: &str) -> Option<(&str, &str)> {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut last_slash: Option<usize> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let (_, next, _) = scan_quoted_literal(expr, i);
+                i = next;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'/' if depth == 0 && bytes.get(i + 1) != Some(&b'/') => {
+                last_slash = Some(i);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    last_slash.map(|pos| (expr[..pos].trim(), expr[pos + 1..].trim()))
+}
+
+fn unwrap_python_call<'a>(expr: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    let trimmed = expr.trim();
+    for prefix in prefixes {
+        if let Some(after) = trimmed.strip_prefix(prefix)
+            && let Some(end) = find_matching_delim(after, b'(', b')')
+            && end + 1 == after.len()
+        {
+            return Some(after[..end].trim());
+        }
+    }
+    None
+}
+
+fn resolve_python_path_expr(
+    expr: &str,
+    bindings: &HashMap<String, Option<String>>,
+) -> Option<String> {
+    let s = expr.trim();
+    if let Some(plain) = parse_python_plain_string(s) {
+        return Some(plain);
+    }
+    if s == "sys.executable" {
+        return Some(String::from("python3"));
+    }
+    if is_python_ident(s) {
+        return bindings.get(s).and_then(Clone::clone);
+    }
+    if let Some(inner) = unwrap_python_call(
+        s,
+        &[
+            "Path(",
+            "pathlib.Path(",
+            "str(",
+            "os.fspath(",
+            "shutil.which(",
+        ],
+    ) {
+        let args = split_top_level_args(inner);
+        if args.len() == 1 {
+            return resolve_python_path_expr(args[0], bindings);
+        }
+    }
+    if let Some(inner) = unwrap_python_call(s, &["os.path.join("]) {
+        let args = split_top_level_args(inner);
+        if args.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(args.len());
+        for arg in args {
+            parts.push(resolve_python_path_expr(arg, bindings)?);
+        }
+        return Some(parts.join("/"));
+    }
+    if let Some((lhs, rhs)) = split_top_level_slash(s) {
+        let left = resolve_python_path_expr(lhs, bindings)?;
+        let right = resolve_python_path_expr(rhs, bindings)?;
+        return Some(format!(
+            "{}/{}",
+            left.trim_end_matches('/'),
+            right.trim_start_matches('/')
+        ));
+    }
+    None
+}
+
+fn resolve_python_program_expr(
+    expr: &str,
+    bindings: &HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(resolved) = resolve_python_path_expr(expr, bindings) {
+        return Some(resolved);
+    }
+    let unwrapped = unwrap_python_call(expr, &["str(", "os.fspath("]).unwrap_or(expr.trim());
+    let lower = unwrapped.to_ascii_lowercase();
+    if lower == "ratchet_bin"
+        || lower == "ratchet"
+        || (lower.contains("environ") && lower.contains("ratchet_bin"))
+    {
+        return Some(String::from("ratchet"));
+    }
+    None
+}
+
+fn split_python_statements(code: &str) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let (_, next, _) = scan_quoted_literal(code, i);
+                i = next;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\n' | b';' if depth == 0 => {
+                let piece = code[start..i].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    let tail = code[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn collect_python_bindings(code: &str) -> HashMap<String, Option<String>> {
+    let mut bindings: HashMap<String, Option<String>> = HashMap::new();
+    for stmt in split_python_statements(code) {
+        let Some(eq_pos) = stmt.find('=') else {
+            continue;
+        };
+        let before = stmt[..eq_pos].trim_end();
+        let after_eq = &stmt[eq_pos + 1..];
+        if after_eq.starts_with('=')
+            || before.ends_with(['!', '<', '>', '+', '-', '*', '/', ':', '|', '&', '^'])
+        {
+            continue;
+        }
+        let lhs = before.trim();
+        if !is_python_ident(lhs) {
+            continue;
+        }
+        let resolved = resolve_python_path_expr(after_eq.trim(), &bindings);
+        match bindings.get(lhs) {
+            Some(prev) if *prev != resolved => {
+                bindings.insert(String::from(lhs), None);
+            }
+            _ => {
+                bindings.insert(String::from(lhs), resolved);
+            }
+        }
+    }
+    bindings
+}
+
+fn parse_python_argv_expr(
+    expr: &str,
+    bindings: &HashMap<String, Option<String>>,
+) -> Option<Vec<String>> {
+    let trimmed = expr.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .filter(|s| s.contains(','))
+        })?;
     let items = split_top_level_args(inner);
     if items.is_empty() {
         return None;
     }
     let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        out.push(parse_python_plain_string(item)?);
+    out.push(resolve_python_program_expr(items[0], bindings)?);
+    for item in &items[1..] {
+        out.push(resolve_python_path_expr(item, bindings)?);
     }
     Some(out)
 }
@@ -685,30 +890,6 @@ fn is_python_write_mode(lit: &str) -> bool {
     !lit.is_empty()
         && lit.chars().all(|c| "rbtUwax+".contains(c))
         && lit.chars().any(|c| "wax+".contains(c))
-}
-
-fn has_python_write_open(code: &str) -> bool {
-    let mut rest = code;
-    while let Some(pos) = rest.find("open(") {
-        let is_method = pos > 0 && rest.as_bytes()[pos - 1] == b'.';
-        let after = &rest[pos + 5..];
-        let end = after.find(')').unwrap_or(after.len());
-        let call_args = &after[..end];
-        let mode_slice = if is_method {
-            Some(call_args)
-        } else {
-            call_args.split_once(',').map(|(_, tail)| tail)
-        };
-        if let Some(tail) = mode_slice
-            && extract_string_literals(tail)
-                .iter()
-                .any(|lit| is_python_write_mode(lit))
-        {
-            return true;
-        }
-        rest = &rest[pos + 5..];
-    }
-    false
 }
 
 struct EmbeddedCommands {
@@ -769,18 +950,37 @@ fn extract_spawn_target_arg<'a>(args: &[&'a str], allow_args_kw: bool) -> Option
     args.first().copied()
 }
 
-fn parse_static_spawn(call_args: &str, allow_list: bool) -> Option<StaticSpawn> {
+fn spawn_uses_shell(args: &[&str]) -> bool {
+    for arg in args {
+        if let Some(rest) = arg.strip_prefix("shell")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+        {
+            return val.trim() != "False";
+        }
+    }
+    false
+}
+
+fn parse_static_spawn(
+    call_args: &str,
+    allow_list: bool,
+    bindings: &HashMap<String, Option<String>>,
+) -> Option<StaticSpawn> {
     let args = split_top_level_args(call_args);
     let expr = extract_spawn_target_arg(&args, allow_list)?;
-    if allow_list && let Some(argv) = parse_python_string_list(expr) {
+    if allow_list
+        && !spawn_uses_shell(&args)
+        && let Some(argv) = parse_python_argv_expr(expr, bindings)
+    {
         return Some(StaticSpawn::Argv(argv));
     }
-    let script = parse_python_plain_string(expr)?;
+    let script = resolve_python_path_expr(expr, bindings)?;
     Some(StaticSpawn::Script(script))
 }
 
 fn scan_spawn_calls(
     code: &str,
+    bindings: &HashMap<String, Option<String>>,
     argvs: &mut Vec<Vec<String>>,
     scripts: &mut Vec<String>,
 ) -> (usize, bool) {
@@ -798,8 +998,9 @@ fn scan_spawn_calls(
         if let Some(&(pat, allow_list)) = SPAWN_CALLS.iter().find(|(p, _)| rest.starts_with(p)) {
             recognized += 1;
             let after = &rest[pat.len()..];
-            let parsed = find_matching_delim(after, b'(', b')')
-                .and_then(|end| parse_static_spawn(&after[..end], allow_list).map(|s| (end, s)));
+            let parsed = find_matching_delim(after, b'(', b')').and_then(|end| {
+                parse_static_spawn(&after[..end], allow_list, bindings).map(|s| (end, s))
+            });
             match parsed {
                 Some((end, StaticSpawn::Argv(argv))) => {
                     argvs.push(argv);
@@ -844,7 +1045,10 @@ fn extract_bracket_argvs(code: &str, argvs: &mut Vec<Vec<String>>) {
     }
 }
 
-fn extract_embedded_commands(code: &str) -> EmbeddedCommands {
+fn extract_embedded_commands(
+    code: &str,
+    bindings: &HashMap<String, Option<String>>,
+) -> EmbeddedCommands {
     let mut argvs = Vec::new();
     let mut scripts = Vec::new();
     if !references_process_spawn(code) {
@@ -854,7 +1058,7 @@ fn extract_embedded_commands(code: &str) -> EmbeddedCommands {
             has_opaque_spawn: false,
         };
     }
-    let (recognized, call_opaque) = scan_spawn_calls(code, &mut argvs, &mut scripts);
+    let (recognized, call_opaque) = scan_spawn_calls(code, bindings, &mut argvs, &mut scripts);
     let has_opaque_spawn = has_always_opaque_spawn(code) || call_opaque || recognized == 0;
     if has_opaque_spawn {
         extract_bracket_argvs(code, &mut argvs);
@@ -866,62 +1070,422 @@ fn extract_embedded_commands(code: &str) -> EmbeddedCommands {
     }
 }
 
-fn inline_script_mutates(head: &str, code: &str, has_opaque_spawn: bool) -> Option<bool> {
-    if is_python_interpreter(head) {
-        let removes = has_python_path_replace(code)
-            || [
-                ".unlink(",
-                ".rmdir(",
-                ".rename(",
-                "os.remove",
-                "os.unlink",
-                "os.rename",
-                "os.replace",
-                "os.rmdir",
-                "os.removedirs",
-                "shutil.rmtree",
-                "shutil.move",
-            ]
-            .iter()
-            .any(|pat| code.contains(pat));
-        if removes {
-            return Some(true);
+#[derive(Default)]
+struct PythonMutations {
+    written: Vec<String>,
+    removed: Vec<String>,
+    root_removed: Vec<String>,
+    unresolved_write: bool,
+    unresolved_remove: bool,
+}
+
+fn extract_receiver_before(code: &str, dot_pos: usize) -> &str {
+    let prefix = &code[..dot_pos];
+    let bytes = prefix.as_bytes();
+    let mut i = bytes.len();
+    let mut depth = 0usize;
+    while i > 0 {
+        let b = bytes[i - 1];
+        if matches!(b, b')' | b']') {
+            depth += 1;
+            i -= 1;
+        } else if matches!(b, b'(' | b'[') {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+            i -= 1;
+        } else if depth == 0
+            && (b.is_ascii_whitespace() || matches!(b, b';' | b',' | b'=' | b':' | b'{'))
+        {
+            break;
+        } else {
+            i -= 1;
         }
-        let writes = has_opaque_spawn
-            || has_python_write_open(code)
-            || [
-                ".write_text(",
-                ".write_bytes(",
-                ".touch(",
-                ".chmod(",
-                ".truncate(",
-                ".symlink_to(",
-                ".hardlink_to(",
-                "os.symlink",
-                "os.link",
-                "os.chmod",
-                "os.chown",
-                "os.truncate",
-                "shutil.",
+    }
+    prefix[i..].trim()
+}
+
+fn record_py_target(
+    expr: &str,
+    bindings: &HashMap<String, Option<String>>,
+    bucket: &mut Vec<String>,
+    unresolved: &mut bool,
+) {
+    if let Some(path) = resolve_python_path_expr(expr, bindings) {
+        bucket.push(path);
+    } else {
+        *unresolved = true;
+    }
+}
+
+fn mode_arg_can_write(
+    args: &[&str],
+    positional_idx: usize,
+    bindings: &HashMap<String, Option<String>>,
+) -> bool {
+    let mut mode_expr: Option<&str> = None;
+    let mut pos = 0usize;
+    for &arg in args {
+        if let Some((kw, val)) = arg.split_once('=')
+            && is_python_ident(kw.trim())
+        {
+            if kw.trim() == "mode" {
+                mode_expr = Some(val.trim());
+                break;
+            }
+            continue;
+        }
+        if pos == positional_idx {
+            mode_expr = Some(arg.trim());
+        }
+        pos += 1;
+    }
+    let Some(expr) = mode_expr else {
+        return false;
+    };
+    resolve_python_path_expr(expr, bindings).is_none_or(|lit| is_python_write_mode(&lit))
+}
+
+fn scan_python_open_calls(
+    code: &str,
+    bindings: &HashMap<String, Option<String>>,
+    out: &mut PythonMutations,
+) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"') {
+            let (_, next, _) = scan_quoted_literal(code, i);
+            i = next;
+            continue;
+        }
+        let rest = &code[i..];
+        if rest.starts_with("open(")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let is_method = i > 0 && bytes[i - 1] == b'.';
+            let after = &rest[5..];
+            if let Some(end) = find_matching_delim(after, b'(', b')') {
+                let args = split_top_level_args(&after[..end]);
+                if is_method {
+                    if mode_arg_can_write(&args, 0, bindings) {
+                        let recv = extract_receiver_before(code, i - 1);
+                        record_py_target(
+                            recv,
+                            bindings,
+                            &mut out.written,
+                            &mut out.unresolved_write,
+                        );
+                    }
+                } else if !args.is_empty() && mode_arg_can_write(&args, 1, bindings) {
+                    record_py_target(
+                        args[0],
+                        bindings,
+                        &mut out.written,
+                        &mut out.unresolved_write,
+                    );
+                }
+            } else {
+                out.unresolved_write = true;
+            }
+            i += 5;
+        } else {
+            let ch = rest.chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+        }
+    }
+}
+
+fn scan_python_method_mutations(
+    code: &str,
+    bindings: &HashMap<String, Option<String>>,
+    out: &mut PythonMutations,
+) {
+    const WRITE_METHODS: [&str; 7] = [
+        ".write_text(",
+        ".write_bytes(",
+        ".touch(",
+        ".chmod(",
+        ".truncate(",
+        ".symlink_to(",
+        ".hardlink_to(",
+    ];
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"') {
+            let (_, next, _) = scan_quoted_literal(code, i);
+            i = next;
+            continue;
+        }
+        let rest = &code[i..];
+        if let Some(&pat) = WRITE_METHODS.iter().find(|p| rest.starts_with(*p)) {
+            let recv = extract_receiver_before(code, i);
+            record_py_target(recv, bindings, &mut out.written, &mut out.unresolved_write);
+            i += pat.len();
+        } else if rest.starts_with(".unlink(") {
+            let recv = extract_receiver_before(code, i);
+            record_py_target(recv, bindings, &mut out.removed, &mut out.unresolved_remove);
+            i += 8;
+        } else if rest.starts_with(".rmdir(") {
+            let recv = extract_receiver_before(code, i);
+            record_py_target(
+                recv,
+                bindings,
+                &mut out.root_removed,
+                &mut out.unresolved_remove,
+            );
+            i += 7;
+        } else if rest.starts_with(".rename(") || rest.starts_with(".replace(") {
+            let pat_len = if rest.starts_with(".rename(") { 8 } else { 9 };
+            let after = &rest[pat_len..];
+            if let Some(end) = find_matching_delim(after, b'(', b')') {
+                let args = split_top_level_args(&after[..end]);
+                if rest.starts_with(".rename(") || args.len() == 1 {
+                    let recv = extract_receiver_before(code, i);
+                    record_py_target(recv, bindings, &mut out.removed, &mut out.unresolved_remove);
+                    if let Some(&dst) = args.first() {
+                        record_py_target(
+                            dst,
+                            bindings,
+                            &mut out.written,
+                            &mut out.unresolved_write,
+                        );
+                    }
+                }
+            } else {
+                out.unresolved_remove = true;
+            }
+            i += pat_len;
+        } else {
+            let ch = rest.chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+        }
+    }
+}
+
+fn apply_python_module_call(
+    kind: u8,
+    after: &str,
+    bindings: &HashMap<String, Option<String>>,
+    out: &mut PythonMutations,
+) {
+    let Some(end) = find_matching_delim(after, b'(', b')') else {
+        if matches!(kind, 1..=3) {
+            out.unresolved_remove = true;
+        } else {
+            out.unresolved_write = true;
+        }
+        return;
+    };
+    let args = split_top_level_args(&after[..end]);
+    match kind {
+        0 => {
+            if let Some(&a) = args.first() {
+                record_py_target(a, bindings, &mut out.written, &mut out.unresolved_write);
+            } else {
+                out.unresolved_write = true;
+            }
+        }
+        1 => {
+            if let Some(&a) = args.first() {
+                record_py_target(a, bindings, &mut out.removed, &mut out.unresolved_remove);
+            } else {
+                out.unresolved_remove = true;
+            }
+        }
+        2 => {
+            if let Some(&a) = args.first() {
+                record_py_target(
+                    a,
+                    bindings,
+                    &mut out.root_removed,
+                    &mut out.unresolved_remove,
+                );
+            } else {
+                out.unresolved_remove = true;
+            }
+        }
+        3 => {
+            if args.len() >= 2 {
+                record_py_target(
+                    args[0],
+                    bindings,
+                    &mut out.removed,
+                    &mut out.unresolved_remove,
+                );
+                record_py_target(
+                    args[1],
+                    bindings,
+                    &mut out.written,
+                    &mut out.unresolved_write,
+                );
+            } else {
+                out.unresolved_remove = true;
+            }
+        }
+        _ => {
+            if args.len() >= 2 {
+                record_py_target(
+                    args[1],
+                    bindings,
+                    &mut out.written,
+                    &mut out.unresolved_write,
+                );
+            } else {
+                out.unresolved_write = true;
+            }
+        }
+    }
+}
+
+fn scan_python_module_mutations(
+    code: &str,
+    bindings: &HashMap<String, Option<String>>,
+    out: &mut PythonMutations,
+) {
+    const CALLS: [(&str, u8); 18] = [
+        ("os.remove(", 1),
+        ("os.unlink(", 1),
+        ("os.rmdir(", 2),
+        ("os.removedirs(", 2),
+        ("shutil.rmtree(", 2),
+        ("os.rename(", 3),
+        ("os.replace(", 3),
+        ("shutil.move(", 3),
+        ("shutil.copy(", 4),
+        ("shutil.copy2(", 4),
+        ("shutil.copyfile(", 4),
+        ("shutil.copytree(", 4),
+        ("os.symlink(", 4),
+        ("os.link(", 4),
+        ("os.chmod(", 0),
+        ("os.chown(", 0),
+        ("os.truncate(", 0),
+        ("shutil.chown(", 0),
+    ];
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"') {
+            let (_, next, _) = scan_quoted_literal(code, i);
+            i = next;
+            continue;
+        }
+        let rest = &code[i..];
+        if let Some(&(pat, kind)) = CALLS.iter().find(|(p, _)| rest.starts_with(*p)) {
+            apply_python_module_call(kind, &rest[pat.len()..], bindings, out);
+            i += pat.len();
+        } else if rest.starts_with("shutil.")
+            && ![
+                "shutil.which(",
+                "shutil.get_terminal_size(",
+                "shutil.disk_usage(",
             ]
             .iter()
-            .any(|pat| code.contains(pat));
-        return writes.then_some(false);
+            .any(|ro| rest.starts_with(*ro))
+        {
+            out.unresolved_write = true;
+            i += 7;
+        } else {
+            let ch = rest.chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+        }
     }
+}
+
+fn check_python_program(
+    label: &str,
+    code: &str,
+    state: &ShellState,
+    ctx: &RepoGuardContext,
+    depth: usize,
+    verdicts: &mut Vec<Verdict>,
+) {
+    let bindings = collect_python_bindings(code);
+    let mut mutations = PythonMutations::default();
+    if depth < MAX_DEPTH {
+        let embedded = extract_embedded_commands(code, &bindings);
+        mutations.unresolved_write |= embedded.has_opaque_spawn;
+        for argv in &embedded.argvs {
+            let mut sub_state = state.clone();
+            check_words(argv, &[], &[], &mut sub_state, ctx, depth + 1, verdicts);
+        }
+        for script in &embedded.scripts {
+            check_script_with_state(script, state, ctx, depth + 1, verdicts);
+        }
+    }
+    scan_python_open_calls(code, &bindings, &mut mutations);
+    scan_python_method_mutations(code, &bindings, &mut mutations);
+    scan_python_module_mutations(code, &bindings, &mut mutations);
+
+    if mutations.unresolved_write || mutations.unresolved_remove {
+        let literals = extract_string_literals(code);
+        check_targets(
+            &literals,
+            &state.cwd,
+            ctx,
+            state,
+            mutations.unresolved_remove,
+            false,
+            None,
+            label,
+            verdicts,
+        );
+        return;
+    }
+    if !mutations.written.is_empty() {
+        check_targets(
+            &mutations.written,
+            &state.cwd,
+            ctx,
+            state,
+            false,
+            false,
+            None,
+            label,
+            verdicts,
+        );
+    }
+    if !mutations.removed.is_empty() {
+        check_targets(
+            &mutations.removed,
+            &state.cwd,
+            ctx,
+            state,
+            true,
+            false,
+            None,
+            label,
+            verdicts,
+        );
+    }
+    if !mutations.root_removed.is_empty() {
+        check_targets(
+            &mutations.root_removed,
+            &state.cwd,
+            ctx,
+            state,
+            true,
+            true,
+            None,
+            label,
+            verdicts,
+        );
+    }
+}
+
+fn inline_script_mutates(head: &str, code: &str) -> Option<(bool, bool)> {
     if matches!(head, "node" | "deno" | "bun") {
-        let removes = [
-            "rmSync(",
-            "rmdirSync(",
-            "unlinkSync(",
-            "renameSync(",
-            ".rm(",
-            ".unlink(",
-            ".rename(",
-        ]
-        .iter()
-        .any(|pat| code.contains(pat));
-        if removes {
-            return Some(true);
+        let root_removes = ["rmSync(", "rmdirSync(", ".rm(", ".rmdir("]
+            .iter()
+            .any(|pat| code.contains(pat));
+        let file_removes = ["unlinkSync(", "renameSync(", ".unlink(", ".rename("]
+            .iter()
+            .any(|pat| code.contains(pat));
+        if root_removes || file_removes {
+            return Some((true, root_removes));
         }
         let writes = [
             "writeFileSync",
@@ -937,19 +1501,16 @@ fn inline_script_mutates(head: &str, code: &str, has_opaque_spawn: bool) -> Opti
         ]
         .iter()
         .any(|pat| code.contains(pat));
-        return writes.then_some(false);
+        return writes.then_some((false, false));
     }
-    let removes = [
-        "File.delete",
-        "File.unlink",
-        "FileUtils.rm",
-        "unlink",
-        "rmtree",
-    ]
-    .iter()
-    .any(|pat| code.contains(pat));
-    if removes {
-        return Some(true);
+    let root_removes = ["FileUtils.rm", "rmtree"]
+        .iter()
+        .any(|pat| code.contains(pat));
+    let file_removes = ["File.delete", "File.unlink", "unlink"]
+        .iter()
+        .any(|pat| code.contains(pat));
+    if root_removes || file_removes {
+        return Some((true, root_removes));
     }
     let writes = [
         "File.write",
@@ -961,7 +1522,7 @@ fn inline_script_mutates(head: &str, code: &str, has_opaque_spawn: bool) -> Opti
     ]
     .iter()
     .any(|pat| code.contains(pat));
-    writes.then_some(false)
+    writes.then_some((false, false))
 }
 
 fn check_interpreter_program(
@@ -973,19 +1534,11 @@ fn check_interpreter_program(
     depth: usize,
     verdicts: &mut Vec<Verdict>,
 ) {
-    let mut has_opaque_spawn = false;
-    if is_python_interpreter(head) && depth < MAX_DEPTH {
-        let embedded = extract_embedded_commands(code);
-        has_opaque_spawn = embedded.has_opaque_spawn;
-        for argv in &embedded.argvs {
-            let mut sub_state = state.clone();
-            check_words(argv, &[], &[], &mut sub_state, ctx, depth + 1, verdicts);
-        }
-        for script in &embedded.scripts {
-            check_script_with_state(script, state, ctx, depth + 1, verdicts);
-        }
+    if is_python_interpreter(head) {
+        check_python_program(label, code, state, ctx, depth, verdicts);
+        return;
     }
-    let Some(destructive) = inline_script_mutates(head, code, has_opaque_spawn) else {
+    let Some((destructive, removing_root)) = inline_script_mutates(head, code) else {
         return;
     };
     let literals = extract_string_literals(code);
@@ -995,6 +1548,7 @@ fn check_interpreter_program(
         ctx,
         state,
         destructive,
+        removing_root,
         None,
         label,
         verdicts,
@@ -1235,20 +1789,38 @@ fn check_words(
     }
     if head == "git" {
         let state_snapshot = state.clone();
+        let in_redirects = pipeline
+            .last()
+            .map_or(&[][..], |cmd| cmd.in_redirects.as_slice());
+        let mut stdin_patches = Vec::new();
+        for cmd in pipeline {
+            for &idx in &cmd.heredocs {
+                stdin_patches.extend(heredocs.get(idx).cloned());
+            }
+            for hs in &cmd.herestrings {
+                stdin_patches.push(hs.clone());
+            }
+        }
+        let git_io = GitIoContext {
+            in_redirects,
+            stdin_patches: &stdin_patches,
+        };
         check_git_command(
             rest,
+            git_io,
             &state.cwd,
             ctx,
             state.active_branch.as_deref(),
             home_set,
             verdicts,
-            |targets, target_cwd, destructive, by, out| {
+            |targets, target_cwd, destructive, removing_root, by, out| {
                 check_targets(
                     targets,
                     target_cwd,
                     ctx,
                     &state_snapshot,
                     destructive,
+                    removing_root,
                     None,
                     by,
                     out,
@@ -1304,7 +1876,7 @@ fn check_words(
     let (written, removed) = extract_writer_targets(head, args);
     if !written.is_empty() {
         check_targets(
-            &written, &state.cwd, ctx, state, false, None, head, verdicts,
+            &written, &state.cwd, ctx, state, false, false, None, head, verdicts,
         );
     }
     if !removed.is_empty() {
@@ -1315,6 +1887,7 @@ fn check_words(
             &state.cwd,
             ctx,
             state,
+            true,
             true,
             removing_from,
             head,
@@ -1333,8 +1906,8 @@ fn check_script_with_state(
     let parsed = parse_shell(script);
     if parsed.unclosed {
         verdicts.push(make_verdict(
-            "unreadable",
-            "the guard cannot tell where a quote or a substitution on the command line ends",
+            "shell-syntax",
+            "the shell command has an unclosed quote, backtick, or `$(...)` substitution",
             "",
         ));
     }
@@ -1353,6 +1926,7 @@ fn check_script_with_state(
                 &state.cwd,
                 ctx,
                 &state,
+                false,
                 false,
                 None,
                 "redirects into",
@@ -1384,6 +1958,30 @@ fn check_script_with_state(
     }
 }
 
+fn has_narrow_hunk_or_file_scope(recipe_args: &[String]) -> bool {
+    let mut positional = 0usize;
+    let mut i = 0;
+    while i < recipe_args.len() {
+        let a = recipe_args[i].as_str();
+        if matches!(
+            a,
+            "--hunk-scoped" | "--files" | "--file" | "-f" | "-p" | "--package"
+        ) || a.starts_with("--files=")
+            || a.starts_with("--file=")
+            || a.starts_with("--package=")
+        {
+            return true;
+        }
+        if a.starts_with('-') {
+            i += 1;
+        } else {
+            positional += 1;
+            i += 1;
+        }
+    }
+    positional == 1
+}
+
 fn check_just_ci_sharded(args: &[String], justfile: &str) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
@@ -1401,6 +1999,9 @@ fn check_just_ci_sharded(args: &[String], justfile: &str) -> Option<String> {
         }
         let recipe = arg;
         let recipe_args = &args[i + 1..];
+        if recipe == "diff-coverage-changed" {
+            return None;
+        }
         if recipe == "bite" {
             let allowed = recipe_args
                 .iter()
@@ -1410,6 +2011,11 @@ fn check_just_ci_sharded(args: &[String], justfile: &str) -> Option<String> {
         if recipe == "mutation-changed" {
             let positional = recipe_args.iter().filter(|a| !a.starts_with('-')).count();
             return (positional != 1).then(|| String::from("just mutation-changed"));
+        }
+        if matches!(recipe, "diff-coverage" | "mutate-hunks")
+            && has_narrow_hunk_or_file_scope(recipe_args)
+        {
+            return None;
         }
         let is_sharded = ALWAYS_SHARDED_RECIPES.contains(&recipe)
             || justfile_ordered(justfile, "tier1_sharded")
@@ -1824,7 +2430,7 @@ mod tests {
                 "guard-path-default",
             ),
             ("bash -c 'git push origin main'", "push-main"),
-            ("echo 'unclosed", "unreadable"),
+            ("echo 'unclosed", "shell-syntax"),
             ("cp --target-directory=quality a", "guard-path-default"),
             ("cp -t quality a", "guard-path-default"),
             ("cp quality/thresholds.toml", "guard-path-default"),
@@ -2307,7 +2913,6 @@ mod tests {
             "just test-stability-changed",
             "just e2e",
             "just coverage",
-            "just diff-coverage-changed",
             "just custom-t1",
             "just custom-t2",
             "ratchet bite",
@@ -2345,7 +2950,13 @@ mod tests {
             "just bite-one lint",
             "just bite-plantable",
             "just mutation-changed crates/foo/src/bar.rs:10-30",
+            "just diff-coverage-changed",
             "just diff-coverage crates/foo/src/bar.rs",
+            "just diff-coverage --files crates/foo/src/bar.rs",
+            "just diff-coverage --hunk-scoped",
+            "just mutate-hunks --hunk-scoped",
+            "just mutate-hunks --files=crates/foo/src/bar.rs",
+            "just mutate-hunks -p my-crate",
             "ratchet status",
             "ratchet bite --list",
             "ratchet bite --check-plantable",
@@ -2405,6 +3016,105 @@ mod tests {
             super::check_bash_with_bypass("just check", &outside, &nf_ctx, false).len(),
             0
         );
+
+        let _ = fs::write(
+            repo.join("justfile"),
+            concat!(
+                "tier1_sharded := \"diff-coverage mutate-hunks\"\n",
+                "check-push:\n",
+                "    @echo ok\n",
+            ),
+        );
+        assert!(
+            super::check_bash_with_bypass("just diff-coverage", &repo, &ctx, false)
+                .iter()
+                .any(|v| v.rule == "ci-sharded-local")
+        );
+        assert!(
+            super::check_bash_with_bypass("just mutate-hunks --verbose", &repo, &ctx, false)
+                .iter()
+                .any(|v| v.rule == "ci-sharded-local")
+        );
+        assert_eq!(
+            super::check_bash_with_bypass(
+                "just mutate-hunks --verbose crates/a/src/lib.rs",
+                &repo,
+                &ctx,
+                false
+            )
+            .len(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn uri_targets_and_target_aware_python_probe_coverage() {
+        let (base, repo) = setup_repo("uri-py");
+        let ctx = RepoGuardContext::new(&repo, None);
+
+        for allowed_probe in [
+            "echo x > file:///dev/null",
+            "echo x > https://example.com/sink",
+            "node -e 'console.log(1)'",
+            "git apply <<< '--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x\n+y\n'",
+            "sqlite3 'file:/home/simon/.gemini/antigravity/db.sqlite?mode=ro' 'SELECT 1'",
+            "curl https://example.com/.gemini/config",
+            "python3 -c 'from pathlib import Path; d = Path(\"guards/manifest.toml\").read_text(); Path(\"/tmp/probe.txt\").write_text(d)'",
+            "python3 -c 'from pathlib import Path; p = Path(\"/tmp\", \"x\"); fn(Path(\"/tmp/z\").write_text(\"a\"))'",
+            "python3 -c ' = 1'",
+            "python3 -c 'import subprocess; subprocess.run([unknown_prog(), \"a\"])'",
+            "python3 -c 'import os; d = open(\"quality/thresholds.toml\", encoding=\"utf-8\", mode=\"r\").read(); open(os.path.join(\"/tmp\", \"out.txt\"), mode=\"w\").write(d)'",
+            "python3 -c 'import os, shutil, subprocess, sys; b = shutil.which(\"ratchet\"); subprocess.run([sys.executable, \"-c\", \"print(1)\"], shell=False); subprocess.run([os.environ[\"RATCHET_BIN\"], \"status\", \"--root\", \".\"])'",
+            "python3 -c '# comment\n\"\" == \"\"; a = 1; a += 1; p = \"/tmp/a\"; p = \"/tmp/b\"; open(\"/tmp/c\", \"w\")'",
+            "python3 -c 'import os; p = os.path.join(); print(p)'",
+            "python3 -c 'import shutil; shutil.copy(\"guards/manifest.toml\", \"/tmp/copied.toml\")'",
+        ] {
+            let verdicts = check_bash(allowed_probe, &repo, &ctx);
+            assert_eq!(
+                verdicts.len(),
+                0,
+                "expected allow for `{allowed_probe}`, got {verdicts:?}"
+            );
+        }
+
+        for denied_probe in [
+            "python3 -c 'p = \"/tmp/a\"; p = \"guards/manifest.toml\"; open(p, \"w\"'",
+            "python3 -c 'from pathlib import Path; (Path(\"quality\") / \"thresholds.toml\").rmdir()'",
+            "python3 -c 'from pathlib import Path; Path(\"guards/manifest.toml\").rename(\"/tmp/x\")'",
+            "python3 -c 'from pathlib import Path; Path(\"guards/manifest.toml\").rename(\"/tmp/x\"'",
+            "python3 -c 'import os; os.chmod(\"guards/manifest.toml\", 0o644)'",
+            "python3 -c 'import os; p = \"guards/manifest.toml\"; os.chmod()'",
+            "python3 -c 'import os; p = \"guards/manifest.toml\"; os.chmod(\"x\"'",
+            "python3 -c 'import os; p = \"guards/manifest.toml\"; os.remove()'",
+            "python3 -c 'import os; p = \"guards/manifest.toml\"; os.rmdir()'",
+            "python3 -c 'import os; p = \"guards/manifest.toml\"; os.rmdir(\"x\"'",
+            "python3 -c 'import os; os.rename(\"guards/manifest.toml\", \"/tmp/x\")'",
+            "python3 -c 'import os; p = \"guards/manifest.toml\"; os.rename(\"a\")'",
+            "python3 -c 'import shutil; shutil.copy(\"/tmp/a\", \"guards/manifest.toml\")'",
+            "python3 -c 'import shutil; p = \"guards/manifest.toml\"; shutil.copy(\"/tmp/a\")'",
+            "python3 -c 'import shutil; shutil.unpack_archive(\"a.zip\", \"quality\")'",
+            "node -e 'fs.unlinkSync(\"guards/manifest.toml\")'",
+        ] {
+            let verdicts = check_bash(denied_probe, &repo, &ctx);
+            assert!(
+                !verdicts.is_empty(),
+                "expected deny for `{denied_probe}`, got empty verdicts"
+            );
+        }
+
+        let mut max_py_verdicts = Vec::new();
+        super::check_python_program(
+            "python3 -c",
+            "print(1)",
+            &super::ShellState::new(&repo, false),
+            &ctx,
+            super::MAX_DEPTH,
+            &mut max_py_verdicts,
+        );
+        assert_eq!(max_py_verdicts.len(), 0);
 
         let _ = fs::remove_dir_all(&base);
     }

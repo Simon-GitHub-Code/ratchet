@@ -11,7 +11,10 @@ use crate::Verdict;
 use crate::glob::glob_match;
 use crate::locator::{RepoGuardContext, canonicalize_loose, expand_word};
 use crate::manifest::Scope;
-use crate::records::{listed_triage_labels, ready_label_for};
+use crate::records::{
+    check_ticket_ready_edit, is_local_ticket_path, listed_triage_labels, parse_patch_sections,
+    patch_after, ready_label_for,
+};
 use crate::rules::make_verdict;
 
 const TRUSTED_PREFIXES: [&str; 6] = [
@@ -376,15 +379,300 @@ pub fn extract_git_switch_branch(words: &[String]) -> Option<String> {
         }
     }
     let branch = created.or_else(|| operands.first().map(|s| String::from(*s)))?;
-    if branch == "-" || branch.starts_with('@') || branch.contains(['$', '`']) {
+    if branch == "-"
+        || branch == "."
+        || branch == ".."
+        || branch.starts_with("./")
+        || branch.starts_with("../")
+        || branch.starts_with('@')
+        || branch.contains(['$', '`'])
+    {
         return None;
     }
     Some(branch)
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct GitIoContext<'a> {
+    pub in_redirects: &'a [String],
+    pub stdin_patches: &'a [String],
+}
+
+fn parse_porcelain_z_paths(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = output.split('\0').filter(|s| !s.is_empty());
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 || entry.starts_with("?? ") || entry.starts_with("!! ") {
+            continue;
+        }
+        let xy = &entry[..2];
+        let path = &entry[3..];
+        if !path.is_empty() {
+            out.push(String::from(path));
+        }
+        if (xy.contains('R') || xy.contains('C'))
+            && let Some(orig) = iter.next()
+            && !orig.is_empty()
+        {
+            out.push(String::from(orig));
+        }
+    }
+    out
+}
+
+fn extract_restore_targets(sub_args: &[String]) -> (bool, Vec<String>) {
+    let mut has_pathspec_file = false;
+    let mut targets = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        i += 1;
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            if arg == "--pathspec-from-file" {
+                has_pathspec_file = true;
+                i += 1;
+            } else if arg.starts_with("--pathspec-from-file=") {
+                has_pathspec_file = true;
+            } else if matches!(arg, "-s" | "--source") {
+                i += 1;
+            }
+            continue;
+        }
+        targets.push(String::from(arg));
+    }
+    (has_pathspec_file, targets)
+}
+
+fn check_git_discard_targets<F>(
+    subcommand: &str,
+    targets: &[String],
+    eff_cwd: &Path,
+    verdicts: &mut Vec<Verdict>,
+    check_targets_fn: &F,
+) where
+    F: Fn(&[String], &Path, bool, bool, &str, &mut Vec<Verdict>),
+{
+    let mut file_targets = Vec::new();
+    let mut dir_targets = Vec::new();
+    for raw in targets {
+        let expanded = expand_word(raw);
+        let is_dot = matches!(expanded.as_str(), "." | "./" | "..") || expanded.starts_with("./");
+        if is_dot || eff_cwd.join(&expanded).is_dir() {
+            dir_targets.push(raw.clone());
+        } else {
+            file_targets.push(raw.clone());
+        }
+    }
+    if !file_targets.is_empty() {
+        check_targets_fn(
+            &file_targets,
+            eff_cwd,
+            true,
+            false,
+            &format!("git {subcommand}"),
+            verdicts,
+        );
+    }
+    for dir_arg in &dir_targets {
+        let status = find_repo_root(eff_cwd).and_then(|root| {
+            git_output(
+                eff_cwd,
+                &[
+                    "status",
+                    "--porcelain",
+                    "-z",
+                    "--untracked-files=no",
+                    "--",
+                    dir_arg,
+                ],
+            )
+            .map(|out| (root, out))
+        });
+        if let Some((root, out)) = status {
+            let dirty = parse_porcelain_z_paths(&out);
+            if !dirty.is_empty() {
+                let by = format!(
+                    "git {subcommand} {dir_arg} (pass explicit non-guarded file paths instead of `{dir_arg}`)"
+                );
+                check_targets_fn(&dirty, &root, false, false, &by, verdicts);
+            }
+        } else {
+            check_targets_fn(
+                std::slice::from_ref(dir_arg),
+                eff_cwd,
+                true,
+                true,
+                &format!("git {subcommand}"),
+                verdicts,
+            );
+        }
+    }
+}
+
+fn adjust_apply_path(raw: &str, strip_p: usize, directory: Option<&str>) -> String {
+    let mut path = raw;
+    for _ in 1..strip_p {
+        if let Some((_, rest)) = path.split_once('/') {
+            path = rest;
+        }
+    }
+    match directory {
+        Some(dir) if !dir.is_empty() => format!("{}/{path}", dir.trim_end_matches('/')),
+        _ => String::from(path),
+    }
+}
+
+fn collect_apply_blobs(
+    sub_args: &[String],
+    io: GitIoContext<'_>,
+    eff_cwd: &Path,
+) -> Option<(usize, Option<String>, Vec<String>)> {
+    let mut strip_p = 1usize;
+    let mut directory: Option<String> = None;
+    let mut patch_files: Vec<String> = io.in_redirects.to_vec();
+    let mut reads_stdin = false;
+    let mut after_dd = false;
+    let mut i = 0;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        i += 1;
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg == "-" {
+            reads_stdin = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            if arg == "-p" {
+                if let Some(val) = sub_args.get(i) {
+                    strip_p = val.parse::<usize>().unwrap_or(1);
+                    i += 1;
+                }
+            } else if let Some(val) = arg.strip_prefix("-p") {
+                strip_p = val.parse::<usize>().unwrap_or(1);
+            } else if arg == "--directory" {
+                if let Some(val) = sub_args.get(i) {
+                    directory = Some(val.clone());
+                    i += 1;
+                }
+            } else if let Some(val) = arg.strip_prefix("--directory=") {
+                directory = Some(String::from(val));
+            } else if matches!(
+                arg,
+                "-C" | "--exclude" | "--include" | "--whitespace" | "--build-fake-ancestor"
+            ) {
+                i += 1;
+            }
+            continue;
+        }
+        patch_files.push(String::from(arg));
+    }
+    if !patch_files.is_empty() && !reads_stdin {
+        let mut blobs = Vec::with_capacity(patch_files.len());
+        for pf in &patch_files {
+            let text = fs::read_to_string(eff_cwd.join(expand_word(pf))).ok()?;
+            blobs.push(text);
+        }
+        return Some((strip_p, directory, blobs));
+    }
+    (!io.stdin_patches.is_empty()).then(|| (strip_p, directory, io.stdin_patches.to_vec()))
+}
+
+fn check_git_apply<F>(
+    sub_args: &[String],
+    io: GitIoContext<'_>,
+    eff_cwd: &Path,
+    verdicts: &mut Vec<Verdict>,
+    check_targets_fn: &F,
+) where
+    F: Fn(&[String], &Path, bool, bool, &str, &mut Vec<Verdict>),
+{
+    let read_only = sub_args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--stat" | "--numstat" | "--summary" | "--check" | "-h" | "--help"
+        )
+    });
+    if read_only {
+        return;
+    }
+    let Some((strip_p, directory, blobs)) = collect_apply_blobs(sub_args, io, eff_cwd) else {
+        check_targets_fn(
+            &[String::from(".")],
+            eff_cwd,
+            true,
+            true,
+            "git apply",
+            verdicts,
+        );
+        return;
+    };
+    let mut written = Vec::new();
+    let mut removed = Vec::new();
+    for blob in &blobs {
+        let sections = parse_patch_sections(blob);
+        if sections.is_empty() {
+            check_targets_fn(
+                &[String::from(".")],
+                eff_cwd,
+                true,
+                true,
+                "git apply",
+                verdicts,
+            );
+            return;
+        }
+        for section in &sections {
+            let adj = adjust_apply_path(&section.path, strip_p, directory.as_deref());
+            let target_path = eff_cwd.join(&adj);
+            let source_path = section.move_from.as_ref().map_or_else(
+                || target_path.clone(),
+                |from| eff_cwd.join(adjust_apply_path(from, strip_p, directory.as_deref())),
+            );
+            if section.verb != "Delete File"
+                && (is_local_ticket_path(&target_path)
+                    || is_local_ticket_path(&canonicalize_loose(&target_path)))
+            {
+                let src_existing = fs::read_to_string(&source_path).ok();
+                if let Some(after) = patch_after(section, src_existing.as_deref()) {
+                    let before = fs::read_to_string(&target_path).ok();
+                    if let Some(detail) = check_ticket_ready_edit(
+                        &target_path,
+                        before.as_deref().unwrap_or(""),
+                        &after,
+                    ) {
+                        verdicts.push(make_verdict("agent-ready-label", &detail, ""));
+                    }
+                } else {
+                    verdicts.push(make_verdict("ticket-edit-unreadable", &adj, ""));
+                }
+            }
+            if matches!(section.verb.as_str(), "Delete File" | "Move to") || section.moved {
+                removed.push(adj);
+            } else {
+                written.push(adj);
+            }
+        }
+    }
+    if !written.is_empty() {
+        check_targets_fn(&written, eff_cwd, false, false, "git apply", verdicts);
+    }
+    if !removed.is_empty() {
+        check_targets_fn(&removed, eff_cwd, true, false, "git apply", verdicts);
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub fn check_git_command<F>(
     words: &[String],
+    io: GitIoContext<'_>,
     cwd: &Path,
     ctx: &RepoGuardContext,
     active_branch: Option<&str>,
@@ -392,7 +680,7 @@ pub fn check_git_command<F>(
     verdicts: &mut Vec<Verdict>,
     check_targets_fn: F,
 ) where
-    F: Fn(&[String], &Path, bool, &str, &mut Vec<Verdict>),
+    F: Fn(&[String], &Path, bool, bool, &str, &mut Vec<Verdict>),
 {
     let mut eff_cwd = cwd.to_path_buf();
     let mut configs: Vec<String> = Vec::new();
@@ -473,6 +761,7 @@ pub fn check_git_command<F>(
         check_targets_fn(
             &outputs,
             &eff_cwd,
+            false,
             false,
             &format!("git {subcommand}"),
             verdicts,
@@ -789,11 +1078,57 @@ pub fn check_git_command<F>(
                 if targets.is_empty() {
                     verdicts.push(make_verdict("guard-path-write", "git checkout --", ""));
                 } else {
-                    check_targets_fn(targets, &eff_cwd, true, "git checkout", verdicts);
+                    check_git_discard_targets(
+                        "checkout",
+                        targets,
+                        &eff_cwd,
+                        verdicts,
+                        &check_targets_fn,
+                    );
+                }
+            } else {
+                let dot_targets: Vec<String> = sub_args
+                    .iter()
+                    .filter(|a| {
+                        matches!(a.as_str(), "." | "./" | "..")
+                            || a.starts_with("./")
+                            || a.starts_with("../")
+                    })
+                    .cloned()
+                    .collect();
+                if !dot_targets.is_empty() {
+                    check_git_discard_targets(
+                        "checkout",
+                        &dot_targets,
+                        &eff_cwd,
+                        verdicts,
+                        &check_targets_fn,
+                    );
                 }
             }
         }
-        "restore" | "rm" | "mv" => {
+        "restore" => {
+            let (has_pathspec_file, targets) = extract_restore_targets(&sub_args);
+            if has_pathspec_file {
+                check_targets_fn(
+                    &[String::from(".")],
+                    &eff_cwd,
+                    true,
+                    true,
+                    "git restore",
+                    verdicts,
+                );
+            } else {
+                check_git_discard_targets(
+                    "restore",
+                    &targets,
+                    &eff_cwd,
+                    verdicts,
+                    &check_targets_fn,
+                );
+            }
+        }
+        "rm" | "mv" => {
             let targets: Vec<String> = sub_args
                 .iter()
                 .filter(|a| !a.starts_with('-'))
@@ -802,6 +1137,7 @@ pub fn check_git_command<F>(
             check_targets_fn(
                 &targets,
                 &eff_cwd,
+                true,
                 true,
                 &format!("git {subcommand}"),
                 verdicts,
@@ -856,16 +1192,7 @@ pub fn check_git_command<F>(
             }
         }
         "apply" => {
-            let read_only = sub_args.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--stat" | "--numstat" | "--summary" | "--check" | "-h" | "--help"
-                )
-            });
-            if !read_only {
-                let targets = vec![String::from(".")];
-                check_targets_fn(&targets, &eff_cwd, true, "git apply", verdicts);
-            }
+            check_git_apply(&sub_args, io, &eff_cwd, verdicts, &check_targets_fn);
         }
         _ => {}
     }
@@ -1727,6 +2054,184 @@ mod tests {
             check_bash("gh pr merge 1", &plain, &plain_ctx)
                 .iter()
                 .any(|v| v.rule == "merge-pr-unadopted")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn git_apply_patch_parsing_and_dirty_only_checkout_restore() {
+        let base = temp_dir("apply-discard");
+        let repo = base.join("repo");
+        let _ = fs::create_dir_all(repo.join("guards"));
+        let _ = fs::create_dir_all(repo.join("quality"));
+        let _ = fs::create_dir_all(repo.join("src"));
+        let _ = fs::create_dir_all(repo.join(".scratch/feat-a/issues"));
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(
+            repo.join("guards/manifest.toml"),
+            "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\npaths = [\"quality/**\"]\n",
+        );
+        let _ = fs::write(repo.join("quality/thresholds.toml"), "min = 100\n");
+        let _ = fs::write(repo.join("src/lib.rs"), "pub fn a() {}\n");
+        let _ = fs::write(repo.join("src/old.rs"), "pub fn old() {}\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let ctx = RepoGuardContext::new(&repo, None);
+
+        assert_eq!(check_bash("git checkout .", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git checkout -- .", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git restore .", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git restore -s HEAD -- .", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git restore src/lib.rs", &repo, &ctx).len(), 0);
+        assert!(
+            check_bash("git checkout --", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "guard-path-write")
+        );
+        assert!(
+            check_bash("git restore --pathspec-from-file p.txt", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "guard-path-write")
+        );
+        assert!(
+            check_bash("git restore --pathspec-from-file=p.txt", &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "guard-path-write")
+        );
+
+        let _ = fs::write(repo.join("src/lib.rs"), "pub fn b() {}\n");
+        let _ = fs::write(repo.join("untracked.tmp"), "scratch\n");
+        run_git(&repo, &["mv", "src/old.rs", "src/renamed.rs"]);
+        assert_eq!(check_bash("git checkout .", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git restore .", &repo, &ctx).len(), 0);
+
+        let _ = fs::write(repo.join("guards/manifest.toml"), "# dirty\n");
+        let restore_guarded = check_bash("git restore .", &repo, &ctx);
+        assert!(restore_guarded.iter().any(|v| {
+            v.rule == "guard-path-write"
+                && v.message
+                    .contains("pass explicit non-guarded file paths instead of `.`")
+        }));
+        run_git(&repo, &["checkout", "--", "guards/manifest.toml"]);
+
+        let outside = base.join("outside");
+        let _ = fs::create_dir_all(&outside);
+        assert_eq!(check_bash("git restore .", &outside, &ctx).len(), 0);
+
+        let ok_patch = base.join("ok.patch");
+        let _ = fs::write(
+            &ok_patch,
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn b() {}\n+pub fn c() {}\n",
+        );
+        assert_eq!(
+            check_bash(
+                &format!("git apply -C 1 -- {}", ok_patch.to_string_lossy()),
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                &format!("git apply < {}", ok_patch.to_string_lossy()),
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+
+        let p2_patch = base.join("p2.patch");
+        let _ = fs::write(
+            &p2_patch,
+            "--- prefix/a/thresholds.toml\n+++ prefix/b/thresholds.toml\n@@ -1 +1 @@\n-min = 100\n+min = 80\n",
+        );
+        assert!(
+            check_bash(
+                &format!(
+                    "git apply -p 2 --directory quality {}",
+                    p2_patch.to_string_lossy()
+                ),
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-default")
+        );
+        assert!(
+            check_bash(
+                &format!(
+                    "git apply -p2 --directory=quality {}",
+                    p2_patch.to_string_lossy()
+                ),
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-default")
+        );
+
+        let del_guard_patch = base.join("del.patch");
+        let _ = fs::write(
+            &del_guard_patch,
+            "--- a/guards/manifest.toml\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+        );
+        assert!(
+            check_bash(
+                &format!("git apply {}", del_guard_patch.to_string_lossy()),
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-write")
+        );
+
+        let garbage_patch = base.join("garbage.patch");
+        let _ = fs::write(&garbage_patch, "not a unified diff\n");
+        assert!(
+            check_bash(
+                &format!("git apply {}", garbage_patch.to_string_lossy()),
+                &repo,
+                &ctx
+            )
+            .iter()
+            .any(|v| v.rule == "guard-path-write")
+        );
+
+        let heredoc_ok =
+            "git apply - <<'EOF'\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\nEOF";
+        assert_eq!(check_bash(heredoc_ok, &repo, &ctx).len(), 0);
+
+        let _ = fs::write(
+            repo.join(".scratch/feat-a/issues/001.md"),
+            "# T1\n\nStatus: draft\n",
+        );
+        let heredoc_ticket = "git apply <<'EOF'\n--- a/.scratch/feat-a/issues/001.md\n+++ b/.scratch/feat-a/issues/001.md\n@@ -1,3 +1,3 @@\n # T1\n \n-Status: draft\n+Status: ready-for-agent\nEOF";
+        assert!(
+            check_bash(heredoc_ticket, &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "agent-ready-label")
+        );
+        let heredoc_move_ticket = "git apply <<'EOF'\ndiff --git a/.scratch/feat-a/issues/001.md b/.scratch/feat-a/issues/002.md\nrename from .scratch/feat-a/issues/001.md\nrename to .scratch/feat-a/issues/002.md\n--- a/.scratch/feat-a/issues/001.md\n+++ b/.scratch/feat-a/issues/002.md\n@@ -1,3 +1,3 @@\n # T1\n \n-Status: draft\n+Status: ready-for-agent\nEOF";
+        assert!(
+            check_bash(heredoc_move_ticket, &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "agent-ready-label")
+        );
+        let heredoc_bad_ticket = "git apply <<'EOF'\n--- a/.scratch/feat-a/issues/001.md\n+++ b/.scratch/feat-a/issues/001.md\n@@ -1 +1 @@\n-NO_MATCH\n+Status: ready-for-agent\nEOF";
+        assert!(
+            check_bash(heredoc_bad_ticket, &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "ticket-edit-unreadable")
+        );
+
+        assert_eq!(
+            super::parse_porcelain_z_paths("?\0?? u.txt\0!! i.txt\0M  a.rs\0R  new.rs\0old.rs\0"),
+            vec!["a.rs", "new.rs", "old.rs"]
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -22,7 +22,7 @@ pub const MANIFEST_REASON: &str = "The guards are read from this file as the def
 
 const HOME_PREFIX: &str = "~/";
 
-const PLUGIN_HOME_PATTERNS: [&str; 27] = [
+const PLUGIN_HOME_PATTERNS: [&str; 31] = [
     "~/.claude/plugins",
     "~/.claude/plugins/**",
     "~/.claude/settings.json",
@@ -38,9 +38,13 @@ const PLUGIN_HOME_PATTERNS: [&str; 27] = [
     "~/.codex/config.toml",
     "~/.pi/agent/extensions",
     "~/.pi/agent/extensions/**",
+    "~/.pi/agent/git",
+    "~/.pi/agent/git/**",
     "~/.pi/agent/settings.json",
     "~/.config/opencode/plugins",
     "~/.config/opencode/plugins/**",
+    "~/.config/opencode/ratchet",
+    "~/.config/opencode/ratchet/**",
     "~/.config/opencode/opencode.json",
     "~/.gemini/config/plugins",
     "~/.gemini/config/plugins/**",
@@ -160,7 +164,20 @@ impl Manifest {
 
     #[must_use]
     pub fn group_below(&self, directory: &str, scope: Scope) -> Option<&Group> {
+        self.group_below_with_root(directory, scope, false)
+    }
+
+    #[must_use]
+    pub fn group_below_with_root(
+        &self,
+        directory: &str,
+        scope: Scope,
+        removing_root: bool,
+    ) -> Option<&Group> {
         let normal = normalize_posix(directory);
+        if scope == Scope::Absolute && normal.is_empty() {
+            return None;
+        }
         let prefix = if normal.is_empty() {
             String::new()
         } else {
@@ -168,6 +185,9 @@ impl Manifest {
         };
         let mut below: Vec<&Group> = Vec::new();
         for group in &self.groups {
+            if normal.is_empty() && !removing_root && group.name == MANIFEST_GROUP {
+                continue;
+            }
             for pattern in &group.patterns {
                 if scope_of(pattern) != scope {
                     continue;
@@ -315,7 +335,10 @@ pub fn git_state_manifest() -> Manifest {
             Group {
                 name: String::from("guard-log"),
                 reason: String::from("The guard's log of each tool call it denied or asked about."),
-                patterns: vec![String::from(".git/ratchet-guard-events.jsonl")],
+                patterns: vec![
+                    String::from(".git/ratchet-guard-events.jsonl"),
+                    String::from(".git/ratchet-guard-events.jsonl.lock"),
+                ],
                 edit: EditRule::Deny,
                 excluded: Vec::new(),
                 source: String::new(),
@@ -342,7 +365,10 @@ pub fn git_state_manifest() -> Manifest {
             Group {
                 name: String::from("ci-watch"),
                 reason: String::from("The CI watch record tracking the push or pull request."),
-                patterns: vec![String::from(".git/ratchet-ci-watch.json")],
+                patterns: vec![
+                    String::from(".git/ratchet-ci-watch.json"),
+                    String::from(".git/ratchet-ci-watch.json.lock"),
+                ],
                 edit: EditRule::Deny,
                 excluded: Vec::new(),
                 source: String::new(),
@@ -996,6 +1022,40 @@ on = "removal"
         let bin_dir = manifest.group_of(".ratchet/bin", Scope::Home);
         assert_eq!(bin_dir.map(|g| g.name.as_str()), Some("plugin"));
         assert!(bin_dir.is_some_and(super::Group::is_locked));
+        let opencode_home = manifest.group_of(
+            ".config/opencode/ratchet/hooks/ratchet-hook.sh",
+            Scope::Home,
+        );
+        assert_eq!(opencode_home.map(|g| g.name.as_str()), Some("plugin"));
+        let pi_git_home = manifest.group_of(
+            ".pi/agent/git/github.com/Simon-GitHub-Code/ratchet/package.json",
+            Scope::Home,
+        );
+        assert_eq!(pi_git_home.map(|g| g.name.as_str()), Some("plugin"));
+
+        let ask_only = parse_manifest(
+            "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\npaths = [\"quality/**\"]\n",
+        )
+        .unwrap_or_default()
+        .with_manifest_lock();
+        assert_eq!(
+            ask_only
+                .group_below(".", Scope::Repository)
+                .map(|g| g.name.as_str()),
+            Some("ratchets")
+        );
+        assert_eq!(
+            ask_only
+                .group_below_with_root(".", Scope::Repository, true)
+                .map(|g| g.name.as_str()),
+            Some("manifest-file")
+        );
+        assert_eq!(
+            ask_only
+                .with_plugin_group(Some(Path::new("/opt/ratchet")))
+                .group_below("", Scope::Absolute),
+            None
+        );
         Ok(())
     }
 }

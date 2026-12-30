@@ -16,7 +16,14 @@ const TTL_SECONDS: f64 = 7200.0;
 const REGISTER_GRACE_SECONDS: f64 = 30.0;
 const MAX_IN_PROGRESS_PROMPTS: u64 = 3;
 const RUN_FIELDS: &str = "databaseId,workflowName,status,conclusion";
-const SHELL_TOOLS: [&str; 4] = ["Bash", "run_command", "run_terminal_command", "Shell"];
+const SHELL_TOOLS: [&str; 6] = [
+    "Bash",
+    "bash",
+    "run_command",
+    "run_terminal_command",
+    "Shell",
+    "shell",
+];
 const WRAPPERS: [&str; 7] = [
     "command", "env", "nohup", "nice", "time", "timeout", "stdbuf",
 ];
@@ -440,6 +447,18 @@ fn session_id(payload: &JsonValue) -> String {
         .map_or_else(String::new, String::from)
 }
 
+fn get_str_either<'a>(obj: &'a JsonValue, first: &str, second: &str) -> Option<&'a str> {
+    if let Some(val) = obj.get(first).and_then(JsonValue::as_str) {
+        return Some(val);
+    }
+    obj.get(second).and_then(JsonValue::as_str)
+}
+
+fn is_send_input_action(args: &JsonValue) -> bool {
+    get_str_either(args, "Action", "action")
+        .is_some_and(|raw| raw.trim().to_ascii_lowercase().replace('-', "_") == "send_input")
+}
+
 fn extract_post_command(payload: &JsonValue, cwd: &Path) -> Option<(String, PathBuf)> {
     if let Some(call) = payload.get("toolCall") {
         if payload
@@ -449,14 +468,14 @@ fn extract_post_command(payload: &JsonValue, cwd: &Path) -> Option<(String, Path
             return None;
         }
         let name = call.get("name").and_then(JsonValue::as_str)?;
-        if !SHELL_TOOLS.contains(&name) {
-            return None;
-        }
         let args = call.get("args")?;
-        let cmd = args
-            .get("CommandLine")
-            .or_else(|| args.get("command"))
-            .and_then(JsonValue::as_str)?;
+        let cmd = if SHELL_TOOLS.contains(&name) {
+            get_str_either(args, "CommandLine", "command")?
+        } else if name.eq_ignore_ascii_case("manage_task") && is_send_input_action(args) {
+            get_str_either(args, "Input", "input")?
+        } else {
+            return None;
+        };
         let eff_cwd = args
             .get("Cwd")
             .and_then(JsonValue::as_str)
@@ -466,7 +485,9 @@ fn extract_post_command(payload: &JsonValue, cwd: &Path) -> Option<(String, Path
         return (!cmd.is_empty()).then(|| (String::from(cmd), eff_cwd));
     }
     let tool = payload.get("tool_name").and_then(JsonValue::as_str)?;
-    if !SHELL_TOOLS.contains(&tool) {
+    let is_shell = SHELL_TOOLS.contains(&tool);
+    let is_manage = tool.eq_ignore_ascii_case("manage_task");
+    if !is_shell && !is_manage {
         return None;
     }
     if let Some(resp) = payload.get("tool_response") {
@@ -483,10 +504,14 @@ fn extract_post_command(payload: &JsonValue, cwd: &Path) -> Option<(String, Path
             return None;
         }
     }
-    let cmd = payload
-        .get("tool_input")
-        .and_then(|input| input.get("command"))
-        .and_then(JsonValue::as_str)?;
+    let input = payload.get("tool_input")?;
+    let cmd = if is_shell {
+        input.get("command").and_then(JsonValue::as_str)?
+    } else if is_send_input_action(input) {
+        get_str_either(input, "input", "Input")?
+    } else {
+        return None;
+    };
     (!cmd.is_empty()).then(|| (String::from(cmd), cwd.to_path_buf()))
 }
 
@@ -611,6 +636,7 @@ fn handle_post_tool_with(payload: &JsonValue, cwd: &Path, now: u64, runner: &Cmd
                 return;
             };
             let state_path = dirs.common_dir.join(STATE_NAME);
+            let _guard = crate::events::FileLock::acquire(&state_path);
             let mut watches = load_watches(&state_path, now);
             let sid = session_id(payload);
             let branch_key =
@@ -754,23 +780,27 @@ fn record_watch(
         .and_then(|r| git_dirs(&r))
         .map_or(target_dirs.common_dir, |d| d.common_dir);
     let state_path = common_dir.join(STATE_NAME);
-    let mut watches = load_watches(&state_path, now);
     let sid = session_id(payload);
     let key = if sid.is_empty() {
         format!("branch:{branch}")
     } else {
         sid
     };
-    let existing_same = watches
+    let had_same_outside = load_watches(&state_path, now)
         .iter()
-        .find(|(k, _)| k == &key)
-        .filter(|(_, e)| e.branch == branch);
+        .any(|(k, e)| k == &key && e.branch == branch);
     if require_pr
-        && existing_same.is_none()
+        && !had_same_outside
         && !has_open_non_draft_pr(&target_root, &branch, repo, runner)
     {
         return;
     }
+    let _guard = crate::events::FileLock::acquire(&state_path);
+    let mut watches = load_watches(&state_path, now);
+    let existing_same = watches
+        .iter()
+        .find(|(k, _)| k == &key)
+        .filter(|(_, e)| e.branch == branch);
     let effective_repo = if repo.is_empty() {
         existing_same.map_or_else(String::new, |(_, e)| e.repo.clone())
     } else {
@@ -815,7 +845,6 @@ fn handle_stop_with(
     let root = find_repo_root(cwd)?;
     let dirs = git_dirs(&root)?;
     let state_path = dirs.common_dir.join(STATE_NAME);
-    let mut watches = load_watches(&state_path, now);
     let sid = session_id(payload);
     let key = if sid.is_empty() {
         let branch = read_head(&dirs.git_dir)
@@ -828,9 +857,13 @@ fn handle_stop_with(
     } else {
         sid
     };
+    let initial = load_watches(&state_path, now);
+    let initial_idx = initial.iter().position(|(k, _)| k == &key)?;
+    let runs = list_runs(&initial[initial_idx].1, &root, runner)?;
+    let _guard = crate::events::FileLock::acquire(&state_path);
+    let mut watches = load_watches(&state_path, now);
     let index = watches.iter().position(|(k, _)| k == &key)?;
     let entry = watches[index].1.clone();
-    let runs = list_runs(&entry, &root, runner)?;
     let short_sha = &entry.sha[..entry.sha.len().min(8)];
     let pending: Vec<&CiRun> = runs.iter().filter(|r| r.status != "completed").collect();
     let failed: Vec<&CiRun> = runs
@@ -1536,6 +1569,95 @@ mod tests {
         handle_post_tool_with(&pr_with_repo, &repo, 4001, &pr_open);
         let _ = fs::remove_file(repo.join(".ratchet-ignore"));
         handle_post_tool_with(&pr_with_repo, Path::new("/"), 4001, &pr_open);
+
+        let agy_manage_send = JsonValue::Object(vec![(
+            String::from("toolCall"),
+            JsonValue::Object(vec![
+                (
+                    String::from("name"),
+                    JsonValue::Str(String::from("manage_task")),
+                ),
+                (
+                    String::from("args"),
+                    JsonValue::Object(vec![
+                        (
+                            String::from("Action"),
+                            JsonValue::Str(String::from("send_input")),
+                        ),
+                        (
+                            String::from("Input"),
+                            JsonValue::Str(String::from("gh pr create -t x")),
+                        ),
+                    ]),
+                ),
+            ]),
+        )]);
+        handle_post_tool_with(&agy_manage_send, &repo, 4005, &pr_open);
+        let agy_manage_status = JsonValue::Object(vec![(
+            String::from("toolCall"),
+            JsonValue::Object(vec![
+                (
+                    String::from("name"),
+                    JsonValue::Str(String::from("manage_task")),
+                ),
+                (
+                    String::from("args"),
+                    JsonValue::Object(vec![(
+                        String::from("Action"),
+                        JsonValue::Str(String::from("status")),
+                    )]),
+                ),
+            ]),
+        )]);
+        handle_post_tool_with(&agy_manage_status, &repo, 4005, &pr_open);
+        let flat_manage_send = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("manage_task")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![
+                    (
+                        String::from("action"),
+                        JsonValue::Str(String::from("send-input")),
+                    ),
+                    (
+                        String::from("input"),
+                        JsonValue::Str(String::from("gh run watch 99")),
+                    ),
+                ]),
+            ),
+        ]);
+        handle_post_tool_with(&flat_manage_send, &repo, 4006, &pr_open);
+        let flat_manage_list = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("manage_task")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("action"),
+                    JsonValue::Str(String::from("list")),
+                )]),
+            ),
+        ]);
+        handle_post_tool_with(&flat_manage_list, &repo, 4006, &pr_open);
+        let lower_shell = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("shell")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("command"),
+                    JsonValue::Str(String::from("gh run watch 99")),
+                )]),
+            ),
+        ]);
+        handle_post_tool_with(&lower_shell, &repo, 4006, &pr_open);
 
         run_git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
         handle_post_tool_with(&push_payload, &repo, 4001, &pr_open);
