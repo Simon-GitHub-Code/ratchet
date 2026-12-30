@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::{CONFIG_FILENAME, RatchetConfig};
+use crate::config::{CONFIG_FILENAME, RatchetConfig, glob_matches};
 use crate::crypto::sha256_hex;
 use crate::json::{JsonValue, escape_json_string, parse_json};
+use crate::telemetry::measure_child_cpu;
 use crate::toml::{TomlValue, format_toml_key, parse_toml};
 
 pub const BINDING_PATH: &str = "docs/process/binding.md";
@@ -65,6 +66,7 @@ const SPEED_SECTION: &str = "## Speed";
 const REPORT_COLUMNS: [&str; 5] = ["Report", "Producer", "Paths", "Readers", "Judged by"];
 const REPORT_MIN_REASON: usize = 10;
 const REPORT_MIN_READERS: usize = 2;
+pub const DEFAULT_MIN_MUTANTS_PER_SHARD: usize = 8;
 
 const PORT_TOKEN: &str = "{port}";
 const HOST_TOKEN: &str = "{host}";
@@ -512,8 +514,31 @@ pub fn run_git(root: &Path, args: &[&str]) -> Option<String> {
     )
 }
 
+fn path_matches_scope_entry(rel_path: &str, spec: &str) -> bool {
+    let norm_spec = spec.trim().trim_start_matches("./").trim_end_matches('/');
+    if norm_spec.is_empty() {
+        return false;
+    }
+    rel_path == norm_spec
+        || rel_path.starts_with(&format!("{norm_spec}/"))
+        || glob_matches(norm_spec, rel_path)
+        || glob_match(norm_spec, rel_path)
+}
+
+fn porcelain_rel_path(line: &str) -> &str {
+    let raw = line.get(3..).unwrap_or("").trim();
+    raw.rsplit_once(" -> ")
+        .map_or(raw, |(_, dst)| dst.trim())
+        .trim_matches('"')
+}
+
 #[must_use]
-pub fn tree_id(root: &Path) -> String {
+pub fn tree_id_scoped(
+    root: &Path,
+    include_globs: &[String],
+    exclude_paths: &[String],
+    skip_untracked_outside_includes: bool,
+) -> String {
     let Some(head_tree) = run_git(root, &["rev-parse", "--verify", "HEAD^{tree}"]) else {
         return String::from(NO_TREE);
     };
@@ -522,11 +547,25 @@ pub fn tree_id(root: &Path) -> String {
     material.extend_from_slice(head_tree.as_bytes());
     material.push(b'\n');
     for line in status.lines() {
-        let path_part = line.get(3..).unwrap_or("").trim();
+        let code = line.get(0..2).unwrap_or("");
+        let path_part = porcelain_rel_path(line);
         if path_part.is_empty()
             || path_part == STATE_DIR
             || path_part.starts_with(&format!("{STATE_DIR}/"))
+            || exclude_paths
+                .iter()
+                .any(|ex| path_matches_scope_entry(path_part, ex))
         {
+            continue;
+        }
+        if !include_globs.is_empty() {
+            if !include_globs
+                .iter()
+                .any(|inc| path_matches_scope_entry(path_part, inc))
+            {
+                continue;
+            }
+        } else if skip_untracked_outside_includes && code == "??" {
             continue;
         }
         material.extend_from_slice(line.as_bytes());
@@ -539,6 +578,11 @@ pub fn tree_id(root: &Path) -> String {
     }
     let hex = sha256_hex(&material);
     hex.chars().take(40).collect()
+}
+
+#[must_use]
+pub fn tree_id(root: &Path) -> String {
+    tree_id_scoped(root, &[], &[], false)
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -578,13 +622,38 @@ pub fn is_hex_commit(s: &str) -> bool {
 }
 
 #[must_use]
-pub fn base_commit(root: &Path, explicit_base: Option<&str>) -> Option<String> {
+pub fn base_commit_with_env(
+    root: &Path,
+    explicit_base: Option<&str>,
+    gh_event_name: Option<&str>,
+    gh_base_ref: Option<&str>,
+) -> Option<String> {
     let head = run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    let candidates: Vec<String> = if let Some(b) = explicit_base {
-        vec![b.to_owned()]
-    } else {
-        default_branch_candidates(root)
-    };
+    let candidates: Vec<String> =
+        if let Some(b) = explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut explicit = vec![b.to_owned()];
+            if !b.starts_with("origin/") && !is_hex_commit(b) {
+                explicit.push(format!("origin/{b}"));
+            }
+            explicit
+        } else {
+            let mut list = Vec::new();
+            if matches!(gh_event_name, Some("pull_request" | "pull_request_target"))
+                && let Some(bref) = gh_base_ref.map(str::trim).filter(|s| !s.is_empty())
+            {
+                let clean = bref.strip_prefix("refs/heads/").unwrap_or(bref);
+                if !clean.starts_with("origin/") {
+                    list.push(format!("origin/{clean}"));
+                }
+                list.push(clean.to_owned());
+            }
+            for def in default_branch_candidates(root) {
+                if !list.contains(&def) {
+                    list.push(def);
+                }
+            }
+            list
+        };
     for branch in candidates {
         let Some(mb) = run_git(root, &["merge-base", "HEAD", &branch]) else {
             continue;
@@ -597,6 +666,13 @@ pub fn base_commit(root: &Path, explicit_base: Option<&str>) -> Option<String> {
         return Some(mb);
     }
     run_git(root, &["rev-parse", "HEAD~1"])
+}
+
+#[must_use]
+pub fn base_commit(root: &Path, explicit_base: Option<&str>) -> Option<String> {
+    let gh_event = env_non_empty("GITHUB_EVENT_NAME");
+    let gh_base = env_non_empty("GITHUB_BASE_REF");
+    base_commit_with_env(root, explicit_base, gh_event.as_deref(), gh_base.as_deref())
 }
 
 fn default_branch_candidates(root: &Path) -> Vec<String> {
@@ -1402,6 +1478,114 @@ fn format_idle_line(idle: &BTreeMap<String, String>) -> String {
     )
 }
 
+#[must_use]
+pub fn clamp_shards_by_min_mutants(
+    configured_shards: usize,
+    estimated_mutants: usize,
+    min_mutants_per_shard: usize,
+) -> usize {
+    let per_shard = min_mutants_per_shard.max(1);
+    let needed = estimated_mutants.div_ceil(per_shard).max(1);
+    configured_shards.max(1).min(needed)
+}
+
+fn read_min_mutants_per_shard(root: &Path, binding: &str) -> usize {
+    if let Some(from_binding) = read_positive_bullet(binding, "Min mutants per shard") {
+        return from_binding;
+    }
+    if let Ok(raw) = fs::read_to_string(root.join(THRESHOLDS_PATH))
+        && let Ok(parsed) = parse_toml(&raw)
+    {
+        for section in ["mutation", "ceilings"] {
+            if let Some(val) = parsed
+                .get(section)
+                .and_then(TomlValue::as_table)
+                .and_then(|t| t.get("min_mutants_per_shard"))
+                .and_then(TomlValue::as_i64)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n >= 1)
+            {
+                return val;
+            }
+        }
+    }
+    DEFAULT_MIN_MUTANTS_PER_SHARD
+}
+
+fn count_line_mutant_sites(code_line: &str) -> usize {
+    let mut ops = 1usize;
+    for needle in [
+        "==", "!=", "&&", "||", "<=", ">=", " + ", " - ", " * ", "if ", "match ", "return ",
+    ] {
+        ops = ops.saturating_add(code_line.matches(needle).count());
+    }
+    ops
+}
+
+fn estimate_changed_mutants(root: &Path) -> Option<usize> {
+    let base = base_commit(root, None)?;
+    let range = format!("{base}...HEAD");
+    let diff = run_git(
+        root,
+        &[
+            "diff",
+            "--unified=0",
+            "--no-color",
+            &range,
+            "--",
+            "*.rs",
+            "*.ts",
+            "*.tsx",
+            "*.js",
+            "*.jsx",
+            "*.mjs",
+            "*.py",
+            "*.go",
+        ],
+    )
+    .unwrap_or_default();
+    let mut mutants = 0usize;
+    for raw in diff.lines() {
+        let Some(added) = raw.strip_prefix('+') else {
+            continue;
+        };
+        if raw.starts_with("+++") {
+            continue;
+        }
+        let trimmed = added.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("use ")
+            || trimmed.starts_with("import ")
+            || matches!(trimmed, "{" | "}" | "};" | ")" | ");")
+        {
+            continue;
+        }
+        mutants = mutants.saturating_add(count_line_mutant_sites(trimmed));
+    }
+    Some(mutants)
+}
+
+fn effective_gate_shards(
+    root: Option<&Path>,
+    binding: &str,
+    gate: &str,
+    configured: usize,
+) -> usize {
+    if gate == "mutation-changed"
+        && configured > 1
+        && let Some(r) = root
+        && let Some(est) = estimate_changed_mutants(r)
+    {
+        let min_per = read_min_mutants_per_shard(r, binding);
+        return clamp_shards_by_min_mutants(configured, est, min_per);
+    }
+    configured
+}
+
 fn shape_from_ratchet_toml(root: &Path, deep: bool) -> Result<Option<CiShape>, String> {
     let cfg_path = root.join(CONFIG_FILENAME);
     if !cfg_path.is_file() {
@@ -1419,8 +1603,9 @@ fn shape_from_ratchet_toml(root: &Path, deep: bool) -> Result<Option<CiShape>, S
         if gate.tier != tier_str {
             continue;
         }
-        let shards = gate.shards.map_or(1, |s| s as usize);
-        if shards > 1 {
+        let raw_shards = gate.shards.map_or(1, |s| s as usize);
+        if raw_shards > 1 {
+            let shards = effective_gate_shards(Some(root), &binding, &gate.name, raw_shards);
             max_shards = max_shards.max(shards);
             long.push(gate.name.clone());
             for shard in 1..=shards {
@@ -1468,7 +1653,7 @@ pub fn shape_ci_jobs(root: &Path, deep: bool) -> Result<CiShape, String> {
             && let Some(found) =
                 parse_justfile_job_lists(&justfile, "tier2_gates", "tier2_sharded", "tier2_jobs")?
         {
-            return shape_from_lists(&justfile, &binding, &found, "tier2");
+            return shape_from_lists(Some(root), &justfile, &binding, &found, "tier2");
         }
         let Some(gates) = justfile_ordered(&justfile, "tier2_gates") else {
             if let Some(shape) = shape_from_ratchet_toml(root, true)? {
@@ -1507,7 +1692,7 @@ pub fn shape_ci_jobs(root: &Path, deep: bool) -> Result<CiShape, String> {
             .into_iter()
             .filter(|g| !idle.contains_key(g) && !long_set.contains(g.as_str()))
             .collect();
-        let matrix = build_long_matrix(&binding, &long, count);
+        let matrix = build_long_matrix(Some(root), &binding, &long, count);
         return Ok(CiShape {
             count,
             tier: String::from("tier2"),
@@ -1527,10 +1712,11 @@ pub fn shape_ci_jobs(root: &Path, deep: bool) -> Result<CiShape, String> {
             "justfile: no `tier1_gates`, `tier1_sharded` and `tier1_jobs` to read the jobs from",
         ));
     };
-    shape_from_lists(&justfile, &binding, &found, "tier1")
+    shape_from_lists(Some(root), &justfile, &binding, &found, "tier1")
 }
 
 fn shape_from_lists(
+    root: Option<&Path>,
     justfile: &str,
     binding: &str,
     found: &CiJobLists,
@@ -1588,7 +1774,7 @@ fn shape_from_lists(
         .filter(|j| !long_set.contains(j.name.as_str()))
         .map(|j| j.name.clone())
         .collect();
-    let matrix = build_long_matrix(binding, &long, count);
+    let matrix = build_long_matrix(root, binding, &long, count);
     Ok(CiShape {
         count,
         tier: tier.to_owned(),
@@ -1599,10 +1785,16 @@ fn shape_from_lists(
     })
 }
 
-fn build_long_matrix(binding: &str, long: &[String], count: usize) -> Vec<CiLongEntry> {
+fn build_long_matrix(
+    root: Option<&Path>,
+    binding: &str,
+    long: &[String],
+    count: usize,
+) -> Vec<CiLongEntry> {
     let mut entries = Vec::new();
     for gate in long {
-        let shards = gate_shard_cap(binding, gate, count);
+        let configured = gate_shard_cap(binding, gate, count);
+        let shards = effective_gate_shards(root, binding, gate, configured);
         for shard in 1..=shards {
             entries.push(CiLongEntry {
                 gate: gate.clone(),
@@ -1683,6 +1875,7 @@ struct GateRunRecord {
     gate: String,
     code: i32,
     secs: f64,
+    cpu_secs: f64,
     body: String,
 }
 
@@ -1713,11 +1906,13 @@ fn execute_parallel_gates(
                     break;
                 };
                 let started = Instant::now();
-                let run = Command::new(&prog_s)
-                    .args(&base_s)
-                    .arg(&gate)
-                    .current_dir(&root_p)
-                    .output();
+                let (run, cpu_secs) = measure_child_cpu(|| {
+                    Command::new(&prog_s)
+                        .args(&base_s)
+                        .arg(&gate)
+                        .current_dir(&root_p)
+                        .output()
+                });
                 let secs = started.elapsed().as_secs_f64();
                 let (code, body) = match run {
                     Ok(out) => {
@@ -1733,6 +1928,7 @@ fn execute_parallel_gates(
                         gate,
                         code,
                         secs,
+                        cpu_secs,
                         body,
                     });
             }
@@ -1753,12 +1949,14 @@ fn append_gate_timing_record(
     rep: &Path,
     key: &str,
     secs: f64,
+    cpu_secs: f64,
     code: i32,
     stamp: &[(String, JsonValue)],
 ) {
     let mut fields = vec![
         (String::from("key"), JsonValue::Str(key.to_owned())),
         (String::from("seconds"), json_f64(secs)),
+        (String::from("cpu"), json_f64(cpu_secs)),
         (
             String::from("status"),
             JsonValue::Str(String::from(if code == 0 { "green" } else { "failed" })),
@@ -1779,12 +1977,14 @@ pub fn run_ci_job(opts: &CiRunJobOptions) -> Result<CiRunJobOutcome, String> {
     };
     if job.alone() {
         let started = Instant::now();
-        let output = Command::new(prog)
-            .args(base_args)
-            .arg(&job.name)
-            .current_dir(&opts.root)
-            .output()
-            .map_err(|e| format!("ci jobs: failed to run {prog}: {e}"))?;
+        let (output_res, cpu_secs) = measure_child_cpu(|| {
+            Command::new(prog)
+                .args(base_args)
+                .arg(&job.name)
+                .current_dir(&opts.root)
+                .output()
+        });
+        let output = output_res.map_err(|e| format!("ci jobs: failed to run {prog}: {e}"))?;
         let secs = started.elapsed().as_secs_f64();
         let code = output.status.code().unwrap_or(1);
         let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1793,7 +1993,7 @@ pub fn run_ci_job(opts: &CiRunJobOptions) -> Result<CiRunJobOutcome, String> {
         }
         if let Some(ref rep) = opts.report {
             let stamp = run_stamp(&opts.root, None);
-            append_gate_timing_record(&opts.root, rep, &job.name, secs, code, &stamp);
+            append_gate_timing_record(&opts.root, rep, &job.name, secs, cpu_secs, code, &stamp);
         }
         return Ok(CiRunJobOutcome {
             exit_code: code,
@@ -1822,7 +2022,15 @@ pub fn run_ci_job(opts: &CiRunJobOptions) -> Result<CiRunJobOutcome, String> {
             item.gate, item.secs
         );
         if let Some(ref rep) = opts.report {
-            append_gate_timing_record(&opts.root, rep, &item.gate, item.secs, item.code, &stamp);
+            append_gate_timing_record(
+                &opts.root,
+                rep,
+                &item.gate,
+                item.secs,
+                item.cpu_secs,
+                item.code,
+                &stamp,
+            );
         }
     }
     if let Some(ref rep) = opts.report {
@@ -2377,12 +2585,14 @@ fn append_budget_record(
     rep_path: &Path,
     opts: &BudgetOptions,
     outcome: &BudgetOutcome,
+    cpu_secs: f64,
     work_measured: &BTreeMap<String, f64>,
     tree: Option<&str>,
 ) {
     let mut fields = vec![
         (String::from("key"), JsonValue::Str(outcome.key.clone())),
         (String::from("seconds"), json_f64(outcome.seconds)),
+        (String::from("cpu"), json_f64(cpu_secs)),
         (
             String::from("ceiling"),
             outcome.ceiling.map_or(JsonValue::Null, json_f64),
@@ -2476,6 +2686,15 @@ fn format_outcome_lines(outcome: &BudgetOutcome) -> Vec<String> {
     lines
 }
 
+fn resolve_budget_report_target(opts: &BudgetOptions) -> (Option<PathBuf>, Option<String>) {
+    let report_to = (opts.report.is_some() || opts.set_headroom.is_some()).then(|| {
+        opts.root
+            .join(opts.report.as_deref().unwrap_or(Path::new(TIMING_PATH)))
+    });
+    let tree = report_to.as_ref().map(|_| tree_id(&opts.root));
+    (report_to, tree)
+}
+
 /// # Errors
 /// Returns an error if the command fails to spawn or thresholds cannot be updated.
 pub fn run_budget(
@@ -2490,7 +2709,7 @@ pub fn run_budget(
         let report_path = opts
             .root
             .join(opts.report.as_deref().unwrap_or(Path::new(TIMING_PATH)));
-        let (_updated, lines) = apply_set_ceiling(
+        let (_, lines) = apply_set_ceiling(
             &thresholds_path,
             text,
             &opts.key,
@@ -2511,21 +2730,18 @@ pub fn run_budget(
             outcome: None,
         });
     };
-    let report_to = (opts.report.is_some() || opts.set_headroom.is_some()).then(|| {
-        opts.root
-            .join(opts.report.as_deref().unwrap_or(Path::new(TIMING_PATH)))
-    });
-    let tree = report_to.as_ref().map(|_| tree_id(&opts.root));
+    let (report_to, tree) = resolve_budget_report_target(opts);
     let started = Instant::now();
-    let output = Command::new(prog)
-        .args(args)
-        .current_dir(&opts.root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("ratchet-budget: cannot run {prog}: {e}"))?;
+    let (output_res, cpu_secs) = measure_child_cpu(|| {
+        Command::new(prog)
+            .args(args)
+            .current_dir(&opts.root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .output()
+    });
+    let output = output_res.map_err(|e| format!("ratchet-budget: cannot run {prog}: {e}"))?;
     let seconds = started.elapsed().as_secs_f64();
-    let exit_code = output.status.code().unwrap_or(1);
     let _ = child_out.write_all(&output.stdout);
     let work_measured = parse_work_lines(&String::from_utf8_lossy(&output.stdout));
     let in_ci = is_ci();
@@ -2534,7 +2750,7 @@ pub fn run_budget(
         key: opts.key.clone(),
         seconds,
         ceiling,
-        exit_code,
+        exit_code: output.status.code().unwrap_or(1),
         tier: tier_label,
         blocks: opts.over == OverPolicy::Block,
     };
@@ -2548,11 +2764,16 @@ pub fn run_budget(
             ceiling: ceil,
         })
         .collect();
-    for w in &work_results {
-        lines.push(w.format_line());
-    }
+    lines.extend(work_results.iter().map(WorkOutcome::format_line));
     if let Some(ref rep_path) = report_to {
-        append_budget_record(rep_path, opts, &outcome, &work_measured, tree.as_deref());
+        append_budget_record(
+            rep_path,
+            opts,
+            &outcome,
+            cpu_secs,
+            &work_measured,
+            tree.as_deref(),
+        );
     }
     lines.extend(settle_budget_after_run(
         &thresholds_path,
@@ -2562,8 +2783,9 @@ pub fn run_budget(
         report_to.as_deref(),
         in_ci,
     )?);
-    let final_exit = if outcome.verdict() != 0 {
-        outcome.verdict()
+    let verdict = outcome.verdict();
+    let final_exit = if verdict != 0 {
+        verdict
     } else {
         work_results
             .iter()
@@ -3542,7 +3764,7 @@ fn assign_span_waits(spans: &mut [JobSpan], dag: &BTreeMap<String, Vec<String>>)
                 .copied()
                 .max()
         });
-        let ready_at = dep_max.unwrap_or_else(|| span.created_at.unwrap_or(earliest_created));
+        let ready_at = dep_max.or(span.created_at).unwrap_or(earliest_created);
         #[allow(clippy::cast_precision_loss)]
         let wait = ((span.started_at - ready_at) as f64 / 1_000_000.0).max(0.0);
         span.wait = wait;
@@ -4561,6 +4783,7 @@ pub struct SharedReportSpec {
     pub name: String,
     pub producer: String,
     pub paths: Vec<String>,
+    pub inputs: Vec<String>,
     pub readers: Vec<String>,
     pub judge: String,
 }
@@ -4569,6 +4792,25 @@ fn recipe_of_command(cmd: &str) -> Option<String> {
     let rest = cmd.strip_prefix("just ")?;
     let first = rest.split_whitespace().next()?;
     is_valid_ident(first).then(|| first.to_owned())
+}
+
+fn resolve_report_row_inputs(
+    row: &[String],
+    name: &str,
+    scope_bullets: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let from_col = row
+        .get(5)
+        .map(|cell| markdown_ticked(cell))
+        .unwrap_or_default();
+    if !from_col.is_empty() {
+        return from_col;
+    }
+    scope_bullets
+        .get(&format!("Scope ({name})"))
+        .or_else(|| scope_bullets.get(&format!("Inputs ({name})")))
+        .map(|v| markdown_ticked(v))
+        .unwrap_or_default()
 }
 
 /// # Errors
@@ -4581,9 +4823,14 @@ pub fn parse_shared_reports(binding: Option<&str>) -> Result<Vec<SharedReportSpe
         return Err(vec![format!("has no '{SHARED_REPORTS_SECTION}' section")]);
     }
     let section = markdown_section(doc, SHARED_REPORTS_SECTION);
-    let tables = markdown_tables(&section);
+    let scope_bullets = markdown_bullets(&section);
     let expected_header: Vec<String> = REPORT_COLUMNS.iter().map(|s| (*s).to_owned()).collect();
-    let Some(table) = tables.into_iter().find(|t| t.header == expected_header) else {
+    let mut expected_with_inputs = expected_header.clone();
+    expected_with_inputs.push(String::from("Inputs"));
+    let Some(table) = markdown_tables(&section)
+        .into_iter()
+        .find(|t| t.header == expected_header || t.header == expected_with_inputs)
+    else {
         return Err(vec![format!(
             "'{SHARED_REPORTS_SECTION}' lacks its table with the columns {}",
             REPORT_COLUMNS.join(" | ")
@@ -4600,8 +4847,7 @@ pub fn parse_shared_reports(binding: Option<&str>) -> Result<Vec<SharedReportSpe
             continue;
         }
         if name.to_ascii_lowercase().starts_with("none:") {
-            let reason = name.get(5..).unwrap_or("").trim();
-            if reason.len() < REPORT_MIN_REASON {
+            if name.get(5..).unwrap_or("").trim().len() < REPORT_MIN_REASON {
                 problems.push(String::from(
                     "a shared reports row says none with no reason: say why",
                 ));
@@ -4644,6 +4890,7 @@ pub fn parse_shared_reports(binding: Option<&str>) -> Result<Vec<SharedReportSpe
             name: name.to_owned(),
             producer: commands[0].clone(),
             paths: files,
+            inputs: resolve_report_row_inputs(row, name, &scope_bullets),
             readers: listed,
             judge: judges[0].clone(),
         });
@@ -4868,6 +5115,7 @@ fn resolve_report_spec(opts: &ReportOptions) -> Result<(SharedReportSpec, String
                 name: opts.name.clone(),
                 producer: prod_cmd.clone(),
                 paths,
+                inputs: Vec::new(),
                 readers: vec![format!("just {reader_name}")],
                 judge: format!("just {reader_name}"),
             },
@@ -4927,13 +5175,18 @@ fn resolve_report_spec(opts: &ReportOptions) -> Result<(SharedReportSpec, String
 fn obtain_shared_report(
     opts: &ReportOptions,
     spec: &SharedReportSpec,
-    record_path: &Path,
-    log_path: &Path,
+    scope_paths: &[String],
+    (record_path, log_path): (&Path, &Path),
     run_id: &str,
     reuse_disabled: bool,
     stderr: &mut String,
 ) -> i32 {
-    let content = tree_id(&opts.root);
+    let effective_scope: &[String] = if scope_paths.is_empty() {
+        &spec.inputs
+    } else {
+        scope_paths
+    };
+    let content = tree_id_scoped(&opts.root, effective_scope, &spec.paths, false);
     let stored = read_held_report(record_path);
     if !run_id.is_empty()
         && let Some((ref s_run, ref s_content, s_status)) = stored
@@ -5013,11 +5266,17 @@ const DEFAULT_REPORT_LOCK_TIMEOUT_SECS: u64 = 900;
 
 #[must_use]
 pub fn run_shared_report(opts: &ReportOptions) -> ReportOutcome {
+    run_shared_report_scoped(opts, &[])
+}
+
+#[must_use]
+pub fn run_shared_report_scoped(opts: &ReportOptions, scope_paths: &[String]) -> ReportOutcome {
     let run_id = env::var(RUN_ENV).unwrap_or_default();
     let reuse_disabled = is_ci() || env_non_empty(BITING_ENV).is_some();
     let lock_wait = env::var(LOCK_WAIT_ENV).ok();
-    run_shared_report_with(
+    run_shared_report_with_scope(
         opts,
+        scope_paths,
         Duration::from_secs(DEFAULT_REPORT_LOCK_TIMEOUT_SECS),
         &run_id,
         reuse_disabled,
@@ -5025,8 +5284,27 @@ pub fn run_shared_report(opts: &ReportOptions) -> ReportOutcome {
     )
 }
 
+#[cfg(test)]
 fn run_shared_report_with(
     opts: &ReportOptions,
+    lock_timeout: Duration,
+    run_id: &str,
+    reuse_disabled: bool,
+    lock_wait_log: Option<&str>,
+) -> ReportOutcome {
+    run_shared_report_with_scope(
+        opts,
+        &[],
+        lock_timeout,
+        run_id,
+        reuse_disabled,
+        lock_wait_log,
+    )
+}
+
+fn run_shared_report_with_scope(
+    opts: &ReportOptions,
+    scope_paths: &[String],
     lock_timeout: Duration,
     run_id: &str,
     reuse_disabled: bool,
@@ -5076,8 +5354,8 @@ fn run_shared_report_with(
     let status = obtain_shared_report(
         opts,
         &spec,
-        &record_path,
-        &log_path,
+        scope_paths,
+        (&record_path, &log_path),
         run_id,
         reuse_disabled,
         &mut stderr,
@@ -5288,13 +5566,18 @@ pub struct ChangedOutcome {
 
 #[must_use]
 pub fn run_changed(opts: &ChangedOptions) -> ChangedOutcome {
+    run_changed_with_base(opts, None)
+}
+
+#[must_use]
+pub fn run_changed_with_base(opts: &ChangedOptions, explicit_base: Option<&str>) -> ChangedOutcome {
     let Some((raw_prog, raw_args)) = opts.command.split_first() else {
         return ChangedOutcome {
             exit_code: 2,
             message: Some(String::from("changed: no command: name it after '--'")),
         };
     };
-    let Some(base) = base_commit(&opts.root, None) else {
+    let Some(base) = base_commit(&opts.root, explicit_base) else {
         return ChangedOutcome {
             exit_code: 0,
             message: Some(String::from(
@@ -10870,5 +11153,228 @@ if sys.argv[2] == 'wait':
         );
         let _ = check_loopback_only(std::process::id(), "http://127.0.0.1:1/", &[], true);
         assert_eq!(DEFAULT_REPORT_LOCK_TIMEOUT_SECS, 900);
+    }
+
+    #[test]
+    fn stacked_base_min_mutants_clamping_and_scoped_report_tree_id_work() {
+        assert_eq!(clamp_shards_by_min_mutants(128, 0, 8), 1);
+        assert_eq!(clamp_shards_by_min_mutants(128, 9, 8), 2);
+        assert_eq!(clamp_shards_by_min_mutants(4, 100, 8), 4);
+        assert!(!path_matches_scope_entry("src/lib.rs", "   "));
+
+        let dir = TempDir::new("stacked-and-scoped");
+        let main_sha = init_git_repo(&dir);
+        dir.write(
+            BINDING_PATH,
+            "\
+# Binding
+
+## Shared reports
+| Report | Producer | Paths | Readers | Judged by |
+| --- | --- | --- | --- | --- |
+| `suite` | `just suite-report` | `coverage/lcov.info` | `just test`, `just coverage` | `just test` |
+
+## Speed
+- Shards: 4
+- Mutation shards: 128
+",
+        );
+        dir.write(THRESHOLDS_PATH, "[mutation]\nmin_mutants_per_shard = 8\n");
+        dir.write(
+            "justfile",
+            "tier1_gates := \"test mutation-changed\"\ntier1_sharded := \"mutation-changed\"\ntier1_jobs := \"test mutation-changed\"\n",
+        );
+        dir.write(
+            "crates/a/src/lib.rs",
+            "pub fn a(x: i32) -> i32 {\n    x + 1\n}\n",
+        );
+        git_ok(dir.path(), &["add", "."]);
+        git_ok(dir.path(), &["commit", "-m", "feat: binding"]);
+
+        git_ok(dir.path(), &["checkout", "-b", "feat-1"]);
+        dir.write(
+            "crates/a/src/lib.rs",
+            "pub fn a(x: i32) -> i32 {\n    if x == 0 {\n        return 1;\n    }\n    x + 2\n}\n",
+        );
+        git_ok(dir.path(), &["add", "."]);
+        git_ok(dir.path(), &["commit", "-m", "feat: parent"]);
+        let feat1_sha = git_ok(dir.path(), &["rev-parse", "HEAD"]);
+
+        git_ok(dir.path(), &["checkout", "-b", "feat-2"]);
+        dir.write(
+            "crates/b/src/lib.rs",
+            "// comment\nuse std::fmt;\npub fn b(y: i32) -> bool {\n    y >= 10 && y != 20\n}\n",
+        );
+        git_ok(dir.path(), &["add", "."]);
+        git_ok(dir.path(), &["commit", "-m", "feat: child"]);
+
+        assert_eq!(
+            base_commit_with_env(dir.path(), Some("feat-1"), None, None).as_deref(),
+            Some(feat1_sha.as_str())
+        );
+        assert_eq!(
+            base_commit_with_env(
+                dir.path(),
+                None,
+                Some("pull_request"),
+                Some("refs/heads/feat-1"),
+            )
+            .as_deref(),
+            Some(feat1_sha.as_str())
+        );
+        assert_ne!(feat1_sha, main_sha);
+
+        let out_file = dir.path().join("stacked_base.txt");
+        let chg = run_changed_with_base(
+            &ChangedOptions {
+                root: dir.path().to_path_buf(),
+                command: vec![
+                    String::from("sh"),
+                    String::from("-c"),
+                    format!("printf '%s' \"$1\" > '{}'", out_file.display()),
+                    String::from("_"),
+                    String::from("{base}"),
+                ],
+            },
+            Some("feat-1"),
+        );
+        assert_eq!(chg.exit_code, 0);
+        assert_eq!(fs::read_to_string(&out_file).unwrap_or_default(), feat1_sha);
+        let _ = fs::remove_file(&out_file);
+
+        let shape = shape_ci_jobs(dir.path(), false);
+        assert!(shape.is_ok_and(|s| {
+            let mut_shards: Vec<_> = s
+                .matrix
+                .iter()
+                .filter(|e| e.gate == "mutation-changed")
+                .collect();
+            assert_eq!(mut_shards.len(), 2, "expected 128 shards clamped to 2");
+            true
+        }));
+
+        let scoped_binding = "\
+# Binding
+
+## Shared reports
+- Inputs (suite): `crates/**`, `Cargo.toml`
+
+| Report | Producer | Paths | Readers | Judged by |
+| --- | --- | --- | --- | --- |
+| `suite` | `just suite-report` | `coverage/lcov.info` | `just test`, `just coverage` | `just test` |
+";
+        let parsed_scoped = parse_shared_reports(Some(scoped_binding));
+        assert!(parsed_scoped.is_ok_and(|specs| {
+            assert_eq!(
+                specs[0].inputs,
+                vec![String::from("crates/**"), String::from("Cargo.toml")]
+            );
+            true
+        }));
+
+        dir.write(
+            BINDING_PATH,
+            "## Speed\n- Shards: 4\n- Mutation shards: 128\n- Min mutants per shard: 2\n",
+        );
+        assert_eq!(
+            read_min_mutants_per_shard(dir.path(), "## Speed\n- Min mutants per shard: 2\n",),
+            2
+        );
+        assert_eq!(
+            read_min_mutants_per_shard(Path::new("/nonexistent"), ""),
+            DEFAULT_MIN_MUTANTS_PER_SHARD
+        );
+
+        let _ = fs::remove_file(dir.path().join("justfile"));
+        dir.write(
+            CONFIG_FILENAME,
+            "[project]\nname = \"d\"\nschema_version = 1\n\
+             [[gate]]\nname = \"mutation-changed\"\ntier = \"1\"\ncommand = \"true\"\nshards = 64\n",
+        );
+        assert!(shape_ci_jobs(dir.path(), false).is_ok_and(|s| s.matrix.len() == 6));
+
+        let t_base = tree_id_scoped(
+            dir.path(),
+            &[String::from("crates/**")],
+            &[String::from("coverage/lcov.info")],
+            true,
+        );
+        dir.write("unrelated_scratch.txt", "ignored\n");
+        dir.write("coverage/lcov.info", "TN:\n");
+        let t_untracked = tree_id_scoped(
+            dir.path(),
+            &[String::from("crates/**")],
+            &[String::from("coverage/lcov.info")],
+            true,
+        );
+        assert_eq!(t_base, t_untracked);
+        let t_skip_untracked =
+            tree_id_scoped(dir.path(), &[], &[String::from("coverage/lcov.info")], true);
+        dir.write("another_untracked.md", "also ignored\n");
+        assert_eq!(
+            t_skip_untracked,
+            tree_id_scoped(dir.path(), &[], &[String::from("coverage/lcov.info")], true,)
+        );
+        dir.write("crates/b/src/extra.rs", "pub const E: u8 = 1;\n");
+        let t_in_scope = tree_id_scoped(
+            dir.path(),
+            &[String::from("crates/**")],
+            &[String::from("coverage/lcov.info")],
+            true,
+        );
+        assert_ne!(t_base, t_in_scope);
+    }
+
+    #[test]
+    fn thresholds_min_mutants_and_table_inputs_column_covered() {
+        assert_eq!(porcelain_rel_path("R  old.rs -> new.rs"), "new.rs");
+        let dir = TempDir::new("r3-thresholds-and-col");
+        dir.write(THRESHOLDS_PATH, "[mutation]\nmin_mutants_per_shard = 5\n");
+        assert_eq!(read_min_mutants_per_shard(dir.path(), ""), 5);
+        dir.write(THRESHOLDS_PATH, "[ceilings]\nmin_mutants_per_shard = 6\n");
+        assert_eq!(read_min_mutants_per_shard(dir.path(), ""), 6);
+        dir.write(THRESHOLDS_PATH, "[other]\nvalue = 1\n");
+        assert_eq!(
+            base_commit_with_env(dir.path(), Some("origin/main"), None, None),
+            base_commit_with_env(dir.path(), None, Some("pull_request"), Some("main"))
+        );
+        assert_eq!(
+            base_commit_with_env(dir.path(), Some("origin/main"), None, None),
+            base_commit_with_env(dir.path(), None, Some("pull_request"), Some("origin/main"))
+        );
+        assert_eq!(
+            read_min_mutants_per_shard(dir.path(), ""),
+            DEFAULT_MIN_MUTANTS_PER_SHARD
+        );
+
+        let col_binding = "\
+# Binding
+
+## Shared reports
+
+| Report | Producer | Paths | Readers | Judged by | Inputs |
+| --- | --- | --- | --- | --- | --- |
+| `suite` | `just suite-report` | `coverage/lcov.info` | `just test`, `just coverage` | `just test` | `src/**` |
+";
+        let specs = parse_shared_reports(Some(col_binding)).unwrap_or_default();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].inputs, vec![String::from("src/**")]);
+
+        dir.write("docs/process/binding.md", col_binding);
+        dir.write("src/lib.rs", "pub fn x() {}\n");
+        let rep = run_shared_report_scoped(
+            &ReportOptions {
+                root: dir.path().to_path_buf(),
+                name: String::from("suite"),
+                reader: None,
+                produce: Some(String::from(
+                    "mkdir -p coverage && printf 'TN:\\n' > coverage/lcov.info",
+                )),
+                path: Some(String::from("coverage/lcov.info")),
+                reuse_tree: false,
+            },
+            &[String::from("src/**")],
+        );
+        assert_eq!(rep.exit_code, 0);
     }
 }

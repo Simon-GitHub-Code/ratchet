@@ -11,10 +11,12 @@ use ratchet_core::ci_ops::{
     asks_deep_start, build_deep_answer, evaluate_forge_ci, evaluate_forge_loop, evaluate_on_tip,
     format_deep_answer_json, format_forge_ci_report, format_red_gates, format_speaks,
     is_hex_commit, judge_already_proven, parse_service_url, record_already_proven, run_budget,
-    run_cache_restore, run_changed, run_ci_job, run_shared_report, run_with_service,
-    select_already_proven, shape_ci_jobs, validate_listen_spec,
+    run_cache_restore, run_changed_with_base, run_ci_job, run_shared_report_scoped,
+    run_with_service, select_already_proven, shape_ci_jobs, validate_listen_spec,
 };
-use ratchet_core::pipeline::gate_cache::{DEFAULT_CACHE_DIR, GateCacheOptions, run_gate_cache};
+use ratchet_core::pipeline::gate_cache::{
+    GateCacheOptions, default_gate_cache_dir, run_gate_cache,
+};
 
 const fn map_exit(code: i32) -> ExitCode {
     match code {
@@ -292,7 +294,7 @@ fn parse_budget_options(
     } else {
         WORK_HEADROOM
     };
-    let resolved_headroom = set_flag.then(|| set_headroom.unwrap_or(default_hr));
+    let resolved_headroom = set_flag.then_some(set_headroom.unwrap_or(default_hr));
     if command.is_none() && resolved_headroom.is_none() {
         let _ = writeln!(
             stderr,
@@ -1001,6 +1003,7 @@ fn run_report_cmd(
     let mut reader: Option<String> = None;
     let mut produce: Option<String> = None;
     let mut path: Option<String> = None;
+    let mut scope_paths: Vec<String> = Vec::new();
     let mut reuse_tree = false;
     let mut i = 0;
     while i < args.len() {
@@ -1019,7 +1022,13 @@ fn run_report_cmd(
                 i += 1;
                 Ok(())
             }
-            "--input" => take_opt(args, &mut i, inline, flag, "report", stderr).map(|_| ()),
+            "--input" | "--paths" => {
+                take_opt(args, &mut i, inline, flag, "report", stderr).map(|v| {
+                    for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        scope_paths.push(item.to_owned());
+                    }
+                })
+            }
             other if !other.starts_with('-') && name.is_none() => {
                 name = Some(other.to_owned());
                 i += 1;
@@ -1038,14 +1047,17 @@ fn run_report_cmd(
         let _ = writeln!(stderr, "ratchet ci report: missing <name>");
         return ExitCode::Usage;
     };
-    let outcome = run_shared_report(&ReportOptions {
-        root,
-        name,
-        reader,
-        produce,
-        path,
-        reuse_tree,
-    });
+    let outcome = run_shared_report_scoped(
+        &ReportOptions {
+            root,
+            name,
+            reader,
+            produce,
+            path,
+            reuse_tree,
+        },
+        &scope_paths,
+    );
     let _ = write!(stdout, "{}", outcome.stdout);
     let _ = write!(stderr, "{}", outcome.stderr);
     map_exit(outcome.exit_code)
@@ -1108,6 +1120,7 @@ fn run_changed_cmd(
 ) -> ExitCode {
     let (flag_args, command) = split_dash_dash(args);
     let mut root = cwd.to_path_buf();
+    let mut base: Option<String> = None;
     let mut i = 0;
     while i < flag_args.len() {
         let (flag, inline) = split_opt(flag_args[i]);
@@ -1117,6 +1130,12 @@ fn run_changed_cmd(
                     return ExitCode::Usage;
                 };
                 root = PathBuf::from(val);
+            }
+            "--base" => {
+                let Ok(val) = take_opt(flag_args, &mut i, inline, flag, "changed", stderr) else {
+                    return ExitCode::Usage;
+                };
+                base = Some(val.to_owned());
             }
             other => {
                 let _ = writeln!(stderr, "ratchet ci changed: unexpected argument '{other}'");
@@ -1129,7 +1148,7 @@ fn run_changed_cmd(
         let _ = writeln!(stderr, "ratchet ci changed: no command: name it after '--'");
         return ExitCode::Usage;
     }
-    let outcome = run_changed(&ChangedOptions { root, command });
+    let outcome = run_changed_with_base(&ChangedOptions { root, command }, base.as_deref());
     if let Some(msg) = outcome.message {
         let _ = writeln!(stdout, "{msg}");
     }
@@ -1402,7 +1421,7 @@ fn run_gate_cache_cmd(
     let cache_dir = match cache_dir_opt {
         Some(p) if p.is_absolute() => p,
         Some(p) => root.join(p),
-        None => root.join(DEFAULT_CACHE_DIR),
+        None => default_gate_cache_dir(&root),
     };
     let report = report_opt.map(|p| if p.is_absolute() { p } else { root.join(p) });
     let code = run_gate_cache(
@@ -2383,6 +2402,39 @@ mod tests {
             "",
         );
         assert_eq!(lb_code, ExitCode::Error);
+        assert_eq!(
+            run_ci(
+                &[
+                    "changed", "--root", &d_s, "--base", "HEAD", "--", "echo", "{base}",
+                ],
+                &dir,
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(run_ci(&["changed", "--base"], &dir, "").0, ExitCode::Usage);
+        assert_eq!(
+            run_ci(
+                &[
+                    "report",
+                    "demo-paths",
+                    "--root",
+                    &d_s,
+                    "--produce",
+                    "sh -c 'echo ok > rp.txt'",
+                    "--path",
+                    "rp.txt",
+                    "--paths",
+                    "src/**,crates/**",
+                    "--reuse-tree",
+                ],
+                &dir,
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

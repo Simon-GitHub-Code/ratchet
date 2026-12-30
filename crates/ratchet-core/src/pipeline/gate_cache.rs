@@ -9,9 +9,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::crypto::sha256_hex;
 use crate::json::{JsonValue, parse_json};
 use crate::pipeline::git_trimmed;
-use crate::pipeline::parity::format_sorted_json_pretty;
+use crate::telemetry::measure_child_cpu;
+use crate::workspace::{
+    TRACKED_COMPILATION_ENV_VARS, push_framed, resolve_git_common_dir, resolve_local_or_path_tool,
+    resolve_node_tool_binary,
+};
 
 pub const DEFAULT_CACHE_DIR: &str = ".ratchet/gate-cache";
+pub const COMMON_GATE_CACHE_DIR_NAME: &str = "ratchet-gate-cache";
 const RACY_NS: u128 = 2_000_000_000;
 const MAX_CACHED_BYTES: usize = 256 * 1024;
 const SKIP_DIRS: [&str; 13] = [
@@ -59,6 +64,14 @@ pub fn gate_cache_bypassed() -> bool {
     ["CI", "RATCHET_NO_GATE_CACHE"]
         .iter()
         .any(|name| parse_truthy_env(std::env::var(name).ok().as_deref()))
+}
+
+#[must_use]
+pub fn default_gate_cache_dir(root: &Path) -> PathBuf {
+    resolve_git_common_dir(root).map_or_else(
+        || root.join(DEFAULT_CACHE_DIR),
+        |common| common.join(COMMON_GATE_CACHE_DIR_NAME),
+    )
 }
 
 #[must_use]
@@ -290,11 +303,25 @@ pub fn expand_input_specs(root: &Path, specs: &[String]) -> Vec<String> {
             "@rust-workspace" => {
                 expanded.push(String::from("Cargo.toml"));
                 expanded.push(String::from("Cargo.lock"));
+                for opt_file in ["clippy.toml", "rust-toolchain.toml", ".cargo/config.toml"] {
+                    if root.join(opt_file).is_file() {
+                        expanded.push(String::from(opt_file));
+                    }
+                }
                 if root.join("crates").is_dir() {
                     expanded.push(String::from("crates:.rs,.toml"));
                 }
                 if root.join("src").is_dir() {
                     expanded.push(String::from("src:.rs"));
+                }
+                if root.join("tools").is_dir() {
+                    expanded.push(String::from("tools:.rs,.toml"));
+                }
+                if root.join(".sqlx").is_dir() {
+                    expanded.push(String::from(".sqlx"));
+                }
+                if root.join("contracts").is_dir() {
+                    expanded.push(String::from("contracts:.json"));
                 }
             }
             "@ts-check" => {
@@ -354,36 +381,38 @@ fn resolve_under_root(root: &Path, path: &Path) -> PathBuf {
 }
 
 fn resolve_tool_path(root: &Path, name: &str) -> Option<PathBuf> {
-    if name.is_empty() {
-        return None;
-    }
-    if name.contains('/') || name.contains('\\') {
-        let candidate = resolve_under_root(root, Path::new(name));
-        return candidate.is_file().then_some(candidate);
-    }
-    let path_env = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_env)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    resolve_local_or_path_tool(root, name)
 }
 
-fn retry_on_busy<T, F>(mut f: F) -> std::io::Result<T>
-where
-    F: FnMut() -> std::io::Result<T>,
-{
-    let mut attempt = 0u8;
-    loop {
-        match f() {
-            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 8 => {
-                attempt += 1;
-                thread::sleep(std::time::Duration::from_millis(10));
-            }
-            other => return other,
+#[must_use]
+pub fn resolve_direct_command(cwd: &Path, command: &[String]) -> Vec<String> {
+    let (tool_idx, args_idx) = match command {
+        [p, e, tool, ..]
+            if (p == "pnpm" || p.ends_with("/pnpm")) && e == "exec" && !tool.starts_with('-') =>
+        {
+            (2, 3)
         }
+        [p, flag, e, tool, ..]
+            if (p == "pnpm" || p.ends_with("/pnpm"))
+                && matches!(flag.as_str(), "-s" | "--silent")
+                && e == "exec"
+                && !tool.starts_with('-') =>
+        {
+            (3, 4)
+        }
+        _ => return command.to_vec(),
+    };
+    if let Some(bin) = resolve_node_tool_binary(cwd, &command[tool_idx]) {
+        let mut out = Vec::with_capacity(1 + command.len() - args_idx);
+        out.push(bin.to_string_lossy().into_owned());
+        out.extend_from_slice(&command[args_idx..]);
+        return out;
     }
+    command.to_vec()
 }
 
 fn tool_stamps(root: &Path, tools: &[String]) -> Vec<JsonValue> {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut stamps = Vec::new();
     for spec in tools {
         let name = spec.strip_prefix('@').unwrap_or(spec).trim();
@@ -399,22 +428,18 @@ fn tool_stamps(root: &Path, tools: &[String]) -> Vec<JsonValue> {
             let (_, sz, mt, _) = lstat_tuple(&m);
             (sz, i64::try_from(mt).unwrap_or(0))
         });
-        let ver_stdout = retry_on_busy(|| {
-            Command::new(&canon)
-                .arg("--version")
-                .current_dir(root)
-                .output()
-        })
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+        let display_path = canon
+            .strip_prefix(&canon_root)
+            .or_else(|_| canon.strip_prefix(root))
+            .map_or_else(
+                |_| canon.to_string_lossy().into_owned(),
+                |rel| format!("rel:{}", rel.to_string_lossy().replace('\\', "/")),
+            );
         stamps.push(JsonValue::Array(vec![
             JsonValue::Str(spec.clone()),
-            JsonValue::Str(canon.to_string_lossy().into_owned()),
+            JsonValue::Str(display_path),
             JsonValue::U64(size),
             JsonValue::I64(mtime_ns),
-            JsonValue::Str(ver_stdout),
         ]));
     }
     stamps
@@ -455,34 +480,42 @@ fn compute_fingerprint(
     versions: Vec<JsonValue>,
     tools: Vec<JsonValue>,
 ) -> String {
-    let env_pairs: Vec<(String, JsonValue)> = opts
-        .env_vars
-        .iter()
-        .map(|name| {
-            let val = std::env::var(name).map_or(JsonValue::Null, JsonValue::Str);
-            (name.clone(), val)
-        })
-        .collect();
-    let body = JsonValue::Object(vec![
-        (String::from("key"), JsonValue::Str(opts.key.clone())),
-        (
-            String::from("command"),
-            JsonValue::Array(
-                opts.command
-                    .iter()
-                    .map(|c| JsonValue::Str(c.clone()))
-                    .collect(),
-            ),
-        ),
-        (
-            String::from("inputs"),
-            JsonValue::Str(inputs_hash.to_owned()),
-        ),
-        (String::from("env"), JsonValue::Object(env_pairs)),
-        (String::from("versions"), JsonValue::Array(versions)),
-        (String::from("tools"), JsonValue::Array(tools)),
-    ]);
-    sha256_hex(format_sorted_json_pretty(&body).as_bytes())
+    let mut buf = Vec::new();
+    push_framed(&mut buf, "schema", b"ratchet-gate-cache-v2");
+    push_framed(&mut buf, "key", opts.key.as_bytes());
+    push_framed(
+        &mut buf,
+        "cmd_len",
+        opts.command.len().to_string().as_bytes(),
+    );
+    for arg in &opts.command {
+        push_framed(&mut buf, "cmd_arg", arg.as_bytes());
+    }
+    push_framed(&mut buf, "inputs", inputs_hash.as_bytes());
+    let mut all_envs: Vec<&str> = opts.env_vars.iter().map(String::as_str).collect();
+    for tracked in TRACKED_COMPILATION_ENV_VARS {
+        if !all_envs.contains(&tracked) {
+            all_envs.push(tracked);
+        }
+    }
+    all_envs.sort_unstable();
+    for name in all_envs {
+        let tag = format!("env:{name}");
+        match std::env::var(name) {
+            Ok(val) => {
+                let mut v = Vec::with_capacity(4 + val.len());
+                v.extend_from_slice(b"set:");
+                v.extend_from_slice(val.as_bytes());
+                push_framed(&mut buf, &tag, &v);
+            }
+            Err(_) => push_framed(&mut buf, &tag, b"unset"),
+        }
+    }
+    let ver_json = JsonValue::Array(versions).to_json();
+    push_framed(&mut buf, "versions", ver_json.as_bytes());
+    let tools_json = JsonValue::Array(tools).to_json();
+    push_framed(&mut buf, "tools", tools_json.as_bytes());
+    sha256_hex(&buf)
 }
 
 fn run_streaming_capture(
@@ -491,7 +524,8 @@ fn run_streaming_capture(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> (i32, Vec<u8>, Vec<u8>) {
-    let Some((prog, rest)) = command.split_first() else {
+    let resolved = resolve_direct_command(cwd, command);
+    let Some((prog, rest)) = resolved.split_first() else {
         return (2, Vec::new(), Vec::new());
     };
     let mut child = match Command::new(prog)
@@ -542,7 +576,7 @@ fn write_cache_atomic(path: &Path, payload: &JsonValue) {
     }
 }
 
-fn record_timing(opts: &GateCacheOptions, outcome: &str, seconds: f64, status: i32) {
+fn record_timing(opts: &GateCacheOptions, outcome: &str, seconds: f64, cpu_s: f64, status: i32) {
     let Some(report) = &opts.report else {
         return;
     };
@@ -564,6 +598,7 @@ fn record_timing(opts: &GateCacheOptions, outcome: &str, seconds: f64, status: i
             String::from("seconds"),
             JsonValue::Float(format!("{seconds:.3}")),
         ),
+        (String::from("cpu"), JsonValue::Float(format!("{cpu_s:.3}"))),
         (String::from("status"), JsonValue::I64(i64::from(status))),
         (String::from("branch"), JsonValue::Str(branch)),
     ]);
@@ -620,11 +655,12 @@ pub fn run_gate_cache_with_bypass(
 ) -> i32 {
     let started = Instant::now();
     if bypass {
-        let (code, _, _) = run_streaming_capture(&opts.command, &opts.root, stdout, stderr);
+        let ((code, _, _), cpu_s) =
+            measure_child_cpu(|| run_streaming_capture(&opts.command, &opts.root, stdout, stderr));
         if code == 0 {
             write_ok_marker(&opts.root, opts.write_ok.as_deref());
         }
-        record_timing(opts, "bypass", started.elapsed().as_secs_f64(), code);
+        record_timing(opts, "bypass", started.elapsed().as_secs_f64(), cpu_s, code);
         return code;
     }
     let cache_path = opts.cache_dir.join(safe_cache_filename(&opts.key));
@@ -656,11 +692,11 @@ pub fn run_gate_cache_with_bypass(
             let _ = stderr.flush();
         }
         write_ok_marker(&opts.root, opts.write_ok.as_deref());
-        record_timing(opts, "hit", started.elapsed().as_secs_f64(), 0);
+        record_timing(opts, "hit", started.elapsed().as_secs_f64(), 0.0, 0);
         return 0;
     }
-    let (code, out_bytes, err_bytes) =
-        run_streaming_capture(&opts.command, &opts.root, stdout, stderr);
+    let ((code, out_bytes, err_bytes), cpu_s) =
+        measure_child_cpu(|| run_streaming_capture(&opts.command, &opts.root, stdout, stderr));
     if code == 0 {
         let stat_pairs = serialize_stat_entries(next_stat);
         let payload = JsonValue::Object(vec![
@@ -680,7 +716,7 @@ pub fn run_gate_cache_with_bypass(
     } else {
         let _ = fs::remove_file(&cache_path);
     }
-    record_timing(opts, "miss", started.elapsed().as_secs_f64(), code);
+    record_timing(opts, "miss", started.elapsed().as_secs_f64(), cpu_s, code);
     code
 }
 
@@ -1005,32 +1041,159 @@ mod tests {
     }
 
     #[test]
-    fn retry_on_busy_retries_then_returns() {
-        let mut calls = 0u8;
-        let ok = retry_on_busy(|| {
-            calls += 1;
-            if calls < 2 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ExecutableFileBusy,
-                    "busy",
-                ))
-            } else {
-                Ok(42)
-            }
-        });
-        assert_eq!(ok.ok(), Some(42));
-        assert_eq!(calls, 2);
+    fn shared_common_dir_and_expanded_rust_workspace_work() {
+        let dir = temp_dir("common-and-rust-ws");
+        assert_eq!(default_gate_cache_dir(&dir), dir.join(DEFAULT_CACHE_DIR));
 
-        let exhausted = retry_on_busy::<(), _>(|| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::ExecutableFileBusy,
-                "still busy",
-            ))
-        });
-        assert_eq!(
-            exhausted.err().map(|e| e.kind()),
-            Some(std::io::ErrorKind::ExecutableFileBusy)
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status();
+            assert!(status.is_ok_and(|s| s.success()));
+        };
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(dir.join("Cargo.toml"), "[workspace]\n");
+        let _ = fs::write(dir.join("Cargo.lock"), "version = 3\n");
+        let _ = fs::write(dir.join("clippy.toml"), "msrv = \"1.85\"\n");
+        let _ = fs::write(dir.join("rust-toolchain.toml"), "[toolchain]\n");
+        let _ = fs::create_dir_all(dir.join(".cargo"));
+        let _ = fs::write(dir.join(".cargo/config.toml"), "[build]\n");
+        let _ = fs::create_dir_all(dir.join("crates/a/src"));
+        let _ = fs::write(dir.join("crates/a/clippy.toml"), "msrv = \"1.85\"\n");
+        let _ = fs::write(dir.join("crates/a/src/lib.rs"), "pub fn a() {}\n");
+        let _ = fs::create_dir_all(dir.join("tools/xtask/src"));
+        let _ = fs::write(dir.join("tools/xtask/src/main.rs"), "fn main() {}\n");
+        let _ = fs::create_dir_all(dir.join(".sqlx"));
+        let _ = fs::write(dir.join(".sqlx/query-1.json"), "{}\n");
+        let _ = fs::create_dir_all(dir.join("contracts"));
+        let _ = fs::write(dir.join("contracts/openapi.v1.json"), "{\"v\":1}\n");
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "init"]);
+
+        let expanded = expand_input_specs(&dir, &[String::from("@rust-workspace")]);
+        for expected in [
+            "clippy.toml",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            "crates:.rs,.toml",
+            "tools:.rs,.toml",
+            ".sqlx",
+            "contracts:.json",
+        ] {
+            assert!(expanded.contains(&String::from(expected)), "{expected}");
+        }
+
+        let (base_digest, _) =
+            compute_inputs_digest(&dir, &[String::from("@rust-workspace")], &BTreeMap::new());
+        let _ = fs::write(dir.join("contracts/openapi.v1.json"), "{\"v\":2}\n");
+        let (after_contract, _) =
+            compute_inputs_digest(&dir, &[String::from("@rust-workspace")], &BTreeMap::new());
+        assert_ne!(base_digest, after_contract);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_pnpm_exec_resolution_and_cross_worktree_cache_hit_work() {
+        let dir = temp_dir("pnpm-and-wt-cache");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status();
+            assert!(status.is_ok_and(|s| s.success()));
+        };
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(dir.join("Cargo.toml"), "[workspace]\n");
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "init"]);
+
+        let wt = temp_dir("common-wt");
+        let _ = fs::remove_dir_all(&wt);
+        run_git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/wt",
+                &wt.to_string_lossy(),
+            ],
         );
+        let shared_dir_a = default_gate_cache_dir(&dir);
+        let shared_dir_b = default_gate_cache_dir(&wt);
+        assert_eq!(shared_dir_a, shared_dir_b);
+        assert!(shared_dir_a.ends_with(COMMON_GATE_CACHE_DIR_NAME));
+
+        let direct_tool = dir.join("node_modules/.bin/fast-lint");
+        write_exec_script(&direct_tool, "#!/bin/sh\necho direct:$1\n");
+        let words = |s: &str| -> Vec<String> { s.split_whitespace().map(str::to_owned).collect() };
+        assert_eq!(
+            resolve_direct_command(&dir, &words("pnpm exec fast-lint ok"))[0],
+            direct_tool.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_direct_command(&dir, &words("pnpm --silent exec fast-lint"))[0],
+            direct_tool.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_direct_command(&dir, &words("pnpm exec no-such-local-tool"))[0],
+            "pnpm"
+        );
+
+        let counter = dir.join("shared-runs.txt");
+        let opts_a = GateCacheOptions {
+            root: dir.clone(),
+            cache_dir: shared_dir_a,
+            key: String::from("shared-rust"),
+            inputs: vec![String::from("Cargo.toml")],
+            env_vars: Vec::new(),
+            version_cmds: Vec::new(),
+            tools: vec![String::from("@sh")],
+            required_outputs: Vec::new(),
+            write_ok: None,
+            report: None,
+            command: vec![
+                String::from("sh"),
+                String::from("-c"),
+                format!("echo run >> '{}'", counter.display()),
+            ],
+        };
+        let mut opts_b = opts_a.clone();
+        opts_b.root = wt.clone();
+        opts_b.cache_dir = shared_dir_b;
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_gate_cache_with_bypass(&opts_a, false, &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            run_gate_cache_with_bypass(&opts_b, false, &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&wt);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1117,6 +1280,11 @@ mod tests {
             0
         );
         assert_eq!(fs::read_to_string(&ok_abs).unwrap_or_default(), "ok\n");
+        let missing_stamps = tool_stamps(
+            Path::new("/nonexistent/ratchet-gc-test"),
+            &[String::from("missing_tool_xyz")],
+        );
+        assert_eq!(missing_stamps.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

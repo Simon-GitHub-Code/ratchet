@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::io::Read as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,13 +17,14 @@ use crate::attest::{
 };
 use crate::ci_ops::{append_jsonl, read_jsonl};
 use crate::config::{CONFIG_FILENAME, GateConfig, GuardConfig, RatchetConfig, glob_matches};
+use crate::crypto::sha256_hex;
 use crate::gates::{
     DiffGateOptions, FlagsOptions, check_workflow, run_flags, run_markers, run_prose,
     subject_faults,
 };
 use crate::git::{git_dirs, read_head};
 use crate::json::{JsonValue, parse_json};
-use crate::telemetry::emit_gate_run_telemetry;
+use crate::telemetry::{emit_gate_run_telemetry, measure_child_cpu, read_children_cpu_seconds};
 use crate::toml::{TomlValue, parse_toml};
 use crate::triggers::{BINDING_REL, extract_markdown_section, parse_binding_gate_rows};
 
@@ -321,27 +323,35 @@ pub struct ParallelRecipeOutcome {
     pub results: Vec<GateRunResult>,
 }
 
+struct TimedGateRun {
+    result: GateRunResult,
+    cpu_secs: f64,
+}
+
 fn run_one_recipe(
     root: &Path,
     runner_words: &[String],
     recipe: &str,
     wide_jobs: Option<usize>,
-) -> GateRunResult {
+) -> TimedGateRun {
     let mut parts: Vec<String> = runner_words.to_vec();
     parts.extend(recipe.split_whitespace().map(str::to_owned));
     let command_str = parts.join(" ");
     let start = Instant::now();
     let Some((prog, args)) = parts.split_first() else {
-        return GateRunResult {
-            name: recipe.to_owned(),
-            tier: String::new(),
-            command: command_str,
-            passed: false,
-            exit_code: 127,
-            duration_ms: 0,
-            over_ceiling: false,
-            stdout: String::new(),
-            stderr: String::from("empty runner command"),
+        return TimedGateRun {
+            result: GateRunResult {
+                name: recipe.to_owned(),
+                tier: String::new(),
+                command: command_str,
+                passed: false,
+                exit_code: 127,
+                duration_ms: 0,
+                over_ceiling: false,
+                stdout: String::new(),
+                stderr: String::from("empty runner command"),
+            },
+            cpu_secs: 0.0,
         };
     };
     let mut cmd = Command::new(prog);
@@ -349,9 +359,9 @@ fn run_one_recipe(
     if let Some(j) = wide_jobs {
         cmd.env("RATCHET_JOBS", j.to_string());
     }
-    let out = cmd.output();
+    let (out, cpu_secs) = measure_child_cpu(|| cmd.output());
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match out {
+    let result = match out {
         Ok(o) => {
             let exit_code = o.status.code().unwrap_or(1);
             GateRunResult {
@@ -377,7 +387,8 @@ fn run_one_recipe(
             stdout: String::new(),
             stderr: err.to_string(),
         },
-    }
+    };
+    TimedGateRun { result, cpu_secs }
 }
 
 fn build_phase_units(recipes: &[String], serial_groups: &[Vec<String>]) -> Vec<Vec<String>> {
@@ -416,7 +427,7 @@ fn run_phase_units(
     jobs: usize,
     wide_set: &BTreeSet<&str>,
     fail_fast: bool,
-) -> Vec<GateRunResult> {
+) -> Vec<TimedGateRun> {
     if units.is_empty() {
         return Vec::new();
     }
@@ -451,11 +462,11 @@ fn run_phase_units(
                             break;
                         }
                         let wj = wide_set.contains(recipe.as_str()).then_some(wide_share);
-                        let res = run_one_recipe(root, runner_words, recipe, wj);
-                        if !res.passed {
+                        let timed = run_one_recipe(root, runner_words, recipe, wj);
+                        if !timed.result.passed {
                             stopped_ref.store(true, Ordering::Relaxed);
                         }
-                        let _ = worker_tx.send(res);
+                        let _ = worker_tx.send(timed);
                     }
                 }
             });
@@ -469,6 +480,7 @@ fn run_phase_units(
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> ParallelRecipeOutcome {
     let wall_start = Instant::now();
+    let cpu_before = read_children_cpu_seconds();
     let runner_words: Vec<String> = opts.runner.split_whitespace().map(str::to_owned).collect();
     let jobs = opts.jobs.max(1);
     let first_set: BTreeSet<&str> = opts.first.iter().map(String::as_str).collect();
@@ -496,7 +508,7 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
         }
     }
 
-    let mut all_results = Vec::new();
+    let mut all_timed = Vec::new();
     let first_units = build_phase_units(&first_recipes, &opts.serial_groups);
     let first_res = run_phase_units(
         root,
@@ -506,8 +518,8 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
         &wide_set,
         opts.fail_fast,
     );
-    let first_failed = first_res.iter().any(|r| !r.passed);
-    all_results.extend(first_res);
+    let first_failed = first_res.iter().any(|r| !r.result.passed);
+    all_timed.extend(first_res);
 
     if !first_failed {
         let rest_units = build_phase_units(&rest_recipes, &opts.serial_groups);
@@ -519,25 +531,29 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
             &wide_set,
             opts.fail_fast,
         );
-        all_results.extend(rest_res);
+        all_timed.extend(rest_res);
     }
 
-    let any_failed_so_far = all_results.iter().any(|r| !r.passed);
+    let any_failed_so_far = all_timed.iter().any(|r| !r.result.passed);
     if !(first_failed || opts.fail_fast && any_failed_so_far) {
         for recipe in &alone_recipes {
             let wj = wide_set.contains(recipe.as_str()).then_some(jobs);
-            let res = run_one_recipe(root, &runner_words, recipe, wj);
-            let failed = !res.passed;
-            all_results.push(res);
+            let timed = run_one_recipe(root, &runner_words, recipe, wj);
+            let failed = !timed.result.passed;
+            all_timed.push(timed);
             if failed && opts.fail_fast {
                 break;
             }
         }
     }
 
+    let total_cpu_secs = (read_children_cpu_seconds() - cpu_before).max(0.0);
     let mut out = String::new();
     let mut failed_names = Vec::new();
-    for res in &all_results {
+    let mut all_results = Vec::with_capacity(all_timed.len());
+    for timed in all_timed {
+        let res = timed.result;
+        let cpu_secs = timed.cpu_secs;
         let secs = res.duration_ms as f64 / 1000.0;
         let _ = writeln!(out, "==> {} <==", res.name);
         if !res.stdout.is_empty() {
@@ -570,6 +586,10 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
                     String::from("seconds"),
                     JsonValue::Float(format!("{secs:.3}")),
                 ),
+                (
+                    String::from("cpu"),
+                    JsonValue::Float(format!("{cpu_secs:.3}")),
+                ),
                 (String::from("status"), JsonValue::Str(String::from(status))),
                 (
                     String::from("exit"),
@@ -579,6 +599,7 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
             fields.extend(crate::ci_ops::run_stamp(root, None));
             let _ = append_jsonl(&root.join(rep), &JsonValue::Object(fields));
         }
+        all_results.push(res);
     }
 
     let passed = failed_names.is_empty();
@@ -592,6 +613,10 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
             (
                 String::from("seconds"),
                 JsonValue::Float(format!("{wall_secs:.3}")),
+            ),
+            (
+                String::from("cpu"),
+                JsonValue::Float(format!("{total_cpu_secs:.3}")),
             ),
             (String::from("exit"), JsonValue::I64(i64::from(!passed))),
             (String::from("partial"), JsonValue::Bool(opts.partial)),
@@ -630,6 +655,8 @@ pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> Parall
 pub enum BiteFault {
     Write { path: String, content: String },
     Replace(Vec<(String, String, String)>),
+    RegexReplace(Vec<(String, String, String)>),
+    JsonPointer(Vec<(String, String, JsonValue)>),
     Remove(Vec<String>),
     Patch(String),
 }
@@ -640,6 +667,8 @@ impl BiteFault {
         match self {
             Self::Write { .. } => "write",
             Self::Replace(_) => "replace",
+            Self::RegexReplace(_) => "regex_replace",
+            Self::JsonPointer(_) => "json_pointer",
             Self::Remove(_) => "remove",
             Self::Patch(_) => "patch",
         }
@@ -665,6 +694,7 @@ pub struct BiteSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BitesConfig {
     pub setup: Vec<String>,
+    pub forbid_generic_expect: bool,
     pub bites: Vec<BiteSpec>,
 }
 
@@ -707,9 +737,247 @@ impl BiteReport {
 
 fn parse_bite_expect(tbl: &BTreeMap<String, TomlValue>) -> Vec<String> {
     match tbl.get("expect") {
-        Some(TomlValue::Str(s)) if !s.trim().is_empty() => vec![s.clone()],
+        Some(TomlValue::Str(s)) => vec![s.clone()],
         Some(v) => v.as_string_list().unwrap_or_default(),
         None => Vec::new(),
+    }
+}
+
+fn toml_to_json_value(val: &TomlValue) -> JsonValue {
+    match val {
+        TomlValue::Str(s) => JsonValue::Str(s.clone()),
+        TomlValue::Int(n) => JsonValue::I64(*n),
+        TomlValue::Float(f) => JsonValue::Float(format!("{f}")),
+        TomlValue::Bool(b) => JsonValue::Bool(*b),
+        TomlValue::Array(items) => JsonValue::Array(items.iter().map(toml_to_json_value).collect()),
+        TomlValue::Table(map) => JsonValue::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), toml_to_json_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RxAtom {
+    Any,
+    Digit,
+    Word,
+    Space,
+    Literal(char),
+    Set {
+        neg: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RxQuant {
+    One,
+    Opt,
+    Star,
+    Plus,
+}
+
+#[derive(Clone, Debug)]
+struct MiniRegex {
+    anchored_start: bool,
+    anchored_end: bool,
+    steps: Vec<(RxAtom, RxQuant)>,
+}
+
+impl RxAtom {
+    fn matches(&self, ch: char) -> bool {
+        match self {
+            Self::Any => ch != '\n',
+            Self::Digit => ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::Space => ch.is_ascii_whitespace(),
+            Self::Literal(expected) => ch == *expected,
+            Self::Set { neg, ranges } => {
+                let hit = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                if *neg { !hit } else { hit }
+            }
+        }
+    }
+}
+
+fn parse_rx_char_set(chars: &[char], start: usize) -> Option<(RxAtom, usize)> {
+    let mut pos = start;
+    let neg = chars.get(pos) == Some(&'^');
+    if neg {
+        pos += 1;
+    }
+    let mut ranges = Vec::new();
+    while pos < chars.len() && chars[pos] != ']' {
+        let lo = if chars[pos] == '\\' {
+            pos += 1;
+            *chars.get(pos)?
+        } else {
+            chars[pos]
+        };
+        pos += 1;
+        if chars.get(pos) == Some(&'-') && chars.get(pos + 1).is_some_and(|&c| c != ']') {
+            pos += 1;
+            let hi = *chars.get(pos)?;
+            pos += 1;
+            ranges.push((lo, hi));
+        } else {
+            ranges.push((lo, lo));
+        }
+    }
+    if chars.get(pos) != Some(&']') || ranges.is_empty() {
+        return None;
+    }
+    Some((RxAtom::Set { neg, ranges }, pos + 1))
+}
+
+fn compile_mini_regex(pattern: &str) -> Option<MiniRegex> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut pos = 0;
+    let anchored_start = chars.first() == Some(&'^');
+    if anchored_start {
+        pos += 1;
+    }
+    let anchored_end = chars.len() > pos
+        && chars.last() == Some(&'$')
+        && (chars.len() < 2 || chars[chars.len() - 2] != '\\');
+    let end = if anchored_end {
+        chars.len() - 1
+    } else {
+        chars.len()
+    };
+    let mut steps = Vec::new();
+    while pos < end {
+        let (atom, next_pos) = match chars[pos] {
+            '.' => (RxAtom::Any, pos + 1),
+            '[' => parse_rx_char_set(&chars[..end], pos + 1)?,
+            '\\' => {
+                let esc = *chars.get(pos + 1)?;
+                let mapped = match esc {
+                    'd' => RxAtom::Digit,
+                    'w' => RxAtom::Word,
+                    's' => RxAtom::Space,
+                    'n' => RxAtom::Literal('\n'),
+                    't' => RxAtom::Literal('\t'),
+                    other => RxAtom::Literal(other),
+                };
+                (mapped, pos + 2)
+            }
+            ch => (RxAtom::Literal(ch), pos + 1),
+        };
+        pos = next_pos;
+        let quant = match chars.get(pos).copied().filter(|_| pos < end) {
+            Some('?') => {
+                pos += 1;
+                RxQuant::Opt
+            }
+            Some('*') => {
+                pos += 1;
+                RxQuant::Star
+            }
+            Some('+') => {
+                pos += 1;
+                RxQuant::Plus
+            }
+            _ => RxQuant::One,
+        };
+        steps.push((atom, quant));
+    }
+    (!steps.is_empty() || anchored_start || anchored_end).then_some(MiniRegex {
+        anchored_start,
+        anchored_end,
+        steps,
+    })
+}
+
+fn match_rx_steps(
+    steps: &[(RxAtom, RxQuant)],
+    anchored_end: bool,
+    hay: &[(usize, char)],
+    hpos: usize,
+    line_byte_len: usize,
+) -> Option<usize> {
+    let Some((first, rest)) = steps.split_first() else {
+        if anchored_end && hpos != hay.len() {
+            return None;
+        }
+        return Some(hay.get(hpos).map_or(line_byte_len, |&(b, _)| b));
+    };
+    let (min_rep, max_rep) = match first.1 {
+        RxQuant::One => (1usize, 1usize),
+        RxQuant::Opt => (0, 1),
+        RxQuant::Star => (0, hay.len().saturating_sub(hpos)),
+        RxQuant::Plus => (1, hay.len().saturating_sub(hpos)),
+    };
+    let mut matched = 0usize;
+    while matched < max_rep {
+        if hay
+            .get(hpos + matched)
+            .is_some_and(|&(_, ch)| first.0.matches(ch))
+        {
+            matched += 1;
+        } else {
+            break;
+        }
+    }
+    if matched < min_rep {
+        return None;
+    }
+    for count in (min_rep..=matched).rev() {
+        if let Some(end_byte) = match_rx_steps(rest, anchored_end, hay, hpos + count, line_byte_len)
+        {
+            return Some(end_byte);
+        }
+    }
+    None
+}
+
+fn mini_regex_replace_first(
+    text: &str,
+    pattern: &str,
+    replacement: &str,
+) -> Result<String, String> {
+    let Some(rx) = compile_mini_regex(pattern) else {
+        return Err(format!("invalid regex pattern '{pattern}'"));
+    };
+    let mut line_offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let hay: Vec<(usize, char)> = line.char_indices().collect();
+        let max_start = if rx.anchored_start { 0 } else { hay.len() };
+        for start_idx in 0..=max_start {
+            let start_byte = hay.get(start_idx).map_or(line.len(), |&(b, _)| b);
+            if let Some(end_byte) =
+                match_rx_steps(&rx.steps, rx.anchored_end, &hay, start_idx, line.len())
+            {
+                let abs_start = line_offset + start_byte;
+                let abs_end = line_offset + end_byte;
+                let mut out =
+                    String::with_capacity(text.len() - (abs_end - abs_start) + replacement.len());
+                out.push_str(&text[..abs_start]);
+                out.push_str(replacement);
+                out.push_str(&text[abs_end..]);
+                return Ok(out);
+            }
+        }
+        line_offset += raw_line.len();
+    }
+    Err(format!("regex_replace pattern '{pattern}' did not match"))
+}
+
+fn parse_table_or_array(val: &TomlValue) -> Option<Vec<&BTreeMap<String, TomlValue>>> {
+    match val {
+        TomlValue::Table(t) => Some(vec![t]),
+        TomlValue::Array(arr) => {
+            let tables: Vec<&BTreeMap<String, TomlValue>> =
+                arr.iter().filter_map(TomlValue::as_table).collect();
+            (tables.len() == arr.len() && !tables.is_empty()).then_some(tables)
+        }
+        _ => None,
     }
 }
 
@@ -725,20 +993,40 @@ fn parse_bite_fault(tbl: &BTreeMap<String, TomlValue>) -> Option<BiteFault> {
     }
     if let Some(r) = tbl.get("replace") {
         let mut swaps = Vec::new();
-        let entries: Vec<&BTreeMap<String, TomlValue>> = match r {
-            TomlValue::Table(t) => vec![t],
-            TomlValue::Array(arr) => arr.iter().filter_map(TomlValue::as_table).collect(),
-            _ => return None,
-        };
-        for entry in entries {
+        for entry in parse_table_or_array(r)? {
             let path = entry.get("path").and_then(TomlValue::as_str)?.to_owned();
             let old = entry.get("old").and_then(TomlValue::as_str)?.to_owned();
             let new = entry.get("new").and_then(TomlValue::as_str)?.to_owned();
             swaps.push((path, old, new));
         }
-        if !swaps.is_empty() {
-            return Some(BiteFault::Replace(swaps));
+        return Some(BiteFault::Replace(swaps));
+    }
+    if let Some(rx_val) = tbl.get("regex_replace") {
+        let mut swaps = Vec::new();
+        for entry in parse_table_or_array(rx_val)? {
+            let path = entry.get("path").and_then(TomlValue::as_str)?.to_owned();
+            let pattern = entry.get("pattern").and_then(TomlValue::as_str)?.to_owned();
+            let replacement = entry
+                .get("replacement")
+                .and_then(TomlValue::as_str)?
+                .to_owned();
+            let _ = compile_mini_regex(&pattern)?;
+            swaps.push((path, pattern, replacement));
         }
+        return Some(BiteFault::RegexReplace(swaps));
+    }
+    if let Some(jp_val) = tbl.get("json_pointer") {
+        let mut edits = Vec::new();
+        for entry in parse_table_or_array(jp_val)? {
+            let path = entry.get("path").and_then(TomlValue::as_str)?.to_owned();
+            let pointer = entry.get("pointer").and_then(TomlValue::as_str)?.to_owned();
+            if !pointer.is_empty() && !pointer.starts_with('/') {
+                return None;
+            }
+            let value = toml_to_json_value(entry.get("value")?);
+            edits.push((path, pointer, value));
+        }
+        return Some(BiteFault::JsonPointer(edits));
     }
     if let Some(rm) = tbl.get("remove").and_then(TomlValue::as_string_list)
         && !rm.is_empty()
@@ -756,38 +1044,38 @@ fn io_err(err: std::io::Error) -> String {
     err.to_string()
 }
 
-fn parse_bite_setup(parsed: &BTreeMap<String, TomlValue>) -> Result<Vec<String>, String> {
+fn parse_bite_setup(
+    label: &str,
+    parsed: &BTreeMap<String, TomlValue>,
+) -> Result<Vec<String>, String> {
     let Some(val) = parsed.get("setup") else {
         return Ok(Vec::new());
     };
     let Some(cmds) = val.as_string_list() else {
-        return Err(String::from(
-            "quality/bites.toml: setup must be an array of non-empty strings",
+        return Err(format!(
+            "{label}: setup must be an array of non-empty strings"
         ));
     };
     if cmds.iter().any(|cmd| cmd.trim().is_empty()) {
-        return Err(String::from(
-            "quality/bites.toml: setup must be an array of non-empty strings",
+        return Err(format!(
+            "{label}: setup must be an array of non-empty strings"
         ));
     }
     Ok(cmds)
 }
 
-#[allow(clippy::missing_errors_doc)]
-pub fn load_bites_config(root: &Path) -> Result<BitesConfig, String> {
-    let path = root.join("quality/bites.toml");
-    if !path.is_file() {
-        return Ok(BitesConfig::default());
+fn parse_bites_manifest_text(label: &str, text: &str, out: &mut BitesConfig) -> Result<(), String> {
+    let parsed = parse_toml(text).map_err(|e| format!("{label}: {e}"))?;
+    out.setup.extend(parse_bite_setup(label, &parsed)?);
+    if parsed
+        .get("forbid_generic_expect")
+        .and_then(TomlValue::as_bool)
+        == Some(true)
+    {
+        out.forbid_generic_expect = true;
     }
-    let text = fs::read_to_string(&path).map_err(io_err)?;
-    let parsed = parse_toml(&text).map_err(|e| format!("quality/bites.toml: {e}"))?;
-    let setup = parse_bite_setup(&parsed)?;
-    let mut specs = Vec::new();
     let Some(items) = parsed.get("bite").and_then(TomlValue::as_array) else {
-        return Ok(BitesConfig {
-            setup,
-            bites: specs,
-        });
+        return Ok(());
     };
     for item in items {
         let Some(tbl) = item.as_table() else {
@@ -821,7 +1109,7 @@ pub fn load_bites_config(root: &Path) -> Result<BitesConfig, String> {
             .get("alone")
             .and_then(TomlValue::as_bool)
             .unwrap_or(false);
-        specs.push(BiteSpec {
+        out.bites.push(BiteSpec {
             gate,
             name,
             expect: parse_bite_expect(tbl),
@@ -847,10 +1135,37 @@ pub fn load_bites_config(root: &Path) -> Result<BitesConfig, String> {
             fault,
         });
     }
-    Ok(BitesConfig {
-        setup,
-        bites: specs,
-    })
+    Ok(())
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn load_bites_config(root: &Path) -> Result<BitesConfig, String> {
+    let mut cfg = BitesConfig::default();
+    let main_path = root.join("quality/bites.toml");
+    if main_path.is_file() {
+        let text = fs::read_to_string(&main_path).map_err(io_err)?;
+        parse_bites_manifest_text("quality/bites.toml", &text, &mut cfg)?;
+    }
+    let dir_path = root.join("quality/bites.d");
+    if dir_path.is_dir() {
+        let mut fragments: Vec<PathBuf> = fs::read_dir(&dir_path)
+            .map_err(io_err)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "toml"))
+            .collect();
+        fragments.sort();
+        for frag in fragments {
+            let label = frag
+                .strip_prefix(root)
+                .unwrap_or(&frag)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = fs::read_to_string(&frag).map_err(io_err)?;
+            parse_bites_manifest_text(&label, &text, &mut cfg)?;
+        }
+    }
+    Ok(cfg)
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -901,7 +1216,10 @@ fn is_cargo_meta_path(path: &str) -> bool {
 fn fault_scrub_scope(fault: &BiteFault) -> (Vec<String>, bool) {
     let raw: Vec<&str> = match fault {
         BiteFault::Write { path, .. } => vec![path.as_str()],
-        BiteFault::Replace(swaps) => swaps.iter().map(|(p, _, _)| p.as_str()).collect(),
+        BiteFault::Replace(swaps) | BiteFault::RegexReplace(swaps) => {
+            swaps.iter().map(|(p, _, _)| p.as_str()).collect()
+        }
+        BiteFault::JsonPointer(edits) => edits.iter().map(|(p, _, _)| p.as_str()).collect(),
         BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
         BiteFault::Patch(_) => return (Vec::new(), true),
     };
@@ -919,13 +1237,56 @@ fn extract_cargo_dep_hash(file_name: &str) -> Option<&str> {
     (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
 }
 
-fn dep_file_matches_fault(text: &str, mutated: &[String], full_workspace: bool) -> bool {
+fn sandbox_dep_prefixes(sandbox: Option<&Path>) -> Vec<String> {
+    let Some(sb) = sandbox else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let raw = sb
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned();
+    if !raw.is_empty() {
+        out.push(raw);
+    }
+    if let Ok(canon) = fs::canonicalize(sb) {
+        let norm = canon
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_owned();
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn normalize_dep_token(raw: &str, sandbox_prefixes: &[String]) -> String {
+    let norm = raw.replace('\\', "/");
+    for prefix in sandbox_prefixes {
+        if let Some(rest) = norm.strip_prefix(prefix.as_str())
+            && let Some(rel) = rest.strip_prefix('/')
+        {
+            return rel.trim_start_matches("./").to_owned();
+        }
+    }
+    norm.trim_start_matches("./").to_owned()
+}
+
+fn dep_file_matches_sandbox_fault(
+    text: &str,
+    sandbox_prefixes: &[String],
+    mutated: &[String],
+    full_workspace: bool,
+) -> bool {
     for line in text.lines() {
         let Some((_, rhs)) = line.split_once(':') else {
             continue;
         };
         for raw in rhs.split_whitespace() {
-            let dep = raw.trim_start_matches("./").replace('\\', "/");
+            let dep = normalize_dep_token(raw, sandbox_prefixes);
             if dep.starts_with('/') {
                 continue;
             }
@@ -937,7 +1298,17 @@ fn dep_file_matches_fault(text: &str, mutated: &[String], full_workspace: bool) 
     false
 }
 
-fn scrub_cargo_profile_dir(profile_dir: &Path, mutated: &[String], full_workspace: bool) {
+#[cfg(test)]
+fn dep_file_matches_fault(text: &str, mutated: &[String], full_workspace: bool) -> bool {
+    dep_file_matches_sandbox_fault(text, &[], mutated, full_workspace)
+}
+
+fn scrub_cargo_profile_dir(
+    profile_dir: &Path,
+    sandbox_prefixes: &[String],
+    mutated: &[String],
+    full_workspace: bool,
+) {
     let deps_dir = profile_dir.join("deps");
     let Ok(entries) = fs::read_dir(&deps_dir) else {
         return;
@@ -950,7 +1321,7 @@ fn scrub_cargo_profile_dir(profile_dir: &Path, mutated: &[String], full_workspac
             continue;
         };
         if let Ok(text) = fs::read_to_string(entry.path())
-            && dep_file_matches_fault(&text, mutated, full_workspace)
+            && dep_file_matches_sandbox_fault(&text, sandbox_prefixes, mutated, full_workspace)
         {
             hashes.insert(hash.to_owned());
         }
@@ -976,17 +1347,27 @@ fn scrub_cargo_profile_dir(profile_dir: &Path, mutated: &[String], full_workspac
     }
 }
 
-fn scrub_cargo_target_artifacts(target_dir: &Path, fault: &BiteFault) {
+fn scrub_cargo_target_artifacts_in_sandbox(
+    target_dir: &Path,
+    sandbox: Option<&Path>,
+    fault: &BiteFault,
+) {
     let Ok(profiles) = fs::read_dir(target_dir) else {
         return;
     };
+    let prefixes = sandbox_dep_prefixes(sandbox);
     let (mutated, full_workspace) = fault_scrub_scope(fault);
     for entry in profiles.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            scrub_cargo_profile_dir(&path, &mutated, full_workspace);
+            scrub_cargo_profile_dir(&path, &prefixes, &mutated, full_workspace);
         }
     }
+}
+
+#[cfg(test)]
+fn scrub_cargo_target_artifacts(target_dir: &Path, fault: &BiteFault) {
+    scrub_cargo_target_artifacts_in_sandbox(target_dir, None, fault);
 }
 
 fn build_bite_shell_command(cargo_target: &Path, gate_command: &str, args: &[String]) -> String {
@@ -1003,22 +1384,40 @@ fn build_bite_shell_command(cargo_target: &Path, gate_command: &str, args: &[Str
     cmd
 }
 
+const SLOT_ORIGIN_MARKER: &str = ".ratchet-slot-origin";
+
 fn should_skip_sandbox_entry(rel: &str, name: &str) -> bool {
-    matches!(name, ".git" | "target" | ".venv" | "venv" | "node_modules")
-        || matches!(rel, ".ratchet/ratchetd.sock" | ".ratchet/ratchetd.pid")
+    matches!(
+        name,
+        ".git" | "target" | ".venv" | "venv" | "node_modules" | SLOT_ORIGIN_MARKER
+    ) || matches!(rel, ".ratchet/ratchetd.sock" | ".ratchet/ratchetd.pid")
         || (rel.starts_with(".ratchet/")
-            && Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock")))
+            && Path::new(name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("lock") || ext.eq_ignore_ascii_case("jsonl")
+            }))
 }
 
-fn copy_tree_rel(root: &Path, src: &Path, dst: &Path) -> Result<(), String> {
+fn remove_any_path(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() {
+            let _ = fs::remove_dir_all(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn sync_tree_rel(root: &Path, src: &Path, dst: &Path) -> Result<(), String> {
+    if !dst.is_dir() {
+        remove_any_path(dst);
+    }
     fs::create_dir_all(dst).map_err(io_err)?;
     let entries = fs::read_dir(src).map_err(io_err)?;
-    let mut out = Vec::new();
+    let mut keep_names = BTreeSet::new();
+    let mut pairs = Vec::new();
     for entry in entries.flatten() {
         let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
+        let name = file_name.to_string_lossy().into_owned();
         let from = entry.path();
         let rel = from
             .strip_prefix(root)
@@ -1028,29 +1427,69 @@ fn copy_tree_rel(root: &Path, src: &Path, dst: &Path) -> Result<(), String> {
         if should_skip_sandbox_entry(&rel, &name) {
             continue;
         }
-        out.push((from, dst.join(&file_name)));
+        keep_names.insert(name);
+        pairs.push((from, dst.join(&file_name)));
     }
-    for (from, to) in out {
+    for existing in fs::read_dir(dst).into_iter().flatten().flatten() {
+        let file_name = existing.file_name();
+        let name = file_name.to_string_lossy();
+        let path = existing.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !keep_names.contains(name.as_ref()) && !should_skip_sandbox_entry(&rel, &name) {
+            remove_any_path(&path);
+        }
+    }
+    for (from, to) in pairs {
         let meta = fs::symlink_metadata(&from).map_err(io_err)?;
         let ft = meta.file_type();
         if ft.is_dir() {
-            copy_tree_rel(root, &from, &to)?;
+            sync_tree_rel(root, &from, &to)?;
         } else if ft.is_file() {
-            fs::copy(&from, &to).map_err(io_err)?;
+            let same = fs::symlink_metadata(&to)
+                .ok()
+                .filter(|m| m.file_type().is_file() && m.len() == meta.len())
+                .and_then(|_| fs::read(&from).ok().zip(fs::read(&to).ok()))
+                .is_some_and(|(a, b)| a == b);
+            if !same {
+                remove_any_path(&to);
+                fs::copy(&from, &to).map_err(io_err)?;
+            }
         } else if ft.is_symlink() {
             #[cfg(unix)]
             {
-                let _ = fs::remove_file(&to);
                 let target = fs::read_link(&from).map_err(io_err)?;
-                std::os::unix::fs::symlink(&target, &to).map_err(io_err)?;
+                ensure_unix_symlink(&target, &to);
             }
+        } else {
+            remove_any_path(&to);
         }
     }
     Ok(())
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
-    copy_tree_rel(src, src, dst)
+    sync_tree_rel(src, src, dst)
+}
+
+#[cfg(unix)]
+fn ensure_unix_symlink(target: &Path, to: &Path) {
+    if fs::symlink_metadata(to).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::read_link(to).ok().as_deref() == Some(target)
+    {
+        return;
+    }
+    remove_any_path(to);
+    let _ = std::os::unix::fs::symlink(target, to);
+}
+
+#[cfg(unix)]
+fn copy_regular_overwrite(from: &Path, to: &Path) {
+    remove_any_path(to);
+    let _ = fs::copy(from, to);
 }
 
 #[cfg(unix)]
@@ -1060,10 +1499,11 @@ fn copy_isolated_bin_dir(src_dir: &Path, dst_dir: &Path) {
         let from = src_dir.join(entry.file_name());
         let to = dst_dir.join(entry.file_name());
         if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
-            let _ =
-                fs::read_link(&from).and_then(|target| std::os::unix::fs::symlink(&target, &to));
+            if let Ok(target) = fs::read_link(&from) {
+                ensure_unix_symlink(&target, &to);
+            }
         } else {
-            let _ = fs::copy(&from, &to);
+            copy_regular_overwrite(&from, &to);
         }
     }
 }
@@ -1079,9 +1519,9 @@ fn isolate_pnpm_dir(src_dir: &Path, dst_dir: &Path) {
         if file_name == "node_modules" && ft.is_some_and(|t| t.is_dir()) {
             link_dir_entries(from, &to, true);
         } else if ft.is_some_and(|t| t.is_file()) {
-            let _ = fs::copy(&from, &to);
+            copy_regular_overwrite(&from, &to);
         } else {
-            let _ = std::os::unix::fs::symlink(&from, &to);
+            ensure_unix_symlink(&from, &to);
         }
     }
 }
@@ -1089,6 +1529,9 @@ fn isolate_pnpm_dir(src_dir: &Path, dst_dir: &Path) {
 #[cfg(unix)]
 fn link_dir_entries(src_dir: PathBuf, dst_dir: &Path, recurse_scoped: bool) {
     let abs_src = fs::canonicalize(&src_dir).unwrap_or(src_dir);
+    if !dst_dir.is_dir() {
+        remove_any_path(dst_dir);
+    }
     let _ = fs::create_dir_all(dst_dir);
     for entry in fs::read_dir(&abs_src).into_iter().flatten().flatten() {
         let file_name = entry.file_name();
@@ -1101,11 +1544,11 @@ fn link_dir_entries(src_dir: PathBuf, dst_dir: &Path, recurse_scoped: bool) {
         } else if recurse_scoped && name == ".pnpm" && ft.is_some_and(|t| t.is_dir()) {
             isolate_pnpm_dir(&from, &to);
         } else if recurse_scoped && name.starts_with('.') && ft.is_some_and(|t| t.is_file()) {
-            let _ = fs::copy(&from, &to);
+            copy_regular_overwrite(&from, &to);
         } else if recurse_scoped && name.starts_with('@') && ft.is_some_and(|t| t.is_dir()) {
             link_dir_entries(from, &to, false);
         } else {
-            let _ = std::os::unix::fs::symlink(&from, &to);
+            ensure_unix_symlink(&from, &to);
         }
     }
 }
@@ -1148,7 +1591,7 @@ fn rewrite_venv_shebang(
 
 #[cfg(unix)]
 fn copy_venv_bin_file(from: &Path, to: &Path, src_raw: &str, src_abs: &str, dst_abs: &str) {
-    let _ = fs::copy(from, to);
+    copy_regular_overwrite(from, to);
     if file_starts_with_shebang(from) {
         let rewritten = fs::read(from)
             .ok()
@@ -1166,8 +1609,9 @@ fn isolate_venv_bin(src_bin: &Path, dst_bin: &Path, src_raw: &str, src_abs: &str
         let from = src_bin.join(entry.file_name());
         let to = dst_bin.join(entry.file_name());
         if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
-            let _ =
-                fs::read_link(&from).and_then(|target| std::os::unix::fs::symlink(&target, &to));
+            if let Ok(target) = fs::read_link(&from) {
+                ensure_unix_symlink(&target, &to);
+            }
         } else {
             copy_venv_bin_file(&from, &to, src_raw, src_abs, dst_abs);
         }
@@ -1201,7 +1645,7 @@ fn isolate_site_packages(
         let to = dst_sp.join(&file_name);
         let ft = entry.file_type().ok();
         if ft.is_some_and(|t| t.is_file()) {
-            let _ = fs::copy(&from, &to);
+            copy_regular_overwrite(&from, &to);
             if Path::new(&file_name).extension().is_some_and(|e| {
                 e.eq_ignore_ascii_case("pth") || e.eq_ignore_ascii_case("egg-link")
             }) {
@@ -1218,7 +1662,7 @@ fn isolate_site_packages(
                 sandbox_abs,
             );
         } else {
-            let _ = std::os::unix::fs::symlink(&from, &to);
+            ensure_unix_symlink(&from, &to);
         }
     }
 }
@@ -1247,11 +1691,11 @@ fn isolate_venv_lib(
                 if cname == "site-packages" && child.file_type().is_ok_and(|ft| ft.is_dir()) {
                     isolate_site_packages(&cfrom, &cto, repo_raw, repo_abs, sandbox_abs);
                 } else {
-                    let _ = std::os::unix::fs::symlink(&cfrom, &cto);
+                    ensure_unix_symlink(&cfrom, &cto);
                 }
             }
         } else {
-            let _ = std::os::unix::fs::symlink(&from, &to);
+            ensure_unix_symlink(&from, &to);
         }
     }
 }
@@ -1284,16 +1728,17 @@ fn isolate_sandbox_venv(
         let to = abs_dst.join(&file_name);
         let ft = entry.file_type().ok();
         if ft.is_some_and(|t| t.is_symlink()) {
-            let _ =
-                fs::read_link(&from).and_then(|target| std::os::unix::fs::symlink(&target, &to));
+            if let Ok(target) = fs::read_link(&from) {
+                ensure_unix_symlink(&target, &to);
+            }
         } else if ft.is_some_and(|t| t.is_file()) {
-            let _ = fs::copy(&from, &to);
+            copy_regular_overwrite(&from, &to);
         } else if matches!(name.as_ref(), "bin" | "Scripts") && ft.is_some_and(|t| t.is_dir()) {
             isolate_venv_bin(&from, &to, &src_raw, &src_abs, &dst_abs);
         } else if matches!(name.as_ref(), "lib" | "lib64") && ft.is_some_and(|t| t.is_dir()) {
             isolate_venv_lib(&from, &to, &repo_raw, &repo_abs, &sandbox_abs);
         } else {
-            let _ = std::os::unix::fs::symlink(&from, &to);
+            ensure_unix_symlink(&from, &to);
         }
     }
 }
@@ -1333,35 +1778,295 @@ fn append_sandbox_git_excludes(sandbox: &Path) -> Result<(), String> {
     fs::create_dir_all(&info_dir).map_err(io_err)?;
     let exclude = info_dir.join("exclude");
     let mut text = fs::read_to_string(&exclude).unwrap_or_default();
-    text.push_str("\nnode_modules\n.venv\nvenv\ntarget\n");
-    fs::write(&exclude, text).map_err(io_err)
+    if !text.contains(SLOT_ORIGIN_MARKER) {
+        text.push_str("\nnode_modules\n.venv\nvenv\ntarget\n.ratchet-slot-origin\n");
+        fs::write(&exclude, text).map_err(io_err)?;
+    }
+    Ok(())
 }
 
-fn git_has_head_commit(root: &Path) -> bool {
-    Command::new("git")
+fn git_head_oid(root: &Path) -> Option<String> {
+    let out = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
-        .is_ok_and(|out| out.status.success())
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
-fn clone_sandbox_git(root: &Path, sandbox: &Path) -> Result<(), String> {
-    let root_str = root.to_string_lossy();
-    let sandbox_str = sandbox.to_string_lossy();
-    let clone_args = [
-        "clone",
-        "--quiet",
-        "--shared",
-        "--no-hardlinks",
-        &root_str,
-        &sandbox_str,
-    ];
-    run_sandbox_git(root, &clone_args)?;
-    append_sandbox_git_excludes(sandbox)?;
+fn hash_root_tree_meta(root: &Path, dir: &Path, buf: &mut Vec<u8>) {
+    let mut items: Vec<(PathBuf, fs::Metadata)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            fs::symlink_metadata(&p).ok().map(|m| (p, m))
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, meta) in items {
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if should_skip_sandbox_entry(&rel, &name) {
+            continue;
+        }
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            buf.extend_from_slice(b"D:");
+            buf.extend_from_slice(rel.as_bytes());
+            buf.push(0);
+            hash_root_tree_meta(root, &path, buf);
+        } else if ft.is_file() {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            buf.extend_from_slice(b"F:");
+            buf.extend_from_slice(rel.as_bytes());
+            buf.push(b':');
+            buf.extend_from_slice(&meta.len().to_le_bytes());
+            buf.extend_from_slice(&mtime_ns.to_le_bytes());
+        } else if ft.is_symlink() {
+            buf.extend_from_slice(b"L:");
+            buf.extend_from_slice(rel.as_bytes());
+            if let Ok(target) = fs::read_link(&path) {
+                buf.extend_from_slice(target.to_string_lossy().as_bytes());
+            }
+            buf.push(0);
+        }
+    }
+}
+
+fn compute_root_slot_stamp(root: &Path) -> String {
+    let mut buf = Vec::with_capacity(4096);
+    if let Some(oid) = git_head_oid(root) {
+        buf.extend_from_slice(b"HEAD:");
+        buf.extend_from_slice(oid.as_bytes());
+        buf.push(b'\n');
+    }
+    hash_root_tree_meta(root, root, &mut buf);
+    sha256_hex(&buf)
+}
+
+fn canonicalize_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn bite_repo_hash(root: &Path) -> String {
+    let key_path = crate::workspace::resolve_git_common_dir(root)
+        .unwrap_or_else(|| canonicalize_or_self(root));
+    let digest = sha256_hex(key_path.to_string_lossy().as_bytes());
+    digest[..16].to_owned()
+}
+
+struct BiteSlotLease {
+    path: PathBuf,
+    lock_path: Option<PathBuf>,
+    ephemeral: bool,
+}
+
+impl Drop for BiteSlotLease {
+    fn drop(&mut self) {
+        if let Some(ref lp) = self.lock_path {
+            let _ = fs::remove_file(lp);
+        }
+        if self.ephemeral {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn try_lock_slot_file(lock_path: &Path) -> bool {
+    let write_pid = |p: &Path| -> bool {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+            .and_then(|mut f| writeln!(f, "{}", std::process::id()))
+            .is_ok()
+    };
+    if write_pid(lock_path) {
+        return true;
+    }
+    if !crate::fleet::pid_file_is_alive(lock_path) {
+        let _ = fs::remove_file(lock_path);
+        return write_pid(lock_path);
+    }
+    false
+}
+
+fn prune_dead_origin_bite_slots() {
+    let temp = std::env::temp_dir();
+    for entry in fs::read_dir(&temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("ratchet-bite-slot-")
+            || Path::new(name_str.as_ref())
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        {
+            continue;
+        }
+        let slot_dir = entry.path();
+        let lock_path = temp.join(format!("{name_str}.lock"));
+        if crate::fleet::pid_file_is_alive(&lock_path) {
+            continue;
+        }
+        let origin_dead = fs::read_to_string(slot_dir.join(SLOT_ORIGIN_MARKER))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .is_some_and(|o| !o.is_empty() && !Path::new(&o).exists());
+        if origin_dead {
+            let _ = fs::remove_file(&lock_path);
+            let _ = fs::remove_dir_all(&slot_dir);
+        }
+    }
+}
+
+fn acquire_bite_slot(root: &Path, slot: usize) -> BiteSlotLease {
+    let (slot_dir, lock_path) =
+        if let Some(common_dir) = crate::workspace::resolve_git_common_dir(root) {
+            let slots_root = common_dir.join("ratchet-bite-slots");
+            let _ = fs::create_dir_all(&slots_root);
+            (
+                slots_root.join(format!("slot-{slot}")),
+                slots_root.join(format!("slot-{slot}.lock")),
+            )
+        } else {
+            let temp = std::env::temp_dir();
+            let repo_hash = bite_repo_hash(root);
+            (
+                temp.join(format!("ratchet-bite-slot-{repo_hash}-{slot}")),
+                temp.join(format!("ratchet-bite-slot-{repo_hash}-{slot}.lock")),
+            )
+        };
+    if try_lock_slot_file(&lock_path) {
+        let _ = fs::create_dir_all(&slot_dir);
+        let canon = canonicalize_or_self(root);
+        let _ = fs::write(
+            slot_dir.join(SLOT_ORIGIN_MARKER),
+            format!("{}\n", canon.display()),
+        );
+        return BiteSlotLease {
+            path: slot_dir,
+            lock_path: Some(lock_path),
+            ephemeral: false,
+        };
+    }
+    BiteSlotLease {
+        path: make_temp_sandbox(&format!("ephemeral-{slot}")),
+        lock_path: None,
+        ephemeral: true,
+    }
+}
+
+fn reset_git_bite_slot(sandbox: &Path) -> Result<(), String> {
     for args in [
-        &["config", "user.email", "bite@example.invalid"][..],
-        &["config", "user.name", "bite"],
+        &[
+            "checkout",
+            "-q",
+            "-f",
+            "-B",
+            "bite-fault",
+            "refs/ratchet/base",
+        ][..],
+        &[
+            "clean",
+            "-ffdx",
+            "-q",
+            "-e",
+            "node_modules",
+            "-e",
+            ".venv",
+            "-e",
+            "venv",
+            "-e",
+            "target",
+            "-e",
+            SLOT_ORIGIN_MARKER,
+        ],
+        &["branch", "-f", "main", "refs/ratchet/base"],
+        &[
+            "update-ref",
+            "refs/remotes/origin/main",
+            "refs/ratchet/base",
+        ],
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    ] {
+        run_sandbox_git(sandbox, args)?;
+    }
+    Ok(())
+}
+
+fn ensure_slot_git_base(
+    root: &Path,
+    common_dir: &Path,
+    sandbox: &Path,
+    head_oid: &str,
+    root_stamp: &str,
+) -> Result<(), String> {
+    let stamp_file = sandbox.join(".git/ratchet-base-stamp");
+    let has_base_ref = Command::new("git")
+        .arg("-C")
+        .arg(sandbox)
+        .args(["rev-parse", "--verify", "--quiet", "refs/ratchet/base"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_base_ref && fs::read_to_string(&stamp_file).ok().as_deref() == Some(root_stamp) {
+        return Ok(());
+    }
+    if !sandbox.join(".git/HEAD").is_file() {
+        fs::create_dir_all(sandbox).map_err(io_err)?;
+        run_sandbox_git(sandbox, &["init", "-q", "-b", "main"])?;
+        for args in [
+            &["config", "user.email", "bite@example.invalid"][..],
+            &["config", "user.name", "bite"],
+        ] {
+            run_sandbox_git(sandbox, args)?;
+        }
+    }
+    append_sandbox_git_excludes(sandbox)?;
+    let abs_common = canonicalize_or_self(common_dir);
+    let info_dir = sandbox.join(".git/objects/info");
+    fs::create_dir_all(&info_dir).map_err(io_err)?;
+    fs::write(
+        info_dir.join("alternates"),
+        format!("{}\n", abs_common.join("objects").display()),
+    )
+    .map_err(io_err)?;
+    for args in [
+        &["checkout", "-q", "-f", "-B", "bite-base", head_oid][..],
+        &[
+            "clean",
+            "-ffdx",
+            "-q",
+            "-e",
+            "node_modules",
+            "-e",
+            ".venv",
+            "-e",
+            "venv",
+            "-e",
+            "target",
+            "-e",
+            SLOT_ORIGIN_MARKER,
+        ],
     ] {
         run_sandbox_git(sandbox, args)?;
     }
@@ -1388,18 +2093,8 @@ fn clone_sandbox_git(root: &Path, sandbox: &Path) -> Result<(), String> {
             run_sandbox_git(sandbox, args)?;
         }
     }
-    for args in [
-        &["checkout", "-q", "-B", "bite-fault"][..],
-        &["branch", "-f", "main", "HEAD"],
-        &["update-ref", "refs/remotes/origin/main", "HEAD"],
-        &[
-            "symbolic-ref",
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/origin/main",
-        ],
-    ] {
-        run_sandbox_git(sandbox, args)?;
-    }
+    run_sandbox_git(sandbox, &["update-ref", "refs/ratchet/base", "HEAD"])?;
+    let _ = fs::write(&stamp_file, root_stamp);
     Ok(())
 }
 
@@ -1426,15 +2121,20 @@ fn init_sandbox_git(sandbox: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn create_bite_sandbox(root: &Path, sandbox: &Path) -> Result<(), String> {
-    if root.join(".git").exists() {
-        if git_has_head_commit(root) {
-            clone_sandbox_git(root, sandbox)?;
+fn prepare_bite_sandbox(root: &Path, sandbox: &Path, root_stamp: &str) -> Result<(), String> {
+    if let Some(dirs) = git_dirs(root) {
+        if let Some(head_oid) = git_head_oid(root) {
+            ensure_slot_git_base(root, &dirs.common_dir, sandbox, &head_oid, root_stamp)?;
+            reset_git_bite_slot(sandbox)?;
         } else {
+            let _ = fs::remove_dir_all(sandbox.join(".git"));
             copy_tree(root, sandbox)?;
             init_sandbox_git(sandbox)?;
         }
     } else {
+        if sandbox.join(".git").exists() {
+            let _ = fs::remove_dir_all(sandbox.join(".git"));
+        }
         copy_tree(root, sandbox)?;
     }
     link_sandbox_env_dirs(root, sandbox);
@@ -1496,7 +2196,7 @@ fn collect_sandbox_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         if matches!(
             name.as_str(),
-            ".git" | "node_modules" | ".venv" | "venv" | "target"
+            ".git" | "node_modules" | ".venv" | "venv" | "target" | SLOT_ORIGIN_MARKER
         ) {
             continue;
         }
@@ -1518,7 +2218,7 @@ fn protected_remove_dirs(sandbox: &Path, patterns: &[String]) -> BTreeSet<PathBu
         let prefix_len = parts
             .iter()
             .position(|part| part.contains(['*', '?', '[']))
-            .unwrap_or_else(|| parts.len().saturating_sub(1));
+            .unwrap_or(parts.len().saturating_sub(1));
         let mut cur = sandbox.to_path_buf();
         for part in &parts[..prefix_len] {
             cur.push(part);
@@ -1536,6 +2236,58 @@ fn prune_empty_parents(sandbox: &Path, file: &Path, protected: &BTreeSet<PathBuf
         }
         cur = dir.parent();
     }
+}
+
+fn unescape_json_pointer_token(token: &str) -> String {
+    token.replace("~1", "/").replace("~0", "~")
+}
+
+fn mutate_json_pointer_tokens(
+    cur: &mut JsonValue,
+    tokens: &[String],
+    pointer: &str,
+    value: JsonValue,
+) -> Result<(), String> {
+    let Some((head, tail)) = tokens.split_first() else {
+        *cur = value;
+        return Ok(());
+    };
+    match cur {
+        JsonValue::Object(entries) => {
+            let Some((_, child)) = entries.iter_mut().rev().find(|(k, _)| k == head) else {
+                return Err(format!("JSON pointer '{pointer}' missing key '{head}'"));
+            };
+            mutate_json_pointer_tokens(child, tail, pointer, value)
+        }
+        JsonValue::Array(items) => {
+            let idx = head
+                .parse::<usize>()
+                .map_err(|_| format!("JSON pointer '{pointer}' invalid array index '{head}'"))?;
+            let Some(child) = items.get_mut(idx) else {
+                return Err(format!(
+                    "JSON pointer '{pointer}' array index {idx} out of bounds"
+                ));
+            };
+            mutate_json_pointer_tokens(child, tail, pointer, value)
+        }
+        _ => Err(format!(
+            "JSON pointer '{pointer}' cannot traverse scalar at '{head}'"
+        )),
+    }
+}
+
+fn mutate_json_pointer(doc: &mut JsonValue, pointer: &str, value: JsonValue) -> Result<(), String> {
+    if pointer.is_empty() {
+        *doc = value;
+        return Ok(());
+    }
+    let Some(rest) = pointer.strip_prefix('/') else {
+        return Err(format!(
+            "invalid JSON pointer '{pointer}': must start with '/'"
+        ));
+    };
+    let tokens: Vec<String> = rest.split('/').map(unescape_json_pointer_token).collect();
+    mutate_json_pointer_tokens(doc, &tokens, pointer, value)
 }
 
 fn apply_fault(sandbox: &Path, fault: &BiteFault) -> Result<(), String> {
@@ -1558,6 +2310,27 @@ fn apply_fault(sandbox: &Path, fault: &BiteFault) -> Result<(), String> {
                     return Err(format!("replace target not found in {path}"));
                 }
                 fs::write(&target, text.replacen(old.as_str(), new, 1)).map_err(io_err)?;
+            }
+            Ok(())
+        }
+        BiteFault::RegexReplace(swaps) => {
+            for (path, pattern, replacement) in swaps {
+                let target = sandbox.join(path);
+                let text = fs::read_to_string(&target).map_err(io_err)?;
+                let updated = mini_regex_replace_first(&text, pattern, replacement)
+                    .map_err(|e| format!("{path}: {e}"))?;
+                fs::write(&target, updated).map_err(io_err)?;
+            }
+            Ok(())
+        }
+        BiteFault::JsonPointer(edits) => {
+            for (path, pointer, value) in edits {
+                let target = sandbox.join(path);
+                let text = fs::read_to_string(&target).map_err(io_err)?;
+                let mut doc = parse_json(&text).map_err(|e| format!("{path}: {e}"))?;
+                mutate_json_pointer(&mut doc, pointer, value.clone())
+                    .map_err(|e| format!("{path}: {e}"))?;
+                fs::write(&target, format!("{}\n", doc.to_json())).map_err(io_err)?;
             }
             Ok(())
         }
@@ -1790,19 +2563,29 @@ fn collect_changed_paths(root: &Path, executor: &dyn CommandExecutor) -> Vec<Str
     paths
 }
 
-fn is_gate_meta_path(path: &str) -> bool {
-    path == CONFIG_FILENAME
-        || path == "quality/bites.toml"
-        || path.starts_with("quality/bites/")
-        || path == "docs/process/binding.md"
-        || path == "justfile"
-        || path.starts_with(".github/workflows/")
+fn is_bite_manifest_path(path: &str) -> bool {
+    let norm = path.trim_start_matches("./");
+    norm == "quality/bites.toml"
+        || (norm.starts_with("quality/bites.d/")
+            && Path::new(norm).extension().is_some_and(|ext| ext == "toml"))
+}
+
+fn is_non_manifest_gate_meta_path(path: &str) -> bool {
+    let norm = path.trim_start_matches("./");
+    norm == CONFIG_FILENAME
+        || norm.starts_with("quality/bites/")
+        || norm == "docs/process/binding.md"
+        || norm == "justfile"
+        || norm.starts_with(".github/workflows/")
 }
 
 fn bite_target_paths(fault: &BiteFault) -> Vec<&str> {
     match fault {
         BiteFault::Write { path, .. } => vec![path.as_str()],
-        BiteFault::Replace(swaps) => swaps.iter().map(|(p, _, _)| p.as_str()).collect(),
+        BiteFault::Replace(swaps) | BiteFault::RegexReplace(swaps) => {
+            swaps.iter().map(|(p, _, _)| p.as_str()).collect()
+        }
+        BiteFault::JsonPointer(edits) => edits.iter().map(|(p, _, _)| p.as_str()).collect(),
         BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
         BiteFault::Patch(patch) => vec![patch.as_str()],
     }
@@ -1834,22 +2617,83 @@ fn bite_matches_changed_path(bite: &BiteSpec, gate: Option<&GateConfig>, changed
             .any(|arg| arg_matches_changed_path(arg, norm))
 }
 
-fn filter_changed_bites(
+fn load_base_bites_from_git(root: &Path) -> Option<Vec<BiteSpec>> {
+    git_dirs(root)?;
+    let base_sha = crate::ci_ops::base_commit(root, None)?;
+    let mut cfg = BitesConfig::default();
+    let mut base_sources: Vec<String> = Vec::new();
+    if mr_git_show(root, &base_sha, "quality/bites.toml").is_some() {
+        base_sources.push(String::from("quality/bites.toml"));
+    }
+    let listed = mr_git(
+        root,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &base_sha,
+            "--",
+            "quality/bites.d",
+        ],
+    )
+    .unwrap_or_default();
+    let mut frags: Vec<&str> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && Path::new(p).extension().is_some_and(|ext| ext == "toml"))
+        .collect();
+    frags.sort_unstable();
+    base_sources.extend(frags.into_iter().map(str::to_owned));
+    for rel in &base_sources {
+        let raw = mr_git_show(root, &base_sha, rel)?;
+        parse_bites_manifest_text(rel, &raw, &mut cfg).ok()?;
+    }
+    Some(cfg.bites)
+}
+
+fn partition_changed_bites(
     config: &RatchetConfig,
     bites: Vec<BiteSpec>,
     root: &Path,
     executor: &dyn CommandExecutor,
-) -> Vec<BiteSpec> {
+) -> (Vec<BiteSpec>, Vec<BiteSpec>) {
     let changed_paths = collect_changed_paths(root, executor);
     if changed_paths.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    if changed_paths.iter().any(|p| is_gate_meta_path(p)) {
-        return bites;
+    if changed_paths
+        .iter()
+        .any(|p| is_non_manifest_gate_meta_path(p))
+    {
+        return (bites, Vec::new());
     }
     let gate_map: BTreeMap<&str, &GateConfig> =
         config.gates.iter().map(|g| (g.name.as_str(), g)).collect();
-    bites
+    if changed_paths.iter().any(|p| is_bite_manifest_path(p)) {
+        let Some(base_bites) = load_base_bites_from_git(root) else {
+            return (bites, Vec::new());
+        };
+        let non_manifest_paths: Vec<&String> = changed_paths
+            .iter()
+            .filter(|p| !is_bite_manifest_path(p))
+            .collect();
+        let mut full_run = Vec::new();
+        let mut plantable_only = Vec::new();
+        for bite in bites {
+            let gate = gate_map.get(bite.gate.as_str()).copied();
+            let modified_in_manifest = !base_bites.contains(&bite);
+            let matched_code = non_manifest_paths
+                .iter()
+                .any(|p| bite_matches_changed_path(&bite, gate, p));
+            if modified_in_manifest || matched_code {
+                full_run.push(bite);
+            } else {
+                plantable_only.push(bite);
+            }
+        }
+        return (full_run, plantable_only);
+    }
+    let full_run = bites
         .into_iter()
         .filter(|bite| {
             let gate = gate_map.get(bite.gate.as_str()).copied();
@@ -1857,7 +2701,18 @@ fn filter_changed_bites(
                 .iter()
                 .any(|path| bite_matches_changed_path(bite, gate, path))
         })
-        .collect()
+        .collect();
+    (full_run, Vec::new())
+}
+
+#[cfg(test)]
+fn filter_changed_bites(
+    config: &RatchetConfig,
+    bites: Vec<BiteSpec>,
+    root: &Path,
+    executor: &dyn CommandExecutor,
+) -> Vec<BiteSpec> {
+    partition_changed_bites(config, bites, root, executor).0
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -1884,7 +2739,95 @@ struct BiteRunRecord {
     idx: usize,
     outcome: BiteOutcome,
     dur_ms: u64,
+    cpu_secs: f64,
     exit_code: i32,
+    silent_if_passed: bool,
+}
+
+fn run_plantable_bite_in_slot(
+    bite: &BiteSpec,
+    root: &Path,
+    sandbox: &Path,
+    root_stamp: &str,
+) -> (BiteOutcome, u64, f64, i32) {
+    let prep = prepare_bite_sandbox(root, sandbox, root_stamp)
+        .and_then(|()| plant_bite_fault(sandbox, bite));
+    match prep {
+        Ok(()) => (
+            BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed: true,
+                detail: String::from("plantable"),
+            },
+            0,
+            0.0,
+            0,
+        ),
+        Err(err) => (
+            BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed: false,
+                detail: err,
+            },
+            0,
+            0.0,
+            1,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gate_bite_in_slot(
+    bite: &BiteSpec,
+    gate: &GateConfig,
+    setup: &[String],
+    root: &Path,
+    sandbox: &Path,
+    root_stamp: &str,
+    cargo_target: &Path,
+    ensure_target_dir: bool,
+    executor: &dyn CommandExecutor,
+) -> (BiteOutcome, u64, f64, i32) {
+    if ensure_target_dir {
+        let _ = fs::create_dir_all(cargo_target);
+    }
+    let prep = prepare_bite_sandbox(root, sandbox, root_stamp)
+        .and_then(|()| run_bite_setup(cargo_target, sandbox, setup, executor))
+        .and_then(|()| plant_bite_fault(sandbox, bite));
+    if let Err(err) = prep {
+        return (
+            BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed: false,
+                detail: err,
+            },
+            0,
+            0.0,
+            1,
+        );
+    }
+    let bite_cmd = build_bite_shell_command(cargo_target, &gate.command, &bite.args);
+    let (res, cpu_secs) = measure_child_cpu(|| executor.run_shell(&bite_cmd, sandbox));
+    let combined = format!("{}\n{}", res.stdout, res.stderr);
+    let (passed, detail) = evaluate_bite_output(bite, res.exit_code, &combined);
+    (
+        BiteOutcome {
+            gate: bite.gate.clone(),
+            name: bite.name.clone(),
+            fault_kind: String::from(bite.fault.kind()),
+            passed,
+            detail,
+        },
+        res.duration_ms,
+        cpu_secs,
+        res.exit_code,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1895,74 +2838,45 @@ fn execute_single_bite(
     gate: Option<&GateConfig>,
     setup: &[String],
     root: &Path,
+    root_stamp: &str,
     check_plantable: bool,
+    strict_expect: bool,
+    silent_if_passed: bool,
     executor: &dyn CommandExecutor,
 ) -> BiteRunRecord {
-    let sandbox = make_temp_sandbox(&format!("{idx}"));
-    let (cargo_target, persistent_target) = resolve_bite_cargo_target(root, &sandbox, slot);
-    let (outcome, dur_ms, exit_code) = if check_plantable {
-        let prep =
-            create_bite_sandbox(root, &sandbox).and_then(|()| plant_bite_fault(&sandbox, bite));
-        match prep {
-            Ok(()) => (
-                BiteOutcome {
-                    gate: bite.gate.clone(),
-                    name: bite.name.clone(),
-                    fault_kind: String::from(bite.fault.kind()),
-                    passed: true,
-                    detail: String::from("plantable"),
-                },
-                0,
-                0,
-            ),
-            Err(err) => (
-                BiteOutcome {
-                    gate: bite.gate.clone(),
-                    name: bite.name.clone(),
-                    fault_kind: String::from(bite.fault.kind()),
-                    passed: false,
-                    detail: err,
-                },
-                0,
-                1,
-            ),
-        }
+    if strict_expect && let Some(violation) = bite_expect_hygiene_violation(bite) {
+        return BiteRunRecord {
+            idx,
+            outcome: BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed: false,
+                detail: violation,
+            },
+            dur_ms: 0,
+            cpu_secs: 0.0,
+            exit_code: 1,
+            silent_if_passed: false,
+        };
+    }
+    let lease = acquire_bite_slot(root, slot);
+    let sandbox = &lease.path;
+    let (cargo_target, persistent_target) = resolve_bite_cargo_target(root, sandbox, slot);
+    let (outcome, dur_ms, cpu_secs, exit_code) = if check_plantable {
+        run_plantable_bite_in_slot(bite, root, sandbox, root_stamp)
     } else if let Some(gate) = gate {
-        if persistent_target {
-            let _ = fs::create_dir_all(&cargo_target);
-        }
-        let prep = create_bite_sandbox(root, &sandbox)
-            .and_then(|()| run_bite_setup(&cargo_target, &sandbox, setup, executor))
-            .and_then(|()| plant_bite_fault(&sandbox, bite));
-        if let Err(err) = prep {
-            (
-                BiteOutcome {
-                    gate: bite.gate.clone(),
-                    name: bite.name.clone(),
-                    fault_kind: String::from(bite.fault.kind()),
-                    passed: false,
-                    detail: err,
-                },
-                0,
-                1,
-            )
-        } else {
-            let bite_cmd = build_bite_shell_command(&cargo_target, &gate.command, &bite.args);
-            let res = executor.run_shell(&bite_cmd, &sandbox);
-            let combined = format!("{}\n{}", res.stdout, res.stderr);
-            let (passed, detail) = evaluate_bite_output(bite, res.exit_code, &combined);
-            (
-                BiteOutcome {
-                    gate: bite.gate.clone(),
-                    name: bite.name.clone(),
-                    fault_kind: String::from(bite.fault.kind()),
-                    passed,
-                    detail,
-                },
-                res.duration_ms,
-                res.exit_code,
-            )
-        }
+        run_gate_bite_in_slot(
+            bite,
+            gate,
+            setup,
+            root,
+            sandbox,
+            root_stamp,
+            &cargo_target,
+            persistent_target || !lease.ephemeral,
+            executor,
+        )
     } else {
         (
             BiteOutcome {
@@ -1973,22 +2887,25 @@ fn execute_single_bite(
                 detail: format!("gate '{}' not found in ratchet.toml", bite.gate),
             },
             0,
+            0.0,
             1,
         )
     };
-    if !check_plantable && persistent_target {
-        scrub_cargo_target_artifacts(&cargo_target, &bite.fault);
+    if !check_plantable && (persistent_target || cargo_target.is_dir()) {
+        scrub_cargo_target_artifacts_in_sandbox(&cargo_target, Some(sandbox), &bite.fault);
     }
-    let _ = fs::remove_dir_all(&sandbox);
+    drop(lease);
     BiteRunRecord {
         idx,
         outcome,
         dur_ms,
+        cpu_secs,
         exit_code,
+        silent_if_passed,
     }
 }
 
-type IndexedBites<'a> = Vec<(usize, &'a BiteSpec)>;
+type IndexedBites<'a> = Vec<(usize, &'a BiteSpec, bool, bool)>;
 
 #[allow(
     clippy::missing_errors_doc,
@@ -2001,7 +2918,9 @@ pub fn run_bites_with_options(
     opts: &BiteOptions,
     executor: &dyn CommandExecutor,
 ) -> Result<BiteReport, String> {
+    prune_dead_origin_bite_slots();
     let bites_cfg = load_bites_config(root)?;
+    let strict_expect = config_forbids_generic_expect(root, config, &bites_cfg);
     let setup = bites_cfg.setup;
     let bites = bites_cfg.bites;
     let pr_gates: BTreeSet<&str> = config
@@ -2016,8 +2935,11 @@ pub fn run_bites_with_options(
         .filter(|b| opts.gates.is_empty() || opts.gates.iter().any(|g| g == &b.gate))
         .filter(|b| !scope_to_pr_tiers || pr_gates.contains(b.gate.as_str()))
         .collect();
+    let mut unchanged_plantable = Vec::new();
     if opts.changed {
-        filtered = filter_changed_bites(config, filtered, root, executor);
+        let (full, plant_only) = partition_changed_bites(config, filtered, root, executor);
+        filtered = full;
+        unchanged_plantable = plant_only;
     }
     if let Some((index, total)) = opts.shard {
         let weights = opts
@@ -2031,6 +2953,7 @@ pub fn run_bites_with_options(
             .enumerate()
             .filter_map(|(i, b)| (assigned[i] == index).then_some(b))
             .collect();
+        unchanged_plantable.clear();
     }
     if opts.list_only {
         let outcomes = filtered
@@ -2048,6 +2971,7 @@ pub fn run_bites_with_options(
             outcomes,
         });
     }
+    let root_stamp = compute_root_slot_stamp(root);
     let gate_map: BTreeMap<&str, &GateConfig> =
         config.gates.iter().map(|g| (g.name.as_str(), g)).collect();
     let workers = if executor.supports_parallel() {
@@ -2057,13 +2981,24 @@ pub fn run_bites_with_options(
     } else {
         1
     };
-    let (parallel_items, alone_items): (IndexedBites<'_>, IndexedBites<'_>) =
-        filtered.iter().enumerate().partition(|(_, b)| !b.alone);
-    let mut records = Vec::with_capacity(filtered.len());
+    let mut scheduled: IndexedBites<'_> =
+        Vec::with_capacity(filtered.len() + unchanged_plantable.len());
+    for (idx, bite) in filtered.iter().enumerate() {
+        scheduled.push((idx, bite, opts.check_plantable, false));
+    }
+    let base_idx = filtered.len();
+    for (offset, bite) in unchanged_plantable.iter().enumerate() {
+        scheduled.push((base_idx + offset, bite, true, true));
+    }
+    let (parallel_items, alone_items): (IndexedBites<'_>, IndexedBites<'_>) = scheduled
+        .into_iter()
+        .partition(|&(_, b, plant_only, _)| !b.alone || plant_only);
+    let mut records = Vec::with_capacity(parallel_items.len() + alone_items.len());
     if workers > 1 && parallel_items.len() > 1 {
         let next_idx = AtomicUsize::new(0);
         let pool_size = workers.min(parallel_items.len());
         let (tx, rx) = mpsc::channel();
+        let stamp_ref = root_stamp.as_str();
         std::thread::scope(|s| {
             for slot in 0..pool_size {
                 let tx_w = tx.clone();
@@ -2075,7 +3010,7 @@ pub fn run_bites_with_options(
                     let sys = SystemExecutor;
                     loop {
                         let pos = next_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(idx, bite)) = items_ref.get(pos) else {
+                        let Some(&(idx, bite, plant_mode, silent_pass)) = items_ref.get(pos) else {
                             break;
                         };
                         let gate = gate_map_ref.get(bite.gate.as_str()).copied();
@@ -2086,7 +3021,10 @@ pub fn run_bites_with_options(
                             gate,
                             setup_ref,
                             root,
-                            opts.check_plantable,
+                            stamp_ref,
+                            plant_mode,
+                            strict_expect,
+                            silent_pass,
                             &sys,
                         );
                         let _ = tx_w.send(rec);
@@ -2099,7 +3037,7 @@ pub fn run_bites_with_options(
             }
         });
     } else {
-        for &(idx, bite) in &parallel_items {
+        for &(idx, bite, plant_mode, silent_pass) in &parallel_items {
             let gate = gate_map.get(bite.gate.as_str()).copied();
             records.push(execute_single_bite(
                 idx,
@@ -2108,12 +3046,15 @@ pub fn run_bites_with_options(
                 gate,
                 &setup,
                 root,
-                opts.check_plantable,
+                &root_stamp,
+                plant_mode,
+                strict_expect,
+                silent_pass,
                 executor,
             ));
         }
     }
-    for &(idx, bite) in &alone_items {
+    for &(idx, bite, plant_mode, silent_pass) in &alone_items {
         let gate = gate_map.get(bite.gate.as_str()).copied();
         records.push(execute_single_bite(
             idx,
@@ -2122,7 +3063,10 @@ pub fn run_bites_with_options(
             gate,
             &setup,
             root,
-            opts.check_plantable,
+            &root_stamp,
+            plant_mode,
+            strict_expect,
+            silent_pass,
             executor,
         ));
     }
@@ -2130,6 +3074,9 @@ pub fn run_bites_with_options(
     let mut outcomes = Vec::with_capacity(records.len());
     let mut all_passed = true;
     for rec in records {
+        if rec.silent_if_passed && rec.outcome.passed {
+            continue;
+        }
         if let Some(timing_path) = opts.timing.as_deref() {
             let mut fields = vec![
                 (String::from("kind"), JsonValue::Str(String::from("fault"))),
@@ -2148,6 +3095,10 @@ pub fn run_bites_with_options(
                 (
                     String::from("seconds"),
                     JsonValue::Float(format!("{:.3}", (rec.dur_ms as f64) / 1000.0)),
+                ),
+                (
+                    String::from("cpu"),
+                    JsonValue::Float(format!("{:.3}", rec.cpu_secs)),
                 ),
                 (
                     String::from("status"),
@@ -2470,9 +3421,49 @@ pub struct MergeReadyOptions {
     pub report_path: Option<PathBuf>,
 }
 
+fn strip_ratchet_toml_bite_section(text: &str) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut in_bite = false;
+    let mut forbid_generic = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_bite = trimmed == "[bite]";
+            if in_bite {
+                continue;
+            }
+        }
+        if in_bite {
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == "forbid_generic_expect"
+                && v.split('#').next().map(str::trim) == Some("true")
+            {
+                forbid_generic = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    (out, forbid_generic)
+}
+
+fn load_ratchet_config_with_bite_flag(
+    path: &Path,
+) -> Result<(RatchetConfig, bool), crate::config::ConfigError> {
+    let text = fs::read_to_string(path)
+        .map_err(|err| crate::config::ConfigError::Io(format!("{}: {err}", path.display())))?;
+    let (cleaned, forbid_from_bite_tbl) = strip_ratchet_toml_bite_section(&text);
+    let mut cfg = RatchetConfig::parse(&cleaned)?;
+    if forbid_from_bite_tbl {
+        cfg.opt_ins
+            .insert(String::from("forbid_generic_expect"), true);
+    }
+    Ok((cfg, forbid_from_bite_tbl))
+}
+
 #[must_use]
 pub fn load_config_or_manifest(root: &Path) -> Option<RatchetConfig> {
-    if let Ok(cfg) = RatchetConfig::load(&root.join(CONFIG_FILENAME)) {
+    if let Ok((cfg, _)) = load_ratchet_config_with_bite_flag(&root.join(CONFIG_FILENAME)) {
         return Some(cfg);
     }
     let manifest_path = root.join("guards/manifest.toml");
@@ -3634,6 +4625,73 @@ fn evaluate_merge_ready_real_git(
     );
 }
 
+fn normalize_branch_ref(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("refs/remotes/origin/")
+        .or_else(|| trimmed.strip_prefix("refs/heads/"))
+        .or_else(|| trimmed.strip_prefix("origin/"))
+        .unwrap_or(trimmed)
+}
+
+fn is_default_base_ref(root: &Path, candidate: &str) -> bool {
+    let branch = normalize_branch_ref(candidate);
+    if matches!(branch, "main" | "master" | "trunk") {
+        return true;
+    }
+    if git_dirs(root).is_some()
+        && let Some(sym) = mr_git(
+            root,
+            &[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ],
+        )
+    {
+        let origin_default = normalize_branch_ref(&sym);
+        if !origin_default.is_empty() && branch == origin_default {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_non_default_base_reasons(
+    root: &Path,
+    base: &str,
+    target: Option<&str>,
+    gh_event: Option<&str>,
+    gh_base_ref: Option<&str>,
+    reasons: &mut Vec<String>,
+) {
+    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty())
+        && !is_default_base_ref(root, t)
+    {
+        reasons.push(format!(
+            "non-default-base: pull request targets stacked branch '{t}'; retarget to default branch before merging"
+        ));
+    }
+    let trimmed_base = base.trim();
+    if !trimmed_base.is_empty()
+        && !crate::ci_ops::is_hex_commit(trimmed_base)
+        && !is_default_base_ref(root, trimmed_base)
+    {
+        reasons.push(format!(
+            "non-default-base: merge-ready evaluated against stacked base '{trimmed_base}'; verify against default branch before merging"
+        ));
+    }
+    if gh_event == Some("pull_request")
+        && let Some(gh_b) = gh_base_ref.map(str::trim).filter(|s| !s.is_empty())
+        && !is_default_base_ref(root, gh_b)
+    {
+        reasons.push(format!(
+            "non-default-base: GITHUB_BASE_REF targets stacked branch '{gh_b}'; retarget to default branch before merging"
+        ));
+    }
+}
+
 #[must_use]
 pub fn evaluate_merge_ready_with_options(
     config: &RatchetConfig,
@@ -3651,6 +4709,16 @@ pub fn evaluate_merge_ready_with_options(
     if config.gates.is_empty() {
         reasons.push(String::from("no gates defined in ratchet.toml"));
     }
+    let gh_event = std::env::var("GITHUB_EVENT_NAME").ok();
+    let gh_base_ref = std::env::var("GITHUB_BASE_REF").ok();
+    check_non_default_base_reasons(
+        root,
+        base,
+        opts.target.as_deref(),
+        gh_event.as_deref(),
+        gh_base_ref.as_deref(),
+        &mut reasons,
+    );
     if git_dirs(root).is_some() {
         evaluate_merge_ready_real_git(config, root, base, head, &mut touched_guards, &mut reasons);
     } else {
@@ -3943,7 +5011,10 @@ fn is_builtin_plugin_gate(gate: &GateConfig) -> bool {
 fn bite_mutated_paths(fault: &BiteFault) -> Vec<&str> {
     match fault {
         BiteFault::Write { path, .. } => vec![path.as_str()],
-        BiteFault::Replace(swaps) => swaps.iter().map(|(p, _, _)| p.as_str()).collect(),
+        BiteFault::Replace(swaps) | BiteFault::RegexReplace(swaps) => {
+            swaps.iter().map(|(p, _, _)| p.as_str()).collect()
+        }
+        BiteFault::JsonPointer(edits) => edits.iter().map(|(p, _, _)| p.as_str()).collect(),
         BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
         BiteFault::Patch(_) => Vec::new(),
     }
@@ -3956,13 +5027,60 @@ fn is_adopt_scaffold_bite(bite: &BiteSpec) -> bool {
     )
 }
 
+fn is_generic_expect_phrase(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.is_empty() || matches!(lower.as_str(), "fail" | "failed" | "error" | "exit code 1")
+}
+
+fn bite_expect_hygiene_violation(bite: &BiteSpec) -> Option<String> {
+    if is_adopt_scaffold_bite(bite) {
+        return None;
+    }
+    if bite.expect.is_empty() {
+        return Some(format!(
+            "bite '{}/{}' has empty expect; specify a concrete diagnostic phrase (>= 6 chars)",
+            bite.gate, bite.name
+        ));
+    }
+    for exp in &bite.expect {
+        let trimmed = exp.trim();
+        if is_generic_expect_phrase(trimmed) {
+            return Some(format!(
+                "bite '{}/{}' uses generic expect = {trimmed:?}; specify a concrete diagnostic phrase (>= 6 chars)",
+                bite.gate, bite.name
+            ));
+        }
+        if trimmed.chars().count() < 6 {
+            return Some(format!(
+                "bite '{}/{}' uses short expect = {trimmed:?} (< 6 chars); specify a concrete diagnostic phrase",
+                bite.gate, bite.name
+            ));
+        }
+    }
+    None
+}
+
+fn config_forbids_generic_expect(
+    root: &Path,
+    cfg: &RatchetConfig,
+    bites_cfg: &BitesConfig,
+) -> bool {
+    if bites_cfg.forbid_generic_expect || cfg.opt_ins.get("forbid_generic_expect") == Some(&true) {
+        return true;
+    }
+    fs::read_to_string(root.join(CONFIG_FILENAME))
+        .is_ok_and(|raw| strip_ratchet_toml_bite_section(&raw).1)
+}
+
 fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding>) {
-    let Ok(bites) = load_bites(root) else {
+    let Ok(bites_cfg) = load_bites_config(root) else {
         return;
     };
+    let bites = &bites_cfg.bites;
     if bites.is_empty() {
         return;
     }
+    let strict_expect = config_forbids_generic_expect(root, cfg, &bites_cfg);
     let bit_gates: BTreeSet<&str> = bites.iter().map(|b| b.gate.as_str()).collect();
     for gate in &cfg.gates {
         if matches!(gate.tier.as_str(), "0" | "1")
@@ -3975,7 +5093,7 @@ fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding
             });
         }
     }
-    for bite in &bites {
+    for bite in bites {
         if !TEST_OR_TOOL_DOMAIN_GATES.contains(&bite.gate.as_str()) {
             let paths = bite_mutated_paths(&bite.fault);
             if !paths.is_empty()
@@ -3992,16 +5110,11 @@ fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding
                 });
             }
         }
-        if !is_adopt_scaffold_bite(bite)
-            && !bite.expect.is_empty()
-            && bite.expect.iter().all(|e| e.trim() == "FAIL")
-        {
+        if let Some(msg) = bite_expect_hygiene_violation(bite) {
+            let severity = if strict_expect { "error" } else { "warn" };
             findings.push(AuditFinding {
-                severity: String::from("warn"),
-                message: format!(
-                    "bite '{}/{}' uses generic expect = \"FAIL\"; specify a concrete diagnostic phrase",
-                    bite.gate, bite.name
-                ),
+                severity: String::from(severity),
+                message: msg,
             });
         }
     }
@@ -4011,8 +5124,8 @@ fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding
 pub fn run_audit(root: &Path) -> AuditReport {
     let mut findings = Vec::new();
     let cfg_path = root.join(CONFIG_FILENAME);
-    let cfg = match RatchetConfig::load(&cfg_path) {
-        Ok(c) => c,
+    let (cfg, _) = match load_ratchet_config_with_bite_flag(&cfg_path) {
+        Ok(loaded) => loaded,
         Err(err) => {
             findings.push(AuditFinding {
                 severity: String::from("error"),
@@ -8407,6 +9520,560 @@ paths = ["src/**"]
         assert!(!dead_pid.exists());
         assert!(live_lock.is_file());
         assert!(ignored_log.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_faults_and_bites_d_execute_end_to_end() {
+        let dir = temp_dir("r3-structured-faults");
+        let _ = fs::create_dir_all(dir.join("quality/bites.d"));
+        let _ = fs::create_dir_all(dir.join("contracts"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(
+            dir.join("contracts/openapi.v1.json"),
+            "{\"info\":{\"version\":\"29.0.0-draft\"},\"paths\":{\"/a~b\":{\"get\":true}},\"items\":[10,20]}\n",
+        );
+        let _ = fs::write(
+            dir.join("src/version.rs"),
+            "pub const VERSION: &str = \"1.2.3\";\npub const CODE: u32 = 42;\n",
+        );
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "forbid_generic_expect = true\n",
+                "[[bite]]\ngate = \"api\"\nname = \"openapi-ver\"\n",
+                "expect = [\"\\\"version\\\":\\\"0.0.0-bad\\\"\"]\n",
+                "json_pointer = { path = \"contracts/openapi.v1.json\", pointer = \"/info/version\", value = \"0.0.0-bad\" }\n",
+            ),
+        );
+        let _ = fs::write(
+            dir.join("quality/bites.d/10-extra.toml"),
+            concat!(
+                "[[bite]]\ngate = \"api\"\nname = \"openapi-multi\"\n",
+                "expect = [\"\\\"items\\\":[10,99]\"]\n",
+                "json_pointer = [\n",
+                "  { path = \"contracts/openapi.v1.json\", pointer = \"/paths/~1a~0b/get\", value = false },\n",
+                "  { path = \"contracts/openapi.v1.json\", pointer = \"/items/1\", value = 99 },\n",
+                "]\n\n",
+                "[[bite]]\ngate = \"lint\"\nname = \"rx-swap\"\n",
+                "expect = [\"CODE: u32 = 0;\"]\n",
+                "regex_replace = { path = \"src/version.rs\", pattern = \"^pub\\\\s+const\\\\s+CODE:\\\\s+[a-z0-9_]+\\\\s*=\\\\s*\\\\d+;$\", replacement = \"pub const CODE: u32 = 0;\" }\n",
+            ),
+        );
+        let _ = fs::write(dir.join("quality/bites.d/ignored.txt"), "skip\n");
+
+        let bites_cfg = super::load_bites_config(&dir).unwrap_or_default();
+        assert!(bites_cfg.forbid_generic_expect);
+        assert_eq!(bites_cfg.bites.len(), 3);
+        assert_eq!(bites_cfg.bites[0].fault.kind(), "json_pointer");
+        assert_eq!(bites_cfg.bites[2].fault.kind(), "regex_replace");
+        assert_eq!(
+            super::bite_target_paths(&bites_cfg.bites[0].fault),
+            vec!["contracts/openapi.v1.json"]
+        );
+        assert_eq!(
+            super::bite_mutated_paths(&bites_cfg.bites[0].fault),
+            vec!["contracts/openapi.v1.json"]
+        );
+        assert_eq!(
+            super::bite_mutated_paths(&bites_cfg.bites[2].fault),
+            vec!["src/version.rs"]
+        );
+        assert_eq!(
+            super::fault_scrub_scope(&bites_cfg.bites[0].fault).0,
+            vec![String::from("contracts/openapi.v1.json")]
+        );
+        assert_eq!(
+            super::fault_scrub_scope(&bites_cfg.bites[2].fault).0,
+            vec![String::from("src/version.rs")]
+        );
+
+        let rcfg = RatchetConfig::parse(concat!(
+            "[project]\nname = \"demo\"\nschema_version = 1\n",
+            "[[gate]]\nname = \"api\"\ntier = \"0\"\ncommand = \"cat contracts/openapi.v1.json && exit 1\"\n",
+            "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"cat src/version.rs && exit 1\"\n",
+        ))
+        .unwrap_or_default();
+        let timing_out = dir.join("bite-timing.jsonl");
+        let rep = run_bites_with_options(
+            &rcfg,
+            &dir,
+            &BiteOptions {
+                jobs: Some(1),
+                timing: Some(timing_out.clone()),
+                ..BiteOptions::default()
+            },
+            &SystemExecutor,
+        );
+        assert!(rep.as_ref().is_ok_and(|r| r.passed), "{rep:?}");
+        let timing_rows = super::read_jsonl(&timing_out);
+        assert_eq!(timing_rows.len(), 3);
+        assert!(timing_rows.iter().all(|r| r.get("cpu").is_some()));
+        let _ = fs::remove_dir_all(&dir);
+        super::prune_dead_origin_bite_slots();
+    }
+
+    #[test]
+    fn json_pointer_and_mini_regex_error_and_edge_cases_covered() {
+        let all_toml = super::parse_toml(
+            "s = \"a\"\ni = 3\nf = 1.5\nb = true\na = [1, \"x\"]\n[t]\nk = \"v\"\n",
+        )
+        .unwrap_or_default();
+        let converted = super::toml_to_json_value(&super::TomlValue::Table(all_toml));
+        assert!(converted.to_json().contains("\"f\":1.5"));
+
+        let mut doc = super::parse_json("{\"a\":[1]}").unwrap_or(super::JsonValue::Null);
+        for bad_ptr in ["no-slash", "/missing", "/a/bad", "/a/9", "/a/0/deep"] {
+            assert!(
+                super::mutate_json_pointer(&mut doc, bad_ptr, super::JsonValue::Bool(true))
+                    .is_err()
+            );
+        }
+        assert!(super::mutate_json_pointer(&mut doc, "", super::JsonValue::Bool(true)).is_ok());
+        assert_eq!(doc, super::JsonValue::Bool(true));
+
+        for bad_rx in ["", "[", "[]", "[\\", "foo\\"] {
+            assert!(super::compile_mini_regex(bad_rx).is_none());
+        }
+        assert!(super::mini_regex_replace_first("abc", "[", "x").is_err());
+        assert!(super::mini_regex_replace_first("abc", "^z+$", "x").is_err());
+        assert!(super::mini_regex_replace_first("abc", "^ab$", "x").is_err());
+        assert!(super::mini_regex_replace_first("a\tb\nc", "\\w\\t[^0-9].+", "OK").is_err());
+        assert_eq!(
+            super::mini_regex_replace_first("a\tbXc\nd", "\\w\\t[^0-9].+", "OK").ok(),
+            Some(String::from("OK\nd"))
+        );
+        assert_eq!(
+            super::mini_regex_replace_first("foo-123", "[\\-a-z]+\\d*\\n?", "X").ok(),
+            Some(String::from("X"))
+        );
+        assert_eq!(
+            super::mini_regex_replace_first("end$", "end\\$$", "done").ok(),
+            Some(String::from("done"))
+        );
+
+        for bad_manifest in [
+            "[[bite]]\ngate = \"g\"\nname = \"b\"\nreplace = \"bad\"\n",
+            "[[bite]]\ngate = \"g\"\nname = \"b\"\nreplace = [1]\n",
+            "[[bite]]\ngate = \"g\"\nname = \"b\"\nregex_replace = { path = \"a\", pattern = \"\", replacement = \"x\" }\n",
+            "[[bite]]\ngate = \"g\"\nname = \"b\"\njson_pointer = { path = \"a\", pointer = \"bad\", value = 1 }\n",
+        ] {
+            let parsed = super::parse_toml(bad_manifest).unwrap_or_default();
+            let tbl = parsed
+                .get("bite")
+                .and_then(super::TomlValue::as_array)
+                .and_then(|a| a.first())
+                .and_then(super::TomlValue::as_table)
+                .cloned()
+                .unwrap_or_default();
+            assert!(super::parse_bite_fault(&tbl).is_none(), "{bad_manifest}");
+        }
+
+        let sb_err = temp_dir("r3-apply-fault-err");
+        let _ = fs::write(sb_err.join("bad.json"), "{not-json");
+        assert!(
+            super::apply_fault(
+                &sb_err,
+                &BiteFault::JsonPointer(vec![(
+                    String::from("bad.json"),
+                    String::from("/a"),
+                    super::JsonValue::Bool(true),
+                )]),
+            )
+            .is_err()
+        );
+        let _ = fs::write(sb_err.join("ok.json"), "{\"a\":1}\n");
+        assert!(
+            super::apply_fault(
+                &sb_err,
+                &BiteFault::JsonPointer(vec![(
+                    String::from("ok.json"),
+                    String::from("/missing/nested"),
+                    super::JsonValue::Bool(true),
+                )]),
+            )
+            .is_err()
+        );
+        assert!(
+            super::apply_fault(
+                &sb_err,
+                &BiteFault::RegexReplace(vec![(
+                    String::from("bad.json"),
+                    String::from("^nope$"),
+                    String::from("x"),
+                )]),
+            )
+            .is_err()
+        );
+        let _ = fs::remove_dir_all(&sb_err);
+    }
+
+    #[test]
+    fn slot_locking_pruning_and_sandbox_dep_stripping_work() {
+        let dir = temp_dir("r3-slot-locks");
+        let _ = fs::create_dir_all(&dir);
+        assert_eq!(super::sandbox_dep_prefixes(None), Vec::<String>::new());
+        assert_eq!(
+            super::sandbox_dep_prefixes(Some(Path::new("/nonexistent/r3-sb"))),
+            vec![String::from("/nonexistent/r3-sb")]
+        );
+        assert_eq!(
+            super::canonicalize_or_self(Path::new("/nonexistent/r3-path")),
+            PathBuf::from("/nonexistent/r3-path")
+        );
+        #[cfg(unix)]
+        {
+            let link = temp_dir("r3-slot-link");
+            let _ = fs::remove_dir_all(&link);
+            let _ = std::os::unix::fs::symlink(&dir, &link);
+            assert_eq!(super::sandbox_dep_prefixes(Some(&link)).len(), 2);
+            let _ = fs::remove_file(&link);
+        }
+        let prefixes = super::sandbox_dep_prefixes(Some(&dir));
+        assert_ne!(prefixes.len(), 0);
+        let abs_dep = format!(
+            "/out/liba.rlib: {}/src/a.rs /cargo/registry/v.rs\n",
+            prefixes[0]
+        );
+        assert!(super::dep_file_matches_sandbox_fault(
+            &abs_dep,
+            &prefixes,
+            &[String::from("src/a.rs")],
+            false,
+        ));
+        assert!(!super::dep_file_matches_fault(
+            &abs_dep,
+            &[String::from("src/a.rs")],
+            false,
+        ));
+
+        let dead_origin = temp_dir("r3-dead-origin");
+        let _ = fs::create_dir_all(&dead_origin);
+        let lease_for_dead = super::acquire_bite_slot(&dead_origin, 7);
+        let dead_slot_path = lease_for_dead.path.clone();
+        let dead_lock_path = lease_for_dead.lock_path.clone();
+        drop(lease_for_dead);
+        if let Some(ref lp) = dead_lock_path {
+            let _ = fs::write(lp, "999999999\n");
+        }
+        let reacquired = super::acquire_bite_slot(&dead_origin, 7);
+        assert!(!reacquired.ephemeral);
+        let contended = super::acquire_bite_slot(&dead_origin, 7);
+        assert!(contended.ephemeral);
+        let contended_path = contended.path.clone();
+        let _ = fs::create_dir_all(&contended_path);
+        drop(contended);
+        assert!(!contended_path.exists());
+        let _ = fs::remove_dir_all(&dead_origin);
+        super::prune_dead_origin_bite_slots();
+        assert!(dead_slot_path.exists());
+        drop(reacquired);
+        super::prune_dead_origin_bite_slots();
+        assert!(!dead_slot_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_git_ok(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .status();
+        assert!(st.is_ok_and(|s| s.success()), "git {args:?} failed");
+    }
+
+    #[test]
+    fn persistent_bite_slots_and_manifest_diff_selection_work() {
+        let dir = temp_dir("r3-slot-and-diff");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("quality/bites.d"));
+        let _ = fs::write(dir.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n");
+        let _ = fs::write(dir.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n");
+        test_git_ok(&dir, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            "[[bite]]\ngate = \"g\"\nname = \"unchanged-ok\"\nexpect = [\"SLOT_PATH=\"]\nreplace = { path = \"src/a.rs\", old = \"1\", new = \"0\" }\n",
+        );
+        let _ = fs::write(
+            dir.join("quality/bites.d/01.toml"),
+            "[[bite]]\ngate = \"g\"\nname = \"will-edit\"\nexpect = [\"SLOT_PATH=\"]\nreplace = { path = \"src/b.rs\", old = \"2\", new = \"0\" }\n",
+        );
+        test_git_ok(&dir, &["add", "-A"]);
+        test_git_ok(&dir, &["commit", "-q", "--no-gpg-sign", "-m", "feat: base"]);
+
+        let log_dir = temp_dir("r3-slot-log");
+        let _ = fs::create_dir_all(&log_dir);
+        let slot_log = log_dir.join("slot-paths.txt");
+        let slot_log_q = super::posix_shell_quote(&slot_log.to_string_lossy());
+        let mut cfg = sample_config();
+        cfg.gates[0].name = String::from("g");
+        cfg.gates[0].command =
+            format!("pwd -P >> {slot_log_q} && printf 'SLOT_PATH=%s\\n' \"$(pwd -P)\" && exit 1");
+        cfg.gates.truncate(1);
+
+        let opts_seq = BiteOptions {
+            jobs: Some(1),
+            ..BiteOptions::default()
+        };
+        assert!(
+            run_bites_with_options(&cfg, &dir, &opts_seq, &SystemExecutor).is_ok_and(|r| r.passed)
+        );
+        let first_lines: Vec<String> = fs::read_to_string(&slot_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(first_lines.len(), 2);
+        assert_eq!(first_lines[0], first_lines[1]);
+
+        test_git_ok(&dir, &["checkout", "-q", "-b", "feat/edit-one-bite"]);
+        let _ = fs::write(
+            dir.join("quality/bites.d/01.toml"),
+            concat!(
+                "[[bite]]\ngate = \"g\"\nname = \"will-edit\"\nexpect = [\"SLOT_PATH=\"]\nreplace = { path = \"src/b.rs\", old = \"2\", new = \"99\" }\n\n",
+                "[[bite]]\ngate = \"g\"\nname = \"newly-added\"\nexpect = [\"SLOT_PATH=\"]\nwrite = { path = \"src/c.rs\", content = \"bad\\n\" }\n",
+            ),
+        );
+        test_git_ok(&dir, &["add", "quality/bites.d/01.toml"]);
+        test_git_ok(
+            &dir,
+            &["commit", "-q", "--no-gpg-sign", "-m", "test: update 01"],
+        );
+
+        let opts_list = BiteOptions {
+            changed: true,
+            list_only: true,
+            ..BiteOptions::default()
+        };
+        let listed_names: Vec<String> =
+            run_bites_with_options(&cfg, &dir, &opts_list, &SystemExecutor)
+                .ok()
+                .map_or_default(|r| r.outcomes.into_iter().map(|o| o.name).collect());
+        assert_eq!(listed_names, vec!["will-edit", "newly-added"]);
+
+        let _ = fs::remove_file(&slot_log);
+        let opts_diff = BiteOptions {
+            changed: true,
+            jobs: Some(1),
+            ..BiteOptions::default()
+        };
+        let diff_run = run_bites_with_options(&cfg, &dir, &opts_diff, &SystemExecutor);
+        assert!(diff_run.as_ref().is_ok_and(|r| r.passed), "{diff_run:?}");
+        assert_eq!(diff_run.map_or(0, |r| r.outcomes.len()), 2);
+        let after_lines: Vec<String> = fs::read_to_string(&slot_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(after_lines.len(), 2);
+        assert_eq!(after_lines[0], first_lines[0]);
+        assert!(after_lines[0].contains("ratchet-bite-slots/slot-0"));
+
+        let _ = fs::write(dir.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n");
+        test_git_ok(&dir, &["add", "src/a.rs"]);
+        test_git_ok(&dir, &["commit", "-q", "--no-gpg-sign", "-m", "feat: a"]);
+        let mixed_listed: Vec<String> =
+            run_bites_with_options(&cfg, &dir, &opts_list, &SystemExecutor)
+                .ok()
+                .map_or_default(|r| r.outcomes.into_iter().map(|o| o.name).collect());
+        assert_eq!(
+            mixed_listed,
+            vec!["unchanged-ok", "will-edit", "newly-added"]
+        );
+
+        let _ = fs::remove_dir_all(dir.join(".git"));
+        let nongit_prep = super::acquire_bite_slot(&dir, 0);
+        assert!(super::prepare_bite_sandbox(&dir, &nongit_prep.path, "nongit").is_ok());
+        assert!(!nongit_prep.path.join(".git").exists());
+        drop(nongit_prep);
+        let _ = fs::remove_dir_all(&log_dir);
+        let _ = fs::remove_dir_all(&dir);
+        super::prune_dead_origin_bite_slots();
+    }
+
+    #[test]
+    fn expect_hygiene_rejects_generic_empty_and_short_phrases_when_strict() {
+        let dir = temp_dir("r3-hygiene");
+        let _ = fs::create_dir_all(dir.join("quality"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n");
+        let _ = fs::write(
+            dir.join(CONFIG_FILENAME),
+            concat!(
+                "[project]\nname = \"hygiene\"\nschema_version = 1\nmerge = \"agent\"\n\n",
+                "[bite]\nforbid_generic_expect = true # strict\nother_key = 1\n\n",
+                "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"echo concrete diagnostic message FAIL && exit 1\"\n",
+            ),
+        );
+        let cfg = load_config_or_manifest(&dir).unwrap_or_default();
+        assert_eq!(cfg.opt_ins.get("forbid_generic_expect"), Some(&true));
+
+        for bad_expect_toml in [
+            "[[bite]]\ngate = \"lint\"\nname = \"no-exp\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"empty-exp\"\nexpect = \"\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"fail-exp\"\nexpect = \"FAILED\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"exit1-exp\"\nexpect = \"Exit Code 1\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"short-exp\"\nexpect = \"err:\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
+        ] {
+            let _ = fs::write(dir.join("quality/bites.toml"), bad_expect_toml);
+            assert!(!run_audit(&dir).ok, "{bad_expect_toml}");
+            let bite_rep = run_bites_with_options(
+                &cfg,
+                &dir,
+                &BiteOptions {
+                    jobs: Some(1),
+                    ..BiteOptions::default()
+                },
+                &SystemExecutor,
+            );
+            assert!(bite_rep.is_ok_and(|r| !r.passed));
+        }
+
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "[[bite]]\ngate = \"lint\"\nname = \"concrete-ok\"\nexpect = \"concrete diagnostic\"\n",
+                "write = { path = \"src/x.rs\", content = \"x\" }\n\n",
+                "[[bite]]\ngate = \"lint\"\nname = \"scaffold-ok\"\nexpect = \"FAIL\"\n",
+                "write = { path = \"quality/bites/_ratchet_bite_lint\", content = \"x\" }\n",
+            ),
+        );
+        assert!(run_audit(&dir).ok);
+        assert!(
+            run_bites_with_options(
+                &cfg,
+                &dir,
+                &BiteOptions {
+                    jobs: Some(1),
+                    ..BiteOptions::default()
+                },
+                &SystemExecutor,
+            )
+            .is_ok_and(|r| r.passed)
+        );
+        let _ = fs::remove_dir_all(&dir);
+        super::prune_dead_origin_bite_slots();
+    }
+
+    #[test]
+    fn stacked_non_default_base_blocks_auto_merge_ready() {
+        let dir = temp_dir("r3-stacked-base");
+        let _ = fs::create_dir_all(&dir);
+        let cfg = sample_config();
+        let run_git = |args: &[&str]| {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output();
+        };
+        let _ = fs::write(dir.join("README.md"), "# Demo\n");
+        run_git(&["init", "-q", "-b", "develop"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "feat: init"]);
+        run_git(&["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+        run_git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        ]);
+        assert!(super::is_default_base_ref(&dir, "develop"));
+        assert!(super::is_default_base_ref(&dir, "origin/main"));
+        assert!(super::is_default_base_ref(&dir, "refs/heads/master"));
+        assert!(!super::is_default_base_ref(&dir, "feat/stacked-parent"));
+
+        let mut reasons = Vec::new();
+        super::check_non_default_base_reasons(
+            &dir,
+            "feat/stacked-parent",
+            Some("feat/stacked-parent"),
+            Some("pull_request"),
+            Some("feat/stacked-parent"),
+            &mut reasons,
+        );
+        assert_eq!(reasons.len(), 3);
+        assert!(reasons.iter().all(|r| r.starts_with("non-default-base:")));
+
+        let stacked_mr = evaluate_merge_ready_with_options(
+            &cfg,
+            &dir,
+            "feat/stacked-parent",
+            "HEAD",
+            &MergeReadyOptions {
+                target: Some(String::from("feat/stacked-parent")),
+                ..MergeReadyOptions::default()
+            },
+            &MockExecutor::new(vec![]),
+        );
+        assert!(!stacked_mr.ready);
+        assert_eq!(stacked_mr.verdict_line(), "merge: owner");
+        assert!(
+            stacked_mr
+                .reasons
+                .iter()
+                .any(|r| r.starts_with("non-default-base:"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slot_git_error_symlink_prefix_and_invalid_base_manifest_fallbacks_work() {
+        let dir = temp_dir("r3-fallbacks");
+        let _ = fs::create_dir_all(dir.join("real"));
+        #[cfg(unix)]
+        {
+            let link = dir.join("sym");
+            let _ = std::os::unix::fs::symlink(dir.join("real"), &link);
+            assert_eq!(super::sandbox_dep_prefixes(Some(&link)).len(), 2);
+        }
+        let sb_dotgit = dir.join("sb-with-git");
+        let _ = fs::create_dir_all(sb_dotgit.join(".git"));
+        assert!(super::prepare_bite_sandbox(&dir.join("real"), &sb_dotgit, "s").is_ok());
+        assert!(!sb_dotgit.join(".git").exists());
+
+        let git_repo = dir.join("repo");
+        let _ = fs::create_dir_all(git_repo.join("quality/bites.d"));
+        let run_git = |args: &[&str]| {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&git_repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output();
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        let _ = fs::write(git_repo.join("quality/bites.toml"), "invalid = [\n");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "chore: bad main"]);
+        assert!(
+            super::ensure_slot_git_base(
+                &git_repo,
+                &git_repo.join(".git"),
+                &dir.join("bad-slot"),
+                "deadbeef",
+                "s",
+            )
+            .is_err()
+        );
+        assert!(super::load_base_bites_from_git(&git_repo).is_none());
+
+        let _ = fs::remove_file(git_repo.join("quality/bites.toml"));
+        let _ = fs::write(git_repo.join("quality/bites.d/01.toml"), "bad = [\n");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "chore: bad frag"]);
+        assert!(super::load_base_bites_from_git(&git_repo).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
