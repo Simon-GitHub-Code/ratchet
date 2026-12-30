@@ -1863,13 +1863,23 @@ fn scan_pyproject_outbound(path: &str, content: &str, hits: &mut Vec<String>) {
     }
 }
 
-fn strip_line_strings_and_comments(line: &str) -> String {
+fn strip_line_strings_and_comments(ext: &str, line: &str) -> String {
     let bytes = line.as_bytes();
+    let is_py = ext == "py";
+    let is_rs = ext == "rs";
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if matches!(b, b'"' | b'\'' | b'`') {
+        if is_rs && b == b'\'' {
+            if let Some(end) = crate::gates::rust_char_literal_end(line, i) {
+                i = end;
+                out.push(' ');
+            } else {
+                out.push('\'');
+                i += 1;
+            }
+        } else if matches!(b, b'"' | b'`') || (!is_rs && b == b'\'') {
             let q = b;
             i += 1;
             while i < bytes.len() {
@@ -1883,9 +1893,9 @@ fn strip_line_strings_and_comments(line: &str) -> String {
                 }
             }
             out.push(' ');
-        } else if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+        } else if (is_py && b == b'#') || (!is_py && b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
             break;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        } else if !is_py && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
@@ -1918,9 +1928,13 @@ fn has_word_token(cleaned: &str, token: &str) -> bool {
     false
 }
 
-fn line_has_outbound_usage(raw_line: &str) -> bool {
+fn line_has_outbound_usage(ext: &str, raw_line: &str) -> bool {
     let trimmed = raw_line.trim();
-    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+    let is_py = ext == "py";
+    if trimmed.is_empty()
+        || (is_py && trimmed.starts_with('#'))
+        || (!is_py && trimmed.starts_with("//"))
+    {
         return false;
     }
     if (trimmed.starts_with("import ") || trimmed.contains("require("))
@@ -1928,7 +1942,7 @@ fn line_has_outbound_usage(raw_line: &str) -> bool {
     {
         return true;
     }
-    let cleaned = strip_line_strings_and_comments(raw_line);
+    let cleaned = strip_line_strings_and_comments(ext, raw_line);
     if OUTBOUND_PACKAGES
         .iter()
         .any(|pkg| has_word_token(&cleaned, pkg))
@@ -1959,16 +1973,48 @@ fn scan_source_file_outbound(path: &str, ext: &str, content: &str, hits: &mut Ve
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
         if ext == "rs" && trimmed.starts_with("#[cfg(test)]") {
-            let next_non_attr = lines
-                .iter()
-                .skip(idx + 1)
-                .map(|l| l.trim())
-                .find(|l| !l.is_empty() && !l.starts_with("#["));
-            if next_non_attr.is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod ")) {
-                break;
+            let after_cfg = trimmed.trim_start_matches("#[cfg(test)]").trim();
+            let mod_pos = if after_cfg.starts_with("mod ") || after_cfg.starts_with("pub mod ") {
+                Some((idx, after_cfg))
+            } else {
+                lines
+                    .iter()
+                    .enumerate()
+                    .skip(idx + 1)
+                    .map(|(j, l)| (j, l.trim()))
+                    .find(|(_, l)| !l.is_empty() && !l.starts_with("#["))
+                    .filter(|(_, l)| l.starts_with("mod ") || l.starts_with("pub mod "))
+            };
+            if let Some((mod_idx, mod_line)) = mod_pos {
+                if strip_line_strings_and_comments(ext, mod_line)
+                    .trim()
+                    .ends_with(';')
+                {
+                    idx = mod_idx + 1;
+                    continue;
+                }
+                let mut depth: i32 = 0;
+                let mut saw_brace = false;
+                idx = mod_idx;
+                while idx < lines.len() {
+                    let cleaned = strip_line_strings_and_comments(ext, lines[idx]);
+                    for ch in cleaned.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            saw_brace = true;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    idx += 1;
+                    if saw_brace && depth <= 0 {
+                        break;
+                    }
+                }
+                continue;
             }
         }
-        if line_has_outbound_usage(lines[idx]) {
+        if line_has_outbound_usage(ext, lines[idx]) {
             hits.push(format!("{path}:{}", idx + 1));
         }
         idx += 1;
@@ -3670,5 +3716,48 @@ ignored
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&nogit);
+    }
+
+    #[test]
+    fn outbound_call_handles_external_cfg_test_mod_rust_lifetimes_and_attributes() {
+        let dir = temp_dir("outbound-rs-edge");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(
+            dir.join("src/lib.rs"),
+            concat!(
+                "#[cfg(test)]\n",
+                "mod tests; // external test module\n",
+                "#[cfg(test)] mod more_tests;\n",
+                "#[cfg(test)]\n",
+                "mod inline_tests {\n",
+                "    fn t() { let _ = ureq::get(\"https://ignored\"); }\n",
+                "}\n",
+                "pub fn with_lifetime<'a>(url: &'a str) { let _ = 'x'; let _ = '\\x7f'; let _ = reqwest::get(url); }\n",
+                "#[inline] pub fn attr_on_same_line(u: &str) { let _ = reqwest::get(u); }\n",
+            ),
+        );
+        let _ = fs::write(
+            dir.join("src/py_div.py"),
+            "q = 10 // 2; import httpx # comment\n",
+        );
+        let tracked = vec![String::from("src/lib.rs"), String::from("src/py_div.py")];
+        let hits = super::find_outbound_call_evidence(&dir, "", &tracked);
+        assert!(
+            hits.contains(&String::from("src/lib.rs:8")),
+            "hits={hits:?}"
+        );
+        assert!(
+            hits.contains(&String::from("src/lib.rs:9")),
+            "hits={hits:?}"
+        );
+        assert!(
+            hits.contains(&String::from("src/py_div.py:1")),
+            "hits={hits:?}"
+        );
+        assert!(
+            !hits.contains(&String::from("src/lib.rs:6")),
+            "hits={hits:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,8 +3,8 @@ use std::path::Path;
 
 use super::common::{
     BINDING_PATH, GateOutcome, SimpleDate, base_commit, extract_backticks, git_raw, git_show,
-    markdown_bullets, markdown_section, markdown_tables, matches_any, read_text_file, split_nul,
-    tracked_paths,
+    markdown_bullets, markdown_section, markdown_tables, matches_any, read_text_file,
+    rust_char_literal_end, split_nul, tracked_paths,
 };
 use super::ops::{
     FileLineage, MultisetDebtItem, MultisetDebtKey, detect_file_lineage,
@@ -198,48 +198,113 @@ fn marker_counts_repo(root: &Path) -> BTreeMap<&'static str, usize> {
     tally_marker_lines(&out)
 }
 
-fn is_expires_candidate_path(path: &str) -> bool {
-    if path.starts_with("quality/snapshots/") || path.starts_with(".ratchet/") {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommentSyntax {
+    Slash { rust: bool },
+    Hash,
+}
+
+fn comment_syntax_for_path(path: &str) -> Option<CommentSyntax> {
+    let p = Path::new(path);
+    if matches!(
+        p.file_name().and_then(|n| n.to_str()),
+        Some("justfile" | "Makefile" | "Dockerfile" | "Containerfile")
+    ) {
+        return Some(CommentSyntax::Hash);
     }
-    !Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+    let ext = p.extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some(CommentSyntax::Slash { rust: true }),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "c" | "cc" | "cpp" | "h" | "hpp"
+        | "java" | "kt" | "swift" | "cs" | "css" | "scss" => {
+            Some(CommentSyntax::Slash { rust: false })
+        }
+        "py" | "sh" | "bash" | "zsh" | "toml" | "yml" | "yaml" | "rb" | "r" => {
+            Some(CommentSyntax::Hash)
+        }
+        _ => None,
+    }
 }
 
-fn is_code_comment_only_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext,
-                "rs" | "py"
-                    | "ts"
-                    | "tsx"
-                    | "js"
-                    | "jsx"
-                    | "mjs"
-                    | "cjs"
-                    | "go"
-                    | "sh"
-                    | "bash"
-                    | "c"
-                    | "cc"
-                    | "cpp"
-                    | "h"
-                    | "java"
-            )
-        })
+fn expires_syntax_for_path(path: &str) -> Option<CommentSyntax> {
+    if path.starts_with("quality/snapshots/") || path.starts_with(".ratchet/") {
+        return None;
+    }
+    comment_syntax_for_path(path)
 }
 
-fn extract_comment_slices(line: &str) -> Vec<&str> {
+fn skip_rust_raw_string(bytes: &[u8], r_idx: usize) -> Option<usize> {
+    let mut j = r_idx + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let hashes = j - (r_idx + 1);
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"'
+            && j + 1 + hashes <= bytes.len()
+            && bytes[j + 1..j + 1 + hashes].iter().all(|&c| c == b'#')
+        {
+            return Some(j + 1 + hashes);
+        }
+        j += 1;
+    }
+    Some(bytes.len())
+}
+
+fn scan_block_comment_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_comment_slices<'a>(
+    line: &'a str,
+    syntax: CommentSyntax,
+    in_block_comment: &mut bool,
+) -> Vec<&'a str> {
     let bytes = line.as_bytes();
     let mut slices = Vec::new();
     let mut i = 0;
+    let is_slash = matches!(syntax, CommentSyntax::Slash { .. });
+    let is_rust = matches!(syntax, CommentSyntax::Slash { rust: true });
+    let is_hash = syntax == CommentSyntax::Hash;
+
+    if *in_block_comment {
+        if let Some(close) = scan_block_comment_close(bytes, 0) {
+            slices.push(&line[..close]);
+            i = close + 2;
+            *in_block_comment = false;
+        } else {
+            slices.push(line);
+            return slices;
+        }
+    }
+
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'"' || b == b'`' || (b == b'\'' && bytes[i + 1..].contains(&b'\'')) {
+        if is_rust
+            && b == b'r'
+            && let Some(end) = skip_rust_raw_string(bytes, i)
+        {
+            i = end;
+        } else if is_rust && b == b'\'' {
+            i = rust_char_literal_end(line, i).unwrap_or(i + 1);
+        } else if b == b'"'
+            || (!is_hash && b == b'`')
+            || (!is_rust
+                && b == b'\''
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+                && bytes[i + 1..].contains(&b'\''))
+        {
             let quote = b;
             i += 1;
             while i < bytes.len() {
@@ -252,18 +317,20 @@ fn extract_comment_slices(line: &str) -> Vec<&str> {
                     i += 1;
                 }
             }
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        } else if is_slash && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             slices.push(&line[i + 2..]);
             break;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        } else if is_slash && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let start = i + 2;
-            i = start;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            if let Some(close) = scan_block_comment_close(bytes, start) {
+                slices.push(&line[start..close]);
+                i = close + 2;
+            } else {
+                slices.push(&line[start..]);
+                *in_block_comment = true;
+                break;
             }
-            slices.push(&line[start..i]);
-            i = (i + 2).min(bytes.len());
-        } else if b == b'#' && bytes.get(i + 1) != Some(&b'[') {
+        } else if is_hash && b == b'#' {
             slices.push(&line[i + 1..]);
             break;
         } else {
@@ -326,16 +393,20 @@ fn parse_expires_in_slice(slice: &str) -> Vec<ParsedExpires> {
     out
 }
 
-fn parse_expires_on_line(path: &str, line: &str) -> Vec<ParsedExpires> {
-    if is_code_comment_only_path(path) {
-        let mut items = Vec::new();
-        for slice in extract_comment_slices(line) {
-            items.extend(parse_expires_in_slice(slice));
+fn parse_expires_in_text(syntax: CommentSyntax, text: &str) -> Vec<(usize, ParsedExpires)> {
+    let mut in_block_comment = false;
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let slices = extract_comment_slices(line, syntax, &mut in_block_comment);
+        if line.to_ascii_lowercase().contains("expires:") {
+            for slice in slices {
+                for parsed in parse_expires_in_slice(slice) {
+                    out.push((idx + 1, parsed));
+                }
+            }
         }
-        items
-    } else {
-        parse_expires_in_slice(line)
     }
+    out
 }
 
 fn base_valid_expires_for_file(
@@ -348,12 +419,12 @@ fn base_valid_expires_for_file(
         return found.clone();
     }
     let mut set = BTreeSet::new();
-    if let Some(text) = git_show(root, base_rev, base_path) {
-        for line in text.lines() {
-            for item in parse_expires_on_line(base_path, line) {
-                if let ParsedExpires::Valid { date, issue } = item {
-                    set.insert((date, issue));
-                }
+    if let Some(syntax) = expires_syntax_for_path(base_path)
+        && let Some(text) = git_show(root, base_rev, base_path)
+    {
+        for (_, item) in parse_expires_in_text(syntax, &text) {
+            if let ParsedExpires::Valid { date, issue } = item {
+                set.insert((date, issue));
             }
         }
     }
@@ -386,17 +457,17 @@ fn earliest_intro_commit_date(
     out.lines().next().and_then(SimpleDate::parse_iso)
 }
 
-fn collect_current_expires_lines(root: &Path, staged: bool) -> Vec<(String, usize, String)> {
+fn collect_current_expires_hits(root: &Path, staged: bool) -> Vec<(String, usize, ParsedExpires)> {
     let mut hits = Vec::new();
     if staged {
         for path in staged_all_paths(root, None) {
-            if !is_expires_candidate_path(&path) {
+            let Some(syntax) = expires_syntax_for_path(&path) else {
                 continue;
-            }
+            };
             let text = git_show(root, "", &path).unwrap_or_default();
-            for (idx, line) in text.lines().enumerate() {
-                if line.to_ascii_lowercase().contains("expires:") {
-                    hits.push((path.clone(), idx + 1, line.to_owned()));
+            if text.to_ascii_lowercase().contains("expires:") {
+                for (lineno, parsed) in parse_expires_in_text(syntax, &text) {
+                    hits.push((path.clone(), lineno, parsed));
                 }
             }
         }
@@ -410,7 +481,8 @@ fn collect_current_expires_lines(root: &Path, staged: bool) -> Vec<(String, usiz
             &[
                 "grep",
                 "-I",
-                "-n",
+                "-l",
+                "-z",
                 "-i",
                 "--untracked",
                 "-e",
@@ -420,13 +492,13 @@ fn collect_current_expires_lines(root: &Path, staged: bool) -> Vec<(String, usiz
             ],
         )
         .unwrap_or_default();
-        for entry in out.lines() {
-            if let Some((path, rest)) = entry.split_once(':')
-                && let Some((num_s, text)) = rest.split_once(':')
-                && let Ok(lineno) = num_s.parse::<usize>()
-                && is_expires_candidate_path(path)
-            {
-                hits.push((path.to_owned(), lineno, text.to_owned()));
+        for path in split_nul(&out) {
+            let Some(syntax) = expires_syntax_for_path(&path) else {
+                continue;
+            };
+            let text = read_text_file(&root.join(&path)).unwrap_or_default();
+            for (lineno, parsed) in parse_expires_in_text(syntax, &text) {
+                hits.push((path.clone(), lineno, parsed));
             }
         }
         return hits;
@@ -437,13 +509,13 @@ fn collect_current_expires_lines(root: &Path, staged: bool) -> Vec<(String, usiz
         crate::triggers::list_tracked_files(root)
     };
     for path in &paths {
-        if !is_expires_candidate_path(path) {
+        let Some(syntax) = expires_syntax_for_path(path) else {
             continue;
-        }
+        };
         let text = read_text_file(&root.join(path)).unwrap_or_default();
-        for (idx, line) in text.lines().enumerate() {
-            if line.to_ascii_lowercase().contains("expires:") {
-                hits.push((path.clone(), idx + 1, line.to_owned()));
+        if text.to_ascii_lowercase().contains("expires:") {
+            for (lineno, parsed) in parse_expires_in_text(syntax, &text) {
+                hits.push((path.clone(), lineno, parsed));
             }
         }
     }
@@ -456,7 +528,7 @@ pub(crate) fn check_expires_markers(
     staged: bool,
     today_opt: Option<SimpleDate>,
 ) -> Vec<String> {
-    let hits = collect_current_expires_lines(root, staged);
+    let hits = collect_current_expires_hits(root, staged);
     if hits.is_empty() {
         return Vec::new();
     }
@@ -466,43 +538,39 @@ pub(crate) fn check_expires_markers(
         .unwrap_or_default();
     let mut base_cache: BTreeMap<String, BTreeSet<(SimpleDate, String)>> = BTreeMap::new();
     let mut problems = Vec::new();
-    for (path, lineno, line) in hits {
-        for parsed in parse_expires_on_line(&path, &line) {
-            match parsed {
-                ParsedExpires::MalformedDate => {
+    for (path, lineno, parsed) in hits {
+        match parsed {
+            ParsedExpires::MalformedDate => {
+                problems.push(format!(
+                    "{path}:{lineno}: invalid `expires:` date (expected `expires: YYYY-MM-DD (#<issue>)`)"
+                ));
+            }
+            ParsedExpires::MissingIssue { date } => {
+                problems.push(format!(
+                    "{path}:{lineno}: `expires: {date}` lacks required `(#<issue>)` reference"
+                ));
+            }
+            ParsedExpires::Valid { date, issue } => {
+                if date < today {
                     problems.push(format!(
-                        "{path}:{lineno}: invalid `expires:` date (expected `expires: YYYY-MM-DD (#<issue>)`)"
+                        "{path}:{lineno}: `expires: {date} (#{issue})` expired before {today}"
                     ));
+                    continue;
                 }
-                ParsedExpires::MissingIssue { date } => {
-                    problems.push(format!(
-                        "{path}:{lineno}: `expires: {date}` lacks required `(#<issue>)` reference"
-                    ));
-                }
-                ParsedExpires::Valid { date, issue } => {
-                    if date < today {
-                        problems.push(format!(
-                            "{path}:{lineno}: `expires: {date} (#{issue})` expired before {today}"
-                        ));
-                        continue;
-                    }
-                    if let Some(base_rev) = base {
-                        let base_path = lineage.canonicalize(&path);
-                        let existed =
-                            base_valid_expires_for_file(root, base_rev, base_path, &mut base_cache)
-                                .contains(&(date, issue.clone()));
-                        if !existed {
-                            let date_s = date.to_string();
-                            let intro = today_opt
-                                .or_else(|| {
-                                    earliest_intro_commit_date(root, base_rev, &path, &date_s)
-                                })
-                                .unwrap_or(today);
-                            if date.to_epoch_days() - intro.to_epoch_days() > MAX_EXPIRES_DAYS {
-                                problems.push(format!(
-                                    "{path}:{lineno}: `expires: {date} (#{issue})` exceeds {MAX_EXPIRES_DAYS}-day limit from {intro}"
-                                ));
-                            }
+                if let Some(base_rev) = base {
+                    let base_path = lineage.canonicalize(&path);
+                    let existed =
+                        base_valid_expires_for_file(root, base_rev, base_path, &mut base_cache)
+                            .contains(&(date, issue.clone()));
+                    if !existed {
+                        let date_s = date.to_string();
+                        let intro = today_opt
+                            .or_else(|| earliest_intro_commit_date(root, base_rev, &path, &date_s))
+                            .unwrap_or(today);
+                        if date.to_epoch_days() - intro.to_epoch_days() > MAX_EXPIRES_DAYS {
+                            problems.push(format!(
+                                "{path}:{lineno}: `expires: {date} (#{issue})` exceeds {MAX_EXPIRES_DAYS}-day limit from {intro}"
+                            ));
                         }
                     }
                 }

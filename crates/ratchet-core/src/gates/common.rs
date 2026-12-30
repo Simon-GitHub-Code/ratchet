@@ -664,3 +664,18 @@ fn write_json_pretty(value: &JsonValue, indent: usize, out: &mut String) {
         }
     }
 }
+
+pub(crate) fn rust_char_literal_end(line: &str, quote_idx: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let after = quote_idx + 1;
+    if bytes.get(after) == Some(&b'\\') {
+        let mut j = after + 2;
+        while j < bytes.len() && bytes[j] != b'\'' {
+            j += 1;
+        }
+        return (j < bytes.len()).then_some(j + 1);
+    }
+    let ch = line[after..].chars().next()?;
+    let close = after + ch.len_utf8();
+    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
+}

@@ -2613,11 +2613,7 @@ fn expires_markers_reject_over_30_days_past_missing_issue_and_bad_date() {
             "// shim expires: tomorrow (#45)\n",
         ),
     );
-    write_file(
-        &dir,
-        "config.toml",
-        "note = \"waiver expires: 2026-05-12 (#abc)\"\n",
-    );
+    write_file(&dir, "config.toml", "# waiver expires: 2026-05-12 (#abc)\n");
     git(&dir, &["add", "src/bad.rs", "config.toml"]);
 
     for staged in [false, true] {
@@ -2664,6 +2660,133 @@ fn expires_markers_reject_over_30_days_past_missing_issue_and_bad_date() {
             .format_text()
             .contains("exceeds 30-day limit")
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expires_markers_accept_unclosed_utf8_raw_strings_and_config_keys() {
+    let dir = temp_repo("expires-edge-ok");
+    init_repo(&dir);
+    let today = SimpleDate::parse_iso("2026-05-01");
+    write_file(&dir, "src/init.rs", "pub fn init() {}\n");
+    commit_all(&dir, "feat(core): baseline");
+    git(&dir, &["checkout", "-q", "-b", "feat/edge"]);
+
+    write_file(
+        &dir,
+        "src/unclosed.rs",
+        concat!(
+            "/* shim expires: 2026-05-15 (#12) —\n",
+            " */\n",
+            "/* temporary shim expires: 2026-05-15 (#42)\n",
+            " */\n",
+            "pub const HDR: &str = r#\"Expires: 0\"#;\n",
+            "pub const RAW2: &str = r#\"line1 \" // expires: 2020-01-01 (#1)\"#;\n",
+            "pub const UNCLOSED_RAW: &str = r#\"\n",
+            "expires: 2020-01-01\n",
+            "\"#;\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "src/client.ts",
+        "export const msg = 'expires: 2020-01-01'; // ok expires: 2026-05-10 (#7)\n",
+    );
+    write_file(
+        &dir,
+        "openapi.yaml",
+        "schema:\n  expires: 3600\n  note: it's fine\n",
+    );
+    write_file(&dir, "settings.yml", "expires: true\n");
+    write_file(&dir, "app.toml", "expires = \"string\"\n");
+    write_file(&dir, "payload.json", "{\"expires\": 3600}\n");
+    write_file(&dir, "schema.sql", "SELECT 'expires: 3600';\n");
+    write_file(&dir, "index.html", "<meta content=\"expires: true\">\n");
+    write_file(&dir, "feed.xml", "<item>expires: string</item>\n");
+    write_file(
+        &dir,
+        "Dockerfile",
+        "FROM scratch\n# ok expires: 2026-05-15 (#8)\n",
+    );
+    write_file(
+        &dir,
+        "Makefile",
+        "all:\n\t@true\n# ok expires: 2026-05-15 (#9)\n",
+    );
+    write_file(&dir, "plain", "expires: 3600\n");
+
+    let clean = run_markers(
+        &dir,
+        &DiffGateOptions {
+            base: Some(String::from("main")),
+            staged: false,
+            today,
+        },
+    );
+    assert!(clean.passed, "{}", clean.format_text());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expires_markers_reject_multiline_continuations_lifetimes_and_hash_comments() {
+    let dir = temp_repo("expires-edge-bad");
+    init_repo(&dir);
+    let today = SimpleDate::parse_iso("2026-05-01");
+    write_file(&dir, "src/init.rs", "pub fn init() {}\n");
+    commit_all(&dir, "feat(core): baseline");
+    git(&dir, &["checkout", "-q", "-b", "feat/edge"]);
+
+    write_file(
+        &dir,
+        "src/multiline_bad.rs",
+        concat!(
+            "/*\n",
+            " * expired continuation expires: 2020-01-01 (#21)\n",
+            " */\n",
+            "pub fn borrow<'a>(s: &'a str) -> &'a str { s } // don't forget expires: 2020-01-02 (#22)\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "openapi.yaml",
+        "schema:\n  expires: 3600\n  # expires: 2020-01-03 (#23)\n",
+    );
+    write_file(
+        &dir,
+        "app.toml",
+        "expires = 3600\n# expires: 2020-01-04 (#24)\n",
+    );
+    write_file(&dir, "payload.json", "{\"expires\": 3600}\n");
+    git(
+        &dir,
+        &[
+            "add",
+            "src/multiline_bad.rs",
+            "openapi.yaml",
+            "app.toml",
+            "payload.json",
+        ],
+    );
+
+    for staged in [false, true] {
+        let bad = run_markers(
+            &dir,
+            &DiffGateOptions {
+                base: Some(String::from("main")),
+                staged,
+                today,
+            },
+        );
+        assert!(!bad.passed);
+        let txt = bad.format_text();
+        assert!(txt.contains("src/multiline_bad.rs:2:"), "{txt}");
+        assert!(txt.contains("src/multiline_bad.rs:4:"), "{txt}");
+        assert!(txt.contains("openapi.yaml:3:"), "{txt}");
+        assert!(txt.contains("app.toml:2:"), "{txt}");
+        assert!(!txt.contains("openapi.yaml:2:"), "{txt}");
+        assert!(!txt.contains("payload.json"), "{txt}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

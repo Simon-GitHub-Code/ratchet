@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::config::{CONFIG_FILENAME, RatchetConfig, glob_matches};
-use crate::gates::{DiffGateOptions, SettingsMode, run_markers, run_settings};
+use crate::gates::{SettingsMode, base_commit, check_expires_markers, run_settings};
 use crate::json::JsonValue;
 use crate::owed::{self, LEDGER_REL, OwedKey};
 use crate::toml::{TomlValue, parse_toml};
@@ -2652,12 +2652,8 @@ fn check_outbound_call_safeguards(
 }
 
 fn check_expires_markers_conformance(root: &Path, findings: &mut Vec<ConformanceFinding>) {
-    let outcome = run_markers(root, &DiffGateOptions::default());
-    for line in outcome
-        .lines
-        .into_iter()
-        .filter(|l| l.contains("`expires:"))
-    {
+    let base = base_commit(root, None);
+    for line in check_expires_markers(root, base.as_deref(), false, None) {
         let loc = line.split_once(": ").map_or(line.as_str(), |(l, _)| l);
         let path = loc.split(':').next().unwrap_or(loc).to_owned();
         findings.push(ConformanceFinding::new("markers", path, line));
@@ -2676,7 +2672,15 @@ fn check_guards_and_doors(
         if is_full_binding && ratchet_cfg.is_none_or(|c| c.guards.is_empty()) {
             findings.push(ConformanceFinding::new("manifest", MANIFEST_REL, "missing"));
         }
-        check_unguarded_allowlist_files(tracked, &[], findings);
+        let cfg_groups: Vec<(Vec<String>, Vec<String>)> = ratchet_cfg
+            .map(|c| {
+                c.guards
+                    .iter()
+                    .map(|g| (g.paths.clone(), Vec::new()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        check_unguarded_allowlist_files(tracked, &cfg_groups, findings);
         return;
     };
     let table = match parse_toml(&text) {
@@ -5474,6 +5478,26 @@ jobs:
                 .findings
                 .iter()
                 .any(|f| f.rule == "manifest" && f.path == "scripts/exemptions.txt")
+        );
+
+        write(
+            &minimal,
+            "ratchet.toml",
+            "[project]\nname = \"m\"\nratchet_version = \"1.0.12\"\nschema_version = 1\napplication_types = [\"code:source\"]\nlifecycle = \"draft\"\nmerge = \"owner\"\ndefault_branch = \"main\"\n\n[[guard]]\nname = \"allowlists\"\npaths = [\"scripts/**\"]\n",
+        );
+        write(&minimal, "quality/waiver.toml", "waivers = []\n");
+        let guarded_rep = run_conformance(&minimal);
+        assert!(
+            !guarded_rep
+                .findings
+                .iter()
+                .any(|f| f.rule == "manifest" && f.path == "scripts/exemptions.txt")
+        );
+        assert!(
+            guarded_rep
+                .findings
+                .iter()
+                .any(|f| f.rule == "manifest" && f.path == "quality/waiver.toml")
         );
 
         let _ = fs::remove_dir_all(&dir);
