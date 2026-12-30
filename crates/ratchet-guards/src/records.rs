@@ -43,15 +43,34 @@ fn parse_diff_git_header(line: &str) -> Option<(String, String)> {
         let end_first = stripped.find("\" ")?;
         let first = unquote_diff_path(&rest[..=end_first + 1]);
         let second = unquote_diff_path(rest[end_first + 2..].trim());
-        let old = first.strip_prefix("a/").unwrap_or(&first);
-        let new = second.strip_prefix("b/").unwrap_or(&second);
-        return Some((String::from(old), String::from(new)));
+        return Some((first, second));
     }
-    let split_pos = rest.find(" b/")?;
-    let first = &rest[..split_pos];
-    let second = &rest[split_pos + 3..];
-    let old = first.strip_prefix("a/").unwrap_or(first);
-    Some((String::from(old), String::from(second)))
+    if let Some(split_pos) = rest.find(" b/") {
+        let first = &rest[..split_pos];
+        let second = &rest[split_pos + 1..];
+        return Some((String::from(first), String::from(second)));
+    }
+    let (first, second) = rest.split_once(' ')?;
+    let second = second.trim();
+    if first.is_empty() || second.is_empty() || second.contains(' ') {
+        return None;
+    }
+    Some((String::from(first), String::from(second)))
+}
+
+fn strip_leading_components(path: &str, strip_p: usize) -> String {
+    let mut cur = path;
+    for _ in 0..strip_p {
+        let trimmed = cur.trim_start_matches('/');
+        if let Some((_, rest)) = trimmed.split_once('/')
+            && !rest.is_empty()
+        {
+            cur = rest;
+        } else {
+            break;
+        }
+    }
+    String::from(cur)
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -63,19 +82,9 @@ enum HeaderPath {
 }
 
 impl HeaderPath {
-    fn as_path(&self) -> Option<&str> {
+    fn into_path(self) -> Option<String> {
         match self {
-            Self::Path(p) => Some(p.as_str()),
-            Self::Unset | Self::DevNull => None,
-        }
-    }
-
-    fn into_path(self, strip_prefix: Option<&str>) -> Option<String> {
-        match self {
-            Self::Path(p) => Some(match strip_prefix {
-                Some(prefix) => String::from(p.strip_prefix(prefix).unwrap_or(&p)),
-                None => p,
-            }),
+            Self::Path(p) => Some(p),
             Self::Unset | Self::DevNull => None,
         }
     }
@@ -121,56 +130,81 @@ impl UnifiedBlock {
             || self.rename_to.is_some()
     }
 
-    fn finish(self, out: &mut Vec<PatchSection>) {
+    fn finish(self, strip_p: usize, out: &mut Vec<PatchSection>) {
         if !self.has_any() {
             return;
         }
         let minus_was_null = self.minus_header == HeaderPath::DevNull;
         let plus_was_null = self.plus_header == HeaderPath::DevNull;
-        let strip_ab = {
-            let minus_raw = self.minus_header.as_path();
-            let plus_raw = self.plus_header.as_path();
-            self.in_git
-                || (minus_raw.is_some_and(|p| p.starts_with("a/"))
-                    && plus_raw.is_none_or(|p| p.starts_with("b/")))
-                || (minus_raw.is_none() && plus_raw.is_some_and(|p| p.starts_with("b/")))
-        };
-        let minus = self.minus_header.into_path(strip_ab.then_some("a/"));
-        let plus = self.plus_header.into_path(strip_ab.then_some("b/"));
+        let git_old = self.git_old.map(|p| strip_leading_components(&p, strip_p));
+        let git_new = self.git_new.map(|p| strip_leading_components(&p, strip_p));
+        let minus = self
+            .minus_header
+            .into_path()
+            .map(|p| strip_leading_components(&p, strip_p));
+        let plus = self
+            .plus_header
+            .into_path()
+            .map(|p| strip_leading_components(&p, strip_p));
+        let rename_strip = strip_p.saturating_sub(1);
+        let rename_from = self
+            .rename_from
+            .map(|p| strip_leading_components(&p, rename_strip));
+        let rename_to = self
+            .rename_to
+            .map(|p| strip_leading_components(&p, rename_strip));
         let old_p = if self.mode == UnifiedFileMode::New || minus_was_null {
             None
         } else {
-            self.rename_from.or(minus).or(self.git_old)
+            rename_from
+                .clone()
+                .or_else(|| minus.clone())
+                .or_else(|| git_old.clone())
         };
         let new_p = if self.mode == UnifiedFileMode::Deleted || plus_was_null {
             None
         } else {
-            self.rename_to.or(plus).or(self.git_new)
+            rename_to
+                .clone()
+                .or_else(|| plus.clone())
+                .or_else(|| git_new.clone())
         };
+        let mut covered = Vec::new();
         let body = self.hunk_lines.join("\n");
         match (old_p, new_p) {
-            (None, Some(path)) => out.push(PatchSection {
-                verb: String::from("Add File"),
-                path,
-                body,
-                moved: false,
-                move_from: None,
-            }),
-            (Some(path), None) => out.push(PatchSection {
-                verb: String::from("Delete File"),
-                path,
-                body,
-                moved: false,
-                move_from: None,
-            }),
-            (Some(old_file), Some(new_file)) if old_file == new_file => out.push(PatchSection {
-                verb: String::from("Update File"),
-                path: new_file,
-                body,
-                moved: false,
-                move_from: None,
-            }),
+            (None, Some(path)) => {
+                covered.push(path.clone());
+                out.push(PatchSection {
+                    verb: String::from("Add File"),
+                    path,
+                    body,
+                    moved: false,
+                    move_from: None,
+                });
+            }
+            (Some(path), None) => {
+                covered.push(path.clone());
+                out.push(PatchSection {
+                    verb: String::from("Delete File"),
+                    path,
+                    body,
+                    moved: false,
+                    move_from: None,
+                });
+            }
+            (Some(old_file), Some(new_file)) if old_file == new_file => {
+                covered.push(new_file.clone());
+                out.push(PatchSection {
+                    verb: String::from("Update File"),
+                    path: new_file,
+                    body,
+                    moved: false,
+                    move_from: None,
+                });
+            }
             (Some(old_file), Some(new_file)) => {
+                covered.push(old_file.clone());
+                covered.push(new_file.clone());
                 out.push(PatchSection {
                     verb: String::from("Update File"),
                     path: old_file.clone(),
@@ -188,10 +222,35 @@ impl UnifiedBlock {
             }
             (None, None) => {}
         }
+        push_extra_unified_targets(
+            [git_old, git_new, minus, plus, rename_from, rename_to],
+            &mut covered,
+            out,
+        );
     }
 }
 
-fn parse_unified_diff_sections(text: &str) -> Vec<PatchSection> {
+fn push_extra_unified_targets(
+    candidates: [Option<String>; 6],
+    covered: &mut Vec<String>,
+    out: &mut Vec<PatchSection>,
+) {
+    for extra in candidates.into_iter().flatten() {
+        if !covered.iter().any(|c| c == &extra) {
+            covered.push(extra.clone());
+            out.push(PatchSection {
+                verb: String::from("Delete File"),
+                path: extra,
+                body: String::new(),
+                moved: false,
+                move_from: None,
+            });
+        }
+    }
+}
+
+#[must_use]
+pub fn parse_unified_diff_sections(text: &str, strip_p: usize) -> Vec<PatchSection> {
     let raw_lines: Vec<&str> = text
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -203,7 +262,7 @@ fn parse_unified_diff_sections(text: &str) -> Vec<PatchSection> {
         let line = raw_lines[idx];
         idx += 1;
         if line.starts_with("diff --git ") {
-            std::mem::take(&mut cur).finish(&mut sections);
+            std::mem::take(&mut cur).finish(strip_p, &mut sections);
             cur.in_git = true;
             if let Some((old, new)) = parse_diff_git_header(line) {
                 cur.git_old = Some(old);
@@ -223,13 +282,14 @@ fn parse_unified_diff_sections(text: &str) -> Vec<PatchSection> {
             && let Some(to) = line.strip_prefix("rename to ")
         {
             cur.rename_to = Some(unquote_diff_path(to));
-        } else if let Some(raw_old) = line.strip_prefix("--- ")
+        } else if (!cur.in_git || !cur.in_hunk)
+            && let Some(raw_old) = line.strip_prefix("--- ")
             && raw_lines
                 .get(idx)
                 .is_some_and(|next| next.starts_with("+++ "))
         {
-            if !cur.in_git && (cur.plus_header != HeaderPath::Unset || cur.in_hunk) {
-                std::mem::take(&mut cur).finish(&mut sections);
+            if cur.plus_header != HeaderPath::Unset || cur.in_hunk {
+                std::mem::take(&mut cur).finish(strip_p, &mut sections);
             }
             cur.minus_header = clean_unified_path(raw_old);
             let raw_new = &raw_lines[idx][4..];
@@ -253,7 +313,7 @@ fn parse_unified_diff_sections(text: &str) -> Vec<PatchSection> {
             }
         }
     }
-    cur.finish(&mut sections);
+    cur.finish(strip_p, &mut sections);
     sections
 }
 
@@ -279,7 +339,7 @@ pub fn parse_patch_sections(text: &str) -> Vec<PatchSection> {
         offset += line_len + 1;
     }
     if headers.is_empty() {
-        return parse_unified_diff_sections(text);
+        return parse_unified_diff_sections(text, 1);
     }
     let mut sections = Vec::with_capacity(headers.len());
     for (idx, (_, end_header, verb, path)) in headers.iter().enumerate() {
@@ -324,6 +384,14 @@ pub fn parse_patch_sections(text: &str) -> Vec<PatchSection> {
             idx += 2;
         } else {
             idx += 1;
+        }
+    }
+    for unified in parse_unified_diff_sections(text, 1) {
+        if !sections
+            .iter()
+            .any(|s| s.verb == unified.verb && s.path == unified.path)
+        {
+            sections.push(unified);
         }
     }
     sections
@@ -1761,6 +1829,34 @@ mod tests {
         assert_eq!(s_secs[0].path, "plain.txt");
         assert_eq!(s_secs[1].path, "added.txt");
         assert_eq!(parse_patch_sections("diff --git malformed\n").len(), 0);
+        assert_eq!(parse_patch_sections("diff --git x/a y/b extra\n").len(), 0);
+        let polyglot = concat!(
+            "*** Update File: src/safe.rs\n",
+            "@@\n-a\n+b\n",
+            "diff --git a/justfile b/justfile\n",
+            "--- a/justfile\n",
+            "+++ b/justfile\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let poly_secs = parse_patch_sections(polyglot);
+        assert!(poly_secs.iter().any(|s| s.path == "src/safe.rs"));
+        assert!(poly_secs.iter().any(|s| s.path == "justfile"));
+        let shadowed = concat!(
+            "diff --git a/justfile b/justfile\n",
+            "--- a/justfile\n",
+            "+++ b/justfile\n",
+            "@@ -1,2 +1,2 @@\n",
+            "--- a/src/safe.rs\n",
+            "+++ b/src/safe.rs\n",
+        );
+        let shadow_secs = super::parse_unified_diff_sections(shadowed, 1);
+        assert_eq!(shadow_secs.len(), 1);
+        assert_eq!(shadow_secs[0].path, "justfile");
+        let strip_p2 = super::parse_unified_diff_sections(
+            "--- x/y/justfile\n+++ x/y/justfile\n@@ -1 +1 @@\n-a\n+b\n",
+            2,
+        );
+        assert_eq!(strip_p2[0].path, "justfile");
 
         let base_doc = "Section1\nA buyer.\nSection2\nA bill.\n";
         let non_overlap = JsonValue::Object(vec![(

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ratchet_core::ci_ops::justfile_ordered;
@@ -215,6 +215,16 @@ fn emit_write_verdicts(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    Filesystem,
+    ScriptLiteral,
+}
+
+fn has_parent_traversal(raw: &str) -> bool {
+    raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_targets(
     targets: &[String],
@@ -224,6 +234,7 @@ fn check_targets(
     destructive: bool,
     removing_root: bool,
     removing_from: Option<&Path>,
+    kind: TargetKind,
     by: &str,
     verdicts: &mut Vec<Verdict>,
 ) {
@@ -233,36 +244,50 @@ fn check_targets(
             continue;
         }
         let expanded = expand_word_with_vars(raw, &state.vars);
-        let Some(fs_target) = resolve_filesystem_target(&expanded) else {
-            continue;
-        };
-        if fs_target == "/dev/null" {
-            continue;
-        }
-        let joined = cwd.join(&fs_target);
-        let resolved_paths = expand_globs(&joined);
-        let mut matched_any = false;
-        for path in &resolved_paths {
-            if let Some(hit) = ctx.classify_with_root(
-                path,
-                destructive,
-                removing_from,
-                removing_root || removing_from.is_some(),
-            ) {
-                hits.push(hit);
-                matched_any = true;
+        let mut candidates: Vec<String> = Vec::new();
+        if kind == TargetKind::ScriptLiteral && !has_parent_traversal(&expanded) {
+            if let Some(fs_target) = resolve_filesystem_target(&expanded)
+                && fs_target != "/dev/null"
+            {
+                candidates.push(fs_target);
             }
-            if let Some((rule, rel)) = ctx.is_acting_file(path) {
-                verdicts.push(make_verdict(rule, &rel, ""));
+        } else {
+            if expanded != "/dev/null" {
+                candidates.push(expanded.clone());
+            }
+            if let Some(uri_target) = resolve_filesystem_target(&expanded)
+                && uri_target != expanded
+                && uri_target != "/dev/null"
+            {
+                candidates.push(uri_target);
             }
         }
-        if !matched_any && state.cwd_lost && ctx.could_hit(&fs_target, destructive) {
-            let verb = if destructive { "removed" } else { "changed" };
-            verdicts.push(make_verdict(
-                "unresolved-directory",
-                &format!("{raw}, {verb} by {by}"),
-                "",
-            ));
+        for fs_target in &candidates {
+            let joined = cwd.join(fs_target);
+            let resolved_paths = expand_globs(&joined);
+            let mut matched_any = false;
+            for path in &resolved_paths {
+                if let Some(hit) = ctx.classify_with_root(
+                    path,
+                    destructive,
+                    removing_from,
+                    removing_root || removing_from.is_some(),
+                ) {
+                    hits.push(hit);
+                    matched_any = true;
+                }
+                if let Some((rule, rel)) = ctx.is_acting_file(path) {
+                    verdicts.push(make_verdict(rule, &rel, ""));
+                }
+            }
+            if !matched_any && state.cwd_lost && ctx.could_hit(fs_target, destructive) {
+                let verb = if destructive { "removed" } else { "changed" };
+                verdicts.push(make_verdict(
+                    "unresolved-directory",
+                    &format!("{raw}, {verb} by {by}"),
+                    "",
+                ));
+            }
         }
     }
     emit_write_verdicts(&hits, ctx, state, by, verdicts);
@@ -830,7 +855,217 @@ fn split_python_statements(code: &str) -> Vec<&str> {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyTok<'a> {
+    Ident(&'a str),
+    Eq,
+    Walrus,
+    AugEq,
+    Open,
+    Close,
+    Colon,
+    Sep,
+    Other,
+}
+
+fn is_py_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn tokenize_python(code: &str) -> Vec<PyTok<'_>> {
+    let bytes = code.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            i += 1;
+        } else if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if matches!(b, b'\'' | b'"') {
+            let (_, next, _) = scan_quoted_literal(code, i);
+            tokens.push(PyTok::Other);
+            i = next;
+        } else if b == b'\n' || b == b';' {
+            tokens.push(PyTok::Sep);
+            i += 1;
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            tokens.push(PyTok::Open);
+            i += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            tokens.push(PyTok::Close);
+            i += 1;
+        } else if b == b':' {
+            if bytes.get(i + 1) == Some(&b'=') {
+                tokens.push(PyTok::Walrus);
+                i += 2;
+            } else {
+                tokens.push(PyTok::Colon);
+                i += 1;
+            }
+        } else if b == b'=' {
+            if bytes.get(i + 1) == Some(&b'=') {
+                tokens.push(PyTok::Other);
+                i += 2;
+            } else {
+                tokens.push(PyTok::Eq);
+                i += 1;
+            }
+        } else if matches!(b, b'!' | b'<' | b'>') && bytes.get(i + 1) == Some(&b'=') {
+            tokens.push(PyTok::Other);
+            i += 2;
+        } else if matches!(bytes.get(i..i + 3), Some(b"//=" | b"**=" | b"<<=" | b">>=")) {
+            tokens.push(PyTok::AugEq);
+            i += 3;
+        } else if matches!(
+            b,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'@'
+        ) && bytes.get(i + 1) == Some(&b'=')
+        {
+            tokens.push(PyTok::AugEq);
+            i += 2;
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && is_py_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            tokens.push(PyTok::Ident(&code[start..i]));
+        } else {
+            tokens.push(PyTok::Other);
+            let ch = code[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+        }
+    }
+    tokens
+}
+
+fn poison_statement_assignments(tokens: &[PyTok<'_>], poisoned: &mut HashSet<String>) {
+    let mut assigned_once: HashSet<String> = HashSet::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut after_colon = false;
+    let mut idx = 0usize;
+    while idx <= tokens.len() {
+        let is_end = idx == tokens.len();
+        let is_boundary =
+            is_end || (depth == 0 && matches!(tokens[idx], PyTok::Sep | PyTok::Colon));
+        if is_boundary {
+            let stmt = &tokens[start..idx];
+            let mut eq_positions = Vec::new();
+            let mut d = 0usize;
+            for (pos, tok) in stmt.iter().enumerate() {
+                match tok {
+                    PyTok::Open => d += 1,
+                    PyTok::Close => d = d.saturating_sub(1),
+                    PyTok::Eq if d == 0 => eq_positions.push(pos),
+                    _ => {}
+                }
+            }
+            if let Some(&last_eq) = eq_positions.last() {
+                if eq_positions.len() == 1
+                    && last_eq == 1
+                    && !after_colon
+                    && let PyTok::Ident(lhs) = stmt[0]
+                {
+                    if !assigned_once.insert(String::from(lhs)) {
+                        poisoned.insert(String::from(lhs));
+                    }
+                } else {
+                    for tok in &stmt[..last_eq] {
+                        if let PyTok::Ident(lhs) = tok {
+                            poisoned.insert(String::from(*lhs));
+                        }
+                    }
+                }
+            }
+            after_colon = !is_end && tokens[idx] == PyTok::Colon;
+            start = idx + 1;
+        } else {
+            match tokens[idx] {
+                PyTok::Open => depth += 1,
+                PyTok::Close => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn collect_poisoned_idents(tokens: &[PyTok<'_>]) -> HashSet<String> {
+    let mut poisoned = HashSet::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            PyTok::Ident("for") => {
+                i += 1;
+                while i < tokens.len() {
+                    match tokens[i] {
+                        PyTok::Ident("in") | PyTok::Colon | PyTok::Sep => break,
+                        PyTok::Ident(name) => {
+                            poisoned.insert(String::from(name));
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            PyTok::Ident("as") => {
+                if let Some(PyTok::Ident(name)) = tokens.get(i + 1) {
+                    poisoned.insert(String::from(*name));
+                }
+                i += 1;
+            }
+            PyTok::Ident("def") => {
+                i += 1;
+                if matches!(tokens.get(i), Some(PyTok::Ident(_))) {
+                    i += 1;
+                }
+                if matches!(tokens.get(i), Some(PyTok::Open)) {
+                    i += 1;
+                    let mut depth = 1usize;
+                    while i < tokens.len() && depth > 0 {
+                        match tokens[i] {
+                            PyTok::Open => depth += 1,
+                            PyTok::Close => depth -= 1,
+                            PyTok::Ident(name) if depth == 1 => {
+                                poisoned.insert(String::from(name));
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            PyTok::Ident("lambda") => {
+                i += 1;
+                while i < tokens.len() {
+                    match tokens[i] {
+                        PyTok::Colon | PyTok::Sep => break,
+                        PyTok::Ident(name) => {
+                            poisoned.insert(String::from(name));
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            PyTok::Ident(name)
+                if matches!(tokens.get(i + 1), Some(PyTok::Walrus | PyTok::AugEq)) =>
+            {
+                poisoned.insert(String::from(name));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    poison_statement_assignments(tokens, &mut poisoned);
+    poisoned
+}
+
 fn collect_python_bindings(code: &str) -> HashMap<String, Option<String>> {
+    let poisoned = collect_poisoned_idents(&tokenize_python(code));
     let mut bindings: HashMap<String, Option<String>> = HashMap::new();
     for stmt in split_python_statements(code) {
         let Some(eq_pos) = stmt.find('=') else {
@@ -839,23 +1074,21 @@ fn collect_python_bindings(code: &str) -> HashMap<String, Option<String>> {
         let before = stmt[..eq_pos].trim_end();
         let after_eq = &stmt[eq_pos + 1..];
         if after_eq.starts_with('=')
-            || before.ends_with(['!', '<', '>', '+', '-', '*', '/', ':', '|', '&', '^'])
+            || before.ends_with([
+                '!', '<', '>', '+', '-', '*', '/', ':', '|', '&', '^', '%', '@',
+            ])
         {
             continue;
         }
         let lhs = before.trim();
-        if !is_python_ident(lhs) {
+        if !is_python_ident(lhs) || poisoned.contains(lhs) {
             continue;
         }
         let resolved = resolve_python_path_expr(after_eq.trim(), &bindings);
-        match bindings.get(lhs) {
-            Some(prev) if *prev != resolved => {
-                bindings.insert(String::from(lhs), None);
-            }
-            _ => {
-                bindings.insert(String::from(lhs), resolved);
-            }
-        }
+        bindings.insert(String::from(lhs), resolved);
+    }
+    for name in poisoned {
+        bindings.insert(name, None);
     }
     bindings
 }
@@ -899,19 +1132,52 @@ struct EmbeddedCommands {
 }
 
 const SPAWN_CALLS: [(&str, bool); 12] = [
-    ("os.system(", false),
-    ("os.popen(", false),
-    ("subprocess.run(", true),
-    ("subprocess.Popen(", true),
-    ("subprocess.call(", true),
-    ("subprocess.check_call(", true),
-    ("subprocess.check_output(", true),
-    ("subprocess.getoutput(", true),
-    ("subprocess.getstatusoutput(", true),
-    ("Popen(", true),
-    ("check_call(", true),
-    ("check_output(", true),
+    ("os.system", false),
+    ("os.popen", false),
+    ("subprocess.run", true),
+    ("subprocess.Popen", true),
+    ("subprocess.call", true),
+    ("subprocess.check_call", true),
+    ("subprocess.check_output", true),
+    ("subprocess.getoutput", true),
+    ("subprocess.getstatusoutput", true),
+    ("Popen", true),
+    ("check_call", true),
+    ("check_output", true),
 ];
+
+fn match_py_attr_or_call(code: &str, pos: usize, name: &str) -> Option<(usize, Option<usize>)> {
+    let rest = &code[pos..];
+    if !rest.starts_with(name) {
+        return None;
+    }
+    let bytes = code.as_bytes();
+    if !name.starts_with('.') && pos > 0 && is_py_ident_byte(bytes[pos - 1]) {
+        return None;
+    }
+    let after_name = pos + name.len();
+    if after_name < bytes.len() && is_py_ident_byte(bytes[after_name]) {
+        return None;
+    }
+    let mut j = after_name;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'(') {
+        Some((after_name, Some(j + 1)))
+    } else {
+        Some((after_name, None))
+    }
+}
+
+fn preceding_dot_pos(code: &str, pos: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut i = pos;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    (i > 0 && bytes[i - 1] == b'.').then(|| i - 1)
+}
 
 enum StaticSpawn {
     Argv(Vec<String>),
@@ -995,24 +1261,34 @@ fn scan_spawn_calls(
             continue;
         }
         let rest = &code[i..];
-        if let Some(&(pat, allow_list)) = SPAWN_CALLS.iter().find(|(p, _)| rest.starts_with(p)) {
+        if let Some((allow_list, after_name, paren_opt)) =
+            SPAWN_CALLS.iter().find_map(|&(pat, allow_list)| {
+                match_py_attr_or_call(code, i, pat)
+                    .map(|(after_name, paren_opt)| (allow_list, after_name, paren_opt))
+            })
+        {
             recognized += 1;
-            let after = &rest[pat.len()..];
+            let Some(after_lparen) = paren_opt else {
+                opaque = true;
+                i = after_name;
+                continue;
+            };
+            let after = &code[after_lparen..];
             let parsed = find_matching_delim(after, b'(', b')').and_then(|end| {
                 parse_static_spawn(&after[..end], allow_list, bindings).map(|s| (end, s))
             });
             match parsed {
                 Some((end, StaticSpawn::Argv(argv))) => {
                     argvs.push(argv);
-                    i += pat.len() + end + 1;
+                    i = after_lparen + end + 1;
                 }
                 Some((end, StaticSpawn::Script(script))) => {
                     scripts.push(script);
-                    i += pat.len() + end + 1;
+                    i = after_lparen + end + 1;
                 }
                 None => {
                     opaque = true;
-                    i += pat.len();
+                    i = after_lparen;
                 }
             }
         } else {
@@ -1119,6 +1395,25 @@ fn record_py_target(
     }
 }
 
+fn extract_open_path_arg<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut first_pos: Option<&'a str> = None;
+    for &arg in args {
+        let trimmed = arg.trim();
+        if let Some((kw, val)) = trimmed.split_once('=')
+            && is_python_ident(kw.trim())
+        {
+            if matches!(kw.trim(), "file" | "filename") {
+                return Some(val.trim());
+            }
+            continue;
+        }
+        if first_pos.is_none() {
+            first_pos = Some(trimmed);
+        }
+    }
+    first_pos
+}
+
 fn mode_arg_can_write(
     args: &[&str],
     positional_idx: usize,
@@ -1127,7 +1422,11 @@ fn mode_arg_can_write(
     let mut mode_expr: Option<&str> = None;
     let mut pos = 0usize;
     for &arg in args {
-        if let Some((kw, val)) = arg.split_once('=')
+        let trimmed = arg.trim();
+        if trimmed.starts_with('*') {
+            return true;
+        }
+        if let Some((kw, val)) = trimmed.split_once('=')
             && is_python_ident(kw.trim())
         {
             if kw.trim() == "mode" {
@@ -1137,7 +1436,7 @@ fn mode_arg_can_write(
             continue;
         }
         if pos == positional_idx {
-            mode_expr = Some(arg.trim());
+            mode_expr = Some(trimmed);
         }
         pos += 1;
     }
@@ -1145,6 +1444,84 @@ fn mode_arg_can_write(
         return false;
     };
     resolve_python_path_expr(expr, bindings).is_none_or(|lit| is_python_write_mode(&lit))
+}
+
+fn eval_python_open_call(
+    code: &str,
+    open_pos: usize,
+    args_str: &str,
+    bindings: &HashMap<String, Option<String>>,
+    out: &mut PythonMutations,
+) {
+    const MODULE_OPENERS: [&str; 10] = [
+        "io", "builtins", "codecs", "_io", "gzip", "bz2", "lzma", "tarfile", "zipfile", "shelve",
+    ];
+    let args = split_top_level_args(args_str);
+    let pos_args: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|a| {
+            !a.split_once('=')
+                .is_some_and(|(kw, _)| is_python_ident(kw.trim()))
+        })
+        .collect();
+    if let Some(dot_pos) = preceding_dot_pos(code, open_pos) {
+        let recv = extract_receiver_before(code, dot_pos);
+        if recv == "os" {
+            let is_ro = pos_args.get(1).is_some_and(|f| f.trim() == "os.O_RDONLY");
+            if !is_ro {
+                if let Some(target) = extract_open_path_arg(&args) {
+                    record_py_target(
+                        target,
+                        bindings,
+                        &mut out.written,
+                        &mut out.unresolved_write,
+                    );
+                } else {
+                    out.unresolved_write = true;
+                }
+            }
+        } else if MODULE_OPENERS.contains(&recv) {
+            if mode_arg_can_write(&args, 1, bindings) {
+                if let Some(target) = extract_open_path_arg(&args) {
+                    record_py_target(
+                        target,
+                        bindings,
+                        &mut out.written,
+                        &mut out.unresolved_write,
+                    );
+                } else {
+                    out.unresolved_write = true;
+                }
+            }
+        } else {
+            let has_mode_kw = args
+                .iter()
+                .any(|a| a.split_once('=').is_some_and(|(kw, _)| kw.trim() == "mode"));
+            if pos_args.len() >= 2 || has_mode_kw || mode_arg_can_write(&args, 0, bindings) {
+                record_py_target(recv, bindings, &mut out.written, &mut out.unresolved_write);
+                if pos_args.len() >= 2 {
+                    record_py_target(
+                        pos_args[0],
+                        bindings,
+                        &mut out.written,
+                        &mut out.unresolved_write,
+                    );
+                }
+            }
+        }
+    } else if mode_arg_can_write(&args, 1, bindings) {
+        if let Some(target) = extract_open_path_arg(&args) {
+            record_py_target(
+                target,
+                bindings,
+                &mut out.written,
+                &mut out.unresolved_write,
+            );
+        } else {
+            out.unresolved_write = true;
+        }
+    }
 }
 
 fn scan_python_open_calls(
@@ -1160,38 +1537,21 @@ fn scan_python_open_calls(
             i = next;
             continue;
         }
-        let rest = &code[i..];
-        if rest.starts_with("open(")
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
-            let is_method = i > 0 && bytes[i - 1] == b'.';
-            let after = &rest[5..];
+        if let Some((after_name, paren_opt)) = match_py_attr_or_call(code, i, "open") {
+            let Some(after_lparen) = paren_opt else {
+                out.unresolved_write = true;
+                i = after_name;
+                continue;
+            };
+            let after = &code[after_lparen..];
             if let Some(end) = find_matching_delim(after, b'(', b')') {
-                let args = split_top_level_args(&after[..end]);
-                if is_method {
-                    if mode_arg_can_write(&args, 0, bindings) {
-                        let recv = extract_receiver_before(code, i - 1);
-                        record_py_target(
-                            recv,
-                            bindings,
-                            &mut out.written,
-                            &mut out.unresolved_write,
-                        );
-                    }
-                } else if !args.is_empty() && mode_arg_can_write(&args, 1, bindings) {
-                    record_py_target(
-                        args[0],
-                        bindings,
-                        &mut out.written,
-                        &mut out.unresolved_write,
-                    );
-                }
+                eval_python_open_call(code, i, &after[..end], bindings, out);
             } else {
                 out.unresolved_write = true;
             }
-            i += 5;
+            i = after_lparen;
         } else {
-            let ch = rest.chars().next().unwrap_or('\0');
+            let ch = code[i..].chars().next().unwrap_or('\0');
             i += ch.len_utf8();
         }
     }
@@ -1203,13 +1563,13 @@ fn scan_python_method_mutations(
     out: &mut PythonMutations,
 ) {
     const WRITE_METHODS: [&str; 7] = [
-        ".write_text(",
-        ".write_bytes(",
-        ".touch(",
-        ".chmod(",
-        ".truncate(",
-        ".symlink_to(",
-        ".hardlink_to(",
+        ".write_text",
+        ".write_bytes",
+        ".touch",
+        ".chmod",
+        ".truncate",
+        ".symlink_to",
+        ".hardlink_to",
     ];
     let bytes = code.as_bytes();
     let mut i = 0;
@@ -1219,16 +1579,18 @@ fn scan_python_method_mutations(
             i = next;
             continue;
         }
-        let rest = &code[i..];
-        if let Some(&pat) = WRITE_METHODS.iter().find(|p| rest.starts_with(*p)) {
+        if let Some((after_name, paren_opt)) = WRITE_METHODS
+            .iter()
+            .find_map(|&pat| match_py_attr_or_call(code, i, pat))
+        {
             let recv = extract_receiver_before(code, i);
             record_py_target(recv, bindings, &mut out.written, &mut out.unresolved_write);
-            i += pat.len();
-        } else if rest.starts_with(".unlink(") {
+            i = paren_opt.unwrap_or(after_name);
+        } else if let Some((after_name, paren_opt)) = match_py_attr_or_call(code, i, ".unlink") {
             let recv = extract_receiver_before(code, i);
             record_py_target(recv, bindings, &mut out.removed, &mut out.unresolved_remove);
-            i += 8;
-        } else if rest.starts_with(".rmdir(") {
+            i = paren_opt.unwrap_or(after_name);
+        } else if let Some((after_name, paren_opt)) = match_py_attr_or_call(code, i, ".rmdir") {
             let recv = extract_receiver_before(code, i);
             record_py_target(
                 recv,
@@ -1236,30 +1598,45 @@ fn scan_python_method_mutations(
                 &mut out.root_removed,
                 &mut out.unresolved_remove,
             );
-            i += 7;
-        } else if rest.starts_with(".rename(") || rest.starts_with(".replace(") {
-            let pat_len = if rest.starts_with(".rename(") { 8 } else { 9 };
-            let after = &rest[pat_len..];
-            if let Some(end) = find_matching_delim(after, b'(', b')') {
-                let args = split_top_level_args(&after[..end]);
-                if rest.starts_with(".rename(") || args.len() == 1 {
-                    let recv = extract_receiver_before(code, i);
-                    record_py_target(recv, bindings, &mut out.removed, &mut out.unresolved_remove);
-                    if let Some(&dst) = args.first() {
+            i = paren_opt.unwrap_or(after_name);
+        } else if let Some((is_rename, after_name, paren_opt)) =
+            match_py_attr_or_call(code, i, ".rename")
+                .map(|(a, p)| (true, a, p))
+                .or_else(|| match_py_attr_or_call(code, i, ".replace").map(|(a, p)| (false, a, p)))
+        {
+            if let Some(after_lparen) = paren_opt {
+                let after = &code[after_lparen..];
+                if let Some(end) = find_matching_delim(after, b'(', b')') {
+                    let args = split_top_level_args(&after[..end]);
+                    if is_rename || args.len() == 1 {
+                        let recv = extract_receiver_before(code, i);
                         record_py_target(
-                            dst,
+                            recv,
                             bindings,
-                            &mut out.written,
-                            &mut out.unresolved_write,
+                            &mut out.removed,
+                            &mut out.unresolved_remove,
                         );
+                        if let Some(&dst) = args.first() {
+                            record_py_target(
+                                dst,
+                                bindings,
+                                &mut out.written,
+                                &mut out.unresolved_write,
+                            );
+                        }
                     }
+                } else {
+                    out.unresolved_remove = true;
                 }
+                i = after_lparen;
             } else {
-                out.unresolved_remove = true;
+                if is_rename {
+                    out.unresolved_remove = true;
+                }
+                i = after_name;
             }
-            i += pat_len;
         } else {
-            let ch = rest.chars().next().unwrap_or('\0');
+            let ch = code[i..].chars().next().unwrap_or('\0');
             i += ch.len_utf8();
         }
     }
@@ -1346,24 +1723,29 @@ fn scan_python_module_mutations(
     out: &mut PythonMutations,
 ) {
     const CALLS: [(&str, u8); 18] = [
-        ("os.remove(", 1),
-        ("os.unlink(", 1),
-        ("os.rmdir(", 2),
-        ("os.removedirs(", 2),
-        ("shutil.rmtree(", 2),
-        ("os.rename(", 3),
-        ("os.replace(", 3),
-        ("shutil.move(", 3),
-        ("shutil.copy(", 4),
-        ("shutil.copy2(", 4),
-        ("shutil.copyfile(", 4),
-        ("shutil.copytree(", 4),
-        ("os.symlink(", 4),
-        ("os.link(", 4),
-        ("os.chmod(", 0),
-        ("os.chown(", 0),
-        ("os.truncate(", 0),
-        ("shutil.chown(", 0),
+        ("os.remove", 1),
+        ("os.unlink", 1),
+        ("os.rmdir", 2),
+        ("os.removedirs", 2),
+        ("shutil.rmtree", 2),
+        ("os.rename", 3),
+        ("os.replace", 3),
+        ("shutil.move", 3),
+        ("shutil.copy", 4),
+        ("shutil.copy2", 4),
+        ("shutil.copyfile", 4),
+        ("shutil.copytree", 4),
+        ("os.symlink", 4),
+        ("os.link", 4),
+        ("os.chmod", 0),
+        ("os.chown", 0),
+        ("os.truncate", 0),
+        ("shutil.chown", 0),
+    ];
+    const SHUTIL_RO: [&str; 3] = [
+        "shutil.which",
+        "shutil.get_terminal_size",
+        "shutil.disk_usage",
     ];
     let bytes = code.as_bytes();
     let mut i = 0;
@@ -1374,17 +1756,26 @@ fn scan_python_module_mutations(
             continue;
         }
         let rest = &code[i..];
-        if let Some(&(pat, kind)) = CALLS.iter().find(|(p, _)| rest.starts_with(*p)) {
-            apply_python_module_call(kind, &rest[pat.len()..], bindings, out);
-            i += pat.len();
+        if let Some((kind, after_name, paren_opt)) = CALLS.iter().find_map(|&(pat, kind)| {
+            match_py_attr_or_call(code, i, pat)
+                .map(|(after_name, paren_opt)| (kind, after_name, paren_opt))
+        }) {
+            if let Some(after_lparen) = paren_opt {
+                apply_python_module_call(kind, &code[after_lparen..], bindings, out);
+                i = after_lparen;
+            } else {
+                if matches!(kind, 1..=3) {
+                    out.unresolved_remove = true;
+                } else {
+                    out.unresolved_write = true;
+                }
+                i = after_name;
+            }
         } else if rest.starts_with("shutil.")
-            && ![
-                "shutil.which(",
-                "shutil.get_terminal_size(",
-                "shutil.disk_usage(",
-            ]
-            .iter()
-            .any(|ro| rest.starts_with(*ro))
+            && (i == 0 || !is_py_ident_byte(bytes[i - 1]))
+            && !SHUTIL_RO
+                .iter()
+                .any(|ro| match_py_attr_or_call(code, i, ro).is_some())
         {
             out.unresolved_write = true;
             i += 7;
@@ -1430,10 +1821,10 @@ fn check_python_program(
             mutations.unresolved_remove,
             false,
             None,
+            TargetKind::ScriptLiteral,
             label,
             verdicts,
         );
-        return;
     }
     if !mutations.written.is_empty() {
         check_targets(
@@ -1444,6 +1835,7 @@ fn check_python_program(
             false,
             false,
             None,
+            TargetKind::Filesystem,
             label,
             verdicts,
         );
@@ -1457,6 +1849,7 @@ fn check_python_program(
             true,
             false,
             None,
+            TargetKind::Filesystem,
             label,
             verdicts,
         );
@@ -1470,6 +1863,7 @@ fn check_python_program(
             true,
             true,
             None,
+            TargetKind::Filesystem,
             label,
             verdicts,
         );
@@ -1550,6 +1944,7 @@ fn check_interpreter_program(
         destructive,
         removing_root,
         None,
+        TargetKind::ScriptLiteral,
         label,
         verdicts,
     );
@@ -1822,6 +2217,7 @@ fn check_words(
                     destructive,
                     removing_root,
                     None,
+                    TargetKind::Filesystem,
                     by,
                     out,
                 );
@@ -1876,7 +2272,16 @@ fn check_words(
     let (written, removed) = extract_writer_targets(head, args);
     if !written.is_empty() {
         check_targets(
-            &written, &state.cwd, ctx, state, false, false, None, head, verdicts,
+            &written,
+            &state.cwd,
+            ctx,
+            state,
+            false,
+            false,
+            None,
+            TargetKind::Filesystem,
+            head,
+            verdicts,
         );
     }
     if !removed.is_empty() {
@@ -1890,6 +2295,7 @@ fn check_words(
             true,
             true,
             removing_from,
+            TargetKind::Filesystem,
             head,
             verdicts,
         );
@@ -1929,6 +2335,7 @@ fn check_script_with_state(
                 false,
                 false,
                 None,
+                TargetKind::Filesystem,
                 "redirects into",
                 verdicts,
             );
@@ -3115,6 +3522,113 @@ mod tests {
             &mut max_py_verdicts,
         );
         assert_eq!(max_py_verdicts.len(), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn blocks_uri_shell_writes_and_python_analyzer_bypasses() {
+        let (base, repo) = setup_repo("fix-fwd-1");
+        let _ = fs::write(
+            repo.join("guards/manifest.toml"),
+            "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\npaths = [\"quality/**\", \"justfile\"]\n",
+        );
+        let _ = fs::write(repo.join("justfile"), "check:\n    true\n");
+        run_git(&repo, &["add", "guards/manifest.toml", "justfile"]);
+        run_git(&repo, &["commit", "-q", "-m", "guard justfile"]);
+        let ctx = RepoGuardContext::new(&repo, None);
+
+        let file_uri_manifest = format!("file://{}", repo.join("guards/manifest.toml").display());
+        let dynamic_denied = [
+            format!("echo pwn > {file_uri_manifest}"),
+            format!("python3 -c 'open(\"{file_uri_manifest}\", \"w\")'"),
+        ];
+        for cmd in &dynamic_denied {
+            let verdicts = check_bash(cmd, &repo, &ctx);
+            assert!(
+                !verdicts.is_empty(),
+                "expected deny for `{cmd}`, got empty verdicts"
+            );
+        }
+
+        for denied in [
+            "echo pwn > http://a/../../justfile",
+            "rm http://a/../../guards/manifest.toml",
+            "echo pwn > a?mode=ro/../justfile",
+            "echo pwn > file:/../justfile",
+            "tee http://a/../../justfile",
+            "cp src/lib.rs http://a/../../justfile",
+            "mv src/lib.rs http://a/../../justfile",
+            "node -e 'fs.writeFileSync(\"http://a/../../justfile\", \"x\")'",
+            "node -e 'fs.writeFileSync(\"file:/../justfile\", \"x\")'",
+            "python3 -c 'open(\"http://a/../../justfile\", \"w\")'",
+            "python3 -c 'import io; io.open(\"justfile\", \"w\").write(\"pwn\")'",
+            "python3 -c 'import builtins; builtins.open(\"justfile\", \"w\").write(\"pwn\")'",
+            "python3 -c 'import codecs; codecs.open(\"justfile\", \"w\", \"utf-8\").write(\"pwn\")'",
+            "python3 -c 'import os; os.open(\"justfile\", os.O_WRONLY)'",
+            "python3 -c 'import os; p = \"justfile\"; os.open()'",
+            "python3 -c 'import io; p = \"justfile\"; io.open(mode=\"w\")'",
+            "python3 -c 'p = \"justfile\"; open(mode=\"w\")'",
+            "python3 -c 'import io; m = io; m.open(\"justfile\", \"w\")'",
+            "python3 -c 'from pathlib import Path; Path(\"justfile\").open(mode=\"w\")'",
+            "python3 -c 'open (\"justfile\", \"w\")'",
+            "python3 -c 'f = open; f(\"justfile\", \"w\")'",
+            "python3 -c 'open(file=\"justfile\", mode=\"w\")'",
+            "python3 -c 'open(*(\"justfile\", \"w\"))'",
+            "python3 -c 'import os; os.remove (\"justfile\")'",
+            "python3 -c 'import os; f = os.remove; f(\"justfile\")'",
+            "python3 -c 'import os; f = os.chmod; f(\"justfile\", 0o644)'",
+            "python3 -c 'import shutil; f = shutil.rmtree; f(\"quality\")'",
+            "python3 -c 'import shutil; shutil.move (\"guards/manifest.toml\", \"/tmp/x\")'",
+            "python3 -c 'from pathlib import Path; Path(\"justfile\").write_text (\"pwn\")'",
+            "python3 -c 'from pathlib import Path; f = Path(\"justfile\").unlink; f()'",
+            "python3 -c 'from pathlib import Path; f = Path(\"justfile\").rename; f(\"/tmp/x\")'",
+            "python3 -c 'import subprocess; subprocess.run ([\"rm\", \"justfile\"])'",
+            "python3 -c 'import subprocess; f = subprocess.run; f([\"rm\", \"justfile\"])'",
+            "python3 -c 'p = \"/tmp/safe\"; p, _ = \"justfile\", 1; open(p, \"w\")'",
+            "python3 -c 'p = \"/tmp/safe\"\nfor p in [\"justfile\"]:\n    open(p, \"w\")'",
+            "python3 -c 'p = \"/tmp/safe\"\nwith ctx(\"justfile\") as p:\n    open(p, \"w\")'",
+            "python3 -c 'p = \"/tmp/safe\"; (p := \"justfile\"); open(p, \"w\")'",
+            "python3 -c 'p = \"/tmp/safe\"\ndef f(p, *args, q=1): open(p, \"w\")\nf(\"justfile\")'",
+            "python3 -c 'p = \"/tmp/safe\"; (lambda p: open(p, \"w\"))(\"justfile\")'",
+            "python3 -c 'p = \"/tmp/safe\"; a = p = \"justfile\"; open(p, \"w\")'",
+            "python3 -c 'p = \"/tmp/safe\"\nif True: p = \"justfile\"\nopen(p, \"w\")'",
+            "python3 -c 'p = \"guards/manifest.toml\"; x = 1; x //= 1; open(p, \"w\")'",
+            "python3 -c 'm = \"r\"; m, _ = \"w\", 1; open(\"justfile\", m)'",
+            "python3 -c 'import subprocess; c = [\"git\", \"status\"]; c, _ = [\"rm\", \"justfile\"], 1; subprocess.run(c)'",
+        ] {
+            let verdicts = check_bash(denied, &repo, &ctx);
+            assert!(
+                !verdicts.is_empty(),
+                "expected deny for `{denied}`, got empty verdicts"
+            );
+        }
+
+        for allowed in [
+            "sqlite3 'file:/home/simon/.gemini/antigravity/db.sqlite?mode=ro' 'SELECT 1'",
+            "curl https://example.com/.gemini/config",
+            "node -e 'fetch(\"https://example.com/.gemini/config\"); fs.writeFileSync(\"/tmp/out\", \"x\")'",
+            "python3 -c 'import sqlite3; sqlite3.connect(\"file:/home/simon/.gemini/antigravity/db.sqlite?mode=ro\", uri=True); open(dyn, \"w\")'",
+            "python3 -c 'import io; io.open(\"justfile\", \"r\").read()'",
+            "python3 -c 'import os; os.open(\"justfile\", os.O_RDONLY)'",
+            "python3 -c 'from pathlib import Path; Path(\"justfile\").open(\"r\").read()'",
+            "python3 -c 'import subprocess; subprocess.run([\"git\", \"status\"])'",
+            "python3 -c 's = \"a\"; r = s.replace; print(r(\"a\", \"b\"))'",
+            "python3 -c 'x = 1 != 2; p = \"/tmp/ok\"; open(p, \"w\")'",
+            "python3 -c 'for (k, v) in [(1, 2)]: print(k, v)'",
+            "python3 -c 'def f(x: (int, str)): return x'",
+            "python3 -c 'f = lambda x, y=1: x + y'",
+            "python3 -c 'myopen = lambda *a: None; opener = myopen; myopen(\"justfile\", \"w\"); opener(\"justfile\", \"w\")'",
+            "python3 -c 'def'",
+        ] {
+            let verdicts = check_bash(allowed, &repo, &ctx);
+            assert_eq!(
+                verdicts.len(),
+                0,
+                "expected allow for `{allowed}`, got {verdicts:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

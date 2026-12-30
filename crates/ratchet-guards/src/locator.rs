@@ -737,24 +737,7 @@ impl RepoGuardContext {
 
     #[must_use]
     pub fn is_acting_file(&self, path: &Path) -> Option<(&'static str, String)> {
-        let raw_str = path.to_string_lossy();
-        let lower_raw = raw_str.to_ascii_lowercase();
-        if [
-            "/file:",
-            "/http://",
-            "/https://",
-            "/postgres://",
-            "/postgresql://",
-            "/sqlite:",
-        ]
-        .iter()
-        .any(|marker| lower_raw.contains(marker))
-        {
-            return None;
-        }
-        let resolved = resolve_filesystem_target(&raw_str)?;
-        let clean_target = strip_uri_query_and_fragment(&resolved)?;
-        let canonical = canonicalize_loose(Path::new(clean_target));
+        let canonical = canonicalize_loose(path);
         let (root, _) = self.checkout_manifest(&canonical)?;
         let canon_root = canonicalize_loose(&root);
         let rel = canonical.strip_prefix(&canon_root).ok()?;
@@ -1111,10 +1094,20 @@ mod tests {
         assert_eq!(ctx.is_acting_file(&repo), None);
         assert_eq!(ctx.is_acting_file(&repo.join("src/app.py")), None);
         assert_eq!(
-            ctx.is_acting_file(
-                &repo.join("file:/home/simon/.gemini/antigravity/db.sqlite?mode=ro")
-            ),
-            None
+            ctx.is_acting_file(&repo.join("file:/../.github/workflows/pwn.yml")),
+            Some(("workflow-write", String::from(".github/workflows/pwn.yml")))
+        );
+        assert_eq!(
+            ctx.is_acting_file(&repo.join("file:/../AGENTS.md")),
+            Some(("instructions-write", String::from("AGENTS.md")))
+        );
+        assert_eq!(
+            ctx.is_acting_file(&repo.join("http://a/../../.github/workflows/pwn.yml")),
+            Some(("workflow-write", String::from(".github/workflows/pwn.yml")))
+        );
+        assert_eq!(
+            ctx.is_acting_file(&repo.join("a?mode=ro/../AGENTS.md")),
+            Some(("instructions-write", String::from("AGENTS.md")))
         );
         assert_eq!(
             ctx.is_acting_file(&PathBuf::from(format!(

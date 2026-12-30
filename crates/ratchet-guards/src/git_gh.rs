@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use ratchet_core::git::{
     MAIN_BRANCHES, default_branch_and_oid, default_branch_names, find_repo_root, git_dirs,
@@ -12,8 +12,8 @@ use crate::glob::glob_match;
 use crate::locator::{RepoGuardContext, canonicalize_loose, expand_word};
 use crate::manifest::Scope;
 use crate::records::{
-    check_ticket_ready_edit, is_local_ticket_path, listed_triage_labels, parse_patch_sections,
-    patch_after, ready_label_for,
+    check_ticket_ready_edit, is_local_ticket_path, listed_triage_labels,
+    parse_unified_diff_sections, patch_after, ready_label_for,
 };
 use crate::rules::make_verdict;
 
@@ -420,8 +420,9 @@ fn parse_porcelain_z_paths(output: &str) -> Vec<String> {
     out
 }
 
-fn extract_restore_targets(sub_args: &[String]) -> (bool, Vec<String>) {
+fn extract_restore_targets(sub_args: &[String]) -> (bool, Option<String>, Vec<String>) {
     let mut has_pathspec_file = false;
+    let mut source_rev: Option<String> = None;
     let mut targets = Vec::new();
     let mut after_dd = false;
     let mut i = 0;
@@ -439,17 +440,193 @@ fn extract_restore_targets(sub_args: &[String]) -> (bool, Vec<String>) {
             } else if arg.starts_with("--pathspec-from-file=") {
                 has_pathspec_file = true;
             } else if matches!(arg, "-s" | "--source") {
+                source_rev = sub_args.get(i).cloned();
                 i += 1;
+            } else if let Some(val) = arg.strip_prefix("--source=") {
+                source_rev = Some(String::from(val));
+            } else if let Some(val) = arg.strip_prefix("-s")
+                && !val.is_empty()
+            {
+                source_rev = Some(String::from(val));
             }
             continue;
         }
         targets.push(String::from(arg));
     }
-    (has_pathspec_file, targets)
+    (has_pathspec_file, source_rev, targets)
+}
+
+fn extract_checkout_args(
+    sub_args: &[String],
+    eff_cwd: &Path,
+) -> (bool, bool, Option<String>, Vec<String>) {
+    let mut has_pathspec_file = false;
+    if let Some(pos) = sub_args.iter().position(|a| a == "--") {
+        let before = &sub_args[..pos];
+        let mut source_rev: Option<String> = None;
+        let mut i = 0;
+        while i < before.len() {
+            let arg = before[i].as_str();
+            i += 1;
+            if arg == "--pathspec-from-file" {
+                has_pathspec_file = true;
+                i += 1;
+            } else if arg.starts_with("--pathspec-from-file=") {
+                has_pathspec_file = true;
+            } else if matches!(arg, "-b" | "-B" | "--orphan" | "--conflict" | "-U") {
+                i += 1;
+            } else if !arg.starts_with('-') && source_rev.is_none() {
+                source_rev = Some(String::from(arg));
+            }
+        }
+        let targets: Vec<String> = sub_args[pos + 1..].to_vec();
+        return (has_pathspec_file, targets.is_empty(), source_rev, targets);
+    }
+    let mut creates_branch = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        i += 1;
+        if arg == "--pathspec-from-file" {
+            has_pathspec_file = true;
+            i += 1;
+        } else if arg.starts_with("--pathspec-from-file=") {
+            has_pathspec_file = true;
+        } else if matches!(arg, "-b" | "-B" | "--orphan") {
+            creates_branch = true;
+            i += 1;
+        } else if matches!(arg, "--conflict" | "-U") {
+            i += 1;
+        } else if !arg.starts_with('-') {
+            positionals.push(String::from(arg));
+        }
+    }
+    if creates_branch {
+        return (has_pathspec_file, false, None, Vec::new());
+    }
+    if positionals.len() >= 2 {
+        let rev = positionals[0].clone();
+        let targets = positionals[1..].to_vec();
+        return (has_pathspec_file, false, Some(rev), targets);
+    }
+    if let Some(only) = positionals.first() {
+        let is_path = matches!(only.as_str(), "." | "./" | "..")
+            || only.starts_with("./")
+            || only.starts_with("../")
+            || eff_cwd.join(only).is_file();
+        if is_path {
+            return (has_pathspec_file, false, None, vec![only.clone()]);
+        }
+    }
+    (has_pathspec_file, false, None, Vec::new())
+}
+
+fn is_dir_discard_target(expanded: &str, eff_cwd: &Path) -> bool {
+    let path = Path::new(expanded);
+    let all_dots = path.components().next().is_some()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::CurDir | Component::ParentDir));
+    all_dots || eff_cwd.join(path).is_dir()
+}
+
+fn check_git_discard_dir<F>(
+    subcommand: &str,
+    source_rev: Option<&str>,
+    dir_arg: &String,
+    eff_cwd: &Path,
+    verdicts: &mut Vec<Verdict>,
+    check_targets_fn: &F,
+) where
+    F: Fn(&[String], &Path, bool, bool, &str, &mut Vec<Verdict>),
+{
+    if let Some(rev) = source_rev {
+        let resolved = (!rev.starts_with('-'))
+            .then(|| find_repo_root(eff_cwd))
+            .flatten()
+            .and_then(|root| {
+                let diff = git_output(eff_cwd, &["diff", "--name-only", "-z", rev, "--", dir_arg])?;
+                let status = git_output(
+                    eff_cwd,
+                    &[
+                        "status",
+                        "--porcelain",
+                        "-z",
+                        "--untracked-files=no",
+                        "--",
+                        dir_arg,
+                    ],
+                )
+                .unwrap_or_default();
+                Some((root, diff, status))
+            });
+        if let Some((root, diff_out, status_out)) = resolved {
+            let mut changed: Vec<String> = diff_out
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            for path in parse_porcelain_z_paths(&status_out) {
+                if !changed.iter().any(|existing| existing == &path) {
+                    changed.push(path);
+                }
+            }
+            if !changed.is_empty() {
+                let by = format!(
+                    "git {subcommand} {dir_arg} (pass explicit non-guarded file paths instead of `{dir_arg}`)"
+                );
+                check_targets_fn(&changed, &root, true, false, &by, verdicts);
+            }
+        } else {
+            check_targets_fn(
+                std::slice::from_ref(dir_arg),
+                eff_cwd,
+                true,
+                true,
+                &format!("git {subcommand}"),
+                verdicts,
+            );
+        }
+        return;
+    }
+    let status = find_repo_root(eff_cwd).and_then(|root| {
+        git_output(
+            eff_cwd,
+            &[
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=no",
+                "--",
+                dir_arg,
+            ],
+        )
+        .map(|out| (root, out))
+    });
+    if let Some((root, out)) = status {
+        let dirty = parse_porcelain_z_paths(&out);
+        if !dirty.is_empty() {
+            let by = format!(
+                "git {subcommand} {dir_arg} (pass explicit non-guarded file paths instead of `{dir_arg}`)"
+            );
+            check_targets_fn(&dirty, &root, false, false, &by, verdicts);
+        }
+    } else {
+        check_targets_fn(
+            std::slice::from_ref(dir_arg),
+            eff_cwd,
+            true,
+            true,
+            &format!("git {subcommand}"),
+            verdicts,
+        );
+    }
 }
 
 fn check_git_discard_targets<F>(
     subcommand: &str,
+    source_rev: Option<&str>,
     targets: &[String],
     eff_cwd: &Path,
     verdicts: &mut Vec<Verdict>,
@@ -461,8 +638,7 @@ fn check_git_discard_targets<F>(
     let mut dir_targets = Vec::new();
     for raw in targets {
         let expanded = expand_word(raw);
-        let is_dot = matches!(expanded.as_str(), "." | "./" | "..") || expanded.starts_with("./");
-        if is_dot || eff_cwd.join(&expanded).is_dir() {
+        if is_dir_discard_target(&expanded, eff_cwd) {
             dir_targets.push(raw.clone());
         } else {
             file_targets.push(raw.clone());
@@ -479,51 +655,21 @@ fn check_git_discard_targets<F>(
         );
     }
     for dir_arg in &dir_targets {
-        let status = find_repo_root(eff_cwd).and_then(|root| {
-            git_output(
-                eff_cwd,
-                &[
-                    "status",
-                    "--porcelain",
-                    "-z",
-                    "--untracked-files=no",
-                    "--",
-                    dir_arg,
-                ],
-            )
-            .map(|out| (root, out))
-        });
-        if let Some((root, out)) = status {
-            let dirty = parse_porcelain_z_paths(&out);
-            if !dirty.is_empty() {
-                let by = format!(
-                    "git {subcommand} {dir_arg} (pass explicit non-guarded file paths instead of `{dir_arg}`)"
-                );
-                check_targets_fn(&dirty, &root, false, false, &by, verdicts);
-            }
-        } else {
-            check_targets_fn(
-                std::slice::from_ref(dir_arg),
-                eff_cwd,
-                true,
-                true,
-                &format!("git {subcommand}"),
-                verdicts,
-            );
-        }
+        check_git_discard_dir(
+            subcommand,
+            source_rev,
+            dir_arg,
+            eff_cwd,
+            verdicts,
+            check_targets_fn,
+        );
     }
 }
 
-fn adjust_apply_path(raw: &str, strip_p: usize, directory: Option<&str>) -> String {
-    let mut path = raw;
-    for _ in 1..strip_p {
-        if let Some((_, rest)) = path.split_once('/') {
-            path = rest;
-        }
-    }
+fn apply_directory(raw: &str, directory: Option<&str>) -> String {
     match directory {
-        Some(dir) if !dir.is_empty() => format!("{}/{path}", dir.trim_end_matches('/')),
-        _ => String::from(path),
+        Some(dir) if !dir.is_empty() => format!("{}/{raw}", dir.trim_end_matches('/')),
+        _ => String::from(raw),
     }
 }
 
@@ -535,6 +681,7 @@ fn collect_apply_blobs(
     let mut strip_p = 1usize;
     let mut directory: Option<String> = None;
     let mut patch_files: Vec<String> = io.in_redirects.to_vec();
+    let has_in_redirect = !io.in_redirects.is_empty();
     let mut reads_stdin = false;
     let mut after_dd = false;
     let mut i = 0;
@@ -574,15 +721,18 @@ fn collect_apply_blobs(
         }
         patch_files.push(String::from(arg));
     }
-    if !patch_files.is_empty() && !reads_stdin {
-        let mut blobs = Vec::with_capacity(patch_files.len());
-        for pf in &patch_files {
-            let text = fs::read_to_string(eff_cwd.join(expand_word(pf))).ok()?;
-            blobs.push(text);
-        }
-        return Some((strip_p, directory, blobs));
+    let mut blobs = Vec::with_capacity(patch_files.len() + io.stdin_patches.len());
+    for pf in &patch_files {
+        let text = fs::read_to_string(eff_cwd.join(expand_word(pf))).ok()?;
+        blobs.push(text);
     }
-    (!io.stdin_patches.is_empty()).then(|| (strip_p, directory, io.stdin_patches.to_vec()))
+    if reads_stdin || patch_files.is_empty() {
+        if io.stdin_patches.is_empty() && !has_in_redirect {
+            return None;
+        }
+        blobs.extend(io.stdin_patches.iter().cloned());
+    }
+    (!blobs.is_empty()).then_some((strip_p, directory, blobs))
 }
 
 fn check_git_apply<F>(
@@ -617,7 +767,7 @@ fn check_git_apply<F>(
     let mut written = Vec::new();
     let mut removed = Vec::new();
     for blob in &blobs {
-        let sections = parse_patch_sections(blob);
+        let sections = parse_unified_diff_sections(blob, strip_p);
         if sections.is_empty() {
             check_targets_fn(
                 &[String::from(".")],
@@ -630,11 +780,11 @@ fn check_git_apply<F>(
             return;
         }
         for section in &sections {
-            let adj = adjust_apply_path(&section.path, strip_p, directory.as_deref());
+            let adj = apply_directory(&section.path, directory.as_deref());
             let target_path = eff_cwd.join(&adj);
             let source_path = section.move_from.as_ref().map_or_else(
                 || target_path.clone(),
-                |from| eff_cwd.join(adjust_apply_path(from, strip_p, directory.as_deref())),
+                |from| eff_cwd.join(apply_directory(from, directory.as_deref())),
             );
             if section.verb != "Delete File"
                 && (is_local_ticket_path(&target_path)
@@ -1073,42 +1223,32 @@ pub fn check_git_command<F>(
             }
         }
         "checkout" => {
-            if let Some(pos) = sub_args.iter().position(|a| a == "--") {
-                let targets = &sub_args[pos + 1..];
-                if targets.is_empty() {
-                    verdicts.push(make_verdict("guard-path-write", "git checkout --", ""));
-                } else {
-                    check_git_discard_targets(
-                        "checkout",
-                        targets,
-                        &eff_cwd,
-                        verdicts,
-                        &check_targets_fn,
-                    );
-                }
-            } else {
-                let dot_targets: Vec<String> = sub_args
-                    .iter()
-                    .filter(|a| {
-                        matches!(a.as_str(), "." | "./" | "..")
-                            || a.starts_with("./")
-                            || a.starts_with("../")
-                    })
-                    .cloned()
-                    .collect();
-                if !dot_targets.is_empty() {
-                    check_git_discard_targets(
-                        "checkout",
-                        &dot_targets,
-                        &eff_cwd,
-                        verdicts,
-                        &check_targets_fn,
-                    );
-                }
+            let (has_pathspec_file, empty_after_dd, source_rev, targets) =
+                extract_checkout_args(&sub_args, &eff_cwd);
+            if has_pathspec_file {
+                check_targets_fn(
+                    &[String::from(".")],
+                    &eff_cwd,
+                    true,
+                    true,
+                    "git checkout",
+                    verdicts,
+                );
+            } else if empty_after_dd {
+                verdicts.push(make_verdict("guard-path-write", "git checkout --", ""));
+            } else if !targets.is_empty() {
+                check_git_discard_targets(
+                    "checkout",
+                    source_rev.as_deref(),
+                    &targets,
+                    &eff_cwd,
+                    verdicts,
+                    &check_targets_fn,
+                );
             }
         }
         "restore" => {
-            let (has_pathspec_file, targets) = extract_restore_targets(&sub_args);
+            let (has_pathspec_file, source_rev, targets) = extract_restore_targets(&sub_args);
             if has_pathspec_file {
                 check_targets_fn(
                     &[String::from(".")],
@@ -1121,6 +1261,7 @@ pub fn check_git_command<F>(
             } else {
                 check_git_discard_targets(
                     "restore",
+                    source_rev.as_deref(),
                     &targets,
                     &eff_cwd,
                     verdicts,
@@ -2233,6 +2374,138 @@ mod tests {
             super::parse_porcelain_z_paths("?\0?? u.txt\0!! i.txt\0M  a.rs\0R  new.rs\0old.rs\0"),
             vec!["a.rs", "new.rs", "old.rs"]
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn blocks_git_apply_and_checkout_restore_bypasses() {
+        let base = temp_dir("apply-checkout-hardening");
+        let repo = base.join("repo");
+        let _ = fs::create_dir_all(repo.join("guards"));
+        let _ = fs::create_dir_all(repo.join("quality"));
+        let _ = fs::create_dir_all(repo.join("src"));
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(
+            repo.join("guards/manifest.toml"),
+            "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\nedit = \"deny\"\npaths = [\"quality/**\", \"justfile\"]\n",
+        );
+        let _ = fs::write(repo.join("quality/thresholds.toml"), "min = 80\n");
+        let _ = fs::write(repo.join("justfile"), "check:\n    echo v1\n");
+        let _ = fs::write(repo.join("src/lib.rs"), "pub fn v1() {}\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "v1"]);
+
+        run_git(&repo, &["checkout", "-q", "-b", "feat/work"]);
+        let _ = fs::write(repo.join("quality/thresholds.toml"), "min = 100\n");
+        let _ = fs::write(repo.join("justfile"), "check:\n    echo v2\n");
+        let _ = fs::write(repo.join("src/lib.rs"), "pub fn v2() {}\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "v2"]);
+
+        let ctx = RepoGuardContext::new(&repo, None);
+
+        let non_ab_p1 = base.join("non-ab-p1.patch");
+        let _ = fs::write(
+            &non_ab_p1,
+            "--- x/justfile\n+++ y/justfile\n@@ -1 +1 @@\n-check:\n+pwn:\n",
+        );
+        let non_ab_p2 = base.join("non-ab-p2.patch");
+        let _ = fs::write(
+            &non_ab_p2,
+            "--- x/y/justfile\n+++ x/y/justfile\n@@ -1 +1 @@\n-check:\n+pwn:\n",
+        );
+        let polyglot_patch = base.join("polyglot.patch");
+        let _ = fs::write(
+            &polyglot_patch,
+            "*** Update File: src/safe.rs\ndiff --git a/justfile b/justfile\n--- a/justfile\n+++ b/justfile\n@@ -1 +1 @@\n-check:\n+pwn:\n",
+        );
+        let evil_patch = base.join("evil.patch");
+        let _ = fs::write(
+            &evil_patch,
+            "--- a/guards/manifest.toml\n+++ b/guards/manifest.toml\n@@ -1 +1 @@\n-x\n+y\n",
+        );
+        let safe_patch = base.join("safe.patch");
+        let _ = fs::write(
+            &safe_patch,
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn v2() {}\n+pub fn v3() {}\n",
+        );
+        let hunk_shadow = base.join("hunk-shadow.patch");
+        let _ = fs::write(
+            &hunk_shadow,
+            "diff --git a/justfile b/justfile\n--- a/justfile\n+++ b/justfile\n@@ -1,2 +1,2 @@\n--- a/src/safe.rs\n+++ b/src/safe.rs\n",
+        );
+        let header_mismatch = base.join("header-mismatch.patch");
+        let _ = fs::write(
+            &header_mismatch,
+            "diff --git x/justfile y/justfile\n--- a/src/safe.rs\n+++ b/src/safe.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+
+        for denied_apply in [
+            format!("git apply {}", non_ab_p1.to_string_lossy()),
+            format!("git apply -p2 {}", non_ab_p2.to_string_lossy()),
+            format!("git apply {}", polyglot_patch.to_string_lossy()),
+            format!(
+                "git apply {} - <<'EOF'\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\nEOF",
+                evil_patch.to_string_lossy()
+            ),
+            format!(
+                "git apply {} - < {}",
+                safe_patch.to_string_lossy(),
+                evil_patch.to_string_lossy()
+            ),
+            format!(
+                "cat {} | git apply {} -",
+                safe_patch.to_string_lossy(),
+                safe_patch.to_string_lossy()
+            ),
+            format!("git apply {}", hunk_shadow.to_string_lossy()),
+            format!("git apply {}", header_mismatch.to_string_lossy()),
+        ] {
+            let verdicts = check_bash(&denied_apply, &repo, &ctx);
+            assert!(
+                !verdicts.is_empty(),
+                "expected deny for `{denied_apply}`, got empty verdicts"
+            );
+        }
+
+        let _ = fs::write(repo.join("src/lib.rs"), "pub fn v1() {}\n");
+        for denied_discard in [
+            "git checkout HEAD~1 -- .",
+            "git checkout HEAD~1 .",
+            "git checkout main .",
+            "git checkout main -- .",
+            "git restore --source=HEAD~1 .",
+            "git restore -s HEAD~1 -- .",
+            "git restore -sHEAD~1 .",
+            "git checkout HEAD~1 -- ./justfile",
+            "git checkout -- ./justfile",
+            "git restore ./justfile",
+            "git checkout ./justfile",
+            "git checkout guards/manifest.toml",
+            "git checkout --pathspec-from-file p.txt",
+            "git checkout --pathspec-from-file=p.txt",
+            "git checkout --pathspec-from-file p.txt -- .",
+            "git checkout --pathspec-from-file=p.txt -- .",
+            "git checkout -U 3 HEAD~1 -- .",
+            "git checkout -U 3 HEAD~1 .",
+            "git restore --source=nonexistent-rev .",
+            "git restore --source=-bad .",
+        ] {
+            let verdicts = check_bash(denied_discard, &repo, &ctx);
+            assert!(
+                !verdicts.is_empty(),
+                "expected deny for `{denied_discard}`, got empty verdicts"
+            );
+        }
+
+        assert_eq!(
+            check_bash("git checkout -b next-branch HEAD~1", &repo, &ctx).len(),
+            0
+        );
+        assert_eq!(check_bash("git checkout main", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git restore -s HEAD -- .", &repo, &ctx).len(), 0);
 
         let _ = fs::remove_dir_all(&base);
     }
