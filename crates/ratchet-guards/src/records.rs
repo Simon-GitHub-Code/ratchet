@@ -29,33 +29,86 @@ pub struct PatchSection {
     pub move_from: Option<String>,
 }
 
-fn unquote_diff_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return inner.replace("\\\"", "\"").replace("\\\\", "\\");
+fn decode_c_quoted_path(inner: &str) -> String {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if (b'0'..=b'7').contains(&next)
+                && let (Some(&d1), Some(&d2)) = (bytes.get(i + 2), bytes.get(i + 3))
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = (((next - b'0') & 0b11) << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+            let decoded = match next {
+                b'a' => 0x07,
+                b'b' => 0x08,
+                b'f' => 0x0c,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 0x0b,
+                other => other,
+            };
+            out.push(decoded);
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
-    String::from(trimmed.split('\t').next().unwrap_or(trimmed).trim())
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unquote_diff_path(raw: &str) -> String {
+    let field = raw.trim().split('\t').next().unwrap_or("").trim();
+    if let Some(inner) = field.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return decode_c_quoted_path(inner);
+    }
+    String::from(field)
+}
+
+fn find_closing_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_diff_git_header(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("diff --git ")?.trim();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end_first = stripped.find("\" ")?;
-        let first = unquote_diff_path(&rest[..=end_first + 1]);
-        let second = unquote_diff_path(rest[end_first + 2..].trim());
-        return Some((first, second));
+    if rest.starts_with('"') {
+        let close = find_closing_quote(rest)?;
+        let after = rest[close + 1..].strip_prefix(' ')?.trim();
+        return Some((unquote_diff_path(&rest[..=close]), unquote_diff_path(after)));
     }
-    if let Some(split_pos) = rest.find(" b/") {
-        let first = &rest[..split_pos];
-        let second = &rest[split_pos + 1..];
-        return Some((String::from(first), String::from(second)));
+    if let Some(split_pos) = rest.find(" b/").or_else(|| rest.find(" \"b/")) {
+        return Some((
+            unquote_diff_path(&rest[..split_pos]),
+            unquote_diff_path(&rest[split_pos + 1..]),
+        ));
     }
     let (first, second) = rest.split_once(' ')?;
     let second = second.trim();
-    if first.is_empty() || second.is_empty() || second.contains(' ') {
+    if first.is_empty() || second.is_empty() || (second.contains(' ') && !second.starts_with('"')) {
         return None;
     }
-    Some((String::from(first), String::from(second)))
+    Some((unquote_diff_path(first), unquote_diff_path(second)))
 }
 
 fn strip_leading_components(path: &str, strip_p: usize) -> String {
@@ -282,17 +335,15 @@ pub fn parse_unified_diff_sections(text: &str, strip_p: usize) -> Vec<PatchSecti
             && let Some(to) = line.strip_prefix("rename to ")
         {
             cur.rename_to = Some(unquote_diff_path(to));
-        } else if (!cur.in_git || !cur.in_hunk)
-            && let Some(raw_old) = line.strip_prefix("--- ")
-            && raw_lines
+        } else if let Some(raw_old) = line.strip_prefix("--- ")
+            && let Some(raw_new) = raw_lines
                 .get(idx)
-                .is_some_and(|next| next.starts_with("+++ "))
+                .and_then(|next| next.strip_prefix("+++ "))
         {
             if cur.plus_header != HeaderPath::Unset || cur.in_hunk {
                 std::mem::take(&mut cur).finish(strip_p, &mut sections);
             }
             cur.minus_header = clean_unified_path(raw_old);
-            let raw_new = &raw_lines[idx][4..];
             idx += 1;
             cur.plus_header = clean_unified_path(raw_new);
             cur.in_hunk = false;
@@ -1363,7 +1414,7 @@ pub fn extract_ticket_statuses(text: &str) -> HashSet<String> {
     let mut found = HashSet::new();
     for line in text.lines() {
         let stripped = line.trim().trim_start_matches('*');
-        let lower = stripped.to_lowercase();
+        let lower = stripped.to_ascii_lowercase();
         let Some(after_word) = lower.strip_prefix("status") else {
             continue;
         };
@@ -1850,8 +1901,48 @@ mod tests {
             "+++ b/src/safe.rs\n",
         );
         let shadow_secs = super::parse_unified_diff_sections(shadowed, 1);
-        assert_eq!(shadow_secs.len(), 1);
+        assert_eq!(shadow_secs.len(), 2);
         assert_eq!(shadow_secs[0].path, "justfile");
+        assert_eq!(shadow_secs[1].path, "src/safe.rs");
+
+        let trailing_unified = concat!(
+            "diff --git a/safe.txt b/safe.txt\n",
+            "--- a/safe.txt\n",
+            "+++ b/safe.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "--- a/CLAUDE.md\n",
+            "+++ b/CLAUDE.md\n",
+            "@@ -1 +1 @@\n",
+            "-ok\n",
+            "+pwn\n",
+        );
+        let trailing_secs = super::parse_unified_diff_sections(trailing_unified, 1);
+        assert_eq!(trailing_secs.len(), 2);
+        assert_eq!(trailing_secs[0].path, "safe.txt");
+        assert_eq!(trailing_secs[1].path, "CLAUDE.md");
+
+        assert_eq!(
+            super::unquote_diff_path("\"a/CLAU\\104E.md\"\t2026-01-01"),
+            "a/CLAUDE.md"
+        );
+        assert_eq!(
+            super::unquote_diff_path("\"\\a\\b\\f\\n\\r\\t\\v\\\\\\\"\\303\\274\""),
+            "\x07\x08\x0c\n\r\t\x0b\\\"ü"
+        );
+        assert_eq!(
+            super::parse_diff_git_header("diff --git a/safe.txt \"b/CLAU\\104E.md\""),
+            Some((String::from("a/safe.txt"), String::from("b/CLAUDE.md")))
+        );
+        assert_eq!(
+            super::parse_diff_git_header("diff --git \"a/q \\\"1\\\"\" \"b/CLAU\\104E.md\""),
+            Some((String::from("a/q \"1\""), String::from("b/CLAUDE.md")))
+        );
+        assert_eq!(
+            super::parse_diff_git_header("diff --git \"unterminated"),
+            None
+        );
         let strip_p2 = super::parse_unified_diff_sections(
             "--- x/y/justfile\n+++ x/y/justfile\n@@ -1 +1 @@\n-a\n+b\n",
             2,

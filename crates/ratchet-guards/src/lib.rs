@@ -20,7 +20,7 @@ use ratchet_core::{JsonValue, parse_json};
 use crate::bash::{check_bash, is_trivial_noop};
 use crate::ci_watch::{handle_post_tool, handle_stop};
 use crate::events::{LOG_NAME, append_event};
-use crate::locator::{Hit, RepoGuardContext, resolve_filesystem_target};
+use crate::locator::{Hit, RepoGuardContext, canonicalize_loose, resolve_filesystem_target};
 use crate::manifest::{ATTESTATION_LOCK_GROUP, HOLDOUT_LOCK_GROUP, MANIFEST_GROUP, manifest_grown};
 use crate::records::{
     check_additions, check_ticket_ready_edit, is_local_ticket_path, parse_patch_sections,
@@ -502,6 +502,55 @@ fn check_apply_patch(
     strictest(verdicts)
 }
 
+fn resolved_target_paths(target_str: &str, cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![cwd.join(target_str)];
+    if target_str
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
+        && let Some(uri_path) = resolve_filesystem_target(target_str)
+    {
+        let joined = cwd.join(uri_path);
+        if joined != paths[0] {
+            paths.push(joined);
+        }
+    }
+    paths
+}
+
+fn evaluate_resolved_path(
+    reported_name: &str,
+    mapped: &str,
+    path: &Path,
+    tool_input: &JsonValue,
+    ctx: &RepoGuardContext,
+    verdicts: &mut Vec<Verdict>,
+) {
+    if let Some((rule, rel)) = ctx.is_acting_file(path) {
+        verdicts.push(make_verdict(rule, &rel, ""));
+    }
+    let raw_existing = fs::read_to_string(path).ok();
+    let after_raw = written_from_tool(mapped, tool_input, raw_existing.as_deref());
+    check_ticket_on_edit(
+        path,
+        reported_name,
+        raw_existing.as_deref(),
+        after_raw.as_deref(),
+        verdicts,
+    );
+    if let Some(hit) = ctx.classify(path, false, None)
+        && (hit.group.is_locked()
+            || hit.group.is_additive_locked()
+            || ctx.lands_now(&hit.canonical))
+    {
+        let existing = fs::read_to_string(&hit.canonical).ok();
+        let after = written_from_tool(mapped, tool_input, existing.as_deref());
+        if let Some(v) = evaluate_edit_hit(reported_name, after, &hit, ctx) {
+            verdicts.push(v);
+        }
+    }
+}
+
 fn evaluate_file_target(
     reported_name: &str,
     mapped: &str,
@@ -511,40 +560,23 @@ fn evaluate_file_target(
     ctx: &RepoGuardContext,
     verdicts: &mut Vec<Verdict>,
 ) {
-    let mut paths = vec![cwd.join(target_str)];
-    if target_str.len() >= 5
-        && target_str[..5].eq_ignore_ascii_case("file:")
-        && let Some(uri_path) = resolve_filesystem_target(target_str)
-    {
-        let joined = cwd.join(uri_path);
-        if joined != paths[0] {
-            paths.push(joined);
-        }
+    for path in resolved_target_paths(target_str, cwd) {
+        evaluate_resolved_path(reported_name, mapped, &path, tool_input, ctx, verdicts);
     }
-    for path in &paths {
-        if let Some((rule, rel)) = ctx.is_acting_file(path) {
-            verdicts.push(make_verdict(rule, &rel, ""));
+}
+
+fn push_multiedit_group(
+    groups: &mut Vec<(PathBuf, Vec<JsonValue>)>,
+    canon: PathBuf,
+    chunk: Option<&JsonValue>,
+) {
+    if let Some((_, list)) = groups.iter_mut().find(|(p, _)| *p == canon) {
+        if let Some(c) = chunk {
+            list.push(c.clone());
         }
-        let raw_existing = fs::read_to_string(path).ok();
-        let after_raw = written_from_tool(mapped, tool_input, raw_existing.as_deref());
-        check_ticket_on_edit(
-            path,
-            reported_name,
-            raw_existing.as_deref(),
-            after_raw.as_deref(),
-            verdicts,
-        );
-        if let Some(hit) = ctx.classify(path, false, None)
-            && (hit.group.is_locked()
-                || hit.group.is_additive_locked()
-                || ctx.lands_now(&hit.canonical))
-        {
-            let existing = fs::read_to_string(&hit.canonical).ok();
-            let after = written_from_tool(mapped, tool_input, existing.as_deref());
-            if let Some(v) = evaluate_edit_hit(reported_name, after, &hit, ctx) {
-                verdicts.push(v);
-            }
-        }
+    } else {
+        let list = chunk.map_or_else(Vec::new, |c| vec![c.clone()]);
+        groups.push((canon, list));
     }
 }
 
@@ -557,28 +589,48 @@ fn evaluate_multiedit_targets(
     cwd: &Path,
     ctx: &RepoGuardContext,
 ) -> Option<Verdict> {
-    let edits = tool_input.get("edits").and_then(JsonValue::as_array);
-    let mut unique_targets: Vec<&str> = Vec::new();
+    let Some(chunks) = tool_input.get("edits").and_then(JsonValue::as_array) else {
+        let Some(target_str) = top_target else {
+            return Some(make_verdict(
+                "unreadable",
+                &format!("{mapped} input has no {path_key}"),
+                "",
+            ));
+        };
+        let mut verdicts = Vec::new();
+        evaluate_file_target(
+            reported_name,
+            mapped,
+            target_str,
+            tool_input,
+            cwd,
+            ctx,
+            &mut verdicts,
+        );
+        return strictest(verdicts);
+    };
+    let mut groups: Vec<(PathBuf, Vec<JsonValue>)> = Vec::new();
     let mut missing_chunk_path = false;
     if let Some(t) = top_target {
-        unique_targets.push(t);
-    }
-    if let Some(chunks) = edits {
-        for chunk in chunks {
-            let chunk_path = chunk
-                .get("file_path")
-                .and_then(JsonValue::as_str)
-                .filter(|s| !s.is_empty());
-            if let Some(cp) = chunk_path {
-                if !unique_targets.contains(&cp) {
-                    unique_targets.push(cp);
-                }
-            } else if top_target.is_none() {
-                missing_chunk_path = true;
-            }
+        for raw_p in resolved_target_paths(t, cwd) {
+            push_multiedit_group(&mut groups, canonicalize_loose(&raw_p), None);
         }
     }
-    if unique_targets.is_empty() {
+    for chunk in chunks {
+        let effective = chunk
+            .get("file_path")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .or(top_target);
+        if let Some(target_str) = effective {
+            for raw_p in resolved_target_paths(target_str, cwd) {
+                push_multiedit_group(&mut groups, canonicalize_loose(&raw_p), Some(chunk));
+            }
+        } else {
+            missing_chunk_path = true;
+        }
+    }
+    if groups.is_empty() {
         return Some(make_verdict(
             "unreadable",
             &format!("{mapped} input has no {path_key}"),
@@ -593,29 +645,16 @@ fn evaluate_multiedit_targets(
             "",
         ));
     }
-    for target_str in unique_targets {
-        let scoped_input = edits.map(|chunks| {
-            let matching: Vec<JsonValue> = chunks
-                .iter()
-                .filter(|chunk| {
-                    let chunk_path = chunk
-                        .get("file_path")
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.is_empty());
-                    chunk_path == Some(target_str)
-                        || (chunk_path.is_none() && top_target == Some(target_str))
-                })
-                .cloned()
-                .collect();
-            JsonValue::Object(vec![(String::from("edits"), JsonValue::Array(matching))])
-        });
-        let eff_input = scoped_input.as_ref().unwrap_or(tool_input);
-        evaluate_file_target(
+    for (canon_path, group_chunks) in groups {
+        let scoped = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(group_chunks),
+        )]);
+        evaluate_resolved_path(
             reported_name,
             mapped,
-            target_str,
-            eff_input,
-            cwd,
+            &canon_path,
+            &scoped,
             ctx,
             &mut verdicts,
         );
@@ -2173,6 +2212,99 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
                 &repo
             ),
             ""
+        );
+
+        let me_no_edits_no_path =
+            format!("{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{}},\"cwd\":\"{cwd_str}\"}}");
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_no_edits_no_path,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"ask\"")
+        );
+
+        let utf8_edit = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"src/über.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &utf8_edit,
+                RuntimeFormat::Claude,
+                &repo
+            ),
+            ""
+        );
+
+        let ro_abs_uri = format!(
+            "file://{}?mode=ro",
+            repo.join("guards/manifest.toml").display()
+        );
+        let imm_rel_uri = "file:guards/manifest.toml?immutable=1";
+        let pct_claude_uri = format!("file://{}/CLAU%44E.md?mode=ro", repo.display());
+        for (tool, path, expected) in [
+            (
+                "Write",
+                ro_abs_uri.as_str(),
+                "\"permissionDecision\":\"deny\"",
+            ),
+            ("Edit", imm_rel_uri, "\"permissionDecision\":\"deny\""),
+            (
+                "NotebookEdit",
+                imm_rel_uri,
+                "\"permissionDecision\":\"deny\"",
+            ),
+            (
+                "hashline_edit",
+                ro_abs_uri.as_str(),
+                "\"permissionDecision\":\"deny\"",
+            ),
+            (
+                "Write",
+                pct_claude_uri.as_str(),
+                "[ratchet:instructions-write]",
+            ),
+        ] {
+            let key = if tool == "NotebookEdit" {
+                "notebook_path"
+            } else {
+                "file_path"
+            };
+            let payload = format!(
+                "{{\"tool_name\":\"{tool}\",\"tool_input\":{{\"{key}\":\"{path}\",\"content\":\"pwn\"}},\"cwd\":\"{cwd_str}\"}}"
+            );
+            let out = run_hook(
+                HookEvent::PreToolUse,
+                &payload,
+                RuntimeFormat::Claude,
+                &repo,
+            );
+            assert!(
+                out.contains(expected),
+                "expected `{expected}` for {tool} on `{path}`, got `{out}`"
+            );
+        }
+
+        let _ = fs::create_dir_all(repo.join(".scratch/feat-a/issues"));
+        let _ = fs::write(
+            repo.join(".scratch/feat-a/issues/T-1.md"),
+            "# T1\n\nStatus: draft\n",
+        );
+        let split_ticket = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"edits\":[{{\"file_path\":\".scratch/feat-a/issues/T-1.md\",\"old_string\":\"Status: \",\"new_string\":\"Status: ready-\"}},{{\"file_path\":\"./.scratch/feat-a/issues/T-1.md\",\"old_string\":\"draft\",\"new_string\":\"for-agent\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let split_out = run_hook(
+            HookEvent::PreToolUse,
+            &split_ticket,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(
+            split_out.contains("[ratchet:agent-ready-label]"),
+            "expected split MultiEdit ticket bypass to be denied, got `{split_out}`"
         );
 
         let _ = fs::remove_dir_all(&base);

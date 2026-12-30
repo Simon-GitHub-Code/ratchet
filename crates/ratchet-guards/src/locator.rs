@@ -188,22 +188,37 @@ pub fn has_glob_meta(word: &str) -> bool {
     word.contains(['*', '?', '['])
 }
 
-fn query_is_readonly(query: &str) -> bool {
-    let clean = query.split('#').next().unwrap_or(query);
-    clean.split('&').any(|param| {
-        param.eq_ignore_ascii_case("mode=ro") || param.eq_ignore_ascii_case("immutable=1")
-    })
+fn strip_uri_query_and_fragment(raw: &str) -> &str {
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    without_frag.split('?').next().unwrap_or(without_frag)
 }
 
-fn strip_uri_query_and_fragment(raw: &str) -> Option<&str> {
-    let without_frag = raw.split('#').next().unwrap_or(raw);
-    if let Some((base, query)) = without_frag.split_once('?') {
-        if query_is_readonly(query) {
-            return None;
-        }
-        return Some(base);
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    Some(without_frag)
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[must_use]
@@ -224,8 +239,8 @@ pub fn resolve_filesystem_target(raw: &str) -> Option<String> {
         } else {
             orig_after
         };
-        let path_part = strip_uri_query_and_fragment(body)?;
-        return (!path_part.is_empty()).then(|| String::from(path_part));
+        let path_part = percent_decode_uri_path(strip_uri_query_and_fragment(body));
+        return (!path_part.is_empty()).then_some(path_part);
     }
     if let Some(after) = lower.strip_prefix("sqlite:") {
         if after.starts_with(":memory:") {
@@ -237,7 +252,7 @@ pub fn resolve_filesystem_target(raw: &str) -> Option<String> {
         } else {
             orig_after
         };
-        let path_part = strip_uri_query_and_fragment(body)?;
+        let path_part = strip_uri_query_and_fragment(body);
         return (!path_part.is_empty() && !path_part.eq_ignore_ascii_case(":memory:"))
             .then(|| String::from(path_part));
     }
@@ -262,11 +277,6 @@ pub fn resolve_filesystem_target(raw: &str) -> Option<String> {
                 return None;
             }
         }
-    }
-    if let Some((_, query)) = trimmed.split_once('?')
-        && query_is_readonly(query)
-    {
-        return None;
     }
     Some(String::from(trimmed))
 }
@@ -1132,8 +1142,8 @@ mod tests {
             Some("/tmp/test.db")
         );
         assert_eq!(
-            super::resolve_filesystem_target("sqlite:/tmp/test.db?mode=ro"),
-            None
+            super::resolve_filesystem_target("sqlite:/tmp/test.db?mode=ro").as_deref(),
+            Some("/tmp/test.db")
         );
         assert_eq!(
             super::resolve_filesystem_target("file://localhost/tmp/a.db").as_deref(),
@@ -1148,8 +1158,16 @@ mod tests {
             None
         );
         assert_eq!(
-            super::resolve_filesystem_target("file:/home/u/.gemini/db?mode=ro"),
-            None
+            super::resolve_filesystem_target("file:/home/u/.gemini/db?mode=ro").as_deref(),
+            Some("/home/u/.gemini/db")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file:///tmp/CLAU%44E.md?immutable=1").as_deref(),
+            Some("/tmp/CLAUDE.md")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file:///tmp/a%2fb%ZZ?mode=ro").as_deref(),
+            Some("/tmp/a/b%ZZ")
         );
         assert_eq!(
             super::resolve_filesystem_target("postgres://localhost/db"),
@@ -1157,8 +1175,8 @@ mod tests {
         );
         assert_eq!(super::resolve_filesystem_target("mailto:a@b.c"), None);
         assert_eq!(
-            super::resolve_filesystem_target("plain/file.db?mode=ro"),
-            None
+            super::resolve_filesystem_target("plain/file.db?mode=ro").as_deref(),
+            Some("plain/file.db?mode=ro")
         );
         assert_eq!(
             super::resolve_filesystem_target("plain/file.db?cache=shared").as_deref(),

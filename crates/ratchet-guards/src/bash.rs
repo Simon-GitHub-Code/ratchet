@@ -567,34 +567,169 @@ fn check_harness_command(head: &str, args: &[String], verdicts: &mut Vec<Verdict
     }
 }
 
-fn scan_quoted_literal(code: &str, start: usize) -> (String, usize, bool) {
+struct QuotedLiteral {
+    text: String,
+    next: usize,
+    closed: bool,
+    opaque_escape: bool,
+}
+
+const fn decode_simple_escape(b: u8) -> Option<char> {
+    match b {
+        b'\\' => Some('\\'),
+        b'\'' => Some('\''),
+        b'"' => Some('"'),
+        b'a' => Some('\x07'),
+        b'b' => Some('\x08'),
+        b'f' => Some('\x0c'),
+        b'n' => Some('\n'),
+        b'r' => Some('\r'),
+        b't' => Some('\t'),
+        b'v' => Some('\x0b'),
+        _ => None,
+    }
+}
+
+fn parse_hex_escape(bytes: &[u8], start: usize, len: usize) -> Option<char> {
+    let slice = bytes.get(start..start + len)?;
+    let mut val = 0u32;
+    for &b in slice {
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a' + 10),
+            b'A'..=b'F' => u32::from(b - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    char::from_u32(val)
+}
+
+fn is_raw_quote_prefix(code: &str, quote_pos: usize) -> bool {
+    let bytes = code.as_bytes();
+    let mut start = quote_pos;
+    while start > 0 && bytes[start - 1].is_ascii_alphabetic() {
+        start -= 1;
+    }
+    if start == quote_pos || quote_pos - start > 2 {
+        return false;
+    }
+    if start > 0 && is_py_ident_byte(bytes[start - 1]) {
+        return false;
+    }
+    let prefix = &bytes[start..quote_pos];
+    prefix
+        .iter()
+        .all(|b| matches!(b.to_ascii_lowercase(), b'r' | b'b' | b'f' | b'u'))
+        && prefix.iter().any(|b| b.eq_ignore_ascii_case(&b'r'))
+}
+
+fn scan_quoted_literal_ex(code: &str, start: usize, is_raw: bool) -> QuotedLiteral {
     let bytes = code.as_bytes();
     let q = bytes[start];
     let triple =
         q != b'`' && start + 2 < bytes.len() && bytes[start + 1] == q && bytes[start + 2] == q;
     let mut i = start + if triple { 3 } else { 1 };
     let mut buf = String::new();
+    let mut opaque_escape = false;
     while i < bytes.len() {
         if triple {
             if bytes[i] == q && i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q {
-                return (buf, i + 3, true);
+                return QuotedLiteral {
+                    text: buf,
+                    next: i + 3,
+                    closed: true,
+                    opaque_escape,
+                };
             }
         } else if bytes[i] == q {
-            return (buf, i + 1, true);
+            return QuotedLiteral {
+                text: buf,
+                next: i + 1,
+                closed: true,
+                opaque_escape,
+            };
         }
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 1;
+            if is_raw {
+                buf.push('\\');
+                let ch = code[i + 1..].chars().next().unwrap_or('\0');
+                buf.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            let esc = bytes[i + 1];
+            if esc == b'\n' {
+                i += 2;
+                continue;
+            }
+            if let Some(ch) = decode_simple_escape(esc) {
+                buf.push(ch);
+                i += 2;
+                continue;
+            }
+            if matches!(esc, b'x' | b'u' | b'U') {
+                let hex_len = match esc {
+                    b'x' => 2,
+                    b'u' => 4,
+                    _ => 8,
+                };
+                if let Some(ch) = parse_hex_escape(bytes, i + 2, hex_len) {
+                    buf.push(ch);
+                    i += 2 + hex_len;
+                } else {
+                    opaque_escape = true;
+                    i += 2;
+                }
+                continue;
+            }
+            if (b'0'..=b'7').contains(&esc) {
+                let mut val = u16::from(esc - b'0');
+                let mut count = 1usize;
+                while count < 3
+                    && let Some(&d) = bytes.get(i + 1 + count)
+                    && (b'0'..=b'7').contains(&d)
+                {
+                    val = val * 8 + u16::from(d - b'0');
+                    count += 1;
+                }
+                buf.push(char::from(u8::try_from(val & 0xFF).unwrap_or(0)));
+                i += 1 + count;
+                continue;
+            }
+            if esc == b'N' {
+                opaque_escape = true;
+                i += 2;
+                continue;
+            }
+            buf.push('\\');
+            let ch = code[i + 1..].chars().next().unwrap_or('\0');
+            buf.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
         }
         let ch = code[i..].chars().next().unwrap_or('\0');
         buf.push(ch);
         i += ch.len_utf8();
     }
-    (buf, i, false)
+    QuotedLiteral {
+        text: buf,
+        next: i,
+        closed: false,
+        opaque_escape,
+    }
 }
 
-fn extract_string_literals(code: &str) -> Vec<String> {
+fn scan_quoted_literal(code: &str, start: usize) -> (String, usize, bool) {
+    let raw = is_raw_quote_prefix(code, start);
+    let lit = scan_quoted_literal_ex(code, start, raw);
+    (lit.text, lit.next, lit.closed)
+}
+
+fn extract_string_literals_ex(code: &str) -> (Vec<String>, bool) {
     let bytes = code.as_bytes();
     let mut out = Vec::new();
+    let mut opaque = false;
     let mut i = 0;
     while i < bytes.len() {
         let q = bytes[i];
@@ -602,16 +737,22 @@ fn extract_string_literals(code: &str) -> Vec<String> {
             let ch = code[i + 1..].chars().next().unwrap_or('\0');
             i += 1 + ch.len_utf8();
         } else if q == b'\'' || q == b'"' || q == b'`' {
-            let (buf, next, _) = scan_quoted_literal(code, i);
-            i = next;
-            if !buf.is_empty() {
-                out.push(buf);
+            let raw = is_raw_quote_prefix(code, i);
+            let lit = scan_quoted_literal_ex(code, i, raw);
+            opaque |= lit.opaque_escape;
+            i = lit.next;
+            if !lit.text.is_empty() {
+                out.push(lit.text);
             }
         } else {
             i += 1;
         }
     }
-    out
+    (out, opaque)
+}
+
+fn extract_string_literals(code: &str) -> Vec<String> {
+    extract_string_literals_ex(code).0
 }
 
 fn find_matching_delim(after: &str, open: u8, close: u8) -> Option<usize> {
@@ -677,18 +818,18 @@ fn split_top_level_args(s: &str) -> Vec<&str> {
 fn parse_python_plain_string(expr: &str) -> Option<String> {
     let s = expr.trim();
     let bytes = s.as_bytes();
-    let start = if bytes.first().is_some_and(|b| matches!(b, b'\'' | b'"')) {
-        0
-    } else if bytes.len() >= 2
-        && matches!(bytes[0], b'r' | b'R')
-        && matches!(bytes[1], b'\'' | b'"')
+    let quote_pos = bytes.iter().position(|b| matches!(b, b'\'' | b'"'))?;
+    let prefix = &bytes[..quote_pos];
+    if prefix.len() > 2
+        || !prefix
+            .iter()
+            .all(|b| matches!(b.to_ascii_lowercase(), b'r' | b'u' | b'b'))
     {
-        1
-    } else {
         return None;
-    };
-    let (val, end, closed) = scan_quoted_literal(s, start);
-    (closed && end == bytes.len()).then_some(val)
+    }
+    let is_raw = prefix.iter().any(|b| b.eq_ignore_ascii_case(&b'r'));
+    let lit = scan_quoted_literal_ex(s, quote_pos, is_raw);
+    (lit.closed && lit.next == bytes.len() && !lit.opaque_escape).then_some(lit.text)
 }
 
 fn is_python_ident(s: &str) -> bool {
@@ -729,22 +870,26 @@ fn split_top_level_slash(expr: &str) -> Option<(&str, &str)> {
     last_slash.map(|pos| (expr[..pos].trim(), expr[pos + 1..].trim()))
 }
 
-fn unwrap_python_call<'a>(expr: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+fn split_call_expr(expr: &str) -> Option<(String, &str)> {
     let trimmed = expr.trim();
-    for prefix in prefixes {
-        if let Some(after) = trimmed.strip_prefix(prefix)
-            && let Some(end) = find_matching_delim(after, b'(', b')')
-            && end + 1 == after.len()
-        {
-            return Some(after[..end].trim());
-        }
+    let open = trimmed.find('(')?;
+    let raw_callee = trimmed[..open].trim();
+    let after = &trimmed[open + 1..];
+    let end = find_matching_delim(after, b'(', b')')?;
+    if end + 1 != after.len() {
+        return None;
     }
-    None
+    let callee: String = raw_callee
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    Some((callee, after[..end].trim()))
 }
 
 fn resolve_python_path_expr(
     expr: &str,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
 ) -> Option<String> {
     let s = expr.trim();
     if let Some(plain) = parse_python_plain_string(s) {
@@ -756,35 +901,31 @@ fn resolve_python_path_expr(
     if is_python_ident(s) {
         return bindings.get(s).and_then(Clone::clone);
     }
-    if let Some(inner) = unwrap_python_call(
-        s,
-        &[
-            "Path(",
-            "pathlib.Path(",
-            "str(",
-            "os.fspath(",
-            "shutil.which(",
-        ],
-    ) {
-        let args = split_top_level_args(inner);
-        if args.len() == 1 {
-            return resolve_python_path_expr(args[0], bindings);
+    if let Some((callee, inner)) = split_call_expr(s) {
+        if callee.is_empty() {
+            return resolve_python_path_expr(inner, bindings, imports);
         }
-    }
-    if let Some(inner) = unwrap_python_call(s, &["os.path.join("]) {
-        let args = split_top_level_args(inner);
-        if args.is_empty() {
-            return None;
+        if imports.is_single_arg_path_wrapper(&callee) {
+            let args = split_top_level_args(inner);
+            if args.len() == 1 {
+                return resolve_python_path_expr(args[0], bindings, imports);
+            }
         }
-        let mut parts = Vec::with_capacity(args.len());
-        for arg in args {
-            parts.push(resolve_python_path_expr(arg, bindings)?);
+        if imports.is_os_path_join(&callee) {
+            let args = split_top_level_args(inner);
+            if args.is_empty() {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(args.len());
+            for arg in args {
+                parts.push(resolve_python_path_expr(arg, bindings, imports)?);
+            }
+            return Some(parts.join("/"));
         }
-        return Some(parts.join("/"));
     }
     if let Some((lhs, rhs)) = split_top_level_slash(s) {
-        let left = resolve_python_path_expr(lhs, bindings)?;
-        let right = resolve_python_path_expr(rhs, bindings)?;
+        let left = resolve_python_path_expr(lhs, bindings, imports)?;
+        let right = resolve_python_path_expr(rhs, bindings, imports)?;
         return Some(format!(
             "{}/{}",
             left.trim_end_matches('/'),
@@ -797,11 +938,14 @@ fn resolve_python_path_expr(
 fn resolve_python_program_expr(
     expr: &str,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
 ) -> Option<String> {
-    if let Some(resolved) = resolve_python_path_expr(expr, bindings) {
+    if let Some(resolved) = resolve_python_path_expr(expr, bindings, imports) {
         return Some(resolved);
     }
-    let unwrapped = unwrap_python_call(expr, &["str(", "os.fspath("]).unwrap_or(expr.trim());
+    let unwrapped = split_call_expr(expr)
+        .filter(|(c, _)| matches!(c.as_str(), "str" | "os.fspath"))
+        .map_or(expr.trim(), |(_, inner)| inner);
     let lower = unwrapped.to_ascii_lowercase();
     if lower == "ratchet_bin"
         || lower == "ratchet"
@@ -858,21 +1002,94 @@ fn split_python_statements(code: &str) -> Vec<&str> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PyTok<'a> {
     Ident(&'a str),
+    Dot,
+    Comma,
+    Star,
     Eq,
     Walrus,
     AugEq,
-    Open,
-    Close,
+    Open(u8),
+    Close(u8),
     Colon,
     Sep,
     Other,
+}
+
+#[derive(Clone, Copy)]
+struct SpannedPyTok<'a> {
+    tok: PyTok<'a>,
+    start: usize,
+    end: usize,
 }
 
 fn is_py_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn tokenize_python(code: &str) -> Vec<PyTok<'_>> {
+fn next_python_token(code: &str, i: usize) -> (PyTok<'_>, usize) {
+    let bytes = code.as_bytes();
+    let b = bytes[i];
+    if matches!(b, b'\'' | b'"') {
+        let (_, next, _) = scan_quoted_literal(code, i);
+        return (PyTok::Other, next);
+    }
+    if b == b'\n' || b == b';' {
+        return (PyTok::Sep, i + 1);
+    }
+    if b == b'.' {
+        return (PyTok::Dot, i + 1);
+    }
+    if b == b',' {
+        return (PyTok::Comma, i + 1);
+    }
+    if matches!(b, b'(' | b'[' | b'{') {
+        return (PyTok::Open(b), i + 1);
+    }
+    if matches!(b, b')' | b']' | b'}') {
+        return (PyTok::Close(b), i + 1);
+    }
+    if b == b':' {
+        return if bytes.get(i + 1) == Some(&b'=') {
+            (PyTok::Walrus, i + 2)
+        } else {
+            (PyTok::Colon, i + 1)
+        };
+    }
+    if b == b'=' {
+        return if bytes.get(i + 1) == Some(&b'=') {
+            (PyTok::Other, i + 2)
+        } else {
+            (PyTok::Eq, i + 1)
+        };
+    }
+    if matches!(b, b'!' | b'<' | b'>') && bytes.get(i + 1) == Some(&b'=') {
+        return (PyTok::Other, i + 2);
+    }
+    if matches!(bytes.get(i..i + 3), Some(b"//=" | b"**=" | b"<<=" | b">>=")) {
+        return (PyTok::AugEq, i + 3);
+    }
+    if matches!(
+        b,
+        b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'@'
+    ) && bytes.get(i + 1) == Some(&b'=')
+    {
+        return (PyTok::AugEq, i + 2);
+    }
+    if b == b'*' {
+        return (PyTok::Star, i + 1);
+    }
+    if b.is_ascii_alphabetic() || b == b'_' {
+        let mut end = i;
+        while end < bytes.len() && is_py_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        return (PyTok::Ident(&code[i..end]), end);
+    }
+    let ch = code[i..].chars().next().unwrap_or('\0');
+    (PyTok::Other, i + ch.len_utf8())
+}
+
+fn tokenize_python(code: &str) -> Vec<SpannedPyTok<'_>> {
     let bytes = code.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -880,68 +1097,271 @@ fn tokenize_python(code: &str) -> Vec<PyTok<'_>> {
         let b = bytes[i];
         if matches!(b, b' ' | b'\t' | b'\r') {
             i += 1;
+        } else if b == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 2;
         } else if b == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-        } else if matches!(b, b'\'' | b'"') {
-            let (_, next, _) = scan_quoted_literal(code, i);
-            tokens.push(PyTok::Other);
-            i = next;
-        } else if b == b'\n' || b == b';' {
-            tokens.push(PyTok::Sep);
-            i += 1;
-        } else if matches!(b, b'(' | b'[' | b'{') {
-            tokens.push(PyTok::Open);
-            i += 1;
-        } else if matches!(b, b')' | b']' | b'}') {
-            tokens.push(PyTok::Close);
-            i += 1;
-        } else if b == b':' {
-            if bytes.get(i + 1) == Some(&b'=') {
-                tokens.push(PyTok::Walrus);
-                i += 2;
-            } else {
-                tokens.push(PyTok::Colon);
-                i += 1;
-            }
-        } else if b == b'=' {
-            if bytes.get(i + 1) == Some(&b'=') {
-                tokens.push(PyTok::Other);
-                i += 2;
-            } else {
-                tokens.push(PyTok::Eq);
-                i += 1;
-            }
-        } else if matches!(b, b'!' | b'<' | b'>') && bytes.get(i + 1) == Some(&b'=') {
-            tokens.push(PyTok::Other);
-            i += 2;
-        } else if matches!(bytes.get(i..i + 3), Some(b"//=" | b"**=" | b"<<=" | b">>=")) {
-            tokens.push(PyTok::AugEq);
-            i += 3;
-        } else if matches!(
-            b,
-            b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'@'
-        ) && bytes.get(i + 1) == Some(&b'=')
-        {
-            tokens.push(PyTok::AugEq);
-            i += 2;
-        } else if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < bytes.len() && is_py_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            tokens.push(PyTok::Ident(&code[start..i]));
         } else {
-            tokens.push(PyTok::Other);
-            let ch = code[i..].chars().next().unwrap_or('\0');
-            i += ch.len_utf8();
+            let (tok, next) = next_python_token(code, i);
+            tokens.push(SpannedPyTok {
+                tok,
+                start: i,
+                end: next,
+            });
+            i = next;
         }
     }
     tokens
 }
 
-fn poison_statement_assignments(tokens: &[PyTok<'_>], poisoned: &mut HashSet<String>) {
+const BUILTIN_PY_MODULES: [&str; 14] = [
+    "os",
+    "shutil",
+    "subprocess",
+    "pathlib",
+    "io",
+    "builtins",
+    "codecs",
+    "_io",
+    "gzip",
+    "bz2",
+    "lzma",
+    "tarfile",
+    "zipfile",
+    "shelve",
+];
+
+#[derive(Default)]
+struct PyImports {
+    module_aliases: HashMap<String, String>,
+    imported_symbols: HashMap<String, (String, String)>,
+    star_imports: HashSet<String>,
+    in_import: Vec<bool>,
+}
+
+impl PyImports {
+    fn resolve_module<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if let Some(m) = self.module_aliases.get(name) {
+            return Some(m.as_str());
+        }
+        BUILTIN_PY_MODULES.contains(&name).then_some(name)
+    }
+
+    fn resolve_symbol<'a>(&'a self, name: &'a str) -> Option<(&'a str, &'a str)> {
+        if let Some((m, s)) = self.imported_symbols.get(name) {
+            return Some((m.as_str(), s.as_str()));
+        }
+        for star_mod in &self.star_imports {
+            let m = star_mod.as_str();
+            if module_mutation_kind(m, name).is_some()
+                || is_spawn_member(m, name).is_some()
+                || is_opaque_spawn_member(m, name)
+            {
+                return Some((m, name));
+            }
+        }
+        if matches!(name, "Popen" | "check_call" | "check_output") {
+            return Some(("subprocess", name));
+        }
+        None
+    }
+
+    fn is_single_arg_path_wrapper(&self, callee: &str) -> bool {
+        if matches!(
+            callee,
+            "Path" | "pathlib.Path" | "str" | "os.fspath" | "shutil.which"
+        ) {
+            return true;
+        }
+        if let Some((obj, attr)) = callee.split_once('.') {
+            return (attr == "Path" && self.resolve_module(obj) == Some("pathlib"))
+                || (attr == "fspath" && self.resolve_module(obj) == Some("os"))
+                || (attr == "which" && self.resolve_module(obj) == Some("shutil"));
+        }
+        matches!(
+            self.imported_symbols
+                .get(callee)
+                .map(|(m, s)| (m.as_str(), s.as_str())),
+            Some(("pathlib", "Path") | ("os", "fspath") | ("shutil", "which"))
+        )
+    }
+
+    fn is_os_path_join(&self, callee: &str) -> bool {
+        if callee == "os.path.join" {
+            return true;
+        }
+        if let Some((obj, attr)) = callee.split_once('.')
+            && attr == "join"
+            && self.resolve_module(obj) == Some("os.path")
+        {
+            return true;
+        }
+        self.imported_symbols
+            .get(callee)
+            .is_some_and(|(m, s)| m == "os.path" && s == "join")
+    }
+}
+
+fn parse_dotted_name(stmt: &[SpannedPyTok<'_>], i: &mut usize) -> Option<String> {
+    let PyTok::Ident(first) = stmt.get(*i)?.tok else {
+        return None;
+    };
+    let mut name = String::from(first);
+    *i += 1;
+    while *i + 1 < stmt.len()
+        && stmt[*i].tok == PyTok::Dot
+        && let PyTok::Ident(seg) = stmt[*i + 1].tok
+    {
+        name.push('.');
+        name.push_str(seg);
+        *i += 2;
+    }
+    Some(name)
+}
+
+fn parse_import_statement(stmt: &[SpannedPyTok<'_>], imports: &mut PyImports) {
+    let mut j = 1;
+    while j < stmt.len() {
+        let Some(mod_name) = parse_dotted_name(stmt, &mut j) else {
+            j += 1;
+            continue;
+        };
+        if stmt.get(j).map(|t| t.tok) == Some(PyTok::Ident("as"))
+            && let Some(PyTok::Ident(alias)) = stmt.get(j + 1).map(|t| t.tok)
+        {
+            imports.module_aliases.insert(String::from(alias), mod_name);
+            j += 2;
+        } else {
+            let top = mod_name.split('.').next().unwrap_or(&mod_name);
+            imports
+                .module_aliases
+                .insert(String::from(top), String::from(top));
+        }
+        if stmt.get(j).map(|t| t.tok) == Some(PyTok::Comma) {
+            j += 1;
+        }
+    }
+}
+
+fn parse_from_import_statement(stmt: &[SpannedPyTok<'_>], imports: &mut PyImports) {
+    let mut j = 1;
+    while stmt.get(j).map(|t| t.tok) == Some(PyTok::Dot) {
+        j += 1;
+    }
+    let mod_name = parse_dotted_name(stmt, &mut j).unwrap_or_default();
+    if stmt.get(j).map(|t| t.tok) != Some(PyTok::Ident("import")) {
+        return;
+    }
+    j += 1;
+    if stmt.get(j).map(|t| t.tok) == Some(PyTok::Star) {
+        imports.star_imports.insert(mod_name);
+        return;
+    }
+    while j < stmt.len() {
+        if let PyTok::Ident(member) = stmt[j].tok {
+            j += 1;
+            let local = if stmt.get(j).map(|t| t.tok) == Some(PyTok::Ident("as"))
+                && let Some(PyTok::Ident(alias)) = stmt.get(j + 1).map(|t| t.tok)
+            {
+                j += 2;
+                alias
+            } else {
+                member
+            };
+            imports.imported_symbols.insert(
+                String::from(local),
+                (mod_name.clone(), String::from(member)),
+            );
+        } else {
+            j += 1;
+        }
+    }
+}
+
+fn collect_python_imports(tokens: &[SpannedPyTok<'_>]) -> PyImports {
+    let mut imports = PyImports {
+        in_import: vec![false; tokens.len()],
+        ..PyImports::default()
+    };
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut idx = 0usize;
+    while idx <= tokens.len() {
+        let is_end = idx == tokens.len();
+        let is_boundary =
+            is_end || (depth == 0 && matches!(tokens[idx].tok, PyTok::Sep | PyTok::Colon));
+        if is_boundary {
+            let stmt = &tokens[start..idx];
+            match stmt.first().map(|t| t.tok) {
+                Some(PyTok::Ident("import")) => {
+                    imports.in_import[start..idx].fill(true);
+                    parse_import_statement(stmt, &mut imports);
+                }
+                Some(PyTok::Ident("from")) => {
+                    imports.in_import[start..idx].fill(true);
+                    parse_from_import_statement(stmt, &mut imports);
+                }
+                Some(PyTok::Ident(lhs))
+                    if stmt.len() == 3
+                        && stmt[1].tok == PyTok::Eq
+                        && let PyTok::Ident(rhs) = stmt[2].tok
+                        && let Some(canon) = imports.resolve_module(rhs).map(String::from) =>
+                {
+                    imports.module_aliases.insert(String::from(lhs), canon);
+                }
+                _ => {}
+            }
+            start = idx + 1;
+        } else {
+            match tokens[idx].tok {
+                PyTok::Open(_) => depth += 1,
+                PyTok::Close(_) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+    imports
+}
+
+fn is_compound_header(stmt: &[SpannedPyTok<'_>]) -> bool {
+    matches!(
+        stmt.first().map(|t| t.tok),
+        Some(PyTok::Ident(
+            "if" | "elif"
+                | "else"
+                | "for"
+                | "while"
+                | "with"
+                | "try"
+                | "except"
+                | "finally"
+                | "def"
+                | "class"
+                | "async"
+                | "match"
+                | "case"
+        ))
+    )
+}
+
+fn has_top_level_eq_before_sep(tokens: &[SpannedPyTok<'_>]) -> bool {
+    let mut depth = 0usize;
+    for t in tokens {
+        match t.tok {
+            PyTok::Open(_) => depth += 1,
+            PyTok::Close(_) => depth = depth.saturating_sub(1),
+            PyTok::Sep if depth == 0 => return false,
+            PyTok::Eq if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn poison_statement_assignments(tokens: &[SpannedPyTok<'_>], poisoned: &mut HashSet<String>) {
     let mut assigned_once: HashSet<String> = HashSet::new();
     let mut start = 0usize;
     let mut depth = 0usize;
@@ -949,16 +1369,21 @@ fn poison_statement_assignments(tokens: &[PyTok<'_>], poisoned: &mut HashSet<Str
     let mut idx = 0usize;
     while idx <= tokens.len() {
         let is_end = idx == tokens.len();
+        let is_colon_boundary = !is_end
+            && depth == 0
+            && tokens[idx].tok == PyTok::Colon
+            && (is_compound_header(&tokens[start..idx])
+                || !has_top_level_eq_before_sep(&tokens[idx + 1..]));
         let is_boundary =
-            is_end || (depth == 0 && matches!(tokens[idx], PyTok::Sep | PyTok::Colon));
+            is_end || (depth == 0 && tokens[idx].tok == PyTok::Sep) || is_colon_boundary;
         if is_boundary {
             let stmt = &tokens[start..idx];
             let mut eq_positions = Vec::new();
             let mut d = 0usize;
             for (pos, tok) in stmt.iter().enumerate() {
-                match tok {
-                    PyTok::Open => d += 1,
-                    PyTok::Close => d = d.saturating_sub(1),
+                match tok.tok {
+                    PyTok::Open(_) => d += 1,
+                    PyTok::Close(_) => d = d.saturating_sub(1),
                     PyTok::Eq if d == 0 => eq_positions.push(pos),
                     _ => {}
                 }
@@ -967,25 +1392,25 @@ fn poison_statement_assignments(tokens: &[PyTok<'_>], poisoned: &mut HashSet<Str
                 if eq_positions.len() == 1
                     && last_eq == 1
                     && !after_colon
-                    && let PyTok::Ident(lhs) = stmt[0]
+                    && let PyTok::Ident(lhs) = stmt[0].tok
                 {
                     if !assigned_once.insert(String::from(lhs)) {
                         poisoned.insert(String::from(lhs));
                     }
                 } else {
                     for tok in &stmt[..last_eq] {
-                        if let PyTok::Ident(lhs) = tok {
-                            poisoned.insert(String::from(*lhs));
+                        if let PyTok::Ident(lhs) = tok.tok {
+                            poisoned.insert(String::from(lhs));
                         }
                     }
                 }
             }
-            after_colon = !is_end && tokens[idx] == PyTok::Colon;
+            after_colon = is_colon_boundary;
             start = idx + 1;
         } else {
-            match tokens[idx] {
-                PyTok::Open => depth += 1,
-                PyTok::Close => depth = depth.saturating_sub(1),
+            match tokens[idx].tok {
+                PyTok::Open(_) => depth += 1,
+                PyTok::Close(_) => depth = depth.saturating_sub(1),
                 _ => {}
             }
         }
@@ -993,15 +1418,15 @@ fn poison_statement_assignments(tokens: &[PyTok<'_>], poisoned: &mut HashSet<Str
     }
 }
 
-fn collect_poisoned_idents(tokens: &[PyTok<'_>]) -> HashSet<String> {
+fn collect_poisoned_idents(tokens: &[SpannedPyTok<'_>]) -> HashSet<String> {
     let mut poisoned = HashSet::new();
     let mut i = 0;
     while i < tokens.len() {
-        match tokens[i] {
+        match tokens[i].tok {
             PyTok::Ident("for") => {
                 i += 1;
                 while i < tokens.len() {
-                    match tokens[i] {
+                    match tokens[i].tok {
                         PyTok::Ident("in") | PyTok::Colon | PyTok::Sep => break,
                         PyTok::Ident(name) => {
                             poisoned.insert(String::from(name));
@@ -1011,24 +1436,46 @@ fn collect_poisoned_idents(tokens: &[PyTok<'_>]) -> HashSet<String> {
                     }
                 }
             }
+            PyTok::Ident("case") => {
+                i += 1;
+                let mut depth = 0usize;
+                while i < tokens.len() {
+                    match tokens[i].tok {
+                        PyTok::Open(_) => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        PyTok::Close(_) => {
+                            depth = depth.saturating_sub(1);
+                            i += 1;
+                        }
+                        PyTok::Colon | PyTok::Sep if depth == 0 => break,
+                        PyTok::Ident(name) => {
+                            poisoned.insert(String::from(name));
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
             PyTok::Ident("as") => {
-                if let Some(PyTok::Ident(name)) = tokens.get(i + 1) {
-                    poisoned.insert(String::from(*name));
+                if let Some(PyTok::Ident(name)) = tokens.get(i + 1).map(|t| t.tok) {
+                    poisoned.insert(String::from(name));
                 }
                 i += 1;
             }
             PyTok::Ident("def") => {
                 i += 1;
-                if matches!(tokens.get(i), Some(PyTok::Ident(_))) {
+                if matches!(tokens.get(i).map(|t| t.tok), Some(PyTok::Ident(_))) {
                     i += 1;
                 }
-                if matches!(tokens.get(i), Some(PyTok::Open)) {
+                if matches!(tokens.get(i).map(|t| t.tok), Some(PyTok::Open(_))) {
                     i += 1;
                     let mut depth = 1usize;
                     while i < tokens.len() && depth > 0 {
-                        match tokens[i] {
-                            PyTok::Open => depth += 1,
-                            PyTok::Close => depth -= 1,
+                        match tokens[i].tok {
+                            PyTok::Open(_) => depth += 1,
+                            PyTok::Close(_) => depth -= 1,
                             PyTok::Ident(name) if depth == 1 => {
                                 poisoned.insert(String::from(name));
                             }
@@ -1041,7 +1488,7 @@ fn collect_poisoned_idents(tokens: &[PyTok<'_>]) -> HashSet<String> {
             PyTok::Ident("lambda") => {
                 i += 1;
                 while i < tokens.len() {
-                    match tokens[i] {
+                    match tokens[i].tok {
                         PyTok::Colon | PyTok::Sep => break,
                         PyTok::Ident(name) => {
                             poisoned.insert(String::from(name));
@@ -1052,7 +1499,10 @@ fn collect_poisoned_idents(tokens: &[PyTok<'_>]) -> HashSet<String> {
                 }
             }
             PyTok::Ident(name)
-                if matches!(tokens.get(i + 1), Some(PyTok::Walrus | PyTok::AugEq)) =>
+                if matches!(
+                    tokens.get(i + 1).map(|t| t.tok),
+                    Some(PyTok::Walrus | PyTok::AugEq)
+                ) =>
             {
                 poisoned.insert(String::from(name));
                 i += 2;
@@ -1064,8 +1514,12 @@ fn collect_poisoned_idents(tokens: &[PyTok<'_>]) -> HashSet<String> {
     poisoned
 }
 
-fn collect_python_bindings(code: &str) -> HashMap<String, Option<String>> {
-    let poisoned = collect_poisoned_idents(&tokenize_python(code));
+fn collect_python_bindings(
+    code: &str,
+    tokens: &[SpannedPyTok<'_>],
+    imports: &PyImports,
+) -> HashMap<String, Option<String>> {
+    let poisoned = collect_poisoned_idents(tokens);
     let mut bindings: HashMap<String, Option<String>> = HashMap::new();
     for stmt in split_python_statements(code) {
         let Some(eq_pos) = stmt.find('=') else {
@@ -1084,7 +1538,7 @@ fn collect_python_bindings(code: &str) -> HashMap<String, Option<String>> {
         if !is_python_ident(lhs) || poisoned.contains(lhs) {
             continue;
         }
-        let resolved = resolve_python_path_expr(after_eq.trim(), &bindings);
+        let resolved = resolve_python_path_expr(after_eq.trim(), &bindings, imports);
         bindings.insert(String::from(lhs), resolved);
     }
     for name in poisoned {
@@ -1096,6 +1550,7 @@ fn collect_python_bindings(code: &str) -> HashMap<String, Option<String>> {
 fn parse_python_argv_expr(
     expr: &str,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
 ) -> Option<Vec<String>> {
     let trimmed = expr.trim();
     let inner = trimmed
@@ -1112,9 +1567,9 @@ fn parse_python_argv_expr(
         return None;
     }
     let mut out = Vec::with_capacity(items.len());
-    out.push(resolve_python_program_expr(items[0], bindings)?);
+    out.push(resolve_python_program_expr(items[0], bindings, imports)?);
     for item in &items[1..] {
-        out.push(resolve_python_path_expr(item, bindings)?);
+        out.push(resolve_python_path_expr(item, bindings, imports)?);
     }
     Some(out)
 }
@@ -1125,58 +1580,11 @@ fn is_python_write_mode(lit: &str) -> bool {
         && lit.chars().any(|c| "wax+".contains(c))
 }
 
+#[derive(Default)]
 struct EmbeddedCommands {
     argvs: Vec<Vec<String>>,
     scripts: Vec<String>,
     has_opaque_spawn: bool,
-}
-
-const SPAWN_CALLS: [(&str, bool); 12] = [
-    ("os.system", false),
-    ("os.popen", false),
-    ("subprocess.run", true),
-    ("subprocess.Popen", true),
-    ("subprocess.call", true),
-    ("subprocess.check_call", true),
-    ("subprocess.check_output", true),
-    ("subprocess.getoutput", true),
-    ("subprocess.getstatusoutput", true),
-    ("Popen", true),
-    ("check_call", true),
-    ("check_output", true),
-];
-
-fn match_py_attr_or_call(code: &str, pos: usize, name: &str) -> Option<(usize, Option<usize>)> {
-    let rest = &code[pos..];
-    if !rest.starts_with(name) {
-        return None;
-    }
-    let bytes = code.as_bytes();
-    if !name.starts_with('.') && pos > 0 && is_py_ident_byte(bytes[pos - 1]) {
-        return None;
-    }
-    let after_name = pos + name.len();
-    if after_name < bytes.len() && is_py_ident_byte(bytes[after_name]) {
-        return None;
-    }
-    let mut j = after_name;
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if bytes.get(j) == Some(&b'(') {
-        Some((after_name, Some(j + 1)))
-    } else {
-        Some((after_name, None))
-    }
-}
-
-fn preceding_dot_pos(code: &str, pos: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let mut i = pos;
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
-    (i > 0 && bytes[i - 1] == b'.').then(|| i - 1)
 }
 
 enum StaticSpawn {
@@ -1184,23 +1592,33 @@ enum StaticSpawn {
     Script(String),
 }
 
-fn references_process_spawn(code: &str) -> bool {
-    [
-        "subprocess",
-        "os.system",
-        "os.popen",
-        "os.exec",
-        "os.spawn",
-        "Popen",
-        "check_call",
-        "check_output",
-    ]
-    .iter()
-    .any(|pat| code.contains(pat))
+fn is_spawn_member(canon_mod: &str, attr: &str) -> Option<bool> {
+    match (canon_mod, attr) {
+        ("os", "system" | "popen") => Some(false),
+        (
+            "subprocess",
+            "run" | "Popen" | "call" | "check_call" | "check_output" | "getoutput"
+            | "getstatusoutput",
+        ) => Some(true),
+        _ => None,
+    }
 }
 
-fn has_always_opaque_spawn(code: &str) -> bool {
-    ["os.exec", "os.spawn"].iter().any(|pat| code.contains(pat))
+fn is_opaque_spawn_member(canon_mod: &str, attr: &str) -> bool {
+    canon_mod == "os" && (attr.starts_with("exec") || attr.starts_with("spawn"))
+}
+
+fn module_mutation_kind(canon_mod: &str, attr: &str) -> Option<u8> {
+    match (canon_mod, attr) {
+        ("os", "chmod" | "chown" | "truncate") | ("shutil", "chown") => Some(0),
+        ("os", "remove" | "unlink") => Some(1),
+        ("os", "rmdir" | "removedirs") | ("shutil", "rmtree") => Some(2),
+        ("os", "rename" | "replace") | ("shutil", "move") => Some(3),
+        ("shutil", "copy" | "copy2" | "copyfile" | "copytree") | ("os", "symlink" | "link") => {
+            Some(4)
+        }
+        _ => None,
+    }
 }
 
 fn extract_spawn_target_arg<'a>(args: &[&'a str], allow_args_kw: bool) -> Option<&'a str> {
@@ -1231,72 +1649,18 @@ fn parse_static_spawn(
     call_args: &str,
     allow_list: bool,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
 ) -> Option<StaticSpawn> {
     let args = split_top_level_args(call_args);
     let expr = extract_spawn_target_arg(&args, allow_list)?;
     if allow_list
         && !spawn_uses_shell(&args)
-        && let Some(argv) = parse_python_argv_expr(expr, bindings)
+        && let Some(argv) = parse_python_argv_expr(expr, bindings, imports)
     {
         return Some(StaticSpawn::Argv(argv));
     }
-    let script = resolve_python_path_expr(expr, bindings)?;
+    let script = resolve_python_path_expr(expr, bindings, imports)?;
     Some(StaticSpawn::Script(script))
-}
-
-fn scan_spawn_calls(
-    code: &str,
-    bindings: &HashMap<String, Option<String>>,
-    argvs: &mut Vec<Vec<String>>,
-    scripts: &mut Vec<String>,
-) -> (usize, bool) {
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    let mut recognized = 0usize;
-    let mut opaque = false;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"') {
-            let (_, next, _) = scan_quoted_literal(code, i);
-            i = next;
-            continue;
-        }
-        let rest = &code[i..];
-        if let Some((allow_list, after_name, paren_opt)) =
-            SPAWN_CALLS.iter().find_map(|&(pat, allow_list)| {
-                match_py_attr_or_call(code, i, pat)
-                    .map(|(after_name, paren_opt)| (allow_list, after_name, paren_opt))
-            })
-        {
-            recognized += 1;
-            let Some(after_lparen) = paren_opt else {
-                opaque = true;
-                i = after_name;
-                continue;
-            };
-            let after = &code[after_lparen..];
-            let parsed = find_matching_delim(after, b'(', b')').and_then(|end| {
-                parse_static_spawn(&after[..end], allow_list, bindings).map(|s| (end, s))
-            });
-            match parsed {
-                Some((end, StaticSpawn::Argv(argv))) => {
-                    argvs.push(argv);
-                    i = after_lparen + end + 1;
-                }
-                Some((end, StaticSpawn::Script(script))) => {
-                    scripts.push(script);
-                    i = after_lparen + end + 1;
-                }
-                None => {
-                    opaque = true;
-                    i = after_lparen;
-                }
-            }
-        } else {
-            let ch = rest.chars().next().unwrap_or('\0');
-            i += ch.len_utf8();
-        }
-    }
-    (recognized, opaque)
 }
 
 fn extract_bracket_argvs(code: &str, argvs: &mut Vec<Vec<String>>) {
@@ -1318,31 +1682,6 @@ fn extract_bracket_argvs(code: &str, argvs: &mut Vec<Vec<String>>) {
         } else {
             i += 1;
         }
-    }
-}
-
-fn extract_embedded_commands(
-    code: &str,
-    bindings: &HashMap<String, Option<String>>,
-) -> EmbeddedCommands {
-    let mut argvs = Vec::new();
-    let mut scripts = Vec::new();
-    if !references_process_spawn(code) {
-        return EmbeddedCommands {
-            argvs,
-            scripts,
-            has_opaque_spawn: false,
-        };
-    }
-    let (recognized, call_opaque) = scan_spawn_calls(code, bindings, &mut argvs, &mut scripts);
-    let has_opaque_spawn = has_always_opaque_spawn(code) || call_opaque || recognized == 0;
-    if has_opaque_spawn {
-        extract_bracket_argvs(code, &mut argvs);
-    }
-    EmbeddedCommands {
-        argvs,
-        scripts,
-        has_opaque_spawn,
     }
 }
 
@@ -1385,10 +1724,11 @@ fn extract_receiver_before(code: &str, dot_pos: usize) -> &str {
 fn record_py_target(
     expr: &str,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
     bucket: &mut Vec<String>,
     unresolved: &mut bool,
 ) {
-    if let Some(path) = resolve_python_path_expr(expr, bindings) {
+    if let Some(path) = resolve_python_path_expr(expr, bindings, imports) {
         bucket.push(path);
     } else {
         *unresolved = true;
@@ -1418,6 +1758,7 @@ fn mode_arg_can_write(
     args: &[&str],
     positional_idx: usize,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
 ) -> bool {
     let mut mode_expr: Option<&str> = None;
     let mut pos = 0usize;
@@ -1443,78 +1784,67 @@ fn mode_arg_can_write(
     let Some(expr) = mode_expr else {
         return false;
     };
-    resolve_python_path_expr(expr, bindings).is_none_or(|lit| is_python_write_mode(&lit))
+    resolve_python_path_expr(expr, bindings, imports).is_none_or(|lit| is_python_write_mode(&lit))
 }
 
-fn eval_python_open_call(
+fn is_py_os_rdonly(expr: &str, imports: &PyImports) -> bool {
+    let trimmed = expr.trim();
+    if let Some((obj, attr)) = trimmed.split_once('.') {
+        return attr.trim() == "O_RDONLY" && imports.resolve_module(obj.trim()) == Some("os");
+    }
+    trimmed == "O_RDONLY"
+        && (imports
+            .imported_symbols
+            .get("O_RDONLY")
+            .is_some_and(|(m, s)| m == "os" && s == "O_RDONLY")
+            || imports.star_imports.contains("os"))
+}
+
+fn handle_spawn_call(
+    allow_list: bool,
+    paren_opt: Option<usize>,
     code: &str,
-    open_pos: usize,
-    args_str: &str,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
+    embedded: &mut EmbeddedCommands,
+) {
+    let Some(after_lparen) = paren_opt else {
+        embedded.has_opaque_spawn = true;
+        return;
+    };
+    let after = &code[after_lparen..];
+    let parsed = find_matching_delim(after, b'(', b')')
+        .and_then(|end| parse_static_spawn(&after[..end], allow_list, bindings, imports));
+    match parsed {
+        Some(StaticSpawn::Argv(argv)) => embedded.argvs.push(argv),
+        Some(StaticSpawn::Script(script)) => embedded.scripts.push(script),
+        None => embedded.has_opaque_spawn = true,
+    }
+}
+
+fn handle_plain_open(
+    paren_opt: Option<usize>,
+    code: &str,
+    bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
     out: &mut PythonMutations,
 ) {
-    const MODULE_OPENERS: [&str; 10] = [
-        "io", "builtins", "codecs", "_io", "gzip", "bz2", "lzma", "tarfile", "zipfile", "shelve",
-    ];
-    let args = split_top_level_args(args_str);
-    let pos_args: Vec<&str> = args
-        .iter()
-        .copied()
-        .filter(|a| {
-            !a.split_once('=')
-                .is_some_and(|(kw, _)| is_python_ident(kw.trim()))
-        })
-        .collect();
-    if let Some(dot_pos) = preceding_dot_pos(code, open_pos) {
-        let recv = extract_receiver_before(code, dot_pos);
-        if recv == "os" {
-            let is_ro = pos_args.get(1).is_some_and(|f| f.trim() == "os.O_RDONLY");
-            if !is_ro {
-                if let Some(target) = extract_open_path_arg(&args) {
-                    record_py_target(
-                        target,
-                        bindings,
-                        &mut out.written,
-                        &mut out.unresolved_write,
-                    );
-                } else {
-                    out.unresolved_write = true;
-                }
-            }
-        } else if MODULE_OPENERS.contains(&recv) {
-            if mode_arg_can_write(&args, 1, bindings) {
-                if let Some(target) = extract_open_path_arg(&args) {
-                    record_py_target(
-                        target,
-                        bindings,
-                        &mut out.written,
-                        &mut out.unresolved_write,
-                    );
-                } else {
-                    out.unresolved_write = true;
-                }
-            }
-        } else {
-            let has_mode_kw = args
-                .iter()
-                .any(|a| a.split_once('=').is_some_and(|(kw, _)| kw.trim() == "mode"));
-            if pos_args.len() >= 2 || has_mode_kw || mode_arg_can_write(&args, 0, bindings) {
-                record_py_target(recv, bindings, &mut out.written, &mut out.unresolved_write);
-                if pos_args.len() >= 2 {
-                    record_py_target(
-                        pos_args[0],
-                        bindings,
-                        &mut out.written,
-                        &mut out.unresolved_write,
-                    );
-                }
-            }
-        }
-    } else if mode_arg_can_write(&args, 1, bindings) {
+    let Some(after_lparen) = paren_opt else {
+        out.unresolved_write = true;
+        return;
+    };
+    let after = &code[after_lparen..];
+    let Some(end) = find_matching_delim(after, b'(', b')') else {
+        out.unresolved_write = true;
+        return;
+    };
+    let args = split_top_level_args(&after[..end]);
+    if mode_arg_can_write(&args, 1, bindings, imports) {
         if let Some(target) = extract_open_path_arg(&args) {
             record_py_target(
                 target,
                 bindings,
+                imports,
                 &mut out.written,
                 &mut out.unresolved_write,
             );
@@ -1524,121 +1854,44 @@ fn eval_python_open_call(
     }
 }
 
-fn scan_python_open_calls(
+fn handle_os_open(
+    paren_opt: Option<usize>,
     code: &str,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
     out: &mut PythonMutations,
 ) {
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"') {
-            let (_, next, _) = scan_quoted_literal(code, i);
-            i = next;
-            continue;
-        }
-        if let Some((after_name, paren_opt)) = match_py_attr_or_call(code, i, "open") {
-            let Some(after_lparen) = paren_opt else {
-                out.unresolved_write = true;
-                i = after_name;
-                continue;
-            };
-            let after = &code[after_lparen..];
-            if let Some(end) = find_matching_delim(after, b'(', b')') {
-                eval_python_open_call(code, i, &after[..end], bindings, out);
-            } else {
-                out.unresolved_write = true;
-            }
-            i = after_lparen;
-        } else {
-            let ch = code[i..].chars().next().unwrap_or('\0');
-            i += ch.len_utf8();
-        }
+    let Some(after_lparen) = paren_opt else {
+        out.unresolved_write = true;
+        return;
+    };
+    let after = &code[after_lparen..];
+    let Some(end) = find_matching_delim(after, b'(', b')') else {
+        out.unresolved_write = true;
+        return;
+    };
+    let args = split_top_level_args(&after[..end]);
+    let pos_args: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|a| {
+            !a.split_once('=')
+                .is_some_and(|(kw, _)| is_python_ident(kw.trim()))
+        })
+        .collect();
+    if pos_args.get(1).is_some_and(|f| is_py_os_rdonly(f, imports)) {
+        return;
     }
-}
-
-fn scan_python_method_mutations(
-    code: &str,
-    bindings: &HashMap<String, Option<String>>,
-    out: &mut PythonMutations,
-) {
-    const WRITE_METHODS: [&str; 7] = [
-        ".write_text",
-        ".write_bytes",
-        ".touch",
-        ".chmod",
-        ".truncate",
-        ".symlink_to",
-        ".hardlink_to",
-    ];
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"') {
-            let (_, next, _) = scan_quoted_literal(code, i);
-            i = next;
-            continue;
-        }
-        if let Some((after_name, paren_opt)) = WRITE_METHODS
-            .iter()
-            .find_map(|&pat| match_py_attr_or_call(code, i, pat))
-        {
-            let recv = extract_receiver_before(code, i);
-            record_py_target(recv, bindings, &mut out.written, &mut out.unresolved_write);
-            i = paren_opt.unwrap_or(after_name);
-        } else if let Some((after_name, paren_opt)) = match_py_attr_or_call(code, i, ".unlink") {
-            let recv = extract_receiver_before(code, i);
-            record_py_target(recv, bindings, &mut out.removed, &mut out.unresolved_remove);
-            i = paren_opt.unwrap_or(after_name);
-        } else if let Some((after_name, paren_opt)) = match_py_attr_or_call(code, i, ".rmdir") {
-            let recv = extract_receiver_before(code, i);
-            record_py_target(
-                recv,
-                bindings,
-                &mut out.root_removed,
-                &mut out.unresolved_remove,
-            );
-            i = paren_opt.unwrap_or(after_name);
-        } else if let Some((is_rename, after_name, paren_opt)) =
-            match_py_attr_or_call(code, i, ".rename")
-                .map(|(a, p)| (true, a, p))
-                .or_else(|| match_py_attr_or_call(code, i, ".replace").map(|(a, p)| (false, a, p)))
-        {
-            if let Some(after_lparen) = paren_opt {
-                let after = &code[after_lparen..];
-                if let Some(end) = find_matching_delim(after, b'(', b')') {
-                    let args = split_top_level_args(&after[..end]);
-                    if is_rename || args.len() == 1 {
-                        let recv = extract_receiver_before(code, i);
-                        record_py_target(
-                            recv,
-                            bindings,
-                            &mut out.removed,
-                            &mut out.unresolved_remove,
-                        );
-                        if let Some(&dst) = args.first() {
-                            record_py_target(
-                                dst,
-                                bindings,
-                                &mut out.written,
-                                &mut out.unresolved_write,
-                            );
-                        }
-                    }
-                } else {
-                    out.unresolved_remove = true;
-                }
-                i = after_lparen;
-            } else {
-                if is_rename {
-                    out.unresolved_remove = true;
-                }
-                i = after_name;
-            }
-        } else {
-            let ch = code[i..].chars().next().unwrap_or('\0');
-            i += ch.len_utf8();
-        }
+    if let Some(target) = extract_open_path_arg(&args) {
+        record_py_target(
+            target,
+            bindings,
+            imports,
+            &mut out.written,
+            &mut out.unresolved_write,
+        );
+    } else {
+        out.unresolved_write = true;
     }
 }
 
@@ -1646,6 +1899,7 @@ fn apply_python_module_call(
     kind: u8,
     after: &str,
     bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
     out: &mut PythonMutations,
 ) {
     let Some(end) = find_matching_delim(after, b'(', b')') else {
@@ -1660,14 +1914,26 @@ fn apply_python_module_call(
     match kind {
         0 => {
             if let Some(&a) = args.first() {
-                record_py_target(a, bindings, &mut out.written, &mut out.unresolved_write);
+                record_py_target(
+                    a,
+                    bindings,
+                    imports,
+                    &mut out.written,
+                    &mut out.unresolved_write,
+                );
             } else {
                 out.unresolved_write = true;
             }
         }
         1 => {
             if let Some(&a) = args.first() {
-                record_py_target(a, bindings, &mut out.removed, &mut out.unresolved_remove);
+                record_py_target(
+                    a,
+                    bindings,
+                    imports,
+                    &mut out.removed,
+                    &mut out.unresolved_remove,
+                );
             } else {
                 out.unresolved_remove = true;
             }
@@ -1677,6 +1943,7 @@ fn apply_python_module_call(
                 record_py_target(
                     a,
                     bindings,
+                    imports,
                     &mut out.root_removed,
                     &mut out.unresolved_remove,
                 );
@@ -1689,12 +1956,14 @@ fn apply_python_module_call(
                 record_py_target(
                     args[0],
                     bindings,
+                    imports,
                     &mut out.removed,
                     &mut out.unresolved_remove,
                 );
                 record_py_target(
                     args[1],
                     bindings,
+                    imports,
                     &mut out.written,
                     &mut out.unresolved_write,
                 );
@@ -1707,6 +1976,7 @@ fn apply_python_module_call(
                 record_py_target(
                     args[1],
                     bindings,
+                    imports,
                     &mut out.written,
                     &mut out.unresolved_write,
                 );
@@ -1717,72 +1987,267 @@ fn apply_python_module_call(
     }
 }
 
-fn scan_python_module_mutations(
+#[allow(clippy::too_many_arguments)]
+fn handle_module_member(
+    canon_mod: &str,
+    attr: &str,
+    paren_opt: Option<usize>,
     code: &str,
+    imports: &PyImports,
+    bindings: &HashMap<String, Option<String>>,
+    embedded: &mut EmbeddedCommands,
+    out: &mut PythonMutations,
+) {
+    const MODULE_OPENERS: [&str; 10] = [
+        "io", "builtins", "codecs", "_io", "gzip", "bz2", "lzma", "tarfile", "zipfile", "shelve",
+    ];
+    if let Some(allow_list) = is_spawn_member(canon_mod, attr) {
+        handle_spawn_call(allow_list, paren_opt, code, bindings, imports, embedded);
+    } else if is_opaque_spawn_member(canon_mod, attr) {
+        embedded.has_opaque_spawn = true;
+    } else if canon_mod == "os" && attr == "open" {
+        handle_os_open(paren_opt, code, bindings, imports, out);
+    } else if attr == "open" && MODULE_OPENERS.contains(&canon_mod) {
+        handle_plain_open(paren_opt, code, bindings, imports, out);
+    } else if let Some(kind) = module_mutation_kind(canon_mod, attr) {
+        if let Some(after_lparen) = paren_opt {
+            apply_python_module_call(kind, &code[after_lparen..], bindings, imports, out);
+        } else if matches!(kind, 1..=3) {
+            out.unresolved_remove = true;
+        } else {
+            out.unresolved_write = true;
+        }
+    } else if canon_mod == "shutil" && !matches!(attr, "which" | "get_terminal_size" | "disk_usage")
+    {
+        out.unresolved_write = true;
+    } else if canon_mod == "subprocess" {
+        embedded.has_opaque_spawn = true;
+    }
+}
+
+fn handle_object_open(
+    dot_pos: usize,
+    paren_opt: Option<usize>,
+    code: &str,
+    imports: &PyImports,
     bindings: &HashMap<String, Option<String>>,
     out: &mut PythonMutations,
 ) {
-    const CALLS: [(&str, u8); 18] = [
-        ("os.remove", 1),
-        ("os.unlink", 1),
-        ("os.rmdir", 2),
-        ("os.removedirs", 2),
-        ("shutil.rmtree", 2),
-        ("os.rename", 3),
-        ("os.replace", 3),
-        ("shutil.move", 3),
-        ("shutil.copy", 4),
-        ("shutil.copy2", 4),
-        ("shutil.copyfile", 4),
-        ("shutil.copytree", 4),
-        ("os.symlink", 4),
-        ("os.link", 4),
-        ("os.chmod", 0),
-        ("os.chown", 0),
-        ("os.truncate", 0),
-        ("shutil.chown", 0),
+    let Some(after_lparen) = paren_opt else {
+        out.unresolved_write = true;
+        return;
+    };
+    let after = &code[after_lparen..];
+    let Some(end) = find_matching_delim(after, b'(', b')') else {
+        out.unresolved_write = true;
+        return;
+    };
+    let args = split_top_level_args(&after[..end]);
+    let pos_args: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|a| {
+            !a.split_once('=')
+                .is_some_and(|(kw, _)| is_python_ident(kw.trim()))
+        })
+        .collect();
+    let has_mode_kw = args
+        .iter()
+        .any(|a| a.split_once('=').is_some_and(|(kw, _)| kw.trim() == "mode"));
+    if pos_args.len() >= 2 || has_mode_kw || mode_arg_can_write(&args, 0, bindings, imports) {
+        let recv = extract_receiver_before(code, dot_pos);
+        record_py_target(
+            recv,
+            bindings,
+            imports,
+            &mut out.written,
+            &mut out.unresolved_write,
+        );
+        if pos_args.len() >= 2 {
+            record_py_target(
+                pos_args[0],
+                bindings,
+                imports,
+                &mut out.written,
+                &mut out.unresolved_write,
+            );
+        }
+    }
+}
+
+fn handle_object_rename_or_replace(
+    is_rename: bool,
+    dot_pos: usize,
+    paren_opt: Option<usize>,
+    code: &str,
+    imports: &PyImports,
+    bindings: &HashMap<String, Option<String>>,
+    out: &mut PythonMutations,
+) {
+    let Some(after_lparen) = paren_opt else {
+        if is_rename {
+            out.unresolved_remove = true;
+        }
+        return;
+    };
+    let after = &code[after_lparen..];
+    let Some(end) = find_matching_delim(after, b'(', b')') else {
+        out.unresolved_remove = true;
+        return;
+    };
+    let args = split_top_level_args(&after[..end]);
+    if is_rename || args.len() == 1 {
+        let recv = extract_receiver_before(code, dot_pos);
+        record_py_target(
+            recv,
+            bindings,
+            imports,
+            &mut out.removed,
+            &mut out.unresolved_remove,
+        );
+        if let Some(&dst) = args.first() {
+            record_py_target(
+                dst,
+                bindings,
+                imports,
+                &mut out.written,
+                &mut out.unresolved_write,
+            );
+        }
+    }
+}
+
+fn handle_object_method(
+    method: &str,
+    dot_pos: usize,
+    paren_opt: Option<usize>,
+    code: &str,
+    imports: &PyImports,
+    bindings: &HashMap<String, Option<String>>,
+    out: &mut PythonMutations,
+) {
+    const WRITE_METHODS: [&str; 7] = [
+        "write_text",
+        "write_bytes",
+        "touch",
+        "chmod",
+        "truncate",
+        "symlink_to",
+        "hardlink_to",
     ];
-    const SHUTIL_RO: [&str; 3] = [
-        "shutil.which",
-        "shutil.get_terminal_size",
-        "shutil.disk_usage",
-    ];
-    let bytes = code.as_bytes();
+    if method == "open" {
+        handle_object_open(dot_pos, paren_opt, code, imports, bindings, out);
+    } else if WRITE_METHODS.contains(&method) {
+        let recv = extract_receiver_before(code, dot_pos);
+        record_py_target(
+            recv,
+            bindings,
+            imports,
+            &mut out.written,
+            &mut out.unresolved_write,
+        );
+    } else if method == "unlink" {
+        let recv = extract_receiver_before(code, dot_pos);
+        record_py_target(
+            recv,
+            bindings,
+            imports,
+            &mut out.removed,
+            &mut out.unresolved_remove,
+        );
+    } else if method == "rmdir" {
+        let recv = extract_receiver_before(code, dot_pos);
+        record_py_target(
+            recv,
+            bindings,
+            imports,
+            &mut out.root_removed,
+            &mut out.unresolved_remove,
+        );
+    } else if matches!(method, "rename" | "replace") {
+        handle_object_rename_or_replace(
+            method == "rename",
+            dot_pos,
+            paren_opt,
+            code,
+            imports,
+            bindings,
+            out,
+        );
+    }
+}
+
+fn analyze_python_tokens(
+    code: &str,
+    tokens: &[SpannedPyTok<'_>],
+    imports: &PyImports,
+    bindings: &HashMap<String, Option<String>>,
+    embedded: &mut EmbeddedCommands,
+    out: &mut PythonMutations,
+) {
     let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"') {
-            let (_, next, _) = scan_quoted_literal(code, i);
-            i = next;
+    while i < tokens.len() {
+        if imports.in_import[i] {
+            i += 1;
             continue;
         }
-        let rest = &code[i..];
-        if let Some((kind, after_name, paren_opt)) = CALLS.iter().find_map(|&(pat, kind)| {
-            match_py_attr_or_call(code, i, pat)
-                .map(|(after_name, paren_opt)| (kind, after_name, paren_opt))
-        }) {
-            if let Some(after_lparen) = paren_opt {
-                apply_python_module_call(kind, &code[after_lparen..], bindings, out);
-                i = after_lparen;
-            } else {
-                if matches!(kind, 1..=3) {
-                    out.unresolved_remove = true;
-                } else {
-                    out.unresolved_write = true;
-                }
-                i = after_name;
-            }
-        } else if rest.starts_with("shutil.")
-            && (i == 0 || !is_py_ident_byte(bytes[i - 1]))
-            && !SHUTIL_RO
-                .iter()
-                .any(|ro| match_py_attr_or_call(code, i, ro).is_some())
+        let prev_is_dot = i > 0 && tokens[i - 1].tok == PyTok::Dot;
+        if !prev_is_dot
+            && let PyTok::Ident(obj) = tokens[i].tok
+            && let Some(canon_mod) = imports.resolve_module(obj)
         {
-            out.unresolved_write = true;
-            i += 7;
-        } else {
-            let ch = rest.chars().next().unwrap_or('\0');
-            i += ch.len_utf8();
+            if tokens.get(i + 1).map(|t| t.tok) == Some(PyTok::Dot)
+                && let Some(PyTok::Ident(attr)) = tokens.get(i + 2).map(|t| t.tok)
+            {
+                let paren_opt = tokens
+                    .get(i + 3)
+                    .filter(|t| t.tok == PyTok::Open(b'('))
+                    .map(|t| t.end);
+                handle_module_member(
+                    canon_mod, attr, paren_opt, code, imports, bindings, embedded, out,
+                );
+                i += 3;
+                continue;
+            }
+            if canon_mod == "subprocess" {
+                embedded.has_opaque_spawn = true;
+            }
+            i += 1;
+            continue;
         }
+        if tokens[i].tok == PyTok::Dot
+            && let Some(PyTok::Ident(method)) = tokens.get(i + 1).map(|t| t.tok)
+        {
+            let paren_opt = tokens
+                .get(i + 2)
+                .filter(|t| t.tok == PyTok::Open(b'('))
+                .map(|t| t.end);
+            handle_object_method(
+                method,
+                tokens[i].start,
+                paren_opt,
+                code,
+                imports,
+                bindings,
+                out,
+            );
+            i += 2;
+            continue;
+        }
+        if !prev_is_dot && let PyTok::Ident(name) = tokens[i].tok {
+            let paren_opt = tokens
+                .get(i + 1)
+                .filter(|t| t.tok == PyTok::Open(b'('))
+                .map(|t| t.end);
+            if let Some((canon_mod, member)) = imports.resolve_symbol(name) {
+                handle_module_member(
+                    canon_mod, member, paren_opt, code, imports, bindings, embedded, out,
+                );
+            } else if name == "open" {
+                handle_plain_open(paren_opt, code, bindings, imports, out);
+            }
+        }
+        i += 1;
     }
 }
 
@@ -1794,11 +2259,24 @@ fn check_python_program(
     depth: usize,
     verdicts: &mut Vec<Verdict>,
 ) {
-    let bindings = collect_python_bindings(code);
+    let tokens = tokenize_python(code);
+    let imports = collect_python_imports(&tokens);
+    let bindings = collect_python_bindings(code, &tokens, &imports);
+    let mut embedded = EmbeddedCommands::default();
     let mut mutations = PythonMutations::default();
+    analyze_python_tokens(
+        code,
+        &tokens,
+        &imports,
+        &bindings,
+        &mut embedded,
+        &mut mutations,
+    );
     if depth < MAX_DEPTH {
-        let embedded = extract_embedded_commands(code, &bindings);
         mutations.unresolved_write |= embedded.has_opaque_spawn;
+        if embedded.has_opaque_spawn {
+            extract_bracket_argvs(code, &mut embedded.argvs);
+        }
         for argv in &embedded.argvs {
             let mut sub_state = state.clone();
             check_words(argv, &[], &[], &mut sub_state, ctx, depth + 1, verdicts);
@@ -1807,12 +2285,9 @@ fn check_python_program(
             check_script_with_state(script, state, ctx, depth + 1, verdicts);
         }
     }
-    scan_python_open_calls(code, &bindings, &mut mutations);
-    scan_python_method_mutations(code, &bindings, &mut mutations);
-    scan_python_module_mutations(code, &bindings, &mut mutations);
 
     if mutations.unresolved_write || mutations.unresolved_remove {
-        let literals = extract_string_literals(code);
+        let (literals, has_opaque_escape) = extract_string_literals_ex(code);
         check_targets(
             &literals,
             &state.cwd,
@@ -1825,6 +2300,20 @@ fn check_python_program(
             label,
             verdicts,
         );
+        if has_opaque_escape {
+            check_targets(
+                &[String::from(".")],
+                &state.cwd,
+                ctx,
+                state,
+                true,
+                true,
+                None,
+                TargetKind::Filesystem,
+                label,
+                verdicts,
+            );
+        }
     }
     if !mutations.written.is_empty() {
         check_targets(
@@ -1935,7 +2424,7 @@ fn check_interpreter_program(
     let Some((destructive, removing_root)) = inline_script_mutates(head, code) else {
         return;
     };
-    let literals = extract_string_literals(code);
+    let (literals, has_opaque_escape) = extract_string_literals_ex(code);
     check_targets(
         &literals,
         &state.cwd,
@@ -1948,6 +2437,20 @@ fn check_interpreter_program(
         label,
         verdicts,
     );
+    if has_opaque_escape {
+        check_targets(
+            &[String::from(".")],
+            &state.cwd,
+            ctx,
+            state,
+            true,
+            true,
+            None,
+            TargetKind::Filesystem,
+            label,
+            verdicts,
+        );
+    }
 }
 
 fn interpreter_reads_stdin(flag: &str, args: &[String]) -> bool {
@@ -3597,6 +4100,49 @@ mod tests {
             "python3 -c 'p = \"guards/manifest.toml\"; x = 1; x //= 1; open(p, \"w\")'",
             "python3 -c 'm = \"r\"; m, _ = \"w\", 1; open(\"justfile\", m)'",
             "python3 -c 'import subprocess; c = [\"git\", \"status\"]; c, _ = [\"rm\", \"justfile\"], 1; subprocess.run(c)'",
+            "node -e 'fs.writeFileSync(\"file:guards/manifest.toml?mode=ro\", \"x\")'",
+            "node -e 'fs.writeFileSync(\"file:guards/manifest.toml?immutable=1\", \"x\")'",
+            "python3 -c 'open(\"file:guards/manifest.toml?mode=ro\", \"w\")'",
+            "python3 -c 'open(\"file:guards/manifest.toml?immutable=1\", \"w\")'",
+            "ruby -e 'File.write(\"file:guards/manifest.toml?mode=ro\", \"x\")'",
+            "perl -e 'open(F, \">\", \"file:guards/manifest.toml?mode=ro\")'",
+            "python3 -c 'm = \"r\"; m: str = \"w\"; open(\"guards/manifest.toml\", m)'",
+            "python3 -c 'm = \"r\"\nmatch \"w\":\n case m:\n  open(\"guards/manifest.toml\", m)'",
+            "python3 -c 'match {\"a\": \"w\"}:\n case {\"a\": m}:\n  open(\"guards/manifest.toml\", m)'",
+            "python3 -c 'import os as o; o.remove(\"guards/manifest.toml\")'",
+            "python3 -c 'from os import unlink; unlink(\"guards/manifest.toml\")'",
+            "python3 -c 'from os import (unlink as u); u(\"guards/manifest.toml\")'",
+            "python3 -c 'from os import *; unlink(\"guards/manifest.toml\")'",
+            "python3 -c 'import shutil as s; s.rmtree(\"quality\")'",
+            "python3 -c 'from shutil import rmtree; rmtree(\"quality\")'",
+            "python3 -c 'import os; os . remove ( \"guards/manifest.toml\" )'",
+            "python3 -c 'from pathlib import Path; Path(\"guards/manifest.toml\") . write_text ( \"x\" )'",
+            "python3 -c 'import os; os . system ( \"echo pwn > justfile\" )'",
+            "python3 -c 'import subprocess as sp; sp.run([\"rm\", \"guards/manifest.toml\"])'",
+            "python3 -c 'from subprocess import run; run([\"rm\", \"guards/manifest.toml\"])'",
+            "python3 -c 'import subprocess as sp; getattr(sp, \"run\")([\"rm\", \"guards/manifest.toml\"])'",
+            "python3 -c 'import subprocess; subprocess.unknown([\"rm\", \"guards/manifest.toml\"])'",
+            "python3 -c 'import os as o; o.execvp(\"rm\", [\"rm\", \"guards/manifest.toml\"])'",
+            "python3 -c 'import os.path as op; open(op.join(\"guards\", \"manifest.toml\"), \"w\")'",
+            "python3 -c 'from os.path import join; open(join(\"guards\", \"manifest.toml\"), \"w\")'",
+            "python3 -c 'open(\"guards/manifest.toml\", \"\\x77\")'",
+            "python3 -c 'open(\"guards/\\x6danifest.toml\", \"w\")'",
+            "python3 -c 'open(\"guards/\\u006danifest.toml\", \"\\u0077\")'",
+            "python3 -c 'open(\"guards/\\U0000006danifest.toml\", \"\\167\")'",
+            "python3 -c 'open(\"justfile\", \"\\N{LATIN SMALL LETTER W}\")'",
+            "python3 -c 'open(\"\\N{LATIN SMALL LETTER J}ustfile\", \"w\")'",
+            "python3 -c 'open(\"justfile\", \"\\xZZ\")'",
+            "node -e 'fs.writeFileSync(\"guards/\\x6danifest.toml\", \"x\")'",
+            "node -e 'fs.writeFileSync(\"\\N{X}justfile\", \"x\")'",
+            "python3 -c 'import os; f = os.open; f(\"justfile\", 1)'",
+            "python3 -c 'import os; os.open(\"justfile\", 1'",
+            "python3 -c 'from pathlib import Path; f = Path(\"justfile\").open; f(\"w\")'",
+            "python3 -c 'from pathlib import Path; Path(\"justfile\").open(\"w\"'",
+            "python3 -c 'get_mod().open(\"justfile\", \"w\")'",
+            "python3 -c 'Popen([\"rm\", \"justfile\"])'",
+            "python3 -c 'from os import *; print(\"ok\"); execvp(\"rm\", [\"rm\", \"justfile\"])'",
+            "python3 -c 'm = \"r\"; m: dict[str, str] = \"w\"; open(\"guards/manifest.toml\", m)'",
+            "python3 -c 'a = 1\\\n; open(dyn, \"w\"); p = \"justfile\"'",
         ] {
             let verdicts = check_bash(denied, &repo, &ctx);
             assert!(
@@ -3621,6 +4167,19 @@ mod tests {
             "python3 -c 'f = lambda x, y=1: x + y'",
             "python3 -c 'myopen = lambda *a: None; opener = myopen; myopen(\"justfile\", \"w\"); opener(\"justfile\", \"w\")'",
             "python3 -c 'def'",
+            "python3 -c 'import subprocess as sp; sp.run([\"git\", \"status\"])'",
+            "python3 -c 'from subprocess import run; run([\"git\", \"status\"])'",
+            "python3 -c 'import pathlib as pl; d = pl.Path(\"guards/manifest.toml\").read_text(); pl.Path(\"/tmp/out\").write_text(d)'",
+            "python3 -c 'from pathlib import Path as P; d = P(\"guards/manifest.toml\").read_text(); P(\"/tmp/out\").write_text(d)'",
+            "python3 -c 'import os as o; o.open(\"justfile\", o.O_RDONLY)'",
+            "python3 -c 'from os import O_RDONLY, open as oopen; oopen(\"justfile\", O_RDONLY)'",
+            "python3 -c 'from . import x; import 1; from os import ; x = r\"a\\n\" + \"\\a\\b\\f\\n\\r\\t\\v\\\\\\x41\\d\" + \"a\\\nb\"'",
+            "python3 -c \"x = 'a\\\\'b'\"",
+            "python3 -c 'a = 1; b = a\\\n; x: int; y = 1; print(b, 0, r\"ok\")'",
+            "python3 -c 'from os import *; os.open(\"justfile\", O_RDONLY, mode=0o644)'",
+            "python3 -c 'import subprocess; subprocess.run(dyn); x = []'",
+            "python3 -c 'import subprocess; subprocess.run(dyn); x = ['",
+            "python3 -c 'x = _r\"ok\"'",
         ] {
             let verdicts = check_bash(allowed, &repo, &ctx);
             assert_eq!(
