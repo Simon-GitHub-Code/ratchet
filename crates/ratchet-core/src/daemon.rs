@@ -211,20 +211,19 @@ impl DaemonCacheDisk {
                 entries.insert(entry.gate_name.clone(), entry);
             }
         }
-        for item in val
+        for entry in val
             .get("history")
             .and_then(JsonValue::as_array)
             .into_iter()
             .flatten()
+            .filter_map(CachedGateEntry::from_json_value)
         {
-            if let Some(entry) = CachedGateEntry::from_json_value(item) {
-                let hkey = history_key(
-                    &entry.gate_name,
-                    &entry.input_fingerprint,
-                    &entry.command_hash,
-                );
-                history.insert(hkey, entry);
-            }
+            let hkey = history_key(
+                &entry.gate_name,
+                &entry.input_fingerprint,
+                &entry.command_hash,
+            );
+            history.insert(hkey, entry);
         }
         Self {
             cache_hits: val
@@ -993,9 +992,7 @@ fn stage_hardlinked_files(cwd: &Path, files: &[String]) -> StagedDirtyDir {
     for rel in files {
         let src = cwd.join(rel);
         let dst = stage.join(rel);
-        if let Some(parent) = dst.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let _ = dst.parent().map(fs::create_dir_all);
         link_or_copy(&src, &dst);
     }
     StagedDirtyDir { path: stage }
@@ -1326,9 +1323,9 @@ fn run_uncached_daemon_gates(
                         stdout: out.stdout,
                         stderr: out.stderr,
                     };
-                    if let Ok(mut vec_guard) = out_ref.lock() {
-                        vec_guard.push((item.idx, res, warn));
-                    }
+                    let _ = out_ref
+                        .lock()
+                        .map(|mut vec_guard| vec_guard.push((item.idx, res, warn)));
                 }
             });
         }
@@ -3056,7 +3053,11 @@ command = "echo ran > '{}'"
         let fmt_out = super::execute_gate_streaming_with_changed(
             "cargo fmt --all -- --check",
             &dir,
-            &[String::from("src/lib.rs"), String::from("../escape.rs")],
+            &[
+                String::from("src/lib.rs"),
+                String::from("../escape.rs"),
+                String::from("src/missing.rs"),
+            ],
             &mut noop_out,
         );
         assert_eq!(fmt_out.exit_code, 0);
@@ -3064,19 +3065,6 @@ command = "echo ran > '{}'"
             fmt_out
                 .stdout
                 .contains("FMT:--edition 2024 --check src/lib.rs")
-        );
-
-        assert_eq!(
-            super::plan_dirty_command(
-                "cargo fmt --all -- --check",
-                &dir,
-                &[String::from("Cargo.toml"), String::from("src/lib.rs")],
-            ),
-            super::DirtyCommandPlan::Full
-        );
-        assert_eq!(
-            super::plan_dirty_command("echo a && echo b", &dir, &[String::from("src/lib.rs")],),
-            super::DirtyCommandPlan::Full
         );
 
         let biome_out = super::execute_gate_streaming_with_changed(
@@ -3132,10 +3120,23 @@ command = "echo ran > '{}'"
     #[test]
     fn plan_dirty_command_fallbacks_work() {
         let dir = temp_repo("dirty-fallbacks");
+        write_file(&dir, "Cargo.toml", "[package]\nname = \"d\"\n");
         write_file(&dir, "src/lib.rs", "pub fn x() {}\n");
         write_file(&dir, "web/app.ts", "export const x = 1;\n");
         write_file(&dir, ".gitleaks.toml", "[allowlist]\n");
         write_file(&dir, "biome.json", "{}\n");
+        assert_eq!(
+            super::plan_dirty_command(
+                "cargo fmt --all -- --check",
+                &dir,
+                &[String::from("Cargo.toml"), String::from("src/lib.rs")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command("echo a && echo b", &dir, &[String::from("src/lib.rs")]),
+            super::DirtyCommandPlan::Full
+        );
         assert_eq!(
             super::plan_dirty_command(
                 "cargo fmt --all -- --check",

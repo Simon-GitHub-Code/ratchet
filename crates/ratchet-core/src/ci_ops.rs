@@ -11343,6 +11343,10 @@ if sys.argv[2] == 'wait':
             base_commit_with_env(dir.path(), None, Some("pull_request"), Some("origin/main"))
         );
         assert_eq!(
+            base_commit_with_env(dir.path(), None, None, None),
+            base_commit_with_env(dir.path(), None, Some("push"), Some("main"))
+        );
+        assert_eq!(
             read_min_mutants_per_shard(dir.path(), ""),
             DEFAULT_MIN_MUTANTS_PER_SHARD
         );

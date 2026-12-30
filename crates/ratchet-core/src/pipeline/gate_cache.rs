@@ -493,12 +493,9 @@ fn compute_fingerprint(
     }
     push_framed(&mut buf, "inputs", inputs_hash.as_bytes());
     let mut all_envs: Vec<&str> = opts.env_vars.iter().map(String::as_str).collect();
-    for tracked in TRACKED_COMPILATION_ENV_VARS {
-        if !all_envs.contains(&tracked) {
-            all_envs.push(tracked);
-        }
-    }
+    all_envs.extend(TRACKED_COMPILATION_ENV_VARS);
     all_envs.sort_unstable();
+    all_envs.dedup();
     for name in all_envs {
         let tag = format!("env:{name}");
         match std::env::var(name) {

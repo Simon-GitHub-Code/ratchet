@@ -1499,9 +1499,7 @@ fn copy_isolated_bin_dir(src_dir: &Path, dst_dir: &Path) {
         let from = src_dir.join(entry.file_name());
         let to = dst_dir.join(entry.file_name());
         if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
-            if let Ok(target) = fs::read_link(&from) {
-                ensure_unix_symlink(&target, &to);
-            }
+            let _ = fs::read_link(&from).map(|target| ensure_unix_symlink(&target, &to));
         } else {
             copy_regular_overwrite(&from, &to);
         }
@@ -1609,9 +1607,7 @@ fn isolate_venv_bin(src_bin: &Path, dst_bin: &Path, src_raw: &str, src_abs: &str
         let from = src_bin.join(entry.file_name());
         let to = dst_bin.join(entry.file_name());
         if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
-            if let Ok(target) = fs::read_link(&from) {
-                ensure_unix_symlink(&target, &to);
-            }
+            let _ = fs::read_link(&from).map(|target| ensure_unix_symlink(&target, &to));
         } else {
             copy_venv_bin_file(&from, &to, src_raw, src_abs, dst_abs);
         }
@@ -1728,9 +1724,7 @@ fn isolate_sandbox_venv(
         let to = abs_dst.join(&file_name);
         let ft = entry.file_type().ok();
         if ft.is_some_and(|t| t.is_symlink()) {
-            if let Ok(target) = fs::read_link(&from) {
-                ensure_unix_symlink(&target, &to);
-            }
+            let _ = fs::read_link(&from).map(|target| ensure_unix_symlink(&target, &to));
         } else if ft.is_some_and(|t| t.is_file()) {
             copy_regular_overwrite(&from, &to);
         } else if matches!(name.as_ref(), "bin" | "Scripts") && ft.is_some_and(|t| t.is_dir()) {
@@ -1841,9 +1835,8 @@ fn hash_root_tree_meta(root: &Path, dir: &Path, buf: &mut Vec<u8>) {
         } else if ft.is_symlink() {
             buf.extend_from_slice(b"L:");
             buf.extend_from_slice(rel.as_bytes());
-            if let Ok(target) = fs::read_link(&path) {
-                buf.extend_from_slice(target.to_string_lossy().as_bytes());
-            }
+            let _ = fs::read_link(&path)
+                .map(|target| buf.extend_from_slice(target.to_string_lossy().as_bytes()));
             buf.push(0);
         }
     }
@@ -2789,12 +2782,9 @@ fn run_gate_bite_in_slot(
     sandbox: &Path,
     root_stamp: &str,
     cargo_target: &Path,
-    ensure_target_dir: bool,
     executor: &dyn CommandExecutor,
 ) -> (BiteOutcome, u64, f64, i32) {
-    if ensure_target_dir {
-        let _ = fs::create_dir_all(cargo_target);
-    }
+    let _ = fs::create_dir_all(cargo_target);
     let prep = prepare_bite_sandbox(root, sandbox, root_stamp)
         .and_then(|()| run_bite_setup(cargo_target, sandbox, setup, executor))
         .and_then(|()| plant_bite_fault(sandbox, bite));
@@ -2874,7 +2864,6 @@ fn execute_single_bite(
             sandbox,
             root_stamp,
             &cargo_target,
-            persistent_target || !lease.ephemeral,
             executor,
         )
     } else {
@@ -9715,6 +9704,10 @@ paths = ["src/**"]
         let _ = fs::create_dir_all(&dir);
         assert_eq!(super::sandbox_dep_prefixes(None), Vec::<String>::new());
         assert_eq!(
+            super::sandbox_dep_prefixes(Some(Path::new(""))),
+            Vec::<String>::new()
+        );
+        assert_eq!(
             super::sandbox_dep_prefixes(Some(Path::new("/nonexistent/r3-sb"))),
             vec![String::from("/nonexistent/r3-sb")]
         );
@@ -9733,7 +9726,7 @@ paths = ["src/**"]
         let prefixes = super::sandbox_dep_prefixes(Some(&dir));
         assert_ne!(prefixes.len(), 0);
         let abs_dep = format!(
-            "/out/liba.rlib: {}/src/a.rs /cargo/registry/v.rs\n",
+            "/out/liba.rlib: /cargo/registry/v.rs {}/src/a.rs\n",
             prefixes[0]
         );
         assert!(super::dep_file_matches_sandbox_fault(
@@ -9754,9 +9747,9 @@ paths = ["src/**"]
         let dead_slot_path = lease_for_dead.path.clone();
         let dead_lock_path = lease_for_dead.lock_path.clone();
         drop(lease_for_dead);
-        if let Some(ref lp) = dead_lock_path {
-            let _ = fs::write(lp, "999999999\n");
-        }
+        let _ = dead_lock_path
+            .as_ref()
+            .map(|lp| fs::write(lp, "999999999\n"));
         let reacquired = super::acquire_bite_slot(&dead_origin, 7);
         assert!(!reacquired.ephemeral);
         let contended = super::acquire_bite_slot(&dead_origin, 7);
@@ -10073,6 +10066,9 @@ paths = ["src/**"]
         let _ = fs::write(git_repo.join("quality/bites.d/01.toml"), "bad = [\n");
         run_git(&["add", "-A"]);
         run_git(&["commit", "-q", "--no-gpg-sign", "-m", "chore: bad frag"]);
+        let _ = fs::write(git_repo.join("quality/bites.d/02.toml"), "still_bad = [\n");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "chore: bad frag 2"]);
         assert!(super::load_base_bites_from_git(&git_repo).is_none());
 
         let _ = fs::remove_dir_all(&dir);
