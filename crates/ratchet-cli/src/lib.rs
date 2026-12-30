@@ -2399,6 +2399,16 @@ fn run_formal_init(
     }
 }
 
+fn resolve_cli_path(cwd: &Path, raw: &str) -> PathBuf {
+    let candidate = PathBuf::from(raw);
+    let abs = if candidate.is_absolute() {
+        candidate
+    } else {
+        cwd.join(candidate)
+    };
+    fs::canonicalize(&abs).unwrap_or(abs)
+}
+
 fn run_formal_audit_cmd(
     args: &[&str],
     cwd: &Path,
@@ -2418,7 +2428,7 @@ fn run_formal_audit_cmd(
                     let _ = writeln!(stderr, "ratchet formal audit: --root requires a directory");
                     return ExitCode::Usage;
                 };
-                root = PathBuf::from(val);
+                root = resolve_cli_path(cwd, val);
                 i += 2;
             }
             "--manifest" => {
@@ -2426,7 +2436,7 @@ fn run_formal_audit_cmd(
                     let _ = writeln!(stderr, "ratchet formal audit: --manifest requires a path");
                     return ExitCode::Usage;
                 };
-                manifest = Some(PathBuf::from(val));
+                manifest = Some(resolve_cli_path(cwd, val));
                 i += 2;
             }
             "--json" => {
@@ -2494,17 +2504,14 @@ fn parse_formal_check_cli_args(
     while i < args.len() {
         match args[i] {
             "--root" => {
-                root = PathBuf::from(next_formal_val(args, i, "check", "--root", stderr)?);
+                root = resolve_cli_path(cwd, next_formal_val(args, i, "check", "--root", stderr)?);
                 i += 2;
             }
             "--manifest" => {
-                manifest = Some(PathBuf::from(next_formal_val(
-                    args,
-                    i,
-                    "check",
-                    "--manifest",
-                    stderr,
-                )?));
+                manifest = Some(resolve_cli_path(
+                    cwd,
+                    next_formal_val(args, i, "check", "--manifest", stderr)?,
+                ));
                 i += 2;
             }
             "--model" | "--only" => {
@@ -2714,12 +2721,13 @@ struct DstCliParsed {
 
 fn apply_dst_valued_flag(
     out: &mut DstCliParsed,
+    cwd: &Path,
     flag: &str,
     val: &str,
     stderr: &mut dyn Write,
 ) -> bool {
     match flag {
-        "--root" => out.root = PathBuf::from(val),
+        "--root" => out.root = resolve_cli_path(cwd, val),
         "--cmd" => out.target.command = Some(val.to_owned()),
         "--scenario" => out.scenario = Some(val.to_owned()),
         "--seed-env" => out.target.seed_env = Some(val.to_owned()),
@@ -2784,7 +2792,7 @@ fn parse_formal_dst_args(
             "--root" | "--cmd" | "--scenario" | "--seeds" | "--seed" | "--seed-env"
             | "--swarm-mask-env" | "--step-limit" | "--reach-site" | "--replay" | "--trace-out" => {
                 let val = next_formal_val(args, i, "dst", args[i], stderr)?;
-                if !apply_dst_valued_flag(&mut out, args[i], val, stderr) {
+                if !apply_dst_valued_flag(&mut out, cwd, args[i], val, stderr) {
                     return None;
                 }
                 i += 2;
@@ -5878,6 +5886,64 @@ paths = ["crates/b/**"]
             )
             .0,
             ExitCode::Error
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_check_relative_root_avoids_double_prefix() {
+        let dir = temp_workspace("formal-rel-root");
+        let sys = SystemExecutor;
+        let nested = dir.join("rel-repo");
+        let _ = fs::create_dir_all(nested.join("formal"));
+        let _ = fs::write(
+            nested.join("formal/M.tla"),
+            "---- MODULE M ----\nInit == x = 0\nNext == x' = 0\nInv == x = 0\n====\n",
+        );
+        let _ = fs::write(nested.join("formal/M.cfg"), "INIT Init\nNEXT Next\n");
+        let _ = fs::write(
+            nested.join("formal/manifest.toml"),
+            "[[tla_model]]\nname = \"m\"\nspec = \"formal/M.tla\"\nconfig = \"formal/M.cfg\"\n",
+        );
+        let stub = StubExec {
+            code: 0,
+            out: String::from("Reachable states: 1\nMax depth: 0\n"),
+        };
+        let (stub_code, _, stub_stderr) = invoke_dir(
+            &["formal", "check", "--root", "./rel-repo", "--no-cache"],
+            &dir,
+            &stub,
+        );
+        assert_eq!(stub_code, ExitCode::Ok, "stderr={stub_stderr}");
+
+        let real_script = nested.join("fake_tla.sh");
+        let _ = fs::write(
+            &real_script,
+            "#!/bin/sh\ntest -f \"$1\" || exit 2\nprintf 'Reachable states: 2\\nMax depth: 1\\n'\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&real_script, fs::Permissions::from_mode(0o755));
+        }
+        let prover_arg = real_script.to_string_lossy().into_owned();
+        let (shell_code, _, shell_stderr) = invoke_dir(
+            &[
+                "formal",
+                "check",
+                "--root",
+                "./rel-repo",
+                "--prover-cmd",
+                &prover_arg,
+                "--no-cache",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(
+            shell_code,
+            ExitCode::Ok,
+            "real shell rel --root failed: {shell_stderr}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

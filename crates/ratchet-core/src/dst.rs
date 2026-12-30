@@ -178,9 +178,9 @@ impl ReplayToken {
                 "replay token '{trimmed}' must start with 'rt1_'"
             )));
         };
-        if hex_body.len() != 56 {
+        if hex_body.len() != 56 || !hex_body.is_ascii() {
             return Err(DstError::InvalidOption(format!(
-                "replay token '{trimmed}' must have 56 hex digits after 'rt1_'"
+                "replay token '{trimmed}' must have 56 ASCII hex digits after 'rt1_'"
             )));
         }
         let mut payload = [0_u8; 24];
@@ -1814,9 +1814,11 @@ mod tests {
         let mut bad_sum = encoded.clone();
         bad_sum.pop();
         bad_sum.push(if encoded.ends_with('a') { 'b' } else { 'a' });
+        let utf8_56 = format!("rt1_€{}", "0".repeat(53));
         for invalid in [
             "bad_prefix",
             "rt1_short",
+            &utf8_56,
             &format!("rt1_{}", "z".repeat(56)),
             &bad_sum,
         ] {

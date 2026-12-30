@@ -1819,6 +1819,44 @@ fn finalize_bfs_outcome(
     }
 }
 
+const fn is_lean_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
+}
+
+fn match_lean_char_literal(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'\'') || (start > 0 && is_lean_ident_byte(bytes[start - 1])) {
+        return None;
+    }
+    let rest = text.get(start + 1..)?;
+    let first = rest.chars().next()?;
+    if first == '\\' {
+        let esc_rest = &rest[1..];
+        let esc = esc_rest.chars().next()?;
+        if esc == '\n' {
+            return None;
+        }
+        if matches!(esc, 'x' | 'u') {
+            let hex_len = if esc == 'x' { 2 } else { 4 };
+            if esc_rest.len() > 1 + hex_len
+                && esc_rest.as_bytes()[1..=hex_len]
+                    .iter()
+                    .all(u8::is_ascii_hexdigit)
+                && esc_rest.as_bytes()[1 + hex_len] == b'\''
+            {
+                return Some(start + 3 + hex_len + 1);
+            }
+        }
+        let after_esc = start + 2 + esc.len_utf8();
+        return (bytes.get(after_esc) == Some(&b'\'')).then_some(after_esc + 1);
+    }
+    if first == '\'' || first == '\n' {
+        return None;
+    }
+    let after = start + 1 + first.len_utf8();
+    (bytes.get(after) == Some(&b'\'')).then_some(after + 1)
+}
+
 #[must_use]
 pub fn strip_lean_comments(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -1865,7 +1903,12 @@ pub fn strip_lean_comments(text: &str) -> String {
             i += c.len_utf8();
             continue;
         }
-        if ch == b'"' {
+        if ch == b'\''
+            && let Some(end) = match_lean_char_literal(text, i)
+        {
+            out.push_str("''");
+            i = end;
+        } else if ch == b'"' {
             in_str = true;
             out.push('"');
             i += 1;
@@ -1925,20 +1968,15 @@ pub fn scan_proof_text(text: &str, allowed_axioms: &[String]) -> Vec<String> {
 fn scan_lean_audit_escapes(rel_path: &str, text: &str) -> Vec<(UnknownReason, String)> {
     let mut findings = Vec::new();
     for (line_no, cleaned) in strip_proof_comments(text) {
-        let trimmed = cleaned.trim_start();
-        let is_decl_axiom = trimmed.starts_with("axiom ")
-            || trimmed.starts_with("private axiom ")
-            || trimmed.starts_with("protected axiom ");
-        if is_decl_axiom {
-            findings.push((
-                UnknownReason::ForbiddenAxiom,
-                format!(
-                    "{rel_path}:{line_no}: forbidden custom 'axiom' declaration in Lean source"
-                ),
-            ));
-        }
         for word in split_ident_words(&cleaned) {
-            if matches!(word, "sorry" | "admit" | "native_decide") {
+            if word == "axiom" {
+                findings.push((
+                    UnknownReason::ForbiddenAxiom,
+                    format!(
+                        "{rel_path}:{line_no}: forbidden custom 'axiom' declaration in Lean source"
+                    ),
+                ));
+            } else if matches!(word, "sorry" | "admit" | "native_decide") {
                 findings.push((
                     UnknownReason::ForbiddenAxiom,
                     format!(
@@ -2310,11 +2348,42 @@ fn parse_binding_formal_meta(
     };
     let mut mirrors_line: Option<&str> = None;
     let mut synced_line: Option<&str> = None;
+    let mut in_formal_section = false;
+    let mut fence_marker: Option<char> = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("- Mirrors:") {
+        if let Some(ch) = fence_marker {
+            if trimmed.starts_with(if ch == '`' { "```" } else { "~~~" }) {
+                fence_marker = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence_marker = Some('`');
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence_marker = Some('~');
+            continue;
+        }
+        if let Some(h2) = trimmed.strip_prefix("## ") {
+            in_formal_section = h2.trim().eq_ignore_ascii_case("Formal verification");
+            continue;
+        }
+        if trimmed.starts_with("# ") {
+            in_formal_section = false;
+            continue;
+        }
+        if !in_formal_section {
+            continue;
+        }
+        if mirrors_line.is_none()
+            && let Some(rest) = trimmed.strip_prefix("- Mirrors:")
+        {
             mirrors_line = Some(rest.trim());
-        } else if let Some(rest) = trimmed.strip_prefix("- Synced:") {
+        } else if synced_line.is_none()
+            && let Some(rest) = trimmed.strip_prefix("- Synced:")
+        {
             synced_line = Some(rest.trim());
         }
     }
@@ -2415,7 +2484,7 @@ fn audit_synced_git_ancestry(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    if commits.is_empty() || formal_modified_in_wt_or_branch(root, executor) {
+    if commits.is_empty() {
         return;
     }
     push_audit(
@@ -2423,34 +2492,11 @@ fn audit_synced_git_ancestry(
         "synced-drift",
         UnknownReason::DriftedMirrors,
         format!(
-            "'- Mirrors:' drifted by {} commit(s) since '- Synced: {synced_sha}' (latest {}) without formal/ update",
+            "'- Mirrors:' drifted by {} commit(s) since '- Synced: {synced_sha}' (latest {}); update formal models and advance '- Synced:'",
             commits.len(),
             commits[0]
         ),
     );
-}
-
-fn formal_modified_in_wt_or_branch(root: &Path, executor: &dyn CommandExecutor) -> bool {
-    let wt = executor.run_program("git", &["status", "--porcelain", "--", "formal"], root);
-    if wt.exit_code == 0 && !wt.stdout.trim().is_empty() {
-        return true;
-    }
-    let branch_out = executor.run_program("git", &["symbolic-ref", "--short", "-q", "HEAD"], root);
-    let branch = branch_out.stdout.trim();
-    if branch_out.exit_code != 0 || branch.is_empty() || matches!(branch, "main" | "master") {
-        return false;
-    }
-    for base_range in ["origin/main...HEAD", "main...HEAD"] {
-        let diff = executor.run_program(
-            "git",
-            &["diff", "--name-only", base_range, "--", "formal"],
-            root,
-        );
-        if diff.exit_code == 0 && !diff.stdout.trim().is_empty() {
-            return true;
-        }
-    }
-    false
 }
 
 fn normalize_rel(raw: &str) -> String {
@@ -3247,7 +3293,12 @@ fn audit_kani_file(rel: &str, raw_text: &str, findings: &mut Vec<AuditFinding>) 
             }
             idx += 1;
         }
-        let body = &cleaned[body_start..idx.saturating_sub(1)];
+        let body_end = if depth == 0 {
+            idx.saturating_sub(1)
+        } else {
+            cleaned.len()
+        };
+        let body = &cleaned[body_start..body_end];
         check_kani_harness_body(rel, &fn_name, contract_target, body, &compact_all, findings);
         search_from = idx;
     }
@@ -3452,12 +3503,23 @@ fn collect_declared_files_and_mirrors(
     (declared_files, declared_mirrors)
 }
 
+fn resolve_formal_root(root: &Path) -> PathBuf {
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(root)
+    };
+    fs::canonicalize(&abs).unwrap_or(abs)
+}
+
 #[must_use]
 pub fn run_formal_audit(
     root: &Path,
     options: &AuditOptions,
     executor: &dyn CommandExecutor,
 ) -> FormalAuditReport {
+    let resolved_root = resolve_formal_root(root);
+    let root = resolved_root.as_path();
     let mut findings = Vec::new();
     let only_symbolic = !options.paths.is_empty()
         && options.paths.iter().all(|p| {
@@ -3985,8 +4047,99 @@ fn enqueue_matching_test_files(root: &Path, test_target: &str, queue: &mut VecDe
     }
 }
 
+fn fingerprint_binary_path(bin_path: &str) -> String {
+    let p = Path::new(bin_path);
+    if p.is_file()
+        && let Ok(meta) = fs::metadata(p)
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        return format!("{bin_path}|size={}|mtime={mtime_ns}", meta.len());
+    }
+    bin_path.to_owned()
+}
+
+fn append_prover_fingerprint(
+    material: &mut String,
+    meta: &FormalMeta,
+    model: &ModelEntry,
+    prover_cmd: &str,
+) {
+    let _ = writeln!(
+        material,
+        "meta={}|{}|{}|{}|{}|{}|{}|{}|{}",
+        meta.tla_rs_version,
+        meta.lean_version,
+        meta.aeneas_version,
+        meta.charon_toolchain,
+        meta.tla_bin,
+        meta.lean_bin,
+        meta.charon_bin,
+        meta.aeneas_bin,
+        meta.kani_cmd
+    );
+    match model.backend {
+        FormalBackend::Tla => {
+            let bin = if prover_cmd.trim().is_empty() {
+                resolve_tla_binary(meta).unwrap_or_default()
+            } else {
+                prover_cmd.to_owned()
+            };
+            let _ = writeln!(material, "resolved_tla={}", fingerprint_binary_path(&bin));
+        }
+        FormalBackend::Lean | FormalBackend::Aeneas => {
+            let lean_bin = if !prover_cmd.trim().is_empty() && model.aeneas_source.is_none() {
+                prover_cmd.to_owned()
+            } else {
+                resolve_lean_binary(meta)
+            };
+            let (charon, aeneas) = resolve_charon_and_aeneas(meta);
+            let _ = writeln!(
+                material,
+                "resolved_lean={}|{}|{}",
+                fingerprint_binary_path(&lean_bin),
+                fingerprint_binary_path(&charon),
+                fingerprint_binary_path(&aeneas)
+            );
+        }
+        FormalBackend::Kani => {
+            let env_kani = first_env_var(&["RATCHET_KANI_CMD"]);
+            let cmd = resolve_kani_cmd(meta, prover_cmd, &env_kani);
+            let _ = writeln!(material, "resolved_kani={}", fingerprint_binary_path(cmd));
+        }
+        FormalBackend::Quint
+        | FormalBackend::Bounded
+        | FormalBackend::Stateful
+        | FormalBackend::Dst => {
+            let _ = writeln!(
+                material,
+                "resolved_prover={}",
+                fingerprint_binary_path(prover_cmd)
+            );
+        }
+    }
+    for key in [
+        "RATCHET_TLA_BIN",
+        "MORPHEUS_TLA_BIN",
+        "RATCHET_LEAN_BIN",
+        "MORPHEUS_LEAN_BIN",
+        "RATCHET_CHARON_BIN",
+        "RATCHET_AENEAS_BIN",
+        "RATCHET_KANI_CMD",
+    ] {
+        let val = first_env_var(&[key]);
+        let _ = writeln!(material, "env:{key}={val}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_cache_key(
     root: &Path,
+    manifest_path: &Path,
+    meta: &FormalMeta,
     model: &ModelEntry,
     prover_cmd: &str,
     allow_bounded: bool,
@@ -3994,8 +4147,14 @@ fn compute_cache_key(
     seed: &str,
 ) -> String {
     let mut material = String::new();
+    let manifest_bytes = fs::read(manifest_path).unwrap_or_default();
+    let _ = writeln!(material, "manifest_sha={}", sha256_hex(&manifest_bytes));
     let _ = writeln!(material, "name={}", model.name);
     let _ = writeln!(material, "backend={}", model.backend.as_str());
+    let _ = writeln!(material, "spec={}", model.spec);
+    let _ = writeln!(material, "config={}", model.config);
+    let _ = writeln!(material, "mode={}", model.mode);
+    let _ = writeln!(material, "needs_pg={}", model.needs_pg);
     let _ = writeln!(material, "prover_cmd={prover_cmd}");
     let _ = writeln!(material, "prover_version={}", model.prover_version);
     let _ = writeln!(material, "min_states={}", model.min_states);
@@ -4005,6 +4164,35 @@ fn compute_cache_key(
     let _ = writeln!(material, "allow_bounded={allow_bounded}");
     let _ = writeln!(material, "model_bites_only={model_bites_only}");
     let _ = writeln!(material, "seed={seed}");
+    let _ = writeln!(
+        material,
+        "hazard_reachability={}",
+        model.hazard_reachability.join(",")
+    );
+    let _ = writeln!(
+        material,
+        "required_actions={}",
+        model.required_actions.join(",")
+    );
+    let _ = writeln!(
+        material,
+        "negative_actions={}",
+        model.negative_actions.join(",")
+    );
+    if let Some(neg) = &model.negative_mutation {
+        let _ = writeln!(material, "negative_mutation={}->{}", neg.find, neg.replace);
+    }
+    let _ = writeln!(material, "theorems={}", model.theorems.join(","));
+    let _ = writeln!(
+        material,
+        "witness_theorems={}",
+        model.witness_theorems.join(",")
+    );
+    let _ = writeln!(
+        material,
+        "aeneas={:?}:{}:{:?}",
+        model.aeneas_source, model.aeneas_crate_name, model.aeneas_output
+    );
     let _ = writeln!(material, "differential_cmd={}", model.differential_cmd);
     let _ = writeln!(
         material,
@@ -4021,6 +4209,7 @@ fn compute_cache_key(
         "allowed_axioms={}",
         model.allowed_axioms.join(",")
     );
+    append_prover_fingerprint(&mut material, meta, model, prover_cmd);
     for rel in collect_transitive_formal_inputs(root, model) {
         let bytes = fs::read(root.join(&rel)).unwrap_or_default();
         let _ = writeln!(material, "file:{rel}:{}", sha256_hex(&bytes));
@@ -4428,6 +4617,47 @@ fn run_tla_cmd(
     executor.run_shell(&cmd, root)
 }
 
+fn extract_violated_tla_invariants(output: &str) -> BTreeSet<String> {
+    let mut violated = BTreeSet::new();
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("Warning:") || trimmed.starts_with("warning:") {
+            continue;
+        }
+        let Some((_, rest)) = trimmed.split_once("Invariant ") else {
+            continue;
+        };
+        if let Some((idx_part, after_open)) = rest.split_once('(') {
+            let idx_trimmed = idx_part.trim();
+            if !idx_trimmed.is_empty()
+                && idx_trimmed.bytes().all(|b| b.is_ascii_digit())
+                && let Some((name, after_close)) = after_open.split_once(')')
+                && after_close
+                    .trim()
+                    .trim_end_matches(['!', '.'])
+                    .eq_ignore_ascii_case("violated")
+            {
+                let clean_name = name.trim();
+                if !clean_name.is_empty() {
+                    violated.insert(clean_name.to_owned());
+                }
+                continue;
+            }
+        }
+        let cleaned = rest.trim().trim_end_matches(['!', '.']);
+        if let Some(name) = cleaned
+            .strip_suffix(" is violated")
+            .or_else(|| cleaned.strip_suffix(" violated"))
+        {
+            let clean_name = name.trim();
+            if !clean_name.is_empty() && !clean_name.contains(char::is_whitespace) {
+                violated.insert(clean_name.to_owned());
+            }
+        }
+    }
+    violated
+}
+
 fn verify_tla_hazards(
     root: &Path,
     tla_bin: &str,
@@ -4474,7 +4704,8 @@ fn verify_tla_hazards(
         let out = run_tla_cmd(tla_bin, &h_spec, Some(&h_cfg), None, root, executor);
         let _ = fs::remove_dir_all(&tmp);
         let combined = format!("{}\n{}", out.stdout, out.stderr);
-        if out.exit_code == 0 || !combined.contains(&neg_inv) {
+        let violated = extract_violated_tla_invariants(&combined);
+        if out.exit_code == 0 || !violated.contains(&neg_inv) {
             let detail = format!(
                 "hazard '{pred}' was never reached in state space (Not{pred} held without counterexample)"
             );
@@ -4554,7 +4785,8 @@ fn verify_tla_model_bites(
         let out = run_tla_cmd(tla_bin, &m_spec, m_cfg.as_deref(), None, root, executor);
         let _ = fs::remove_dir_all(&tmp);
         let combined = format!("{}\n{}", out.stdout, out.stderr);
-        if out.exit_code == 0 || !combined.contains(&bite.expect_violation) {
+        let violated = extract_violated_tla_invariants(&combined);
+        if out.exit_code == 0 || !violated.contains(&bite.expect_violation) {
             let detail = format!(
                 "model_bite '{}' failed to trigger '{}' (exit={})",
                 bite.name, bite.expect_violation, out.exit_code
@@ -5037,14 +5269,59 @@ fn verify_aeneas_zero_diff(
     Ok(None)
 }
 
+fn validate_lean_axiom_list(
+    thm: &str,
+    inner: &str,
+    allowed: &BTreeSet<String>,
+) -> Result<(), (UnknownReason, String)> {
+    let disallowed: Vec<&str> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !allowed.contains(*a))
+        .collect();
+    if !disallowed.is_empty() {
+        return Err((
+            UnknownReason::ForbiddenAxiom,
+            format!("theorem '{thm}' depends on disallowed axioms {disallowed:?}"),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_lean_axiom_output(
     output: &str,
     expected_theorems: &[String],
     allowed: &BTreeSet<String>,
 ) -> Result<(), (UnknownReason, String)> {
     let mut observed = BTreeSet::new();
+    let mut pending: Option<(String, String)> = None;
     for line in output.lines() {
         let trimmed = line.trim();
+        if let Some((thm, mut acc)) = pending.take() {
+            if trimmed.starts_with('\'') {
+                return Err((
+                    UnknownReason::ForbiddenAxiom,
+                    format!("unclosed axiom list for theorem '{thm}'"),
+                ));
+            }
+            if let Some((before_close, after_close)) = trimmed.split_once(']') {
+                if !after_close.trim().is_empty() {
+                    return Err((
+                        UnknownReason::ForbiddenAxiom,
+                        format!("malformed axiom list for theorem '{thm}'"),
+                    ));
+                }
+                acc.push(' ');
+                acc.push_str(before_close);
+                validate_lean_axiom_list(&thm, &acc, allowed)?;
+                observed.insert(thm);
+            } else {
+                acc.push(' ');
+                acc.push_str(trimmed);
+                pending = Some((thm, acc));
+            }
+            continue;
+        }
         let Some(after_quote) = trimmed.strip_prefix('\'') else {
             continue;
         };
@@ -5055,23 +5332,32 @@ fn parse_lean_axiom_output(
         if rest == "does not depend on any axioms" {
             observed.insert(thm.to_owned());
         } else if let Some(list_part) = rest.strip_prefix("depends on axioms:") {
-            observed.insert(thm.to_owned());
-            let inner = list_part
-                .trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']');
-            let disallowed: Vec<&str> = inner
-                .split(',')
-                .map(str::trim)
-                .filter(|a| !a.is_empty() && !allowed.contains(*a))
-                .collect();
-            if !disallowed.is_empty() {
+            let list_trimmed = list_part.trim();
+            let Some(after_open) = list_trimmed.strip_prefix('[') else {
                 return Err((
                     UnknownReason::ForbiddenAxiom,
-                    format!("theorem '{thm}' depends on disallowed axioms {disallowed:?}"),
+                    format!("malformed axiom list for theorem '{thm}'"),
                 ));
+            };
+            if let Some((inner, after_close)) = after_open.split_once(']') {
+                if !after_close.trim().is_empty() {
+                    return Err((
+                        UnknownReason::ForbiddenAxiom,
+                        format!("malformed axiom list for theorem '{thm}'"),
+                    ));
+                }
+                validate_lean_axiom_list(thm, inner, allowed)?;
+                observed.insert(thm.to_owned());
+            } else {
+                pending = Some((thm.to_owned(), after_open.to_owned()));
             }
         }
+    }
+    if let Some((thm, _)) = pending {
+        return Err((
+            UnknownReason::ForbiddenAxiom,
+            format!("unclosed axiom list for theorem '{thm}'"),
+        ));
     }
     let missing: Vec<&String> = expected_theorems
         .iter()
@@ -5433,6 +5719,90 @@ fn resolve_kani_cmd<'a>(
     }
 }
 
+struct KaniCoverSummary {
+    check_satisfied: u64,
+    summary_satisfied: u64,
+    unsatisfied: Vec<String>,
+    saw_verification_success: bool,
+}
+
+fn parse_kani_cover_summary_line(line: &str) -> Option<(u64, u64)> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("cover propert") || !lower.contains("satisfied") {
+        return None;
+    }
+    let stripped = line.trim_start_matches('*').trim();
+    let mut toks = stripped.split_whitespace();
+    let sat = toks.next()?.parse::<u64>().ok()?;
+    let of_tok = toks.next()?;
+    let total = toks.next()?.parse::<u64>().ok()?;
+    (of_tok == "of").then_some((sat, total))
+}
+
+fn parse_kani_status_value(line: &str) -> Option<&str> {
+    let trimmed = line.trim().trim_start_matches('-').trim();
+    let (label, rest) = trimmed.split_once(':')?;
+    label
+        .trim()
+        .eq_ignore_ascii_case("status")
+        .then(|| rest.split_whitespace().next())
+        .flatten()
+}
+
+fn parse_kani_cover_output(combined: &str) -> KaniCoverSummary {
+    let mut summary = KaniCoverSummary {
+        check_satisfied: 0,
+        summary_satisfied: 0,
+        unsatisfied: Vec::new(),
+        saw_verification_success: false,
+    };
+    let mut in_cover_check = false;
+    for raw_line in combined.lines() {
+        let line = raw_line.trim();
+        let upper = line.to_ascii_uppercase();
+        if line.contains("VERIFICATION:- SUCCESSFUL") {
+            summary.saw_verification_success = true;
+        }
+        if let Some((sat, total)) = parse_kani_cover_summary_line(line) {
+            if sat < total {
+                summary.unsatisfied.push(line.to_owned());
+            } else if total > 0 {
+                summary.summary_satisfied = summary.summary_satisfied.max(sat);
+            }
+            in_cover_check = false;
+            continue;
+        }
+        if upper.starts_with("CHECK ") {
+            in_cover_check = upper.contains(".COVER.")
+                || upper.contains("COVER")
+                || line.contains("kani::cover");
+            continue;
+        }
+        if line.is_empty() || upper.starts_with("SUMMARY:") || upper.starts_with("CHECKING HARNESS")
+        {
+            in_cover_check = false;
+            continue;
+        }
+        if in_cover_check && let Some(status) = parse_kani_status_value(line) {
+            let st_upper = status.to_ascii_uppercase();
+            if matches!(st_upper.as_str(), "UNSATISFIED" | "UNREACHABLE" | "FAILURE") {
+                summary.unsatisfied.push(line.to_owned());
+            } else if st_upper == "SATISFIED" {
+                summary.check_satisfied += 1;
+            }
+            in_cover_check = false;
+            continue;
+        }
+        let is_cover_line = upper.contains("COVER") || line.contains("kani::cover");
+        if is_cover_line && (upper.contains("UNSATISFIED") || upper.contains("UNREACHABLE")) {
+            summary.unsatisfied.push(line.to_owned());
+        } else if is_cover_line && upper.contains("SATISFIED") {
+            summary.check_satisfied += 1;
+        }
+    }
+    summary
+}
+
 fn evaluate_kani_model(
     root: &Path,
     meta: &FormalMeta,
@@ -5455,17 +5825,7 @@ fn evaluate_kani_model(
     let kani_cmd = resolve_kani_cmd(meta, prover_override, &env_kani);
     let out = executor.run_shell(kani_cmd, root);
     let combined = format!("{}\n{}", out.stdout, out.stderr);
-    let mut unsatisfied_covers = Vec::new();
-    let mut satisfied_covers = 0_u64;
-    for line in combined.lines() {
-        let upper = line.to_ascii_uppercase();
-        let is_cover_line = upper.contains("COVER") || line.contains("kani::cover");
-        if is_cover_line && (upper.contains("UNSATISFIED") || upper.contains("UNREACHABLE")) {
-            unsatisfied_covers.push(line.trim().to_owned());
-        } else if is_cover_line && upper.contains("SATISFIED") {
-            satisfied_covers += 1;
-        }
-    }
+    let summary = parse_kani_cover_output(&combined);
     if out.exit_code != 0 || combined.contains("VERIFICATION:- FAILED") {
         let detail = format!("Kani verification failed (exit={})", out.exit_code);
         return BfsOutcome {
@@ -5482,23 +5842,41 @@ fn evaluate_kani_model(
             detail,
         };
     }
-    if !unsatisfied_covers.is_empty() {
+    if !summary.unsatisfied.is_empty() {
         return unknown_outcome(
             UnknownReason::IncompleteSpace,
             "kani_cover_unsatisfied",
-            format!("Kani cover property unsatisfied: {}", unsatisfied_covers[0]),
+            format!(
+                "Kani cover property unsatisfied: {}",
+                summary.unsatisfied[0]
+            ),
         );
     }
-    let count = satisfied_covers.max(1);
-    let detail = format!("Kani proved harnesses ({count} cover check(s) satisfied)");
+    let satisfied_covers = summary.check_satisfied.max(summary.summary_satisfied);
+    if satisfied_covers == 0 {
+        return if summary.saw_verification_success {
+            unknown_outcome(
+                UnknownReason::EmptyProperties,
+                "kani_no_satisfied_covers",
+                String::from("Kani reported zero satisfied cover properties"),
+            )
+        } else {
+            unknown_outcome(
+                UnknownReason::NoTrials,
+                "kani_no_harnesses",
+                String::from("Kani executed zero verification harnesses"),
+            )
+        };
+    }
+    let detail = format!("Kani proved harnesses ({satisfied_covers} cover check(s) satisfied)");
     BfsOutcome {
         passed: true,
         verdict: ProofVerdict::Proved {
-            states: count,
+            states: satisfied_covers,
             depth: 1,
             detail: detail.clone(),
         },
-        states_explored: usize::try_from(count).unwrap_or(1),
+        states_explored: usize::try_from(satisfied_covers).unwrap_or(1),
         max_depth: 1,
         violated_invariant: None,
         trace: None,
@@ -5849,6 +6227,8 @@ fn check_single_manifest_model(
         .unwrap_or(model.prover_cmd.as_str());
     let cache_key = compute_cache_key(
         root,
+        &options.manifest,
+        meta,
         model,
         effective_prover,
         allow_bounded,
@@ -5942,6 +6322,8 @@ pub fn run_formal_check(
     options: &CheckOptions,
     executor: &dyn CommandExecutor,
 ) -> Result<FormalCheckReport, FormalError> {
+    let resolved_root = resolve_formal_root(root);
+    let root = resolved_root.as_path();
     let manifest = load_manifest(&options.manifest)?;
     let all_bites = load_optional_model_bites(root)?;
     let mut cache = load_cache(root);
@@ -6365,8 +6747,14 @@ mod tests {
 
         let kani_dir = temp_dir("kani");
         let _ = init_formal(&kani_dir, "kani", "parse_u8", false)?;
-        let kani_ok =
-            run_formal_check(&kani_dir, &opts(&kani_dir, None, None, false, true), &exec)?;
+        let kani_exec = StubExec {
+            code: 0,
+            stdout: String::from(
+                "Check 1: verify_parse_u8.cover.1\n - Status: SATISFIED\n** 1 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+            ),
+        };
+        let kani_opts = opts(&kani_dir, None, None, false, true);
+        let kani_ok = run_formal_check(&kani_dir, &kani_opts, &kani_exec)?;
         assert!(kani_ok.passed);
         assert_eq!(kani_ok.results[0].bite_verified, Some(true));
 
@@ -6817,12 +7205,8 @@ State 2: <Bump line 10>
         assert!(green.to_json().contains("\"passed\":true"));
 
         let drifted_git = DynamicExec::new(|_prog, args| {
-            if args.first() == Some(&"merge-base") {
-                (0, String::new(), String::new())
-            } else if args.first() == Some(&"log") {
+            if args.first() == Some(&"log") {
                 (0, String::from("1111111\n2222222\n"), String::new())
-            } else if args.first() == Some(&"symbolic-ref") {
-                (0, String::from("main\n"), String::new())
             } else {
                 (0, String::new(), String::new())
             }
@@ -6840,19 +7224,13 @@ State 2: <Bump line 10>
         assert!(drifted.to_json().contains("drifted_mirrors"));
 
         let branch_with_formal_edit = DynamicExec::new(|_prog, args| {
-            if args.first() == Some(&"merge-base") {
-                (0, String::new(), String::new())
-            } else if args.first() == Some(&"log") {
+            if args.first() == Some(&"log") {
                 (0, String::from("1111111\n"), String::new())
-            } else if args.first() == Some(&"symbolic-ref") {
-                (0, String::from("feat/update-model\n"), String::new())
-            } else if args.first() == Some(&"diff") {
-                (0, String::from("formal/Mutex.tla\n"), String::new())
             } else {
                 (0, String::new(), String::new())
             }
         });
-        assert!(run_formal_audit(&dir, &AuditOptions::default(), &branch_with_formal_edit).passed);
+        assert!(!run_formal_audit(&dir, &AuditOptions::default(), &branch_with_formal_edit).passed);
 
         let _ = fs::write(
             dir.join("formal/Orphan.tla"),
@@ -7402,7 +7780,7 @@ State 2: <Bump line 10>
 
         let _ = fs::write(
             dir.join("docs/process/binding.md"),
-            "- Mirrors: <paths>\n- Synced: bad-sha\n",
+            "## Formal verification\n- Mirrors: <paths>\n- Synced: bad-sha\n",
         );
         let r2 = run_formal_audit(&dir, &AuditOptions::default(), &noop);
         assert!(
@@ -7418,7 +7796,7 @@ State 2: <Bump line 10>
 
         let _ = fs::write(
             dir.join("docs/process/binding.md"),
-            "- Mirrors: none\n- Synced: `1234567`\n",
+            "## Formal verification\n- Mirrors: none\n- Synced: `1234567`\n",
         );
         let non_anc = DynamicExec::new(|_, _| (1, String::new(), String::new()));
         let r3 = run_formal_audit(&dir, &AuditOptions::default(), &non_anc);
@@ -7433,7 +7811,7 @@ State 2: <Bump line 10>
         );
         let _ = fs::write(
             dir.join("docs/process/binding.md"),
-            "- Mirrors: `src_mir.rs`\n- Synced: `1234567`\n",
+            "## Formal verification\n- Mirrors: `src_mir.rs`\n- Synced: `1234567`\n",
         );
         let log_err = DynamicExec::new(|_, args| {
             if args.first() == Some(&"log") {
@@ -7449,14 +7827,19 @@ State 2: <Bump line 10>
             Some("status") => (0, String::from(" M formal/d.toml\n"), String::new()),
             _ => (0, String::new(), String::new()),
         });
-        assert!(run_formal_audit(&dir, &AuditOptions::default(), &dirty_wt).passed);
+        let r_dirty = run_formal_audit(&dir, &AuditOptions::default(), &dirty_wt);
+        assert!(!r_dirty.passed);
+        assert!(r_dirty.findings.iter().any(|f| f.check == "synced-drift"));
 
-        let branch_no_formal = DynamicExec::new(|_, args| match args.first().copied() {
+        let branch_with_formal = DynamicExec::new(|_, args| match args.first().copied() {
             Some("log") => (0, String::from("aaaa111\n"), String::new()),
             Some("symbolic-ref") => (0, String::from("feat/other\n"), String::new()),
+            Some("diff") => (0, String::from("formal/other.tla\n"), String::new()),
             _ => (0, String::new(), String::new()),
         });
-        assert!(!run_formal_audit(&dir, &AuditOptions::default(), &branch_no_formal).passed);
+        let r_branch = run_formal_audit(&dir, &AuditOptions::default(), &branch_with_formal);
+        assert!(!r_branch.passed);
+        assert!(r_branch.findings.iter().any(|f| f.check == "synced-drift"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7548,7 +7931,7 @@ State 2: <Bump line 10>
         );
         let _ = fs::write(
             dir.join("docs/process/binding.md"),
-            "- Mirrors: `extra_only_in_binding.rs`\n- Synced: `1234567`\n",
+            "## Formal verification\n- Mirrors: `extra_only_in_binding.rs`\n- Synced: `1234567`\n",
         );
         let _ = fs::write(dir.join(MODEL_BITES_PATH), "not = [");
         let _ = fs::write(
@@ -7962,6 +8345,348 @@ State 2: <Bump line 10>
         let o_dst = opts(&dir, Some("dst_fail"), None, true, false);
         let dst_fail = run_formal_check(&dir, &o_dst, &comp_fail_ex)?;
         assert!(!dst_fail.passed);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fix1_lean_multiline_axioms_and_malformed_lists_fail_closed() {
+        let allowed: std::collections::BTreeSet<String> =
+            ["Classical.choice", "propext", "Quot.sound"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let expected = vec![String::from("LongNamespace.t")];
+
+        let wrapped_evil = "'LongNamespace.t' depends on axioms: [Classical.choice,\n custom_evil_axiom_one,\n custom_evil_axiom_two]\n";
+        let err = super::parse_lean_axiom_output(wrapped_evil, &expected, &allowed);
+        assert!(matches!(err, Err((UnknownReason::ForbiddenAxiom, _))));
+
+        let wrapped_ok =
+            "'LongNamespace.t' depends on axioms: [Classical.choice,\n propext,\n Quot.sound]\n";
+        assert!(super::parse_lean_axiom_output(wrapped_ok, &expected, &allowed).is_ok());
+
+        let unclosed_eof = "'LongNamespace.t' depends on axioms: [Classical.choice,\n propext\n";
+        assert!(matches!(
+            super::parse_lean_axiom_output(unclosed_eof, &expected, &allowed),
+            Err((UnknownReason::ForbiddenAxiom, _))
+        ));
+
+        let unclosed_next = "'LongNamespace.t' depends on axioms: [Classical.choice,\n'Other.t' does not depend on any axioms\n";
+        assert!(matches!(
+            super::parse_lean_axiom_output(unclosed_next, &expected, &allowed),
+            Err((UnknownReason::ForbiddenAxiom, _))
+        ));
+
+        let no_bracket = "'LongNamespace.t' depends on axioms: Classical.choice\n";
+        assert!(matches!(
+            super::parse_lean_axiom_output(no_bracket, &expected, &allowed),
+            Err((UnknownReason::ForbiddenAxiom, _))
+        ));
+
+        let trailing_single = "'LongNamespace.t' depends on axioms: [propext] extra\n";
+        assert!(matches!(
+            super::parse_lean_axiom_output(trailing_single, &expected, &allowed),
+            Err((UnknownReason::ForbiddenAxiom, _))
+        ));
+
+        let trailing_multi = "'LongNamespace.t' depends on axioms: [propext,\n Quot.sound] extra\n";
+        assert!(matches!(
+            super::parse_lean_axiom_output(trailing_multi, &expected, &allowed),
+            Err((UnknownReason::ForbiddenAxiom, _))
+        ));
+    }
+
+    #[test]
+    fn fix2_kani_two_line_covers_summary_and_zero_harnesses_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("kani-068-covers");
+        let _ = fs::create_dir_all(dir.join("formal"));
+        let _ = fs::create_dir_all(dir.join("symbolic/src"));
+        let _ = fs::write(
+            dir.join("symbolic/src/lib.rs"),
+            "#[kani::proof]\nfn verify_foo() { assert!(true); kani::cover!(true, \"ok\"); }\n",
+        );
+        let _ = fs::write(
+            dir.join(MANIFEST_PATH),
+            "[[kani_model]]\nname = \"k\"\nspec = \"symbolic/src/lib.rs\"\n",
+        );
+
+        let fail_cases: [(&str, UnknownReason); 5] = [
+            (
+                "Checking harness verify_foo...\nRESULTS:\nCheck 5: verify_foo.cover.1\n  - Status: UNSATISFIED\nSUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                UnknownReason::IncompleteSpace,
+            ),
+            (
+                "Check 5: verify_foo.cover.1\n - Status: UNREACHABLE\n",
+                UnknownReason::IncompleteSpace,
+            ),
+            (
+                "SUMMARY:\n ** 0 of 1 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                UnknownReason::IncompleteSpace,
+            ),
+            ("", UnknownReason::NoTrials),
+            (
+                "SUMMARY:\n ** 0 of 0 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n",
+                UnknownReason::EmptyProperties,
+            ),
+        ];
+        for (stdout, expected_reason) in fail_cases {
+            let ex = StubExec {
+                code: 0,
+                stdout: stdout.to_owned(),
+            };
+            let rep = run_formal_check(&dir, &opts(&dir, None, None, true, false), &ex)?;
+            assert!(!rep.passed, "expected failure for stdout={stdout:?}");
+            assert!(matches!(
+                rep.results[0].verdict,
+                ProofVerdict::Unknown { reason, .. } if reason == expected_reason
+            ));
+        }
+
+        let valid = StubExec {
+            code: 0,
+            stdout: String::from(
+                "Checking harness verify_foo...\nRESULTS:\n\
+                 Check 1: verify_foo.assertion.1\n  - Status: SUCCESS\n\n\
+                 Check 2: verify_foo.cover.1\n  - Description: \"ok\"\n  - Status: SATISFIED\n\
+                 SUMMARY:\n ** 1 of 1 cover properties satisfied\n\
+                 VERIFICATION:- SUCCESSFUL\n",
+            ),
+        };
+        let r_ok = run_formal_check(&dir, &opts(&dir, None, None, true, false), &valid)?;
+        assert!(r_ok.passed);
+        assert_eq!(r_ok.results[0].states_explored, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fix3_cache_key_tracks_manifest_model_and_prover_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("cache-key-fields");
+        let _ = fs::create_dir_all(dir.join("formal"));
+        let manifest_path = dir.join(MANIFEST_PATH);
+        let _ = fs::write(&manifest_path, "version = 1\n");
+        let fake_bin = dir.join("fake-tla");
+        let _ = fs::write(&fake_bin, "v1");
+
+        let mut meta = super::FormalMeta {
+            tla_bin: fake_bin.to_string_lossy().into_owned(),
+            ..super::FormalMeta::default()
+        };
+        let mf_raw =
+            "[[tla_model]]\nname = \"m\"\nspec = \"formal/M.tla\"\nmode = \"exhaustive\"\n";
+        let mut model = parse_manifest(mf_raw)?.models.remove(0);
+
+        let k_base =
+            super::compute_cache_key(&dir, &manifest_path, &meta, &model, "", false, false, "1");
+
+        model.theorems.push(String::from("thm_a"));
+        let k_thm =
+            super::compute_cache_key(&dir, &manifest_path, &meta, &model, "", false, false, "1");
+        assert_ne!(k_base, k_thm);
+
+        model.hazard_reachability.push(String::from("Haz"));
+        let k_haz =
+            super::compute_cache_key(&dir, &manifest_path, &meta, &model, "", false, false, "1");
+        assert_ne!(k_thm, k_haz);
+
+        model.required_actions.push(String::from("Act"));
+        let k_act =
+            super::compute_cache_key(&dir, &manifest_path, &meta, &model, "", false, false, "1");
+        assert_ne!(k_haz, k_act);
+
+        model.negative_mutation = Some(super::TextMutation {
+            find: String::from("a"),
+            replace: String::from("b"),
+        });
+        let k_neg =
+            super::compute_cache_key(&dir, &manifest_path, &meta, &model, "", false, false, "1");
+        assert_ne!(k_act, k_neg);
+
+        model.mode = String::from("seeded");
+        let k_mode =
+            super::compute_cache_key(&dir, &manifest_path, &meta, &model, "", false, false, "1");
+        assert_ne!(k_neg, k_mode);
+
+        meta.tla_rs_version = String::from("v0.99.0");
+        let k_meta =
+            super::compute_cache_key(&dir, &manifest_path, &meta, &model, "", false, false, "1");
+        assert_ne!(k_mode, k_meta);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fix4_and_fix5_lean_char_lit_axiom_binding_scope_and_kani_utf8() {
+        let lean_char_bypass = "def q : Char := '\"'\n\
+            def sq : Char := '\\''\n\
+            def bs : Char := '\\\\'\n\
+            def hx : Char := '\\x22'\n\
+            def hu : Char := '\\u0022'\n\
+            def bad_hx := '\\x'\n\
+            def prime' := 1\n\
+            def empty := ''\n\
+            def nl := '\\\n'\n\
+            def bad_q := 'ab\n\
+            theorem sneaky : True := by sorry\n";
+        let stripped = strip_lean_comments(lean_char_bypass);
+        assert!(stripped.contains("sorry"), "stripped={stripped}");
+        let char_findings = super::scan_lean_audit_escapes("c.lean", lean_char_bypass);
+        assert!(char_findings.iter().any(|(_, m)| m.contains("sorry")));
+
+        let axiom_variants = "noncomputable axiom a1 : Prop\n\
+            @[simp] axiom a2 : Prop\n\
+            private  axiom a3 : Prop\n\
+            axiom\ta4 : Prop\n\
+            axiom\n  a5 : Prop\n";
+        let ax_findings = super::scan_lean_audit_escapes("ax.lean", axiom_variants);
+        assert_eq!(ax_findings.len(), 5, "ax_findings={ax_findings:?}");
+
+        let dir = temp_dir("binding-section-scope");
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "# Binding\n\n\
+             ## Intro\n\
+             - Mirrors: `fake_before.rs`\n\
+             - Synced: `0000000`\n\n\
+             ## Formal verification\n\
+             ```markdown\n\
+             - Mirrors: `fenced_backtick.rs`\n\
+             - Synced: `1111111`\n\
+             ```\n\
+             ~~~markdown\n\
+             - Mirrors: `fenced_tilde.rs`\n\
+             - Synced: `2222222`\n\
+             ~~~\n\
+             - Mirrors: `real.rs`\n\
+             - Synced: `abcdef1`\n\
+             - Synced: `9999999`\n\n\
+             ## Documents\n\
+             - Mirrors: `spoof_after.rs`\n\
+             - Synced: `8888888`\n\n\
+             # Appendix\n\
+             - Mirrors: `spoof_h1.rs`\n",
+        );
+        let mut bfindings = Vec::new();
+        let (mirrors, synced) = super::parse_binding_formal_meta(&dir, &mut bfindings);
+        assert!(bfindings.is_empty(), "bfindings={bfindings:?}");
+        assert_eq!(mirrors.len(), 1);
+        assert!(mirrors.contains("real.rs"));
+        assert_eq!(synced.as_deref(), Some("abcdef1"));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut kani_utf8_findings = Vec::new();
+        super::audit_kani_file(
+            "utf8.rs",
+            "#[kani::proof]\nfn unclosed_utf8() { let _x = 1; €",
+            &mut kani_utf8_findings,
+        );
+        assert_eq!(kani_utf8_findings.len(), 2);
+
+        let resolved_rel = super::resolve_formal_root(Path::new("."));
+        assert!(resolved_rel.is_absolute());
+    }
+
+    #[test]
+    fn fix7_tla_stderr_warning_does_not_false_match_expect_violation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("tla-warning-exact");
+        let _ = fs::create_dir_all(dir.join("formal"));
+        let _ = fs::write(
+            dir.join("formal/M.tla"),
+            "---- MODULE M ----\nInit == x = 0\nNext == x' = x + 1\nBoundedCount == x <= 1\nHaz == x = 1\n====\n",
+        );
+        let _ = fs::write(
+            dir.join("formal/M.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT BoundedCount\n",
+        );
+        let _ = fs::write(
+            dir.join(MANIFEST_PATH),
+            "[meta]\ntla_bin = \"ftla\"\n[[tla_model]]\nname = \"m\"\nspec = \"formal/M.tla\"\nconfig = \"formal/M.cfg\"\nhazard_reachability = [\"Haz\"]\n",
+        );
+        let _ = fs::write(
+            dir.join(MODEL_BITES_PATH),
+            "[[model_bite]]\nmodel = \"m\"\nfind = \"x <= 1\"\nreplace = \"x < 0\"\nexpect_violation = \"TypeOK\"\n",
+        );
+
+        let tla_with_warning = DynamicExec::new(|cmd, _| {
+            for part in cmd.split('\'') {
+                if part.ends_with("M.tla")
+                    && let Ok(body) = fs::read_to_string(part)
+                {
+                    if body.contains("NotHaz") {
+                        return (
+                            1,
+                            String::from("Invariant 0 (NotHaz) violated!\n"),
+                            String::from(
+                                "Warning: No invariants matched. Name one with an Inv or TypeOK prefix.\n",
+                            ),
+                        );
+                    }
+                    if body.contains("x < 0") {
+                        return (
+                            1,
+                            String::from("Invariant 0 (BoundedCount) violated!\n"),
+                            String::from(
+                                "Warning: No invariants matched. Name one with an Inv or TypeOK prefix.\n",
+                            ),
+                        );
+                    }
+                }
+            }
+            (
+                0,
+                String::from("Reachable states: 4\nMax depth: 2\n"),
+                String::new(),
+            )
+        });
+
+        let check_opts = opts(&dir, None, None, true, false);
+        let r_wrong = run_formal_check(&dir, &check_opts, &tla_with_warning)?;
+        assert!(!r_wrong.passed);
+        assert_eq!(
+            r_wrong.results[0].violated_invariant.as_deref(),
+            Some("model_bite_survived")
+        );
+
+        let _ = fs::write(
+            dir.join(MODEL_BITES_PATH),
+            "[[model_bite]]\nmodel = \"m\"\nfind = \"x <= 1\"\nreplace = \"x < 0\"\nexpect_violation = \"BoundedCount\"\n",
+        );
+        let r_right = run_formal_check(&dir, &check_opts, &tla_with_warning)?;
+        assert!(r_right.passed);
+
+        let haz_warning_only = DynamicExec::new(|cmd, _| {
+            for part in cmd.split('\'') {
+                if part.ends_with("M.tla")
+                    && let Ok(body) = fs::read_to_string(part)
+                    && body.contains("NotHaz")
+                {
+                    return (
+                        1,
+                        String::from(
+                            "Invariant check (non-numeric) skipped\n\
+                             Invariant summary ok.\n\
+                             Invariant 0 (OtherInv) violated!\n",
+                        ),
+                        String::from("Warning: predicate NotHaz unchecked\n"),
+                    );
+                }
+            }
+            (
+                0,
+                String::from("Reachable states: 4\nMax depth: 2\n"),
+                String::new(),
+            )
+        });
+        let r_haz_fail = run_formal_check(&dir, &check_opts, &haz_warning_only)?;
+        assert!(!r_haz_fail.passed);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
