@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dst::{SeededRng, TraceStep};
 use crate::formal::{
-    ActionSpec, ExprValue, FormalError, StateMachineSpec, eval_expr, parse_tla_spec,
-    parse_toml_spec,
+    ActionSpec, ExprValue, FormalError, ProofVerdict, StateMachineSpec, UnknownReason, eval_expr,
+    parse_tla_spec, parse_toml_spec,
 };
 use crate::json::{JsonValue, parse_json};
 use crate::runner::CommandExecutor;
@@ -1598,6 +1598,7 @@ pub struct RefineOptions {
     pub exact_seed: Option<u64>,
     pub steps: usize,
     pub impl_cmd: Option<String>,
+    pub allow_self_model: bool,
     pub inject_drift: Option<String>,
     pub lang: String,
 }
@@ -1605,6 +1606,7 @@ pub struct RefineOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefineReport {
     pub passed: bool,
+    pub verdict: ProofVerdict,
     pub seeds_run: u64,
     pub failing_seed: Option<u64>,
     pub original_steps: usize,
@@ -1627,6 +1629,7 @@ impl RefineReport {
             .collect();
         JsonValue::Object(vec![
             (String::from("passed"), JsonValue::Bool(self.passed)),
+            (String::from("verdict"), self.verdict.to_json_value()),
             (String::from("seeds_run"), JsonValue::U64(self.seeds_run)),
             (
                 String::from("failing_seed"),
@@ -1673,7 +1676,8 @@ impl RefineReport {
         let status = if self.passed { "pass" } else { "fail" };
         let _ = writeln!(
             out,
-            "ratchet formal refine: {status} (seeds={})",
+            "ratchet formal refine: {status} (verdict={}, seeds={})",
+            self.verdict.status_str(),
             self.seeds_run
         );
         let _ = writeln!(out, "  detail: {}", self.detail);
@@ -1941,6 +1945,87 @@ fn render_refine_stub(
     out
 }
 
+fn unverified_refine_report(steps: usize) -> RefineReport {
+    let detail = String::from(
+        "missing --impl-cmd oracle; refusing tautological model self-comparison without --allow-self-model",
+    );
+    RefineReport {
+        passed: false,
+        verdict: ProofVerdict::Unknown {
+            reason: UnknownReason::UnverifiedModel,
+            detail: detail.clone(),
+        },
+        seeds_run: 0,
+        failing_seed: None,
+        original_steps: steps,
+        minimal_actions: Vec::new(),
+        divergence_step: None,
+        expected_state: None,
+        observed_state: None,
+        detail,
+        mermaid: String::new(),
+        regression_test: String::new(),
+    }
+}
+
+fn build_divergence_refine_report(
+    model_name: &str,
+    seed: u64,
+    seeds_run: u64,
+    original_steps: usize,
+    minimal_actions: Vec<String>,
+    min_div: &Divergence,
+    lang: &str,
+) -> RefineReport {
+    let limit = min_div
+        .step
+        .min(min_div.observed_states.len().saturating_sub(1));
+    let mut trace_steps = Vec::new();
+    for idx in 0..=limit {
+        let act_label = if idx == 0 {
+            String::from("Init")
+        } else {
+            minimal_actions[idx - 1].clone()
+        };
+        trace_steps.push(TraceStep {
+            step: idx,
+            action: act_label,
+            state: state_to_strings(&min_div.observed_states[idx]),
+        });
+    }
+    let expected_map = min_div.model_states.get(min_div.step).map(state_to_strings);
+    let observed_map = min_div
+        .observed_states
+        .get(min_div.step)
+        .map(state_to_strings);
+    let mermaid = render_drift_mermaid(&trace_steps, Some("DRIFT: refinement_divergence"));
+    let regression_test =
+        render_refine_stub(model_name, seed, &minimal_actions, min_div.step, lang);
+    let detail = format!(
+        "implementation diverged from model at step {} (SEED={seed})",
+        min_div.step
+    );
+    let witness = format!("SEED={seed}:{}", minimal_actions.join(","));
+    RefineReport {
+        passed: false,
+        verdict: ProofVerdict::Violated {
+            invariant: String::from("refinement_equivalence"),
+            detail: detail.clone(),
+            witness,
+        },
+        seeds_run,
+        failing_seed: Some(seed),
+        original_steps,
+        minimal_actions,
+        divergence_step: Some(min_div.step),
+        expected_state: expected_map,
+        observed_state: observed_map,
+        detail,
+        mermaid,
+        regression_test,
+    }
+}
+
 #[allow(clippy::missing_errors_doc)]
 pub fn run_refinement(
     spec: &StateMachineSpec,
@@ -1953,6 +2038,13 @@ pub fn run_refinement(
         return Err(FormalDeepError::InvalidSpec(String::from(
             "--seeds must be at least 1",
         )));
+    }
+    let has_impl_cmd = opts
+        .impl_cmd
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_impl_cmd && !opts.allow_self_model {
+        return Ok(unverified_refine_report(opts.steps));
     }
     let seed_list: Vec<u64> = opts
         .exact_seed
@@ -1985,51 +2077,29 @@ pub fn run_refinement(
             let original_steps = actions.len();
             let (minimal_actions, min_div) =
                 shrink_counterexample(spec, &actions, div, opts, cwd, executor)?;
-            let limit = min_div
-                .step
-                .min(min_div.observed_states.len().saturating_sub(1));
-            let mut trace_steps = Vec::new();
-            for idx in 0..=limit {
-                let act_label = if idx == 0 {
-                    String::from("Init")
-                } else {
-                    minimal_actions[idx - 1].clone()
-                };
-                trace_steps.push(TraceStep {
-                    step: idx,
-                    action: act_label,
-                    state: state_to_strings(&min_div.observed_states[idx]),
-                });
-            }
-            let expected_map = min_div.model_states.get(min_div.step).map(state_to_strings);
-            let observed_map = min_div
-                .observed_states
-                .get(min_div.step)
-                .map(state_to_strings);
-            let mermaid = render_drift_mermaid(&trace_steps, Some("DRIFT: refinement_divergence"));
-            let regression_test =
-                render_refine_stub(model_name, seed, &minimal_actions, min_div.step, &opts.lang);
-            return Ok(RefineReport {
-                passed: false,
+            return Ok(build_divergence_refine_report(
+                model_name,
+                seed,
                 seeds_run,
-                failing_seed: Some(seed),
                 original_steps,
                 minimal_actions,
-                divergence_step: Some(min_div.step),
-                expected_state: expected_map,
-                observed_state: observed_map,
-                detail: format!(
-                    "implementation diverged from model at step {} (SEED={seed})",
-                    min_div.step
-                ),
-                mermaid,
-                regression_test,
-            });
+                &min_div,
+                &opts.lang,
+            ));
         }
     }
 
+    let detail = format!(
+        "implementation refined reference model across {seeds_run} seed(s) x {} step(s)",
+        opts.steps
+    );
     Ok(RefineReport {
         passed: true,
+        verdict: ProofVerdict::Sampled {
+            accepted: seeds_run,
+            rejected: 0,
+            masked_bits: 0,
+        },
         seeds_run,
         failing_seed: None,
         original_steps: opts.steps,
@@ -2037,10 +2107,7 @@ pub fn run_refinement(
         divergence_step: None,
         expected_state: None,
         observed_state: None,
-        detail: format!(
-            "implementation refined reference model across {seeds_run} seed(s) x {} step(s)",
-            opts.steps
-        ),
+        detail,
         mermaid: String::new(),
         regression_test: String::new(),
     })
@@ -2839,7 +2906,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::formal::{ExprValue, parse_toml_spec};
+    use crate::formal::{ExprValue, ProofVerdict, UnknownReason, parse_toml_spec};
     use crate::runner::{CommandExecutor, CommandOutput};
 
     use super::{
@@ -3243,11 +3310,31 @@ expr = '(role == \"member\" and action == \"delete\") => not allow'
             err: String::new(),
         };
 
+        let unverified_opts = RefineOptions {
+            seeds: 4,
+            exact_seed: None,
+            steps: 10,
+            impl_cmd: None,
+            allow_self_model: false,
+            inject_drift: None,
+            lang: String::from("python"),
+        };
+        let unverified = run_refinement(&spec, "lock", &unverified_opts, &dir, &stub)?;
+        assert!(!unverified.passed);
+        assert!(matches!(
+            unverified.verdict,
+            ProofVerdict::Unknown {
+                reason: UnknownReason::UnverifiedModel,
+                ..
+            }
+        ));
+
         let pass_opts = RefineOptions {
             seeds: 4,
             exact_seed: None,
             steps: 10,
             impl_cmd: None,
+            allow_self_model: true,
             inject_drift: None,
             lang: String::from("python"),
         };
@@ -3262,6 +3349,7 @@ expr = '(role == \"member\" and action == \"delete\") => not allow'
             exact_seed: Some(7),
             steps: 20,
             impl_cmd: None,
+            allow_self_model: true,
             inject_drift: Some(String::from("release")),
             lang: String::from("rust"),
         };
@@ -3279,6 +3367,7 @@ expr = '(role == \"member\" and action == \"delete\") => not allow'
             exact_seed: Some(1),
             steps: 6,
             impl_cmd: None,
+            allow_self_model: true,
             inject_drift: Some(String::from("any")),
             lang: String::from("python"),
         };
@@ -3311,6 +3400,7 @@ expr = '(role == \"member\" and action == \"delete\") => not allow'
             exact_seed: Some(1),
             steps: 2,
             impl_cmd: Some(String::from("oracle {input}")),
+            allow_self_model: false,
             inject_drift: None,
             lang: String::from("python"),
         };
@@ -3341,6 +3431,7 @@ expr = '(role == \"member\" and action == \"delete\") => not allow'
             exact_seed: None,
             steps: 2,
             impl_cmd: None,
+            allow_self_model: true,
             inject_drift: None,
             lang: String::from("python"),
         };
@@ -3353,6 +3444,7 @@ expr = '(role == \"member\" and action == \"delete\") => not allow'
             exact_seed: None,
             steps: 3,
             impl_cmd: None,
+            allow_self_model: true,
             inject_drift: None,
             lang: String::from("python"),
         };
@@ -3370,6 +3462,7 @@ expr = '(role == \"member\" and action == \"delete\") => not allow'
             exact_seed: Some(1),
             steps: 4,
             impl_cmd: None,
+            allow_self_model: true,
             inject_drift: Some(String::from("s4")),
             lang: String::from("python"),
         };

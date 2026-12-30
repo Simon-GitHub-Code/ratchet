@@ -3,7 +3,15 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 
-use crate::json::JsonValue;
+use crate::crypto::sha256_hex;
+use crate::formal::{ProofVerdict, UnknownReason};
+use crate::json::{JsonValue, parse_json};
+use crate::runner::CommandExecutor;
+use crate::toml::{TomlValue, parse_toml};
+
+pub const DEFAULT_SEED_ENV: &str = "RATCHET_DST_SEED";
+pub const DEFAULT_SWARM_MASK_ENV: &str = "RATCHET_DST_SWARM_MASK";
+pub const DEFAULT_STEP_LIMIT: u64 = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DstError {
@@ -77,6 +85,907 @@ impl SeededRng {
             items.swap(i, idx);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwarmMask(pub u64);
+
+impl SwarmMask {
+    pub const ALL: Self = Self(u64::MAX);
+    pub const NONE: Self = Self(0);
+
+    #[must_use]
+    pub fn for_seed(seed: u64) -> Self {
+        let mut rng = SeededRng::new(seed ^ 0x5357_4152_4d5f_4d53);
+        let density_pct = u8::try_from(15 + rng.next_range(71)).unwrap_or(50);
+        let mut bits = 0_u64;
+        for bit in 0..64_u32 {
+            if rng.next_bool(density_pct) {
+                bits |= 1_u64 << bit;
+            }
+        }
+        let tie_bit = u32::try_from(rng.next_range(64)).unwrap_or(0);
+        Self::normalize_subset(bits, tie_bit)
+    }
+
+    #[must_use]
+    pub const fn normalize_subset(bits: u64, tie_bit: u32) -> Self {
+        let idx = tie_bit % 64;
+        if bits == 0 {
+            Self(1_u64 << idx)
+        } else if bits == u64::MAX {
+            Self(!(1_u64 << idx))
+        } else {
+            Self(bits)
+        }
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn is_enabled(self, bit: u8) -> bool {
+        bit < 64 && ((self.0 >> bit) & 1 == 1)
+    }
+
+    #[must_use]
+    pub const fn active_count(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    #[must_use]
+    pub const fn masked_count(self) -> u64 {
+        64_u64.saturating_sub(self.0.count_ones() as u64)
+    }
+
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        format!("0x{:016x}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayToken {
+    pub seed: u64,
+    pub swarm_mask: SwarmMask,
+    pub step_limit: u64,
+}
+
+impl ReplayToken {
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut payload = [0_u8; 24];
+        payload[..8].copy_from_slice(&self.seed.to_be_bytes());
+        payload[8..16].copy_from_slice(&self.swarm_mask.0.to_be_bytes());
+        payload[16..24].copy_from_slice(&self.step_limit.to_be_bytes());
+        let checksum = &sha256_hex(&payload)[..8];
+        let mut out = String::with_capacity(60);
+        out.push_str("rt1_");
+        for byte in payload {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out.push_str(checksum);
+        out
+    }
+
+    #[allow(clippy::missing_errors_doc)]
+    pub fn decode(raw: &str) -> Result<Self, DstError> {
+        let trimmed = raw.trim();
+        let Some(hex_body) = trimmed.strip_prefix("rt1_") else {
+            return Err(DstError::InvalidOption(format!(
+                "replay token '{trimmed}' must start with 'rt1_'"
+            )));
+        };
+        if hex_body.len() != 56 {
+            return Err(DstError::InvalidOption(format!(
+                "replay token '{trimmed}' must have 56 hex digits after 'rt1_'"
+            )));
+        }
+        let mut payload = [0_u8; 24];
+        for (idx, slot) in payload.iter_mut().enumerate() {
+            let slice = &hex_body[idx * 2..idx * 2 + 2];
+            *slot = u8::from_str_radix(slice, 16).map_err(|_| {
+                DstError::InvalidOption(format!("invalid hex in replay token '{trimmed}'"))
+            })?;
+        }
+        let expected_sum = &sha256_hex(&payload)[..8];
+        let given_sum = &hex_body[48..56];
+        if !given_sum.eq_ignore_ascii_case(expected_sum) {
+            return Err(DstError::InvalidOption(format!(
+                "replay token '{trimmed}' failed checksum verification"
+            )));
+        }
+        let mut s_bytes = [0_u8; 8];
+        let mut m_bytes = [0_u8; 8];
+        let mut l_bytes = [0_u8; 8];
+        s_bytes.copy_from_slice(&payload[..8]);
+        m_bytes.copy_from_slice(&payload[8..16]);
+        l_bytes.copy_from_slice(&payload[16..24]);
+        Ok(Self {
+            seed: u64::from_be_bytes(s_bytes),
+            swarm_mask: SwarmMask(u64::from_be_bytes(m_bytes)),
+            step_limit: u64::from_be_bytes(l_bytes),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReachKind {
+    Always,
+    Sometimes,
+    Reachable,
+    Unreachable,
+}
+
+impl ReachKind {
+    #[allow(clippy::missing_errors_doc)]
+    pub fn parse(raw: &str) -> Result<Self, DstError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Ok(Self::Always),
+            "sometimes" => Ok(Self::Sometimes),
+            "reachable" => Ok(Self::Reachable),
+            "unreachable" => Ok(Self::Unreachable),
+            other => Err(DstError::InvalidOption(format!(
+                "unknown reach kind '{other}' (expected always|sometimes|reachable|unreachable)"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Sometimes => "sometimes",
+            Self::Reachable => "reachable",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachSiteSpec {
+    pub kind: ReachKind,
+    pub name: String,
+}
+
+impl ReachSiteSpec {
+    #[allow(clippy::missing_errors_doc)]
+    pub fn parse(raw: &str) -> Result<Self, DstError> {
+        let Some((kind_raw, name_raw)) = raw.trim().split_once(':') else {
+            return Err(DstError::InvalidOption(format!(
+                "reach site '{raw}' must be '<kind>:<name>'"
+            )));
+        };
+        let kind = ReachKind::parse(kind_raw)?;
+        let name = name_raw.trim();
+        if name.is_empty() {
+            return Err(DstError::InvalidOption(format!(
+                "reach site '{raw}' has empty site name"
+            )));
+        }
+        Ok(Self {
+            kind,
+            name: name.to_owned(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReachSiteStats {
+    pub total_hits: u64,
+    pub seeds_hit: u64,
+    pub explicit_misses: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReachTracker {
+    expected: BTreeMap<String, ReachKind>,
+    observed: BTreeMap<String, ReachSiteStats>,
+}
+
+impl ReachTracker {
+    #[must_use]
+    pub fn new(specs: &[ReachSiteSpec]) -> Self {
+        let mut expected = BTreeMap::new();
+        let mut observed = BTreeMap::new();
+        for spec in specs {
+            expected.insert(spec.name.clone(), spec.kind);
+            observed.insert(spec.name.clone(), ReachSiteStats::default());
+        }
+        Self { expected, observed }
+    }
+
+    pub fn ingest_seed_output(&mut self, output: &str) {
+        let mut per_seed_hits: BTreeMap<String, u64> = BTreeMap::new();
+        let mut per_seed_misses: BTreeMap<String, u64> = BTreeMap::new();
+        for raw_line in output.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("RATCHET_REACH:") {
+                if let Some((site_raw, val_raw)) = rest.rsplit_once(':') {
+                    let site = site_raw.trim();
+                    if !site.is_empty()
+                        && let Some((hits, misses)) = parse_reach_value(val_raw.trim())
+                    {
+                        *per_seed_hits.entry(site.to_owned()).or_insert(0) += hits;
+                        *per_seed_misses.entry(site.to_owned()).or_insert(0) += misses;
+                    }
+                }
+            } else if line.starts_with('{')
+                && let Ok(json) = parse_json(line)
+            {
+                ingest_reach_json(&json, &mut per_seed_hits, &mut per_seed_misses);
+            }
+        }
+        let all_sites: BTreeSet<String> = per_seed_hits
+            .keys()
+            .chain(per_seed_misses.keys())
+            .cloned()
+            .collect();
+        for site in all_sites {
+            let hits = per_seed_hits.get(&site).copied().unwrap_or(0);
+            let misses = per_seed_misses.get(&site).copied().unwrap_or(0);
+            let stats = self.observed.entry(site).or_default();
+            stats.total_hits = stats.total_hits.saturating_add(hits);
+            stats.explicit_misses = stats.explicit_misses.saturating_add(misses);
+            if hits > 0 {
+                stats.seeds_hit = stats.seeds_hit.saturating_add(1);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn observed(&self) -> &BTreeMap<String, ReachSiteStats> {
+        &self.observed
+    }
+
+    #[must_use]
+    pub fn evaluate(&self, accepted_seeds: u64) -> Option<(String, String)> {
+        for (site, kind) in &self.expected {
+            let stats = self.observed.get(site).cloned().unwrap_or_default();
+            match kind {
+                ReachKind::Always => {
+                    if stats.seeds_hit < accepted_seeds || stats.explicit_misses > 0 {
+                        return Some((
+                            format!("reach:always:{site}"),
+                            format!(
+                                "always-site '{site}' hit on {}/{accepted_seeds} seed(s) with {} explicit miss(es)",
+                                stats.seeds_hit, stats.explicit_misses
+                            ),
+                        ));
+                    }
+                }
+                ReachKind::Sometimes => {
+                    if stats.total_hits == 0 {
+                        return Some((
+                            format!("reach:sometimes:{site}"),
+                            format!(
+                                "sometimes-site '{site}' was never hit across {accepted_seeds} seed(s)"
+                            ),
+                        ));
+                    }
+                }
+                ReachKind::Reachable => {
+                    if stats.total_hits == 0 {
+                        return Some((
+                            format!("reach:reachable:{site}"),
+                            format!(
+                                "reachable-site '{site}' was never hit across {accepted_seeds} seed(s)"
+                            ),
+                        ));
+                    }
+                }
+                ReachKind::Unreachable => {
+                    if stats.total_hits > 0 {
+                        return Some((
+                            format!("reach:unreachable:{site}"),
+                            format!(
+                                "unreachable-site '{site}' was hit {} time(s)",
+                                stats.total_hits
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let entries = self
+            .observed
+            .iter()
+            .map(|(site, stats)| {
+                let kind_val = self.expected.get(site).map_or(JsonValue::Null, |k| {
+                    JsonValue::Str(String::from(k.as_str()))
+                });
+                (
+                    site.clone(),
+                    JsonValue::Object(vec![
+                        (String::from("kind"), kind_val),
+                        (String::from("total_hits"), JsonValue::U64(stats.total_hits)),
+                        (String::from("seeds_hit"), JsonValue::U64(stats.seeds_hit)),
+                        (
+                            String::from("explicit_misses"),
+                            JsonValue::U64(stats.explicit_misses),
+                        ),
+                    ]),
+                )
+            })
+            .collect();
+        JsonValue::Object(entries)
+    }
+}
+
+fn parse_reach_value(raw: &str) -> Option<(u64, u64)> {
+    if raw.eq_ignore_ascii_case("true") {
+        Some((1, 0))
+    } else if raw.eq_ignore_ascii_case("false") {
+        Some((0, 1))
+    } else if let Ok(n) = raw.parse::<u64>() {
+        if n > 0 { Some((n, 0)) } else { Some((0, 1)) }
+    } else {
+        None
+    }
+}
+
+fn ingest_reach_json(
+    json: &JsonValue,
+    per_seed_hits: &mut BTreeMap<String, u64>,
+    per_seed_misses: &mut BTreeMap<String, u64>,
+) {
+    let Some(reach_obj) = json
+        .get("ratchet_reach")
+        .or_else(|| json.get("reach"))
+        .and_then(JsonValue::as_object)
+    else {
+        return;
+    };
+    for (site, val) in reach_obj {
+        let parsed = match val {
+            JsonValue::Bool(true) => Some((1, 0)),
+            JsonValue::Bool(false) => Some((0, 1)),
+            JsonValue::U64(n) => Some(if *n > 0 { (*n, 0) } else { (0, 1) }),
+            _ => None,
+        };
+        if let Some((h, m)) = parsed {
+            *per_seed_hits.entry(site.clone()).or_insert(0) += h;
+            *per_seed_misses.entry(site.clone()).or_insert(0) += m;
+        }
+    }
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn parse_seed_spec(raw: &str) -> Result<Vec<u64>, DstError> {
+    let trimmed = raw.trim();
+    if let Some((start_s, end_s)) = trimmed.split_once("..=") {
+        let start = start_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DstError::InvalidOption(format!("invalid seed range '{trimmed}'")))?;
+        let end = end_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DstError::InvalidOption(format!("invalid seed range '{trimmed}'")))?;
+        return Ok(if start <= end {
+            (start..=end).collect()
+        } else {
+            Vec::new()
+        });
+    }
+    if let Some((start_s, end_s)) = trimmed.split_once("..") {
+        let start = start_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DstError::InvalidOption(format!("invalid seed range '{trimmed}'")))?;
+        let end = end_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DstError::InvalidOption(format!("invalid seed range '{trimmed}'")))?;
+        return Ok(if start < end {
+            (start..end).collect()
+        } else {
+            Vec::new()
+        });
+    }
+    let count = trimmed
+        .parse::<u64>()
+        .map_err(|_| DstError::InvalidOption(format!("invalid --seeds '{trimmed}'")))?;
+    Ok(if count == 0 {
+        Vec::new()
+    } else {
+        (1..=count).collect()
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoDstConfig {
+    pub command: Option<String>,
+    pub seeds: Option<String>,
+    pub seed_env: Option<String>,
+    pub swarm_mask_env: Option<String>,
+    pub step_limit: Option<u64>,
+    pub reach_sites: Vec<ReachSiteSpec>,
+    pub require_diversity: bool,
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn load_repo_dst_config(root: &Path) -> Result<Option<RepoDstConfig>, DstError> {
+    let cfg_path = root.join("ratchet.toml");
+    if !cfg_path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&cfg_path).map_err(|e| DstError::Io(e.to_string()))?;
+    let parsed = parse_toml(&text)
+        .map_err(|e| DstError::InvalidOption(format!("ratchet.toml parse error: {e}")))?;
+    let Some(dst_tbl) = parsed.get("dst").and_then(TomlValue::as_table) else {
+        return Ok(None);
+    };
+    let command = dst_tbl
+        .get("command")
+        .or_else(|| dst_tbl.get("cmd"))
+        .and_then(TomlValue::as_str)
+        .map(str::to_owned);
+    let seeds = match dst_tbl.get("seeds") {
+        Some(TomlValue::Int(n)) => Some(n.to_string()),
+        Some(TomlValue::Str(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let seed_env = dst_tbl
+        .get("seed_env")
+        .and_then(TomlValue::as_str)
+        .map(str::to_owned);
+    let swarm_mask_env = dst_tbl
+        .get("swarm_mask_env")
+        .and_then(TomlValue::as_str)
+        .map(str::to_owned);
+    let step_limit = dst_tbl
+        .get("step_limit")
+        .and_then(TomlValue::as_i64)
+        .and_then(|v| u64::try_from(v).ok());
+    let mut reach_sites = Vec::new();
+    if let Some(arr) = dst_tbl.get("reach_sites").and_then(TomlValue::as_array) {
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                return Err(DstError::InvalidOption(String::from(
+                    "[dst].reach_sites entries must be strings",
+                )));
+            };
+            reach_sites.push(ReachSiteSpec::parse(raw)?);
+        }
+    }
+    let require_diversity = dst_tbl
+        .get("require_diversity")
+        .and_then(TomlValue::as_bool)
+        .unwrap_or(false);
+    Ok(Some(RepoDstConfig {
+        command,
+        seeds,
+        seed_env,
+        swarm_mask_env,
+        step_limit,
+        reach_sites,
+        require_diversity,
+    }))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetDstOptions {
+    pub command: Option<String>,
+    pub seeds_spec: Option<String>,
+    pub exact_seed: Option<u64>,
+    pub seed_env: Option<String>,
+    pub swarm_mask_env: Option<String>,
+    pub step_limit: Option<u64>,
+    pub reach_sites: Vec<ReachSiteSpec>,
+    pub replay: Option<String>,
+    pub require_diversity: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetDstReport {
+    pub passed: bool,
+    pub command: String,
+    pub seeds_run: u64,
+    pub accepted_trials: u64,
+    pub rejected_trials: u64,
+    pub distinct_traces: usize,
+    pub failing_seed: Option<u64>,
+    pub failing_swarm_mask: Option<SwarmMask>,
+    pub replay_token: Option<String>,
+    pub verdict: ProofVerdict,
+    pub reach: ReachTracker,
+    pub detail: String,
+}
+
+impl TargetDstReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        JsonValue::Object(vec![
+            (String::from("passed"), JsonValue::Bool(self.passed)),
+            (
+                String::from("command"),
+                JsonValue::Str(self.command.clone()),
+            ),
+            (String::from("seeds_run"), JsonValue::U64(self.seeds_run)),
+            (
+                String::from("accepted_trials"),
+                JsonValue::U64(self.accepted_trials),
+            ),
+            (
+                String::from("rejected_trials"),
+                JsonValue::U64(self.rejected_trials),
+            ),
+            (
+                String::from("distinct_traces"),
+                JsonValue::U64(self.distinct_traces as u64),
+            ),
+            (
+                String::from("failing_seed"),
+                self.failing_seed.map_or(JsonValue::Null, JsonValue::U64),
+            ),
+            (
+                String::from("failing_swarm_mask"),
+                self.failing_swarm_mask
+                    .map_or(JsonValue::Null, |m| JsonValue::Str(m.to_hex())),
+            ),
+            (
+                String::from("replay_token"),
+                self.replay_token
+                    .as_ref()
+                    .map_or(JsonValue::Null, |t| JsonValue::Str(t.clone())),
+            ),
+            (String::from("verdict"), self.verdict.to_json_value()),
+            (String::from("reach"), self.reach.to_json_value()),
+            (String::from("detail"), JsonValue::Str(self.detail.clone())),
+        ])
+        .to_json()
+    }
+
+    #[must_use]
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        let status = if self.passed { "pass" } else { "fail" };
+        let _ = writeln!(
+            out,
+            "ratchet dst: {status} (verdict={}, seeds={}, accepted={}, rejected={})",
+            self.verdict.status_str(),
+            self.seeds_run,
+            self.accepted_trials,
+            self.rejected_trials
+        );
+        let _ = writeln!(out, "  detail: {}", self.detail);
+        if let Some(tok) = &self.replay_token {
+            let _ = writeln!(out, "  replay: ratchet formal dst --replay {tok}");
+        }
+        out
+    }
+}
+
+fn validate_env_name(name: &str) -> Result<&str, DstError> {
+    let trimmed = name.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
+    if valid {
+        Ok(trimmed)
+    } else {
+        Err(DstError::InvalidOption(format!(
+            "invalid environment variable name '{name}'"
+        )))
+    }
+}
+
+fn build_seed_plan(
+    opts: &TargetDstOptions,
+    repo_cfg: Option<&RepoDstConfig>,
+) -> Result<(Vec<(u64, SwarmMask)>, u64), DstError> {
+    let default_limit = opts
+        .step_limit
+        .or_else(|| repo_cfg.and_then(|c| c.step_limit))
+        .unwrap_or(DEFAULT_STEP_LIMIT);
+    if let Some(raw_tok) = &opts.replay {
+        let decoded = ReplayToken::decode(raw_tok)?;
+        let limit = opts.step_limit.unwrap_or(decoded.step_limit);
+        return Ok((vec![(decoded.seed, decoded.swarm_mask)], limit));
+    }
+    if let Some(seed) = opts.exact_seed {
+        return Ok((vec![(seed, SwarmMask::for_seed(seed))], default_limit));
+    }
+    let spec_raw = opts
+        .seeds_spec
+        .as_deref()
+        .or_else(|| repo_cfg.and_then(|c| c.seeds.as_deref()))
+        .unwrap_or("16");
+    let seeds = parse_seed_spec(spec_raw)?;
+    let pairs = seeds
+        .into_iter()
+        .map(|s| (s, SwarmMask::for_seed(s)))
+        .collect();
+    Ok((pairs, default_limit))
+}
+
+fn unknown_dst_report(
+    command: String,
+    reach: ReachTracker,
+    reason: UnknownReason,
+    detail: String,
+    seeds_run: u64,
+    rejected_trials: u64,
+) -> TargetDstReport {
+    TargetDstReport {
+        passed: false,
+        command,
+        seeds_run,
+        accepted_trials: 0,
+        rejected_trials,
+        distinct_traces: 0,
+        failing_seed: None,
+        failing_swarm_mask: None,
+        replay_token: None,
+        verdict: ProofVerdict::Unknown {
+            reason,
+            detail: detail.clone(),
+        },
+        reach,
+        detail,
+    }
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn run_target_dst_campaign(
+    root: &Path,
+    opts: &TargetDstOptions,
+    executor: &dyn CommandExecutor,
+) -> Result<TargetDstReport, DstError> {
+    let repo_cfg = load_repo_dst_config(root)?;
+    let command = opts
+        .command
+        .clone()
+        .or_else(|| repo_cfg.as_ref().and_then(|c| c.command.clone()))
+        .unwrap_or_default();
+    let seed_env = validate_env_name(
+        opts.seed_env
+            .as_deref()
+            .or_else(|| repo_cfg.as_ref().and_then(|c| c.seed_env.as_deref()))
+            .unwrap_or(DEFAULT_SEED_ENV),
+    )?;
+    let mask_env = validate_env_name(
+        opts.swarm_mask_env
+            .as_deref()
+            .or_else(|| repo_cfg.as_ref().and_then(|c| c.swarm_mask_env.as_deref()))
+            .unwrap_or(DEFAULT_SWARM_MASK_ENV),
+    )?;
+    let mut reach_specs = repo_cfg
+        .as_ref()
+        .map_or_else(Vec::new, |c| c.reach_sites.clone());
+    reach_specs.extend(opts.reach_sites.iter().cloned());
+    let mut reach = ReachTracker::new(&reach_specs);
+    let require_diversity =
+        opts.require_diversity || repo_cfg.as_ref().is_some_and(|c| c.require_diversity);
+
+    if command.trim().is_empty() {
+        return Ok(unknown_dst_report(
+            command,
+            reach,
+            UnknownReason::NoTrials,
+            String::from(
+                "no DST simulation command configured (set [dst].command in ratchet.toml, pass --cmd, or pass --builtin-demo)",
+            ),
+            0,
+            0,
+        ));
+    }
+    let (seed_plan, step_limit) = build_seed_plan(opts, repo_cfg.as_ref())?;
+    if seed_plan.is_empty() {
+        return Ok(unknown_dst_report(
+            command,
+            reach,
+            UnknownReason::NoTrials,
+            String::from("DST campaign executed 0 seeds"),
+            0,
+            0,
+        ));
+    }
+    Ok(execute_dst_seed_plan(
+        root,
+        &command,
+        seed_env,
+        mask_env,
+        step_limit,
+        require_diversity,
+        &seed_plan,
+        &mut reach,
+        executor,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_dst_seed_plan(
+    root: &Path,
+    command: &str,
+    seed_env: &str,
+    mask_env: &str,
+    step_limit: u64,
+    require_diversity: bool,
+    seed_plan: &[(u64, SwarmMask)],
+    reach: &mut ReachTracker,
+    executor: &dyn CommandExecutor,
+) -> TargetDstReport {
+    let mut seeds_run = 0_u64;
+    let mut accepted = 0_u64;
+    let mut rejected = 0_u64;
+    let mut total_masked_bits = 0_u64;
+    let mut trace_hashes = BTreeSet::new();
+    let mut last_token = String::new();
+
+    for &(seed, mask) in seed_plan {
+        seeds_run += 1;
+        let token = ReplayToken {
+            seed,
+            swarm_mask: mask,
+            step_limit,
+        }
+        .encode();
+        let shell_cmd = format!(
+            "export {seed_env}='{seed}' {mask_env}='{}' {mask_env}_HEX='{}' RATCHET_DST_STEP_LIMIT='{step_limit}' RATCHET_DST_REPLAY='{token}'; {command}",
+            mask.bits(),
+            mask.to_hex()
+        );
+        let out = executor.run_shell(&shell_cmd, root);
+        let combined = format!("{}\n{}", out.stdout, out.stderr);
+        if out.exit_code != 0 {
+            reach.ingest_seed_output(&combined);
+            let detail = format!(
+                "simulation failed on seed {seed} (mask={}, exit={}): {}",
+                mask.to_hex(),
+                out.exit_code,
+                first_non_empty_line(&combined)
+            );
+            return TargetDstReport {
+                passed: false,
+                command: command.to_owned(),
+                seeds_run,
+                accepted_trials: accepted,
+                rejected_trials: rejected,
+                distinct_traces: trace_hashes.len(),
+                failing_seed: Some(seed),
+                failing_swarm_mask: Some(mask),
+                replay_token: Some(token.clone()),
+                verdict: ProofVerdict::Violated {
+                    invariant: String::from("simulation_exit"),
+                    detail: detail.clone(),
+                    witness: token,
+                },
+                reach: reach.clone(),
+                detail,
+            };
+        }
+        if combined
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("RATCHET_DST_TRIAL:rejected"))
+        {
+            rejected += 1;
+        } else {
+            accepted += 1;
+            total_masked_bits = total_masked_bits.saturating_add(mask.masked_count());
+            reach.ingest_seed_output(&combined);
+            trace_hashes.insert(sha256_hex(combined.as_bytes()));
+        }
+        last_token = token;
+    }
+
+    finalize_dst_campaign(
+        command,
+        seeds_run,
+        accepted,
+        rejected,
+        total_masked_bits,
+        require_diversity,
+        &trace_hashes,
+        &last_token,
+        reach,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_dst_campaign(
+    command: &str,
+    seeds_run: u64,
+    accepted: u64,
+    rejected: u64,
+    total_masked_bits: u64,
+    require_diversity: bool,
+    trace_hashes: &BTreeSet<String>,
+    last_token: &str,
+    reach: &ReachTracker,
+) -> TargetDstReport {
+    if accepted == 0 {
+        return unknown_dst_report(
+            command.to_owned(),
+            reach.clone(),
+            UnknownReason::AllRejected,
+            format!("all {rejected} simulation trial(s) were rejected"),
+            seeds_run,
+            rejected,
+        );
+    }
+    if let Some((inv, msg)) = reach.evaluate(accepted) {
+        return TargetDstReport {
+            passed: false,
+            command: command.to_owned(),
+            seeds_run,
+            accepted_trials: accepted,
+            rejected_trials: rejected,
+            distinct_traces: trace_hashes.len(),
+            failing_seed: None,
+            failing_swarm_mask: None,
+            replay_token: (!last_token.is_empty()).then(|| last_token.to_owned()),
+            verdict: ProofVerdict::Violated {
+                invariant: inv,
+                detail: msg.clone(),
+                witness: last_token.to_owned(),
+            },
+            reach: reach.clone(),
+            detail: msg,
+        };
+    }
+    if require_diversity && accepted >= 2 && trace_hashes.len() <= 1 {
+        return TargetDstReport {
+            passed: false,
+            command: command.to_owned(),
+            seeds_run,
+            accepted_trials: accepted,
+            rejected_trials: rejected,
+            distinct_traces: trace_hashes.len(),
+            failing_seed: None,
+            failing_swarm_mask: None,
+            replay_token: None,
+            verdict: ProofVerdict::Unknown {
+                reason: UnknownReason::DriftedReplay,
+                detail: String::from(
+                    "simulation emitted identical output across all seeds and swarm masks",
+                ),
+            },
+            reach: reach.clone(),
+            detail: String::from(
+                "simulation emitted identical output across all seeds and swarm masks",
+            ),
+        };
+    }
+    let detail = format!(
+        "sampled {accepted} accepted seed(s) ({rejected} rejected, {} distinct trace(s))",
+        trace_hashes.len()
+    );
+    TargetDstReport {
+        passed: true,
+        command: command.to_owned(),
+        seeds_run,
+        accepted_trials: accepted,
+        rejected_trials: rejected,
+        distinct_traces: trace_hashes.len(),
+        failing_seed: None,
+        failing_swarm_mask: None,
+        replay_token: None,
+        verdict: ProofVerdict::Sampled {
+            accepted,
+            rejected,
+            masked_bits: total_masked_bits,
+        },
+        reach: reach.clone(),
+        detail,
+    }
+}
+
+fn first_non_empty_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("non-zero exit")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,6 +1323,7 @@ impl ScenarioOutcome {
 pub struct DstReport {
     pub passed: bool,
     pub total_seeds: u64,
+    pub verdict: ProofVerdict,
     pub outcomes: Vec<ScenarioOutcome>,
 }
 
@@ -452,6 +1362,7 @@ impl DstReport {
                 String::from("total_seeds"),
                 JsonValue::U64(self.total_seeds),
             ),
+            (String::from("verdict"), self.verdict.to_json_value()),
             (String::from("outcomes"), JsonValue::Array(rows)),
         ])
         .to_json()
@@ -475,9 +1386,15 @@ impl DstReport {
                 outcome.scenario, outcome.detail, outcome.seeds_run
             );
             if let Some(seed) = outcome.failing_seed {
+                let tok = ReplayToken {
+                    seed,
+                    swarm_mask: SwarmMask::for_seed(seed),
+                    step_limit: DEFAULT_STEP_LIMIT,
+                }
+                .encode();
                 let _ = writeln!(
                     out,
-                    "    SEED={seed} replay: ratchet formal dst --scenario {} --seed {seed}",
+                    "    SEED={seed} token={tok} replay: ratchet formal dst --scenario {} --seed {seed}",
                     outcome.scenario
                 );
             }
@@ -746,9 +1663,33 @@ pub fn run_dst_suite(options: &DstOptions) -> Result<DstReport, DstError> {
         }
         outcomes.push(outcome);
     }
+    let verdict = if let Some(fail) = outcomes.iter().find(|o| !o.passed) {
+        let seed = fail.failing_seed.unwrap_or(0);
+        let witness = ReplayToken {
+            seed,
+            swarm_mask: SwarmMask::for_seed(seed),
+            step_limit: DEFAULT_STEP_LIMIT,
+        }
+        .encode();
+        ProofVerdict::Violated {
+            invariant: fail
+                .violated_invariant
+                .clone()
+                .unwrap_or(fail.scenario.clone()),
+            detail: fail.detail.clone(),
+            witness,
+        }
+    } else {
+        ProofVerdict::Sampled {
+            accepted: total_seeds,
+            rejected: 0,
+            masked_bits: 0,
+        }
+    };
     Ok(DstReport {
         passed: all_passed,
         total_seeds,
+        verdict,
         outcomes,
     })
 }
@@ -767,14 +1708,53 @@ pub fn write_failing_trace(report: &DstReport, dest: &Path) -> Result<bool, DstE
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use crate::formal::{ProofVerdict, UnknownReason};
+    use crate::runner::{CommandExecutor, CommandOutput};
+
     use super::{
-        DstError, DstOptions, DstScenario, FaultConfig, FaultScheduler, SeededRng, VirtualClock,
-        run_dst_suite, write_failing_trace,
+        DstError, DstOptions, DstScenario, FaultConfig, FaultScheduler, ReachKind, ReachSiteSpec,
+        ReachTracker, ReplayToken, SeededRng, SwarmMask, TargetDstOptions, VirtualClock,
+        load_repo_dst_config, parse_seed_spec, run_dst_suite, run_target_dst_campaign,
+        write_failing_trace,
     };
+
+    type FnHandler = Box<dyn Fn(&str) -> (i32, String)>;
+
+    struct FnExec {
+        handler: FnHandler,
+        commands: RefCell<Vec<String>>,
+    }
+
+    impl FnExec {
+        fn new(handler: impl Fn(&str) -> (i32, String) + 'static) -> Self {
+            Self {
+                handler: Box::new(handler),
+                commands: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CommandExecutor for FnExec {
+        fn run_shell(&self, command: &str, _cwd: &Path) -> CommandOutput {
+            self.commands.borrow_mut().push(command.to_owned());
+            let (exit_code, stdout) = (self.handler)(command);
+            CommandOutput {
+                exit_code,
+                stdout,
+                stderr: String::new(),
+                duration_ms: 1,
+            }
+        }
+
+        fn run_program(&self, program: &str, _args: &[&str], cwd: &Path) -> CommandOutput {
+            self.run_shell(program, cwd)
+        }
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -802,6 +1782,271 @@ mod tests {
         assert_eq!(items.len(), 5);
         let zero_seed = SeededRng::new(0);
         assert_ne!(zero_seed.state, 0);
+    }
+
+    #[test]
+    fn swarm_mask_and_replay_token_roundtrip_and_validate() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert_eq!(SwarmMask::ALL.active_count(), 64);
+        assert_eq!(SwarmMask::NONE.active_count(), 0);
+        assert_eq!(SwarmMask::normalize_subset(0, 3), SwarmMask(8));
+        assert_eq!(SwarmMask::normalize_subset(u64::MAX, 3), SwarmMask(!8));
+        assert!(!SwarmMask::ALL.is_enabled(64));
+        for seed in 1..=64_u64 {
+            let mask = SwarmMask::for_seed(seed);
+            assert!(mask.active_count() >= 1 && mask.active_count() < 64);
+            assert_eq!(u64::from(mask.active_count()) + mask.masked_count(), 64);
+            assert!(mask.to_hex().starts_with("0x"));
+        }
+        let _ = (0..512_u64).map(SwarmMask::for_seed).count();
+        assert!(SwarmMask(1).is_enabled(0));
+        assert!(!SwarmMask(1).is_enabled(1));
+
+        let tok = ReplayToken {
+            seed: 99,
+            swarm_mask: SwarmMask::for_seed(99),
+            step_limit: 2_500,
+        };
+        let encoded = tok.encode();
+        assert!(encoded.starts_with("rt1_"));
+        assert_eq!(ReplayToken::decode(&encoded)?, tok);
+
+        let mut bad_sum = encoded.clone();
+        bad_sum.pop();
+        bad_sum.push(if encoded.ends_with('a') { 'b' } else { 'a' });
+        for invalid in [
+            "bad_prefix",
+            "rt1_short",
+            &format!("rt1_{}", "z".repeat(56)),
+            &bad_sum,
+        ] {
+            assert!(ReplayToken::decode(invalid).is_err(), "invalid={invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reach_tracker_and_seed_specs_cover_all_assertions() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert_eq!(parse_seed_spec("0")?, Vec::<u64>::new());
+        assert_eq!(parse_seed_spec("3")?, vec![1, 2, 3]);
+        assert_eq!(parse_seed_spec("5..8")?, vec![5, 6, 7]);
+        assert_eq!(parse_seed_spec("8..5")?, Vec::<u64>::new());
+        assert_eq!(parse_seed_spec("5..=7")?, vec![5, 6, 7]);
+        assert_eq!(parse_seed_spec("9..=7")?, Vec::<u64>::new());
+        for bad in ["abc", "a..5", "5..b", "a..=5", "5..=b"] {
+            assert!(parse_seed_spec(bad).is_err());
+        }
+        for bad_site in ["no_colon", "bogus:site", "always:   "] {
+            assert!(ReachSiteSpec::parse(bad_site).is_err());
+        }
+        assert_eq!(ReachKind::Always.as_str(), "always");
+        assert_eq!(ReachKind::Sometimes.as_str(), "sometimes");
+        assert_eq!(ReachKind::Reachable.as_str(), "reachable");
+        assert_eq!(ReachKind::Unreachable.as_str(), "unreachable");
+
+        let specs = vec![
+            ReachSiteSpec::parse("always:boot")?,
+            ReachSiteSpec::parse("sometimes:retry")?,
+            ReachSiteSpec::parse("reachable:heal")?,
+            ReachSiteSpec::parse("unreachable:corrupt")?,
+        ];
+        let mut tracker = ReachTracker::new(&specs);
+        tracker.ingest_seed_output(
+            "RATCHET_REACH:boot:true\nRATCHET_REACH:retry:0\nRATCHET_REACH:ignored:bad\nRATCHET_REACH:nocolon\n{\"no_reach\":1}",
+        );
+        tracker.ingest_seed_output(
+            "{\"ratchet_reach\":{\"boot\":1,\"retry\":true,\"heal\":2,\"corrupt\":false,\"neg\":-1,\"zero\":0,\"str\":\"x\"}}",
+        );
+        assert!(tracker.observed().contains_key("boot"));
+        assert_eq!(tracker.evaluate(2), None);
+        assert!(tracker.to_json_value().to_json().contains("\"boot\""));
+
+        let mut fail_always = ReachTracker::new(&[ReachSiteSpec::parse("always:boot")?]);
+        fail_always.ingest_seed_output("RATCHET_REACH:boot:false");
+        assert!(fail_always.evaluate(1).is_some());
+
+        let fail_some = ReachTracker::new(&[ReachSiteSpec::parse("sometimes:retry")?]);
+        assert!(fail_some.evaluate(2).is_some());
+
+        let fail_reach = ReachTracker::new(&[ReachSiteSpec::parse("reachable:heal")?]);
+        assert!(fail_reach.evaluate(2).is_some());
+
+        let mut fail_unreach = ReachTracker::new(&[ReachSiteSpec::parse("unreachable:bad")?]);
+        fail_unreach.ingest_seed_output("{\"reach\":{\"bad\":3}}");
+        assert!(fail_unreach.evaluate(1).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn target_dst_campaign_drives_commands_reach_and_diversity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("campaign-a");
+        assert_eq!(load_repo_dst_config(&dir)?, None);
+
+        let ok_exec = FnExec::new(|cmd| (0, format!("RATCHET_REACH:boot:true\n{cmd}")));
+        assert_eq!(ok_exec.run_program("echo", &[], &dir).exit_code, 0);
+        let no_cmd = run_target_dst_campaign(&dir, &TargetDstOptions::default(), &ok_exec)?;
+        assert!(!no_cmd.passed);
+        let is_no_cmd = matches!(
+            no_cmd.verdict,
+            ProofVerdict::Unknown {
+                reason: UnknownReason::NoTrials,
+                ..
+            }
+        );
+        assert!(is_no_cmd);
+
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            "[project]\nname = \"demo\"\n\n[dst]\ncommand = \"sim-bin\"\nseeds = 3\nseed_env = \"MY_SEED\"\nswarm_mask_env = \"MY_MASK\"\nstep_limit = 500\nreach_sites = [\"always:boot\", \"reachable:heal\"]\nrequire_diversity = true\n",
+        );
+        let unhit = run_target_dst_campaign(&dir, &TargetDstOptions::default(), &ok_exec)?;
+        assert!(!unhit.passed);
+        assert!(unhit.to_json().contains("reach:reachable:heal"));
+
+        let hit_exec = FnExec::new(|cmd| {
+            (
+                0,
+                format!("RATCHET_REACH:boot:true\nRATCHET_REACH:heal:1\n{cmd}"),
+            )
+        });
+        let green = run_target_dst_campaign(&dir, &TargetDstOptions::default(), &hit_exec)?;
+        assert!(green.passed);
+        assert_eq!(green.accepted_trials, 3);
+        assert!(green.format_text().contains("verdict=sampled"));
+        assert!(green.to_json().contains("\"status\":\"sampled\""));
+
+        let zero_res = run_target_dst_campaign(
+            &dir,
+            &TargetDstOptions {
+                seeds_spec: Some(String::from("0")),
+                ..TargetDstOptions::default()
+            },
+            &hit_exec,
+        );
+        let zero_seeds = zero_res?;
+        let is_zero = matches!(
+            zero_seeds.verdict,
+            ProofVerdict::Unknown {
+                reason: UnknownReason::NoTrials,
+                ..
+            }
+        );
+        assert!(is_zero);
+
+        let same_exec = FnExec::new(|_| {
+            (
+                0,
+                String::from("RATCHET_REACH:boot:true\nRATCHET_REACH:heal:1"),
+            )
+        });
+        let undiverse = run_target_dst_campaign(&dir, &TargetDstOptions::default(), &same_exec)?;
+        let is_drifted = matches!(
+            undiverse.verdict,
+            ProofVerdict::Unknown {
+                reason: UnknownReason::DriftedReplay,
+                ..
+            }
+        );
+        assert!(is_drifted);
+
+        let rej_exec = FnExec::new(|_| (0, String::from("RATCHET_DST_TRIAL:rejected")));
+        let all_rej = run_target_dst_campaign(&dir, &TargetDstOptions::default(), &rej_exec)?;
+        let is_all_rej = matches!(
+            all_rej.verdict,
+            ProofVerdict::Unknown {
+                reason: UnknownReason::AllRejected,
+                ..
+            }
+        );
+        assert!(is_all_rej);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn target_dst_campaign_replays_failures_and_validates_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("campaign-b");
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            "[dst]\ncommand = \"sim-bin\"\nseeds = 3\nseed_env = \"MY_SEED\"\nswarm_mask_env = \"MY_MASK\"\n",
+        );
+        let hit_exec = FnExec::new(|cmd| (0, format!("ok:{cmd}")));
+        let crash_exec = FnExec::new(|cmd| {
+            if cmd.contains("MY_SEED='2'") {
+                (1, String::from("boom on seed 2"))
+            } else {
+                (0, String::from("ok"))
+            }
+        });
+        let crashed = run_target_dst_campaign(&dir, &TargetDstOptions::default(), &crash_exec)?;
+        assert!(!crashed.passed);
+        assert_eq!(crashed.failing_seed, Some(2));
+        let token = crashed.replay_token.clone().unwrap_or_default();
+        assert!(crashed.format_text().contains("--replay rt1_"));
+        assert!(crashed.to_json().contains("rt1_"));
+
+        let rep_res = run_target_dst_campaign(
+            &dir,
+            &TargetDstOptions {
+                replay: Some(token),
+                ..TargetDstOptions::default()
+            },
+            &crash_exec,
+        );
+        let replayed = rep_res?;
+        assert_eq!(replayed.failing_seed, Some(2));
+        assert_eq!(replayed.seeds_run, 1);
+
+        let ex_res = run_target_dst_campaign(
+            &dir,
+            &TargetDstOptions {
+                exact_seed: Some(7),
+                ..TargetDstOptions::default()
+            },
+            &hit_exec,
+        );
+        let exact = ex_res?;
+        assert!(exact.passed && exact.seeds_run == 1);
+
+        assert!(
+            run_target_dst_campaign(
+                &dir,
+                &TargetDstOptions {
+                    seed_env: Some(String::from("1BAD")),
+                    ..TargetDstOptions::default()
+                },
+                &hit_exec,
+            )
+            .is_err()
+        );
+        assert!(
+            run_target_dst_campaign(
+                &dir,
+                &TargetDstOptions {
+                    swarm_mask_env: Some(String::from("1BAD")),
+                    ..TargetDstOptions::default()
+                },
+                &hit_exec,
+            )
+            .is_err()
+        );
+
+        fs::write(dir.join("ratchet.toml"), "[dst]\nseeds = \"1..3\"\n")?;
+        assert!(load_repo_dst_config(&dir)?.is_some());
+        fs::write(dir.join("ratchet.toml"), "[project]\nname = \"no-dst\"\n")?;
+        assert_eq!(load_repo_dst_config(&dir)?, None);
+        fs::write(dir.join("ratchet.toml"), "[dst]\nreach_sites = [1]\n")?;
+        assert!(load_repo_dst_config(&dir).is_err());
+        fs::write(dir.join("ratchet.toml"), "not = [")?;
+        assert!(load_repo_dst_config(&dir).is_err());
+        fs::write(dir.join("ratchet.toml"), [0xff])?;
+        assert!(load_repo_dst_config(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
