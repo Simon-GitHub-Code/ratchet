@@ -553,6 +553,17 @@ impl SimpleDate {
     }
 
     #[must_use]
+    pub const fn to_epoch_days(self) -> i64 {
+        let y = self.year as i64 - if self.month <= 2 { 1 } else { 0 };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let m = self.month as i64;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + self.day as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    #[must_use]
     pub fn today_utc() -> Self {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)

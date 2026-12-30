@@ -295,6 +295,17 @@ fn run_diff_gate_cmd(
                 opts.staged = true;
                 i += 1;
             }
+            "--today" if gate == "markers" => {
+                let Some(val) = take_val(args, i, "--today", gate, stderr) else {
+                    return ExitCode::Usage;
+                };
+                let Some(date) = SimpleDate::parse_iso(val) else {
+                    let _ = writeln!(stderr, "ratchet gate {gate}: invalid --today date '{val}'");
+                    return ExitCode::Usage;
+                };
+                opts.today = Some(date);
+                i += 2;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -485,7 +496,28 @@ fn take_usize_val(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn take_non_neg_f64_val(
+    args: &[&str],
+    idx: usize,
+    flag: &str,
+    gate: &str,
+    stderr: &mut dyn Write,
+) -> Option<f64> {
+    let val = take_val(args, idx, flag, gate, stderr)?;
+    if let Ok(n) = val.parse::<f64>()
+        && n.is_finite()
+        && n >= 0.0
+    {
+        Some(n)
+    } else {
+        let _ = writeln!(
+            stderr,
+            "ratchet gate {gate}: invalid {flag} value '{val}' (expected non-negative number)"
+        );
+        None
+    }
+}
+
 fn run_change_size_cmd(
     args: &[&str],
     cwd: &Path,
@@ -529,6 +561,23 @@ fn run_change_size_cmd(
                 set_opts.decision_points = Some(n);
                 i += 2;
             }
+            "--cognitive-delta" => {
+                let Some(n) = take_usize_val(args, i, "--cognitive-delta", "change-size", stderr)
+                else {
+                    return ExitCode::Usage;
+                };
+                set_opts.cognitive_delta = Some(n);
+                i += 2;
+            }
+            "--halstead-bugs-delta" => {
+                let Some(n) =
+                    take_non_neg_f64_val(args, i, "--halstead-bugs-delta", "change-size", stderr)
+                else {
+                    return ExitCode::Usage;
+                };
+                set_opts.halstead_bugs_delta = Some(n);
+                i += 2;
+            }
             "--architecture-parts" => {
                 let Some(n) =
                     take_usize_val(args, i, "--architecture-parts", "change-size", stderr)
@@ -536,47 +585,6 @@ fn run_change_size_cmd(
                     return ExitCode::Usage;
                 };
                 set_opts.architecture_parts = Some(n);
-                i += 2;
-            }
-            "--product-files" => {
-                let Some(n) = take_usize_val(args, i, "--product-files", "change-size", stderr)
-                else {
-                    return ExitCode::Usage;
-                };
-                set_opts.product_files = Some(n);
-                i += 2;
-            }
-            "--product-files-hard" => {
-                let Some(n) =
-                    take_usize_val(args, i, "--product-files-hard", "change-size", stderr)
-                else {
-                    return ExitCode::Usage;
-                };
-                set_opts.product_files_hard = Some(n);
-                i += 2;
-            }
-            "--product-lines" => {
-                let Some(n) = take_usize_val(args, i, "--product-lines", "change-size", stderr)
-                else {
-                    return ExitCode::Usage;
-                };
-                set_opts.product_lines = Some(n);
-                i += 2;
-            }
-            "--product-lines-hard" => {
-                let Some(n) =
-                    take_usize_val(args, i, "--product-lines-hard", "change-size", stderr)
-                else {
-                    return ExitCode::Usage;
-                };
-                set_opts.product_lines_hard = Some(n);
-                i += 2;
-            }
-            "--test-lines" => {
-                let Some(n) = take_usize_val(args, i, "--test-lines", "change-size", stderr) else {
-                    return ExitCode::Usage;
-                };
-                set_opts.test_lines = Some(n);
                 i += 2;
             }
             "--enforce-pre-deployed" => {
@@ -1142,7 +1150,15 @@ mod tests {
         assert_eq!(
             invoke(
                 &[
-                    "markers", "--root", &root_str, "--base", "main", "--staged", "--json"
+                    "markers",
+                    "--root",
+                    &root_str,
+                    "--base",
+                    "main",
+                    "--staged",
+                    "--today",
+                    "2026-01-15",
+                    "--json",
                 ],
                 &dir
             )
@@ -1243,7 +1259,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn gate_cli_reports_usage_and_write_errors() {
         let dir = temp_repo("usage");
-        let usage_cases: [&[&str]; 51] = [
+        let usage_cases: [&[&str]; 56] = [
             &["commits", "--root"],
             &["commits", "--base"],
             &["commits", "--message-file"],
@@ -1258,7 +1274,10 @@ mod tests {
             &["pins", "--bad"],
             &["markers", "--root"],
             &["markers", "--base"],
+            &["markers", "--today"],
+            &["markers", "--today", "bad-date"],
             &["markers", "--bad"],
+            &["suppressions", "--today", "2026-01-01"],
             &["prose", "--root"],
             &["prose", "--base"],
             &["prose", "--bad"],
@@ -1274,12 +1293,14 @@ mod tests {
             &["change-size", "--base"],
             &["change-size", "--decision-points"],
             &["change-size", "--decision-points", "abc"],
+            &["change-size", "--cognitive-delta"],
+            &["change-size", "--cognitive-delta", "abc"],
+            &["change-size", "--halstead-bugs-delta"],
+            &["change-size", "--halstead-bugs-delta", "-0.5"],
+            &["change-size", "--halstead-bugs-delta", "abc"],
+            &["change-size", "--architecture-parts"],
             &["change-size", "--architecture-parts", "abc"],
-            &["change-size", "--product-files", "abc"],
-            &["change-size", "--product-files-hard", "abc"],
-            &["change-size", "--product-lines", "abc"],
-            &["change-size", "--product-lines-hard", "abc"],
-            &["change-size", "--test-lines", "abc"],
+            &["change-size", "--product-files", "5"],
             &["change-size", "--set"],
             &["change-size", "--bad"],
             &["snapshots", "--write", "--check"],
@@ -1354,18 +1375,12 @@ mod tests {
                     "--set",
                     "--decision-points",
                     "10",
+                    "--cognitive-delta",
+                    "25",
+                    "--halstead-bugs-delta",
+                    "1.5",
                     "--architecture-parts",
                     "2",
-                    "--product-files",
-                    "5",
-                    "--product-files-hard",
-                    "10",
-                    "--product-lines",
-                    "100",
-                    "--product-lines-hard",
-                    "200",
-                    "--test-lines",
-                    "300",
                     "--root",
                     &dir.to_string_lossy(),
                 ],

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::toml::{TomlValue, parse_toml};
 
 pub const CATALOGUE_TOML: &str = include_str!("../../../skills/method/application-types.toml");
+pub const ROLLS_BACK_SAFELY: &str = "rolls back safely";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarrowedQuestion {
@@ -11,9 +12,19 @@ pub struct NarrowedQuestion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueQuestion {
+    pub name: String,
+    pub trigger: String,
+    pub high_consequence_trigger: Option<String>,
+    pub stakes: Option<String>,
+    pub applies_to: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalogue {
     pub types: Vec<(String, String)>,
     pub narrowed: Vec<NarrowedQuestion>,
+    pub questions: Vec<CatalogueQuestion>,
     pub architecture: BTreeMap<String, String>,
 }
 
@@ -39,12 +50,68 @@ fn parse_section_key_order(text: &str, section_header: &str) -> Vec<String> {
     keys
 }
 
+fn parse_catalogue_questions(
+    root: &BTreeMap<String, TomlValue>,
+) -> (Vec<NarrowedQuestion>, Vec<CatalogueQuestion>) {
+    let mut narrowed = Vec::new();
+    let mut questions = Vec::new();
+    let Some(raw_questions) = root.get("question").and_then(TomlValue::as_array) else {
+        return (narrowed, questions);
+    };
+    for item in raw_questions {
+        let Some(table) = item.as_table() else {
+            continue;
+        };
+        let Some(name) = table.get("name").and_then(TomlValue::as_str) else {
+            continue;
+        };
+        let applies_to: BTreeSet<String> = table
+            .get("applies-to")
+            .and_then(TomlValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(TomlValue::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !applies_to.is_empty() {
+            narrowed.push(NarrowedQuestion {
+                name: name.to_owned(),
+                applies_to: applies_to.clone(),
+            });
+        }
+        let trigger = table
+            .get("trigger")
+            .and_then(TomlValue::as_str)
+            .unwrap_or("always")
+            .to_owned();
+        let high_consequence_trigger = table
+            .get("high-consequence-trigger")
+            .and_then(TomlValue::as_str)
+            .map(str::to_owned);
+        let stakes = table
+            .get("stakes")
+            .and_then(TomlValue::as_str)
+            .map(str::to_owned);
+        questions.push(CatalogueQuestion {
+            name: name.to_owned(),
+            trigger,
+            high_consequence_trigger,
+            stakes,
+            applies_to,
+        });
+    }
+    (narrowed, questions)
+}
+
 #[must_use]
 pub fn parse_catalogue(text: &str) -> Catalogue {
     let Ok(root) = parse_toml(text) else {
         return Catalogue {
             types: Vec::new(),
             narrowed: Vec::new(),
+            questions: Vec::new(),
             architecture: BTreeMap::new(),
         };
     };
@@ -66,28 +133,7 @@ pub fn parse_catalogue(text: &str) -> Catalogue {
             }
         }
     }
-    let mut narrowed = Vec::new();
-    if let Some(questions) = root.get("question").and_then(TomlValue::as_array) {
-        for item in questions {
-            let Some(table) = item.as_table() else {
-                continue;
-            };
-            let Some(name) = table.get("name").and_then(TomlValue::as_str) else {
-                continue;
-            };
-            if let Some(applies) = table.get("applies-to").and_then(TomlValue::as_array) {
-                let set: BTreeSet<String> = applies
-                    .iter()
-                    .filter_map(TomlValue::as_str)
-                    .map(str::to_owned)
-                    .collect();
-                narrowed.push(NarrowedQuestion {
-                    name: name.to_owned(),
-                    applies_to: set,
-                });
-            }
-        }
-    }
+    let (narrowed, questions) = parse_catalogue_questions(&root);
     let mut architecture = BTreeMap::new();
     if let Some(TomlValue::Table(arch_table)) = root.get("architecture") {
         for (key, val) in arch_table {
@@ -99,6 +145,7 @@ pub fn parse_catalogue(text: &str) -> Catalogue {
     Catalogue {
         types,
         narrowed,
+        questions,
         architecture,
     }
 }
@@ -117,6 +164,13 @@ pub fn article_for(kind: &str) -> String {
         "a"
     };
     format!("{article} {kind}")
+}
+
+#[must_use]
+pub fn is_pre_launch_draft(lifecycle: &str, life_events: &BTreeSet<String>) -> bool {
+    let has_live_state =
+        life_events.contains("deployed") || life_events.contains("irreplaceable-data");
+    !has_live_state && (lifecycle.is_empty() || lifecycle == "draft")
 }
 
 impl Catalogue {
@@ -146,6 +200,24 @@ impl Catalogue {
             .iter()
             .map(|(kind, meaning)| format!("{kind}: {meaning}"))
             .collect()
+    }
+
+    #[must_use]
+    pub fn effective_trigger(
+        &self,
+        question_name: &str,
+        high_consequence: bool,
+        lifecycle: &str,
+        life_events: &BTreeSet<String>,
+    ) -> Option<String> {
+        let q = self.questions.iter().find(|q| q.name == question_name)?;
+        if q.name == ROLLS_BACK_SAFELY && is_pre_launch_draft(lifecycle, life_events) {
+            return Some(String::from("life:deployed and code:stored-format"));
+        }
+        if high_consequence && let Some(hc) = &q.high_consequence_trigger {
+            return Some(hc.clone());
+        }
+        Some(q.trigger.clone())
     }
 
     /// Evaluate the requested application types against the catalogue.
@@ -181,7 +253,9 @@ impl Catalogue {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{article_for, load_catalogue, parse_catalogue};
+    use super::{
+        ROLLS_BACK_SAFELY, article_for, is_pre_launch_draft, load_catalogue, parse_catalogue,
+    };
 
     #[test]
     fn loads_embedded_catalogue_and_evaluates_types() {
@@ -224,18 +298,69 @@ mod tests {
     }
 
     #[test]
+    fn rolls_back_safely_stays_gated_on_deployed_while_pre_launch_draft() {
+        let cat = load_catalogue();
+        let no_events = BTreeSet::new();
+        assert!(is_pre_launch_draft("draft", &no_events));
+        assert!(is_pre_launch_draft("", &no_events));
+        assert!(!is_pre_launch_draft("deployed", &no_events));
+
+        assert_eq!(
+            cat.effective_trigger(ROLLS_BACK_SAFELY, true, "draft", &no_events)
+                .as_deref(),
+            Some("life:deployed and code:stored-format")
+        );
+        assert_eq!(
+            cat.effective_trigger(ROLLS_BACK_SAFELY, false, "draft", &no_events)
+                .as_deref(),
+            Some("life:deployed and code:stored-format")
+        );
+
+        let mut with_irreplaceable = BTreeSet::new();
+        with_irreplaceable.insert(String::from("irreplaceable-data"));
+        assert!(!is_pre_launch_draft("draft", &with_irreplaceable));
+        assert_eq!(
+            cat.effective_trigger(ROLLS_BACK_SAFELY, true, "draft", &with_irreplaceable)
+                .as_deref(),
+            Some("(life:deployed or life:irreplaceable-data) and code:stored-format")
+        );
+
+        assert_eq!(
+            cat.effective_trigger("full mutation", true, "draft", &no_events)
+                .as_deref(),
+            Some("code:source")
+        );
+        assert_eq!(
+            cat.effective_trigger("full mutation", false, "draft", &no_events)
+                .as_deref(),
+            Some("life:depended-on")
+        );
+        assert!(
+            cat.effective_trigger("nonexistent-question", true, "draft", &no_events)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn parses_edge_cases_and_malformed_toml() {
         let bad = parse_catalogue("[types\n");
         assert_eq!(bad.types.len(), 0);
         assert_eq!(bad.none_cell(&BTreeSet::new()), "none");
 
         let custom = parse_catalogue(
-            "# comment\n[types]\n\"\" = \"ignored\"\nbad_type = 123\nbeta = \"b\"\nalpha = \"a\"\n\n[architecture]\n\"code:a\" = \"desc\"\nbad_arch = 123\n\n[other]\nkey = \"v\"\n\n[[question]]\nno_name = 1\n\n[[question]]\nname = \"q1\"\napplies-to = [\"beta\"]\n",
+            "# comment\n[types]\n\"\" = \"ignored\"\nbad_type = 123\nbeta = \"b\"\nalpha = \"a\"\n\n[architecture]\n\"code:a\" = \"desc\"\nbad_arch = 123\n\n[other]\nkey = \"v\"\n\n[[question]]\nno_name = 1\n\n[[question]]\nname = \"q1\"\napplies-to = [\"beta\"]\nstakes = \"high-consequence\"\n",
         );
         assert_eq!(custom.known_type_names(), vec!["beta", "alpha", ""]);
         assert_eq!(custom.architecture.len(), 1);
         assert_eq!(custom.narrowed.len(), 1);
         assert_eq!(custom.narrowed[0].name, "q1");
+        assert_eq!(custom.questions.len(), 1);
+        assert_eq!(
+            custom.questions[0].stakes.as_deref(),
+            Some("high-consequence")
+        );
+        assert_eq!(custom.clone(), custom);
+        assert!(format!("{custom:?}").contains("Catalogue"));
 
         let no_types = parse_catalogue("other = 1\n");
         assert_eq!(no_types.types.len(), 0);

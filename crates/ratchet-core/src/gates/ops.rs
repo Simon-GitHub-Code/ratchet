@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::common::{
     GateOutcome, MANIFEST_PATH, format_json_pretty, git_raw, git_trimmed, matches_any,
-    read_text_file, tracked_paths,
+    read_text_file, split_nul, tracked_paths,
 };
 use crate::CONFIG_FILENAME;
 use crate::json::{JsonValue, parse_json};
@@ -761,4 +761,257 @@ pub fn run_hooks_install(root: &Path, force: bool) -> GateOutcome {
         }
     }
     run_hooks_installed(root)
+}
+
+const MULTISET_EPSILON: f64 = 1e-9;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MultisetDebtKey {
+    pub rule: String,
+    pub canonical_file: String,
+    pub symbol_or_def: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultisetDebtItem {
+    pub key: MultisetDebtKey,
+    pub magnitude: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileLineage {
+    pub renames: BTreeMap<String, String>,
+    pub shrunk_parents: BTreeSet<String>,
+}
+
+impl FileLineage {
+    #[must_use]
+    pub fn canonicalize<'a>(&'a self, mut path: &'a str) -> &'a str {
+        for _ in 0..16 {
+            let Some(prev) = self.renames.get(path) else {
+                break;
+            };
+            path = prev.as_str();
+        }
+        path
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultisetViolation {
+    pub key: MultisetDebtKey,
+    pub display_file: String,
+    pub before: f64,
+    pub after: f64,
+}
+
+fn split_parent_prefix(parent: &str) -> Option<String> {
+    for barrel in [
+        "/mod.rs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/__init__.py",
+    ] {
+        if let Some(dir) = parent.strip_suffix(barrel)
+            && !dir.is_empty()
+        {
+            return Some(format!("{dir}/"));
+        }
+    }
+    let file_name = parent.rsplit('/').next().unwrap_or(parent);
+    if matches!(
+        file_name,
+        "mod.rs" | "index.ts" | "index.tsx" | "index.js" | "__init__.py"
+    ) {
+        return None;
+    }
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    let prefix = match parent.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{stem}/"),
+        None => format!("{stem}/"),
+    };
+    Some(prefix)
+}
+
+#[must_use]
+pub fn detect_file_lineage(root: &Path, base: &str, staged: bool) -> FileLineage {
+    let mut status_args = vec!["diff", "-M", "--name-status", "-z"];
+    if staged {
+        status_args.push("--cached");
+    }
+    status_args.push(base);
+    let raw_status = git_raw(root, &status_args).unwrap_or_default();
+    let tokens = split_nul(&raw_status);
+    let mut renames = BTreeMap::new();
+    let mut shrunk_parents = BTreeSet::new();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let code = tokens[idx].as_str();
+        if (code.starts_with('R') || code.starts_with('C')) && idx + 2 < tokens.len() {
+            if code.starts_with('R') {
+                renames.insert(tokens[idx + 2].clone(), tokens[idx + 1].clone());
+            }
+            idx += 3;
+        } else if code == "D" && idx + 1 < tokens.len() {
+            shrunk_parents.insert(tokens[idx + 1].clone());
+            idx += 2;
+        } else {
+            idx += 2;
+        }
+    }
+
+    let mut stat_args = vec!["diff", "--numstat", "--no-renames", "-z"];
+    if staged {
+        stat_args.push("--cached");
+    }
+    stat_args.push(base);
+    let raw_stat = git_raw(root, &stat_args).unwrap_or_default();
+    for entry in split_nul(&raw_stat) {
+        let mut parts = entry.splitn(3, '\t');
+        let added = parts.next().and_then(|s| s.parse::<usize>().ok());
+        let deleted = parts.next().and_then(|s| s.parse::<usize>().ok());
+        let path = parts.next().unwrap_or("");
+        if let (Some(a), Some(d)) = (added, deleted)
+            && d > a
+            && !path.is_empty()
+        {
+            shrunk_parents.insert(path.to_owned());
+        }
+    }
+    FileLineage {
+        renames,
+        shrunk_parents,
+    }
+}
+
+fn apply_split_parent_credit(
+    after_rem: &mut BTreeMap<MultisetDebtKey, f64>,
+    before_rem: &mut BTreeMap<MultisetDebtKey, f64>,
+    split_parents: &[(String, String)],
+) {
+    for (child_key, rem) in &mut *after_rem {
+        for (parent, prefix) in split_parents {
+            if child_key.canonical_file == *parent || !child_key.canonical_file.starts_with(prefix)
+            {
+                continue;
+            }
+            let exact_parent = MultisetDebtKey {
+                rule: child_key.rule.clone(),
+                canonical_file: parent.clone(),
+                symbol_or_def: child_key.symbol_or_def.clone(),
+            };
+            if let Some(avail) = before_rem.get_mut(&exact_parent)
+                && *avail > MULTISET_EPSILON
+            {
+                let used = rem.min(*avail);
+                *rem -= used;
+                *avail -= used;
+            }
+        }
+    }
+    for (child_key, rem) in after_rem {
+        if *rem <= MULTISET_EPSILON {
+            continue;
+        }
+        for (parent, prefix) in split_parents {
+            if child_key.canonical_file == *parent || !child_key.canonical_file.starts_with(prefix)
+            {
+                continue;
+            }
+            for (b_key, avail) in &mut *before_rem {
+                if *rem <= MULTISET_EPSILON {
+                    break;
+                }
+                if b_key.rule == child_key.rule
+                    && b_key.canonical_file == *parent
+                    && *avail > MULTISET_EPSILON
+                {
+                    let used = rem.min(*avail);
+                    *rem -= used;
+                    *avail -= used;
+                }
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn evaluate_multiset_ratchet_diff(
+    before: &[MultisetDebtItem],
+    after: &[MultisetDebtItem],
+    lineage: &FileLineage,
+) -> Vec<MultisetViolation> {
+    let mut before_rem: BTreeMap<MultisetDebtKey, f64> = BTreeMap::new();
+    for item in before {
+        if item.magnitude <= 0.0 {
+            continue;
+        }
+        let canon = lineage.canonicalize(&item.key.canonical_file).to_owned();
+        let key = MultisetDebtKey {
+            rule: item.key.rule.clone(),
+            canonical_file: canon,
+            symbol_or_def: item.key.symbol_or_def.clone(),
+        };
+        *before_rem.entry(key).or_insert(0.0) += item.magnitude;
+    }
+
+    let mut after_totals: BTreeMap<MultisetDebtKey, f64> = BTreeMap::new();
+    let mut display_files: BTreeMap<MultisetDebtKey, String> = BTreeMap::new();
+    for item in after {
+        if item.magnitude <= 0.0 {
+            continue;
+        }
+        let canon = lineage.canonicalize(&item.key.canonical_file).to_owned();
+        let key = MultisetDebtKey {
+            rule: item.key.rule.clone(),
+            canonical_file: canon,
+            symbol_or_def: item.key.symbol_or_def.clone(),
+        };
+        display_files
+            .entry(key.clone())
+            .or_insert_with(|| item.key.canonical_file.clone());
+        *after_totals.entry(key).or_insert(0.0) += item.magnitude;
+    }
+
+    let mut after_rem: BTreeMap<MultisetDebtKey, f64> = BTreeMap::new();
+    for (key, &after_mag) in &after_totals {
+        let exact = before_rem.get(key).copied().unwrap_or(0.0);
+        let used = after_mag.min(exact);
+        if let Some(slot) = before_rem.get_mut(key) {
+            *slot -= used;
+        }
+        let rem = after_mag - used;
+        if rem > MULTISET_EPSILON {
+            after_rem.insert(key.clone(), rem);
+        }
+    }
+
+    let split_parents: Vec<(String, String)> = lineage
+        .shrunk_parents
+        .iter()
+        .filter_map(|p| split_parent_prefix(p).map(|pref| (p.clone(), pref)))
+        .collect();
+    if !split_parents.is_empty() && !after_rem.is_empty() {
+        apply_split_parent_credit(&mut after_rem, &mut before_rem, &split_parents);
+    }
+
+    after_rem
+        .into_iter()
+        .filter(|&(_, rem)| rem > MULTISET_EPSILON)
+        .map(|(key, rem)| {
+            let after_val = after_totals.get(&key).copied().unwrap_or(rem);
+            let before_val = (after_val - rem).max(0.0);
+            let display_file = display_files.remove(&key).unwrap_or_default();
+            MultisetViolation {
+                key,
+                display_file,
+                before: before_val,
+                after: after_val,
+            }
+        })
+        .collect()
 }

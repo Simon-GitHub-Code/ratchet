@@ -552,7 +552,8 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
             &dir,
             &DiffGateOptions {
                 base: None,
-                staged: true
+                staged: true,
+                today: None,
             }
         )
         .passed
@@ -563,7 +564,8 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
             &dir,
             &DiffGateOptions {
                 base: None,
-                staged: true
+                staged: true,
+                today: None,
             }
         )
         .passed
@@ -573,8 +575,9 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
     write_file(
         &dir,
         "docs/process/binding.md",
-        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| rust-allow | `#\\[allow\\(` | rises |\n",
+        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| rust-allow | `#\\[allow\\(` | rises |\n| py-noqa | `# noqa` | rises |\n",
     );
+    write_file(&dir, "scripts/plain.py", "y = 0\nx = 1 # noqa\n");
     commit_all(&dir, "feat(core): add clean lib");
     git(&dir, &["checkout", "-q", "-b", "feat/work"]);
 
@@ -600,7 +603,8 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
             &dir,
             &DiffGateOptions {
                 base: None,
-                staged: true
+                staged: true,
+                today: None,
             }
         )
         .passed
@@ -610,7 +614,8 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
             &dir,
             &DiffGateOptions {
                 base: None,
-                staged: true
+                staged: true,
+                today: None,
             }
         )
         .passed
@@ -622,7 +627,8 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
             &dir,
             &DiffGateOptions {
                 base: None,
-                staged: true
+                staged: true,
+                today: None,
             }
         )
         .passed
@@ -632,7 +638,8 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
             &dir,
             &DiffGateOptions {
                 base: None,
-                staged: true
+                staged: true,
+                today: None,
             }
         )
         .passed
@@ -655,6 +662,7 @@ fn markers_and_suppressions_gates_detect_rises_staged_and_never_rules() {
         &DiffGateOptions {
             base: Some(String::from("HEAD")),
             staged: false,
+            today: None,
         },
     );
     assert!(!custom_bad.passed);
@@ -670,8 +678,9 @@ fn suppressions_allows_unchanged_counts_and_skips_untracked_binding() {
     write_file(
         &dir,
         "docs/process/binding.md",
-        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| rust-allow | `#\\[allow\\(` | rises |\n",
+        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| rust-allow | `#\\[allow\\(` | rises |\n| py-noqa | `# noqa` | rises |\n",
     );
+    write_file(&dir, "scripts/plain.py", "y = 0\nx = 1 # noqa\n");
     write_file(
         &dir,
         "src/existing.rs",
@@ -761,7 +770,8 @@ fn prose_and_comments_gates_cover_pass_fail_exemptions_and_renames() {
             &dir,
             &DiffGateOptions {
                 base: None,
-                staged: true
+                staged: true,
+                today: None,
             }
         )
         .passed
@@ -778,7 +788,8 @@ fn prose_and_comments_gates_cover_pass_fail_exemptions_and_renames() {
             &solo,
             &DiffGateOptions {
                 base: None,
-                staged: true
+                staged: true,
+                today: None,
             }
         )
         .passed
@@ -906,7 +917,7 @@ fn guard_diff_and_change_size_gates_cover_manifest_config_and_ceilings() {
     write_file(
         &dir,
         "quality/thresholds.toml",
-        "[ceilings.change]\nproduct_files = 1\nproduct_files_hard = 2\nproduct_lines = 3\nproduct_lines_hard = 5\ntest_lines = 4\ndecision_points = 2\narchitecture_parts = 1\n",
+        "[ceilings.change]\nproduct_files = 1\nproduct_files_hard = 2\nproduct_lines = 3\nproduct_lines_hard = 5\ntest_lines = 4\ndecision_points = 2\ncognitive_delta = 3\nhalstead_bugs_delta = 0.005\narchitecture_parts = 0\n",
     );
     write_file(&dir, "migrations/001.sql", "CREATE TABLE x (id INT);\n");
     write_file(&dir, ".github/ci.yml", "name: ci\n");
@@ -937,11 +948,26 @@ fn guard_diff_and_change_size_gates_cover_manifest_config_and_ceilings() {
         "src/extra.rs",
         "fn f() {\n if a && b || c { for i in 0..1 { while x { let y = z?; } } }\n /* ignored if */ // ignored if\n let s = \"if else\";\n}\n",
     );
-    let cs_hard = run_change_size(&dir, &ChangeSizeOptions::default());
+    let (cs_report, cs_hard) =
+        super::guard_diff::evaluate_change_size(&dir, &ChangeSizeOptions::default());
     assert!(cs_hard.passed);
-    assert!(cs_hard.format_text().contains("5 test lines added"));
-    assert!(cs_hard.format_text().contains("product files:"));
-    assert!(cs_hard.format_text().contains("over autonomous ceiling"));
+    assert_eq!(cs_report.decision_points_added, 5);
+    assert!(cs_report.cognitive_delta() > 5);
+    assert!(cs_report.halstead_bugs_delta() > 0.0);
+    assert!(!cs_hard.format_text().contains("product files:"));
+    assert!(!cs_hard.format_text().contains("product lines:"));
+    assert!(
+        cs_hard
+            .format_text()
+            .contains("decision points: 5 added, over autonomous ceiling 2")
+    );
+    assert!(cs_hard.format_text().contains("cognitive delta:"));
+    assert!(cs_hard.format_text().contains("halstead bugs delta:"));
+    assert!(
+        cs_hard
+            .format_text()
+            .contains("architecture parts: 1 touched, over autonomous ceiling 0")
+    );
 
     let cs_strict = run_change_size(
         &dir,
@@ -955,15 +981,32 @@ fn guard_diff_and_change_size_gates_cover_manifest_config_and_ceilings() {
     write_file(
         &dir,
         "quality/thresholds.toml",
-        "[ceilings.change]\nproduct_files = 5\nproduct_files_hard = 2\nproduct_lines = -1\n",
+        "[ceilings.change]\nproduct_files = 1\nproduct_lines = 1\ntest_lines = 1\n",
+    );
+    let cs_legacy_ignored = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(cs_legacy_ignored.passed);
+    assert!(
+        cs_legacy_ignored
+            .format_text()
+            .contains("no ceiling recorded")
+    );
+
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\ndecision_points = -1\nhalstead_bugs_delta = -0.5\n",
     );
     let cs_malformed = run_change_size(&dir, &ChangeSizeOptions::default());
     assert!(!cs_malformed.passed);
-    assert!(cs_malformed.format_text().contains("is below"));
     assert!(
         cs_malformed
             .format_text()
             .contains("not a non-negative integer")
+    );
+    assert!(
+        cs_malformed
+            .format_text()
+            .contains("not a non-negative number")
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -973,7 +1016,7 @@ fn guard_diff_and_change_size_gates_cover_manifest_config_and_ceilings() {
     write_file(
         &refactor_dir,
         "quality/thresholds.toml",
-        "[ceilings.change]\nproduct_files = 1\n",
+        "[ceilings.change]\ndecision_points = 1\n",
     );
     write_file(
         &refactor_dir,
@@ -1267,7 +1310,7 @@ fn edge_cases_for_guard_diff_and_change_size() {
     write_file(
         &dir,
         "ratchet.toml",
-        "[project]\nname = \"x\"\nlifecycle = \"deployed\"\n\n[[guard]]\nname = \"tool-config\"\npaths = [\"Cargo.toml\"]\n\n[[architecture.part]]\nname = \"core\"\npaths = [\"src/**\"]\n\n[ceilings.change]\nproduct_lines = 2\nproduct_lines_hard = 1\n",
+        "[project]\nname = \"x\"\nlifecycle = \"deployed\"\n\n[[guard]]\nname = \"tool-config\"\npaths = [\"Cargo.toml\"]\n\n[[architecture.part]]\nname = \"core\"\npaths = [\"src/**\"]\n\n[ceilings.change]\ndecision_points = -2\n",
     );
     write_file(&dir, "Cargo.toml", "[package]\nname = \"x\"\n");
     write_file(&dir, "src/old.rs", "let a = 1;\n");
@@ -1278,7 +1321,7 @@ fn edge_cases_for_guard_diff_and_change_size() {
     assert!(run_guard_diff(&dir, &GuardDiffOptions::default()).passed);
     let bad_cs = run_change_size(&dir, &ChangeSizeOptions::default());
     assert!(!bad_cs.passed);
-    assert!(bad_cs.format_text().contains("product_lines_hard"));
+    assert!(bad_cs.format_text().contains("decision_points"));
 
     write_file(
         &dir,
@@ -1286,7 +1329,11 @@ fn edge_cases_for_guard_diff_and_change_size() {
         "[project]\nname = \"x\"\nlifecycle = \"draft\"\n\n[[guard]]\nname = \"tool-config\"\npaths = [\"Cargo.toml\"]\n\n[[architecture.part]]\nname = \"core\"\npaths = [\"src/**\"]\n\n[ceilings]\ndecision_points = 10\narchitecture_parts = 2\n",
     );
     git(&dir, &["mv", "src/old.rs", "src/new.rs"]);
-    write_file(&dir, "src/new.rs", "let s = \"a\\\"b\"; let x = a ?? b;\n");
+    write_file(
+        &dir,
+        "src/new.rs",
+        "let s = \"a\\\"b\"; let x = a ?? b; let y = c ? d : e;\n",
+    );
     write_file(&dir, "tests/t1.rs", "fn t() { let z = 1; }\n");
     write_file(&dir, "README.md", "doc change skipped\n");
     let pre = run_change_size(&dir, &ChangeSizeOptions::default());
@@ -1301,7 +1348,7 @@ fn edge_cases_for_guard_diff_and_change_size() {
     write_file(
         &dir,
         "quality/thresholds.toml",
-        "[ceilings.change]\nproduct_files = 1\n",
+        "[ceilings.change]\ndecision_points = 1\n",
     );
     commit_all(&dir, "chore(method): adopt ratchet");
     let adopt = run_change_size(&dir, &ChangeSizeOptions::default());
@@ -1539,6 +1586,7 @@ fn remaining_branch_coverage_for_all_gates() {
             &DiffGateOptions {
                 base: None,
                 staged: true,
+                today: None,
             }
         )
         .passed
@@ -2044,25 +2092,12 @@ fn parity_guard_diff_additive_change_size_set_and_comments_record() {
     assert!(!ng_gd.passed);
     let _ = fs::remove_dir_all(&new_gloss_dir);
 
-    // 2. change-size --set: empty refusal, bad hard < soft, write into existing thresholds + new thresholds
     assert!(run_change_size_set(&dir, &SetCeilingsOptions::default()).is_err());
     assert!(
         run_change_size_set(
             &dir,
             &SetCeilingsOptions {
-                product_files: Some(10),
-                product_files_hard: Some(5),
-                ..SetCeilingsOptions::default()
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        run_change_size_set(
-            &dir,
-            &SetCeilingsOptions {
-                product_lines: Some(200),
-                product_lines_hard: Some(100),
+                halstead_bugs_delta: Some(-0.5),
                 ..SetCeilingsOptions::default()
             }
         )
@@ -2072,12 +2107,9 @@ fn parity_guard_diff_additive_change_size_set_and_comments_record() {
         &dir,
         &SetCeilingsOptions {
             decision_points: Some(12),
+            cognitive_delta: Some(20),
+            halstead_bugs_delta: Some(2.0),
             architecture_parts: Some(2),
-            product_files: Some(5),
-            product_files_hard: Some(10),
-            product_lines: Some(100),
-            product_lines_hard: Some(200),
-            test_lines: Some(300),
         },
     );
     assert!(set_ok.is_ok());
@@ -2085,12 +2117,12 @@ fn parity_guard_diff_additive_change_size_set_and_comments_record() {
     write_file(
         &dir,
         "quality/thresholds.toml",
-        "[ceilings.change]\nproduct_files = 5\n\n[other]\nx = 1\n\n\n",
+        "[ceilings.change]\ndecision_points = 5\n\n[other]\nx = 1\n\n\n",
     );
     let set_again = run_change_size_set(
         &dir,
         &SetCeilingsOptions {
-            product_files: Some(6),
+            halstead_bugs_delta: Some(1.25),
             ..SetCeilingsOptions::default()
         },
     );
@@ -2114,7 +2146,7 @@ fn parity_guard_diff_additive_change_size_set_and_comments_record() {
         run_change_size_set(
             &bad_dir,
             &SetCeilingsOptions {
-                product_files: Some(1),
+                decision_points: Some(1),
                 ..SetCeilingsOptions::default()
             }
         )
@@ -2126,7 +2158,7 @@ fn parity_guard_diff_additive_change_size_set_and_comments_record() {
         run_change_size_set(
             &bad_dir,
             &SetCeilingsOptions {
-                product_files: Some(1),
+                decision_points: Some(1),
                 ..SetCeilingsOptions::default()
             }
         )
@@ -2267,5 +2299,408 @@ fn parity_guard_diff_additive_change_size_set_and_comments_record() {
     );
     assert!(!no_sec.passed);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiset_ratchet_diff_unit_renames_splits_and_isolation() {
+    use super::ops::{
+        FileLineage, MultisetDebtItem, MultisetDebtKey, evaluate_multiset_ratchet_diff,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let item = |rule: &str, file: &str, sym: &str, mag: f64| MultisetDebtItem {
+        key: MultisetDebtKey {
+            rule: String::from(rule),
+            canonical_file: String::from(file),
+            symbol_or_def: String::from(sym),
+        },
+        magnitude: mag,
+    };
+
+    let v_cross = evaluate_multiset_ratchet_diff(
+        &[
+            item("allow", "src/a.rs", "old_fn", 1.0),
+            item("allow", "src/z.rs", "zero", 0.0),
+        ],
+        &[
+            item("allow", "src/b.rs", "new_fn", 1.0),
+            item("allow", "src/z.rs", "zero", 0.0),
+        ],
+        &FileLineage::default(),
+    );
+    assert_eq!(v_cross.len(), 1);
+    assert_eq!(v_cross[0].display_file, "src/b.rs");
+
+    let mut renames = BTreeMap::new();
+    renames.insert(String::from("src/mid.rs"), String::from("src/orig.rs"));
+    renames.insert(String::from("src/final.rs"), String::from("src/mid.rs"));
+    let lineage_rename = FileLineage {
+        renames,
+        shrunk_parents: BTreeSet::new(),
+    };
+    let v_renamed = evaluate_multiset_ratchet_diff(
+        &[item("allow", "src/orig.rs", "helper", 2.0)],
+        &[item("allow", "src/final.rs", "helper", 2.0)],
+        &lineage_rename,
+    );
+    assert_eq!(v_renamed.len(), 0);
+
+    let mut shrunk = BTreeSet::new();
+    for path in [
+        "src/foo.rs",
+        "src/bar/mod.rs",
+        "mod.rs",
+        "justfile",
+        ".gitignore",
+        "root.rs",
+    ] {
+        shrunk.insert(String::from(path));
+    }
+    let lineage_split = FileLineage {
+        renames: BTreeMap::new(),
+        shrunk_parents: shrunk,
+    };
+    let v_split_ok = evaluate_multiset_ratchet_diff(
+        &[
+            item("allow", "src/foo.rs", "alpha", 1.0),
+            item("allow", "src/foo.rs", "legacy_a", 1.0),
+            item("allow", "src/foo.rs", "legacy_b", 1.0),
+            item("allow", "src/bar/mod.rs", "beta", 1.0),
+            item("allow", "root.rs", "gamma", 1.0),
+        ],
+        &[
+            item("allow", "src/foo/alpha.rs", "alpha", 1.0),
+            item("allow", "src/foo/part_b.rs", "split_piece", 1.0),
+            item("allow", "src/bar/beta.rs", "beta", 1.0),
+            item("allow", "root/gamma.rs", "gamma", 1.0),
+        ],
+        &lineage_split,
+    );
+    assert_eq!(v_split_ok.len(), 0, "{v_split_ok:?}");
+
+    let v_split_excess = evaluate_multiset_ratchet_diff(
+        &[item("allow", "src/foo.rs", "alpha", 1.0)],
+        &[
+            item("allow", "src/foo/alpha.rs", "alpha", 1.0),
+            item("allow", "src/foo/extra.rs", "extra", 1.0),
+        ],
+        &lineage_split,
+    );
+    assert_eq!(v_split_excess.len(), 1);
+    assert_eq!(v_split_excess[0].display_file, "src/foo/extra.rs");
+}
+
+#[test]
+fn multiset_ratchet_diff_git_suppressions_and_lowered_e2e() {
+    let dir = temp_repo("multiset-e2e");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "## Suppressions\n\n| Kind | Pattern | Rule |\n| --- | --- | --- |\n| rust-allow | `#\\[allow\\(` | rises |\n| py-noqa | `# noqa` | rises |\n",
+    );
+    write_file(&dir, "scripts/plain.py", "y = 0\nx = 1 # noqa\n");
+    write_file(
+        &dir,
+        "src/foo.rs",
+        "#[allow(dead_code)]\npub fn alpha() {}\n#[allow(dead_code)]\npub fn beta() {}\npub fn stay() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n",
+    );
+    write_file(
+        &dir,
+        "src/other.rs",
+        concat!(
+            "#![allow(dead_code)]\n",
+            "pub struct Widget<T>(pub T);\n",
+            "#[allow(dead_code)]\n",
+            "// stacked comment\n",
+            "#[inline]\n",
+            "impl<T> Widget<T> { pub fn make(v: T) -> Self { Self(v) } }\n",
+            "#[allow(dead_code)]\n",
+            "impl Widget<u8> { pub fn byte(&self) -> u8 { self.0 } }\n",
+            "pub fn inline_allow() { #[allow(dead_code)] let _x = 1; }\n",
+            "pub fn enclosing() {\n",
+            "    #[allow(dead_code)]\n",
+            "    let _local = 2;\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "src/renameme.rs",
+        "#[allow(dead_code)]\npub fn moved_fn() -> i32 { 7 }\n",
+    );
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\nproduct_lines = 500\nproduct_files = 10\n\n[rust.coverage.core]\nline = 95.0\n",
+    );
+    commit_all(&dir, "feat(core): seed suppressions and thresholds");
+    git(&dir, &["checkout", "-q", "-b", "feat/split"]);
+    git(&dir, &["mv", "src/renameme.rs", "src/renamed.rs"]);
+
+    write_file(&dir, "src/foo.rs", "pub fn stay() {}\n");
+    write_file(
+        &dir,
+        "src/foo/alpha.rs",
+        "#[allow(dead_code)]\npub fn alpha() {}\n",
+    );
+    write_file(
+        &dir,
+        "src/foo/beta.rs",
+        "#[allow(dead_code)]\npub fn beta() {}\n",
+    );
+    write_file(&dir, "src/other.rs", "pub fn drop_me() {}\n");
+    write_file(&dir, "scripts/plain.py", "y = 2\nx = 1 # noqa\n");
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\ndecision_points = 40\narchitecture_parts = 4\n\n[rust.coverage.core]\nline = 95.0\n",
+    );
+    assert!(
+        run_suppressions(&dir, &DiffGateOptions::default()).passed,
+        "{}",
+        run_suppressions(&dir, &DiffGateOptions::default()).format_text()
+    );
+    assert!(
+        run_ratchet_lowered(&dir, &LoweredOptions::default()).passed,
+        "{}",
+        run_ratchet_lowered(&dir, &LoweredOptions::default()).format_text()
+    );
+
+    write_file(
+        &dir,
+        "src/unrelated.rs",
+        "#[allow(dead_code)]\npub fn sneak<T>() {}\n",
+    );
+    let sneaked = run_suppressions(&dir, &DiffGateOptions::default());
+    assert!(!sneaked.passed);
+    assert!(sneaked.format_text().contains("src/unrelated.rs (sneak)"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expires_markers_accept_valid_and_reject_unborn_expired() {
+    let dir = temp_repo("expires-valid");
+    init_repo(&dir);
+    let today = SimpleDate::parse_iso("2026-05-01");
+    assert_eq!(
+        today.map(SimpleDate::to_epoch_days),
+        Some(
+            SimpleDate {
+                year: 2026,
+                month: 5,
+                day: 1
+            }
+            .to_epoch_days()
+        )
+    );
+
+    write_file(
+        &dir,
+        "src/init.rs",
+        "// TODO expires: 2026-04-01 (#9)\npub fn f() {}\n",
+    );
+    let unborn_fail = run_markers(
+        &dir,
+        &DiffGateOptions {
+            base: None,
+            staged: false,
+            today,
+        },
+    );
+    assert!(!unborn_fail.passed);
+    assert!(
+        unborn_fail
+            .format_text()
+            .contains("expired before 2026-05-01")
+    );
+
+    write_file(
+        &dir,
+        "src/init.rs",
+        concat!(
+            "// workaround expires: 2026-08-01 (#10)\n",
+            "// second baseline expires: 2026-08-15 (#11)\n",
+            "// unexpires: 2020-01-01\n",
+            "pub fn parser() -> &'static str { \"esc \\\"q\\\"\" } // ok expires: 2026-05-15 (#12)\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "scripts/helper.py",
+        "x = 1 # py expires: 2026-05-20 (#13)\n",
+    );
+    write_file(&dir, ".ratchet/skip.txt", "expires: 2020-01-01\n");
+    write_file(
+        &dir,
+        "docs/guide.md",
+        "Syntax: `expires: YYYY-MM-DD (#123)`\n",
+    );
+    commit_all(&dir, "feat(core): baseline with pre-existing marker");
+    git(&dir, &["checkout", "-q", "-b", "feat/exp"]);
+
+    let base_ok = run_markers(
+        &dir,
+        &DiffGateOptions {
+            base: Some(String::from("main")),
+            staged: false,
+            today,
+        },
+    );
+    assert!(base_ok.passed, "{}", base_ok.format_text());
+
+    write_file(
+        &dir,
+        "src/valid.rs",
+        "/* temporary shim expires: 2026-05-25 (#42) */\npub fn ok() {}\n",
+    );
+    let valid_ok = run_markers(
+        &dir,
+        &DiffGateOptions {
+            base: Some(String::from("main")),
+            staged: false,
+            today,
+        },
+    );
+    assert!(valid_ok.passed, "{}", valid_ok.format_text());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expires_markers_handle_non_git_directory() {
+    let today = SimpleDate::parse_iso("2026-05-01");
+    let nogit = temp_repo("expires-nogit");
+    write_file(&nogit, ".ratchet/ignored.txt", "expires: 2020-01-01\n");
+    write_file(
+        &nogit,
+        "src/ok.rs",
+        "// future expires: 2026-05-10 (#5)\npub fn ok() {}\n",
+    );
+    assert!(
+        run_markers(
+            &nogit,
+            &DiffGateOptions {
+                base: None,
+                staged: false,
+                today,
+            }
+        )
+        .passed
+    );
+    let _ = fs::remove_dir_all(&nogit);
+}
+
+#[test]
+fn expires_markers_reject_over_30_days_past_missing_issue_and_bad_date() {
+    let dir = temp_repo("expires-invalid");
+    init_repo(&dir);
+    let today = SimpleDate::parse_iso("2026-05-01");
+    write_file(&dir, "src/init.rs", "pub fn init() {}\n");
+    commit_all(&dir, "feat(core): baseline");
+    git(&dir, &["checkout", "-q", "-b", "feat/exp"]);
+
+    write_file(
+        &dir,
+        "src/bad.rs",
+        concat!(
+            "// shim expires: 2026-06-15 (#43)\n",
+            "// shim expires: 2026-04-30 (#44)\n",
+            "// shim expires: 2026-05-10\n",
+            "// shim expires: 2026-05-10 (#0)\n",
+            "// shim expires: tomorrow (#45)\n",
+        ),
+    );
+    write_file(
+        &dir,
+        "config.toml",
+        "note = \"waiver expires: 2026-05-12 (#abc)\"\n",
+    );
+    git(&dir, &["add", "src/bad.rs", "config.toml"]);
+
+    for staged in [false, true] {
+        let res = run_markers(
+            &dir,
+            &DiffGateOptions {
+                base: Some(String::from("main")),
+                staged,
+                today,
+            },
+        );
+        assert!(!res.passed);
+        let txt = res.format_text();
+        assert!(
+            txt.contains("exceeds 30-day limit from 2026-05-01"),
+            "{txt}"
+        );
+        assert!(txt.contains("expired before 2026-05-01"), "{txt}");
+        assert!(
+            txt.contains("lacks required `(#<issue>)` reference"),
+            "{txt}"
+        );
+        assert!(txt.contains("invalid `expires:` date"), "{txt}");
+    }
+
+    write_file(
+        &dir,
+        "src/bad.rs",
+        "// future shim expires: 2099-12-31 (#88)\n",
+    );
+    write_file(&dir, "config.toml", "clean = true\n");
+    commit_all(&dir, "chore: add far-future expires");
+    let committed_over_30 = run_markers(
+        &dir,
+        &DiffGateOptions {
+            base: Some(String::from("main")),
+            staged: false,
+            today: None,
+        },
+    );
+    assert!(!committed_over_30.passed);
+    assert!(
+        committed_over_30
+            .format_text()
+            .contains("exceeds 30-day limit")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decision_points_exclude_rust_try_operator_and_count_ternary_and_coalesce() {
+    use super::guard_diff::{ChangeSizeOptions, count_decision_points, run_change_size};
+
+    assert_eq!(count_decision_points("let x = foo()?;"), 0);
+    assert_eq!(count_decision_points("let x = foo()? + bar::baz();"), 0);
+    assert_eq!(count_decision_points("let x = cond ? a::b : c::d;"), 1);
+    assert_eq!(
+        count_decision_points("let x: Result<i32, E> = a?.b()?.c()?;"),
+        0
+    );
+    assert_eq!(
+        count_decision_points("Foo { a: bar()?, b: std::path::Path::new(s) }"),
+        0
+    );
+    assert_eq!(count_decision_points("let x = a ?? b;"), 1);
+    assert_eq!(count_decision_points("let x = cond ? left : right;"), 1);
+    assert_eq!(
+        count_decision_points("if a && b || c { match x? { _ => 1 } }"),
+        4
+    );
+
+    let dir = temp_repo("change-size-tabs-else");
+    init_repo(&dir);
+    write_file(&dir, "src/lib.rs", "pub fn f(x: i32) -> i32 {\n\tx\n}\n");
+    commit_all(&dir, "feat(core): seed");
+    git(&dir, &["checkout", "-q", "-b", "feat/tabs"]);
+    write_file(
+        &dir,
+        "src/lib.rs",
+        "pub fn f(x: i32) -> i32 {\n\t\tif x > 0 {\n\t\t\tx\n\t\t} else {\n\t\t\t0\n\t\t}\n}\n",
+    );
+    let out = run_change_size(&dir, &ChangeSizeOptions::default());
+    assert!(out.passed, "{}", out.format_text());
     let _ = fs::remove_dir_all(&dir);
 }

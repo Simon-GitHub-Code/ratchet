@@ -3,6 +3,10 @@ use std::fs;
 use std::path::Path;
 
 use super::common::{GateOutcome, THRESHOLDS_PATH, base_commit, git_raw, git_show, read_text_file};
+use super::ops::{
+    FileLineage, MultisetDebtItem, MultisetDebtKey, detect_file_lineage,
+    evaluate_multiset_ratchet_diff,
+};
 use crate::toml::{TomlValue, parse_toml};
 
 const CEILINGS_PREFIX: &str = "ceilings.";
@@ -10,6 +14,21 @@ const ADRS_DIR: &str = "docs/adr";
 const MOVED_KEYS: [(&str, &str); 2] = [
     ("ceilings.change.files", "ceilings.change.product_files"),
     ("ceilings.change.lines", "ceilings.change.product_lines"),
+];
+const RETIRED_RAW_CHANGE_KEYS: [&str; 7] = [
+    "ceilings.change.files",
+    "ceilings.change.lines",
+    "ceilings.change.product_files",
+    "ceilings.change.product_files_hard",
+    "ceilings.change.product_lines",
+    "ceilings.change.product_lines_hard",
+    "ceilings.change.test_lines",
+];
+const COMPLEXITY_CHANGE_KEYS: [&str; 4] = [
+    "ceilings.change.decision_points",
+    "ceilings.change.cognitive_delta",
+    "ceilings.change.halstead_bugs_delta",
+    "ceilings.change.architecture_parts",
 ];
 
 pub struct LoweredOptions {
@@ -107,14 +126,92 @@ struct Loosening {
     message: String,
 }
 
+fn evaluate_numeric_loosenings(
+    canonical_file: &str,
+    after_file: &str,
+    pairs: &[(String, f64, f64)],
+    lineage: &FileLineage,
+) -> Vec<Loosening> {
+    let mut before_items = Vec::with_capacity(pairs.len());
+    let mut after_items = Vec::with_capacity(pairs.len());
+    let mut raw_by_key: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    for (key, old_num, new_num) in pairs {
+        raw_by_key.insert(key.clone(), (*old_num, *new_num));
+        let (rule, b_mag, a_mag) = if key.starts_with(CEILINGS_PREFIX) {
+            let shift = (-old_num).max(-new_num).max(0.0) + 1.0;
+            ("ceiling", old_num + shift, new_num + shift)
+        } else {
+            let anchor = old_num.max(*new_num).max(0.0) + 1.0;
+            ("floor", anchor - old_num, anchor - new_num)
+        };
+        before_items.push(MultisetDebtItem {
+            key: MultisetDebtKey {
+                rule: String::from(rule),
+                canonical_file: String::from(canonical_file),
+                symbol_or_def: key.clone(),
+            },
+            magnitude: b_mag,
+        });
+        after_items.push(MultisetDebtItem {
+            key: MultisetDebtKey {
+                rule: String::from(rule),
+                canonical_file: String::from(after_file),
+                symbol_or_def: key.clone(),
+            },
+            magnitude: a_mag,
+        });
+    }
+    let mut found = Vec::new();
+    for v in evaluate_multiset_ratchet_diff(&before_items, &after_items, lineage) {
+        let (o, n) = raw_by_key
+            .get(&v.key.symbol_or_def)
+            .copied()
+            .unwrap_or((v.before, v.after));
+        let old = MetricValue::Num(o);
+        let new = MetricValue::Num(n);
+        let message = if v.key.rule == "ceiling" {
+            format!(
+                "{}: ceiling raised from {} to {}",
+                v.key.symbol_or_def,
+                old.show(),
+                new.show()
+            )
+        } else {
+            format!(
+                "{}: lowered from {} to {}",
+                v.key.symbol_or_def,
+                old.show(),
+                new.show()
+            )
+        };
+        found.push(Loosening {
+            key: v.key.symbol_or_def,
+            old,
+            new: Some(new),
+            message,
+        });
+    }
+    found
+}
+
 fn find_loosenings(
+    canonical_file: &str,
+    after_file: &str,
     before: &BTreeMap<String, MetricValue>,
     after: &BTreeMap<String, MetricValue>,
+    lineage: &FileLineage,
 ) -> Vec<Loosening> {
     let aligned = apply_renames(before, after);
+    let has_complexity_ceilings = COMPLEXITY_CHANGE_KEYS
+        .iter()
+        .any(|k| after.contains_key(*k));
     let mut found = Vec::new();
+    let mut numeric_pairs = Vec::new();
     for (key, &old) in &aligned {
         let Some(&new) = after.get(key) else {
+            if has_complexity_ceilings && RETIRED_RAW_CHANGE_KEYS.contains(&key.as_str()) {
+                continue;
+            }
             found.push(Loosening {
                 key: key.clone(),
                 old,
@@ -149,29 +246,18 @@ fn find_loosenings(
                 });
             }
             (MetricValue::Num(o), MetricValue::Num(n)) => {
-                if key.starts_with(CEILINGS_PREFIX) && n > o {
-                    found.push(Loosening {
-                        key: key.clone(),
-                        old,
-                        new: Some(new),
-                        message: format!(
-                            "{key}: ceiling raised from {} to {}",
-                            old.show(),
-                            new.show()
-                        ),
-                    });
-                } else if !key.starts_with(CEILINGS_PREFIX) && n < o {
-                    found.push(Loosening {
-                        key: key.clone(),
-                        old,
-                        new: Some(new),
-                        message: format!("{key}: lowered from {} to {}", old.show(), new.show()),
-                    });
-                }
+                numeric_pairs.push((key.clone(), o, n));
             }
             (MetricValue::Bool(_), MetricValue::Bool(_)) => {}
         }
     }
+    found.extend(evaluate_numeric_loosenings(
+        canonical_file,
+        after_file,
+        &numeric_pairs,
+        lineage,
+    ));
+    found.sort_by(|a, b| a.key.cmp(&b.key));
     found
 }
 
@@ -285,7 +371,9 @@ pub fn run_ratchet_lowered(root: &Path, options: &LoweredOptions) -> GateOutcome
             )),
         };
     };
-    let Some(previous_text) = git_show(root, &base, &options.file) else {
+    let lineage = detect_file_lineage(root, &base, false);
+    let base_file = lineage.canonicalize(&options.file).to_owned();
+    let Some(previous_text) = git_show(root, &base, &base_file) else {
         let short: String = base.chars().take(12).collect();
         return GateOutcome {
             gate: String::from("ratchet-lowered"),
@@ -323,14 +411,14 @@ pub fn run_ratchet_lowered(root: &Path, options: &LoweredOptions) -> GateOutcome
         .cloned()
         .collect();
     if !absent.is_empty() {
-        for (k, v) in forgotten_keys(root, &base, &options.file, &absent) {
+        for (k, v) in forgotten_keys(root, &base, &base_file, &absent) {
             before.entry(k).or_insert(v);
         }
     }
     let relaxations = adr_relaxations(root, &base);
     let mut notes = Vec::new();
     let mut problems = Vec::new();
-    for item in find_loosenings(&before, &after) {
+    for item in find_loosenings(&base_file, &options.file, &before, &after, &lineage) {
         let new_named = item
             .new
             .map_or_else(|| String::from("removed"), MetricValue::show);

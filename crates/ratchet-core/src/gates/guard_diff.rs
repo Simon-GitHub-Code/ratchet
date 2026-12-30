@@ -357,23 +357,69 @@ const RECORD_GLOBS: [&str; 6] = [
 ];
 
 const ADOPTION_PREFIX: &str = "chore(method): adopt";
+const HALSTEAD_BUGS_DIVISOR: f64 = 3000.0;
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeSizeOptions {
     pub base: Option<String>,
     pub enforce_pre_deployed: bool,
     pub strict: bool,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SetCeilingsOptions {
     pub decision_points: Option<usize>,
+    pub cognitive_delta: Option<usize>,
+    pub halstead_bugs_delta: Option<f64>,
     pub architecture_parts: Option<usize>,
-    pub product_files: Option<usize>,
-    pub product_files_hard: Option<usize>,
-    pub product_lines: Option<usize>,
-    pub product_lines_hard: Option<usize>,
-    pub test_lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChangeSizeReport {
+    pub decision_points_added: usize,
+    pub decision_points_removed: usize,
+    pub cognitive_added: usize,
+    pub cognitive_removed: usize,
+    pub halstead_bugs_added: f64,
+    pub halstead_bugs_removed: f64,
+    pub parts_touched: usize,
+    pub product_files: usize,
+    pub product_lines_added: usize,
+    pub product_lines_deleted: usize,
+}
+
+impl ChangeSizeReport {
+    #[must_use]
+    pub fn net_product_lines(&self) -> isize {
+        isize::try_from(self.product_lines_added).unwrap_or(isize::MAX)
+            - isize::try_from(self.product_lines_deleted).unwrap_or(isize::MAX)
+    }
+
+    #[must_use]
+    pub fn decision_points_delta(&self) -> isize {
+        isize::try_from(self.decision_points_added).unwrap_or(isize::MAX)
+            - isize::try_from(self.decision_points_removed).unwrap_or(isize::MAX)
+    }
+
+    #[must_use]
+    pub fn cognitive_delta(&self) -> isize {
+        isize::try_from(self.cognitive_added).unwrap_or(isize::MAX)
+            - isize::try_from(self.cognitive_removed).unwrap_or(isize::MAX)
+    }
+
+    #[must_use]
+    pub fn halstead_bugs_delta(&self) -> f64 {
+        self.halstead_bugs_added - self.halstead_bugs_removed
+    }
+
+    #[must_use]
+    pub fn is_net_negative_refactor(&self) -> bool {
+        self.product_files > 0
+            && self.net_product_lines() <= 0
+            && self.decision_points_delta() <= 0
+            && self.cognitive_delta() <= 0
+            && self.halstead_bugs_delta() <= 1e-9
+    }
 }
 
 fn replace_ceilings_change_section(text: &str, body: &str) -> String {
@@ -412,48 +458,52 @@ fn replace_ceilings_change_section(text: &str, body: &str) -> String {
     }
 }
 
-/// Record `[ceilings.change]` values into `quality/thresholds.toml`.
+/// Record `[ceilings.change]` complexity and breadth ceilings into `quality/thresholds.toml`.
 ///
 /// # Errors
-/// Returns a usage error string if no ceiling is provided or hard ceilings are below autonomous
-/// ceilings, or an I/O error if writing `quality/thresholds.toml` fails.
-pub fn run_change_size_set(root: &Path, opts: &SetCeilingsOptions) -> Result<GateOutcome, String> {
+/// Returns a usage error string if no ceiling is provided or `halstead_bugs_delta` is negative,
+/// or an I/O error if writing `quality/thresholds.toml` fails.
+pub fn set_change_ceilings(root: &Path, opts: &SetCeilingsOptions) -> Result<GateOutcome, String> {
     if opts.decision_points.is_none()
+        && opts.cognitive_delta.is_none()
+        && opts.halstead_bugs_delta.is_none()
         && opts.architecture_parts.is_none()
-        && opts.product_files.is_none()
-        && opts.product_lines.is_none()
-        && opts.test_lines.is_none()
     {
         return Err(String::from(
             "--set needs at least one ceiling (e.g. --decision-points N --architecture-parts N)",
         ));
     }
-    let files_bad = opts
-        .product_files_hard
-        .is_some_and(|hard| opts.product_files.is_none_or(|soft| hard < soft));
-    let lines_bad = opts
-        .product_lines_hard
-        .is_some_and(|hard| opts.product_lines.is_none_or(|soft| hard < soft));
-    if files_bad || lines_bad {
+    if opts
+        .halstead_bugs_delta
+        .is_some_and(|v| !v.is_finite() || v < 0.0)
+    {
         return Err(String::from(
-            "hard ceilings cannot be below autonomous ceilings",
+            "halstead_bugs_delta must be a non-negative finite number",
         ));
     }
 
-    let pairs = [
-        ("decision_points", opts.decision_points),
-        ("architecture_parts", opts.architecture_parts),
-        ("product_files", opts.product_files),
-        ("product_files_hard", opts.product_files_hard),
-        ("product_lines", opts.product_lines),
-        ("product_lines_hard", opts.product_lines_hard),
-        ("test_lines", opts.test_lines),
-    ];
     let mut rows = vec![String::from("[ceilings.change]")];
-    for (key, value) in pairs {
-        if let Some(v) = value {
-            rows.push(format!("{key} = {v}"));
-        }
+    let mut items = Vec::new();
+    if let Some(v) = opts.decision_points {
+        rows.push(format!("decision_points = {v}"));
+        items.push(format!("{v} decision points"));
+    }
+    if let Some(v) = opts.cognitive_delta {
+        rows.push(format!("cognitive_delta = {v}"));
+        items.push(format!("{v} cognitive delta"));
+    }
+    if let Some(v) = opts.halstead_bugs_delta {
+        let formatted = if v.fract() == 0.0 {
+            format!("{v:.1}")
+        } else {
+            format!("{v}")
+        };
+        rows.push(format!("halstead_bugs_delta = {formatted}"));
+        items.push(format!("{formatted} halstead bugs delta"));
+    }
+    if let Some(v) = opts.architecture_parts {
+        rows.push(format!("architecture_parts = {v}"));
+        items.push(format!("{v} architecture parts"));
     }
     let mut body = rows.join("\n");
     body.push('\n');
@@ -466,28 +516,6 @@ pub fn run_change_size_set(root: &Path, opts: &SetCeilingsOptions) -> Result<Gat
     let updated = replace_ceilings_change_section(&current, &body);
     fs::write(&path, updated).map_err(|e| format!("failed to write {THRESHOLDS_PATH}: {e}"))?;
 
-    let mut items = Vec::new();
-    if let Some(v) = opts.decision_points {
-        items.push(format!("{v} decision points"));
-    }
-    if let Some(v) = opts.architecture_parts {
-        items.push(format!("{v} architecture parts"));
-    }
-    if let Some(v) = opts.product_files {
-        let hard_note = opts
-            .product_files_hard
-            .map_or_else(String::new, |h| format!(" (hard {h})"));
-        items.push(format!("{v} product files{hard_note}"));
-    }
-    if let Some(v) = opts.product_lines {
-        let hard_note = opts
-            .product_lines_hard
-            .map_or_else(String::new, |h| format!(" (hard {h})"));
-        items.push(format!("{v} product lines{hard_note}"));
-    }
-    if let Some(v) = opts.test_lines {
-        items.push(format!("{v} test lines"));
-    }
     Ok(GateOutcome {
         gate: String::from("change-size"),
         passed: true,
@@ -499,58 +527,37 @@ pub fn run_change_size_set(root: &Path, opts: &SetCeilingsOptions) -> Result<Gat
     })
 }
 
+/// Alias for [`set_change_ceilings`].
+///
+/// # Errors
+/// Propagates validation and I/O errors from [`set_change_ceilings`].
+pub fn run_change_size_set(root: &Path, opts: &SetCeilingsOptions) -> Result<GateOutcome, String> {
+    set_change_ceilings(root, opts)
+}
+
 #[derive(Default)]
 struct ChangeCeilings {
-    product_files: Option<usize>,
-    product_lines: Option<usize>,
-    test_lines: Option<usize>,
-    product_files_hard: Option<usize>,
-    product_lines_hard: Option<usize>,
     decision_points: Option<usize>,
+    cognitive_delta: Option<usize>,
+    halstead_bugs_delta: Option<f64>,
     architecture_parts: Option<usize>,
 }
 
 impl ChangeCeilings {
     const fn recorded(&self) -> bool {
-        self.product_files.is_some()
-            || self.product_lines.is_some()
-            || self.test_lines.is_some()
-            || self.product_files_hard.is_some()
-            || self.product_lines_hard.is_some()
-            || self.decision_points.is_some()
+        self.decision_points.is_some()
+            || self.cognitive_delta.is_some()
+            || self.halstead_bugs_delta.is_some()
             || self.architecture_parts.is_some()
-    }
-}
-
-#[derive(Default)]
-struct ChangeSizeMetrics {
-    product_files: usize,
-    product_lines: usize,
-    product_deleted: usize,
-    test_lines: usize,
-    decision_points_added: usize,
-    decision_points_removed: usize,
-    parts_touched: usize,
-}
-
-impl ChangeSizeMetrics {
-    fn net_product_lines(&self) -> isize {
-        isize::try_from(self.product_lines).unwrap_or(isize::MAX)
-            - isize::try_from(self.product_deleted).unwrap_or(isize::MAX)
-    }
-
-    fn decision_points_delta(&self) -> isize {
-        isize::try_from(self.decision_points_added).unwrap_or(isize::MAX)
-            - isize::try_from(self.decision_points_removed).unwrap_or(isize::MAX)
-    }
-
-    fn is_net_negative_refactor(&self) -> bool {
-        self.product_files > 0 && self.net_product_lines() <= 0 && self.decision_points_delta() <= 0
     }
 }
 
 fn parse_non_neg_usize(val: &TomlValue) -> Option<usize> {
     val.as_i64().and_then(|n| usize::try_from(n).ok())
+}
+
+fn parse_non_neg_f64(val: &TomlValue) -> Option<f64> {
+    val.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
 }
 
 fn load_change_ceilings(root: &Path) -> (ChangeCeilings, Vec<String>) {
@@ -573,7 +580,12 @@ fn load_change_ceilings(root: &Path) -> (ChangeCeilings, Vec<String>) {
         if let Some(change) = ceilings.get("change").and_then(TomlValue::as_table) {
             table.clone_from(change);
         }
-        for key in ["decision_points", "architecture_parts"] {
+        for key in [
+            "decision_points",
+            "cognitive_delta",
+            "halstead_bugs_delta",
+            "architecture_parts",
+        ] {
             if !table.contains_key(key)
                 && let Some(val) = ceilings.get(key)
             {
@@ -581,18 +593,7 @@ fn load_change_ceilings(root: &Path) -> (ChangeCeilings, Vec<String>) {
             }
         }
     }
-    let all_keys = [
-        "product_files",
-        "product_lines",
-        "test_lines",
-        "product_files_hard",
-        "product_lines_hard",
-        "decision_points",
-        "architecture_parts",
-        "files",
-        "lines",
-    ];
-    for key in all_keys {
+    for key in ["decision_points", "cognitive_delta", "architecture_parts"] {
         if let Some(val) = table.get(key)
             && parse_non_neg_usize(val).is_none()
         {
@@ -601,35 +602,21 @@ fn load_change_ceilings(root: &Path) -> (ChangeCeilings, Vec<String>) {
             ));
         }
     }
-    let get_key = |primary: &str, legacy: Option<&str>| -> Option<usize> {
-        table
-            .get(primary)
-            .or_else(|| legacy.and_then(|l| table.get(l)))
-            .and_then(parse_non_neg_usize)
-    };
+    if let Some(val) = table.get("halstead_bugs_delta")
+        && parse_non_neg_f64(val).is_none()
+    {
+        problems.push(String::from(
+            "ceilings.change.halstead_bugs_delta: is not a non-negative number",
+        ));
+    }
     let ceilings = ChangeCeilings {
-        product_files: get_key("product_files", Some("files")),
-        product_lines: get_key("product_lines", Some("lines")),
-        test_lines: get_key("test_lines", None),
-        product_files_hard: get_key("product_files_hard", None),
-        product_lines_hard: get_key("product_lines_hard", None),
-        decision_points: get_key("decision_points", None),
-        architecture_parts: get_key("architecture_parts", None),
+        decision_points: table.get("decision_points").and_then(parse_non_neg_usize),
+        cognitive_delta: table.get("cognitive_delta").and_then(parse_non_neg_usize),
+        halstead_bugs_delta: table.get("halstead_bugs_delta").and_then(parse_non_neg_f64),
+        architecture_parts: table
+            .get("architecture_parts")
+            .and_then(parse_non_neg_usize),
     };
-    if let (Some(soft), Some(hard)) = (ceilings.product_files, ceilings.product_files_hard)
-        && hard < soft
-    {
-        problems.push(format!(
-            "ceilings.change.product_files_hard: {hard} is below ceilings.change.product_files ({soft})"
-        ));
-    }
-    if let (Some(soft), Some(hard)) = (ceilings.product_lines, ceilings.product_lines_hard)
-        && hard < soft
-    {
-        problems.push(format!(
-            "ceilings.change.product_lines_hard: {hard} is below ceilings.change.product_lines ({soft})"
-        ));
-    }
     (ceilings, problems)
 }
 
@@ -671,7 +658,36 @@ fn strip_strings_and_comments(line: &str) -> String {
     out
 }
 
-fn count_decision_points(line: &str) -> usize {
+fn has_single_colon_after(bytes: &[u8], start: usize) -> bool {
+    let mut idx = start;
+    while idx < bytes.len() {
+        if bytes[idx] == b':' {
+            let prev_colon = idx > 0 && bytes[idx - 1] == b':';
+            let next_colon = bytes.get(idx + 1) == Some(&b':');
+            if !prev_colon && !next_colon {
+                return true;
+            }
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    false
+}
+
+fn is_ternary_question(bytes: &[u8], q_idx: usize) -> bool {
+    let next = bytes.get(q_idx + 1).copied();
+    if matches!(
+        next,
+        None | Some(b';' | b',' | b')' | b'}' | b']' | b'.' | b'?')
+    ) {
+        return false;
+    }
+    has_single_colon_after(bytes, q_idx + 1)
+}
+
+#[must_use]
+pub fn count_decision_points(line: &str) -> usize {
     let cleaned = strip_strings_and_comments(line);
     let bytes = cleaned.as_bytes();
     let mut count = 0;
@@ -683,12 +699,15 @@ fn count_decision_points(line: &str) -> usize {
             count += 1;
             i += 2;
         } else if bytes[i] == b'?' {
-            count += 1;
-            i += if bytes.get(i + 1) == Some(&b'?') {
-                2
+            if bytes.get(i + 1) == Some(&b'?') {
+                count += 1;
+                i += 2;
             } else {
-                1
-            };
+                if is_ternary_question(bytes, i) {
+                    count += 1;
+                }
+                i += 1;
+            }
         } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -706,6 +725,249 @@ fn count_decision_points(line: &str) -> usize {
         }
     }
     count
+}
+
+fn leading_indent_nesting(line: &str) -> usize {
+    let mut spaces = 0usize;
+    let mut tabs = 0usize;
+    for b in line.bytes() {
+        if b == b' ' {
+            spaces += 1;
+        } else if b == b'\t' {
+            tabs += 1;
+        } else {
+            break;
+        }
+    }
+    (tabs + spaces / 4).saturating_sub(1)
+}
+
+fn measure_cognitive_on_lines(lines: &[&str]) -> usize {
+    let mut total = 0usize;
+    let mut brace_stack: Vec<bool> = Vec::new();
+    let base_nesting = lines
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .map_or(0, |l| leading_indent_nesting(l));
+    for raw in lines {
+        let cleaned = strip_strings_and_comments(raw);
+        if cleaned.trim().is_empty() {
+            continue;
+        }
+        let bytes = cleaned.as_bytes();
+        let mut active_control = base_nesting + brace_stack.iter().filter(|&&c| c).count();
+        let mut pending_control_brace = false;
+        let mut last_bool_op: Option<u8> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'&') {
+                if last_bool_op != Some(b'&') {
+                    total += 1;
+                    last_bool_op = Some(b'&');
+                }
+                i += 2;
+            } else if bytes[i] == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                if last_bool_op != Some(b'|') {
+                    total += 1;
+                    last_bool_op = Some(b'|');
+                }
+                i += 2;
+            } else if bytes[i] == b'?' {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    total += 1;
+                    i += 2;
+                } else {
+                    if is_ternary_question(bytes, i) {
+                        total += 1 + active_control;
+                    }
+                    i += 1;
+                }
+            } else if bytes[i] == b'{' {
+                brace_stack.push(pending_control_brace);
+                pending_control_brace = false;
+                active_control = base_nesting + brace_stack.iter().filter(|&&c| c).count();
+                last_bool_op = None;
+                i += 1;
+            } else if bytes[i] == b'}' {
+                let _ = brace_stack.pop();
+                active_control = base_nesting + brace_stack.iter().filter(|&&c| c).count();
+                last_bool_op = None;
+                i += 1;
+            } else if bytes[i] == b';' {
+                last_bool_op = None;
+                i += 1;
+            } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &cleaned[start..i];
+                if matches!(
+                    word,
+                    "if" | "for" | "while" | "loop" | "match" | "catch" | "except"
+                ) {
+                    let eff_depth = if brace_stack.is_empty() {
+                        leading_indent_nesting(raw)
+                    } else {
+                        active_control
+                    };
+                    total += 1 + eff_depth;
+                    pending_control_brace = true;
+                } else if matches!(word, "else" | "elif") {
+                    total += 1;
+                    pending_control_brace = true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    total
+}
+
+fn is_halstead_keyword_operator(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "else"
+            | "elif"
+            | "match"
+            | "case"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "let"
+            | "mut"
+            | "const"
+            | "fn"
+            | "def"
+            | "function"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "use"
+            | "import"
+            | "from"
+            | "try"
+            | "catch"
+            | "except"
+            | "await"
+            | "async"
+            | "in"
+            | "as"
+    )
+}
+
+fn collect_halstead_tokens_on_line(
+    line: &str,
+    operators: &mut BTreeSet<String>,
+    operands: &mut BTreeSet<String>,
+    n1_total: &mut usize,
+    n2_total: &mut usize,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || matches!(b, b')' | b']' | b'}') {
+            i += 1;
+        } else if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            break;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let end = i.min(bytes.len());
+            operands.insert(line[start..end].to_owned());
+            *n2_total += 1;
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if is_halstead_keyword_operator(word) {
+                operators.insert(word.to_owned());
+                *n1_total += 1;
+            } else {
+                operands.insert(word.to_owned());
+                *n2_total += 1;
+            }
+        } else if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            operands.insert(line[start..i].to_owned());
+            *n2_total += 1;
+        } else {
+            let two = bytes.get(i + 1).copied();
+            let op_len = if let Some(next) = two
+                && matches!(
+                    (b, next),
+                    (b'&', b'&')
+                        | (b'|', b'|')
+                        | (b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/', b'=')
+                        | (b'=' | b'-' | b'>', b'>')
+                        | (b':', b':')
+                        | (b'?', b'?')
+                        | (b'<', b'<')
+                ) {
+                2
+            } else {
+                line[i..].chars().next().map_or(1, char::len_utf8)
+            };
+            operators.insert(line[i..i + op_len].to_owned());
+            *n1_total += 1;
+            i += op_len;
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn measure_halstead_bugs_on_lines(lines: &[&str]) -> f64 {
+    let mut operators = BTreeSet::new();
+    let mut operands = BTreeSet::new();
+    let mut n1_total = 0usize;
+    let mut n2_total = 0usize;
+    for line in lines {
+        collect_halstead_tokens_on_line(
+            line,
+            &mut operators,
+            &mut operands,
+            &mut n1_total,
+            &mut n2_total,
+        );
+    }
+    let vocab = operators.len() + operands.len();
+    let length = n1_total + n2_total;
+    if vocab <= 1 || length == 0 {
+        return 0.0;
+    }
+    let volume = (length as f64) * (vocab as f64).log2();
+    volume / HALSTEAD_BUGS_DIVISOR
 }
 
 fn parse_binding_test_and_generated(binding: &str) -> (Vec<String>, Vec<String>) {
@@ -781,14 +1043,105 @@ fn is_skipped_path(path: &str, generated: &[String]) -> bool {
     matches_any(path, &records) || matches_any(path, generated)
 }
 
-fn measure_change_size(root: &Path, base: &str, binding: Option<&str>) -> ChangeSizeMetrics {
+fn accumulate_block_metrics(
+    lines: &[String],
+    dp_out: &mut usize,
+    cog_out: &mut usize,
+    halstead_out: &mut f64,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    *dp_out += refs.iter().map(|l| count_decision_points(l)).sum::<usize>();
+    *cog_out += measure_cognitive_on_lines(&refs);
+    *halstead_out += measure_halstead_bugs_on_lines(&refs);
+}
+
+fn accumulate_tracked_diff_metrics(
+    root: &Path,
+    base: &str,
+    tracked_product: &BTreeSet<String>,
+    report: &mut ChangeSizeReport,
+) {
+    if tracked_product.is_empty() {
+        return;
+    }
+    let diff = git_raw(
+        root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "-U0",
+            "--find-renames",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base,
+        ],
+    )
+    .unwrap_or_default();
+    let mut old_path: Option<String> = None;
+    let mut new_path: Option<String> = None;
+    let mut active = false;
+    let mut file_added: Vec<String> = Vec::new();
+    let mut file_removed: Vec<String> = Vec::new();
+
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            accumulate_block_metrics(
+                &file_added,
+                &mut report.decision_points_added,
+                &mut report.cognitive_added,
+                &mut report.halstead_bugs_added,
+            );
+            accumulate_block_metrics(
+                &file_removed,
+                &mut report.decision_points_removed,
+                &mut report.cognitive_removed,
+                &mut report.halstead_bugs_removed,
+            );
+            file_added.clear();
+            file_removed.clear();
+            old_path = None;
+            new_path = None;
+            active = false;
+        } else if line.starts_with("@@ ") {
+            let target = new_path.as_deref().or(old_path.as_deref());
+            active = target.is_some_and(|t| tracked_product.contains(t));
+        } else if active && let Some(text) = line.strip_prefix('+') {
+            file_added.push(text.to_owned());
+        } else if active && let Some(text) = line.strip_prefix('-') {
+            file_removed.push(text.to_owned());
+        } else if !active && let Some(rest) = line.strip_prefix("--- a/") {
+            old_path = Some(rest.to_owned());
+        } else if !active && let Some(rest) = line.strip_prefix("+++ b/") {
+            new_path = Some(rest.to_owned());
+        }
+    }
+    accumulate_block_metrics(
+        &file_added,
+        &mut report.decision_points_added,
+        &mut report.cognitive_added,
+        &mut report.halstead_bugs_added,
+    );
+    accumulate_block_metrics(
+        &file_removed,
+        &mut report.decision_points_removed,
+        &mut report.cognitive_removed,
+        &mut report.halstead_bugs_removed,
+    );
+}
+
+fn measure_change_size(root: &Path, base: &str, binding: Option<&str>) -> ChangeSizeReport {
     let (test_globs, generated_globs) = binding
         .map(parse_binding_test_and_generated)
         .unwrap_or_default();
     let numstat =
         git_raw(root, &["diff", "--numstat", "--find-renames", "-z", base]).unwrap_or_default();
-    let mut fields = numstat.split('\0').peekable();
-    let mut metrics = ChangeSizeMetrics::default();
+    let mut fields = numstat.split('\0');
+    let mut report = ChangeSizeReport::default();
     let mut tracked_product = BTreeSet::new();
     let mut all_product = BTreeSet::new();
 
@@ -812,17 +1165,14 @@ fn measure_change_size(root: &Path, base: &str, binding: Option<&str>) -> Change
         {
             continue;
         }
-        let added = added_s.parse::<usize>().unwrap_or(0);
-        let deleted = deleted_s.parse::<usize>().unwrap_or(0);
         if matches_any(path, &test_globs) {
-            metrics.test_lines += added;
-        } else {
-            metrics.product_files += 1;
-            metrics.product_lines += added;
-            metrics.product_deleted += deleted;
-            tracked_product.insert(path.to_owned());
-            all_product.insert(path.to_owned());
+            continue;
         }
+        report.product_files += 1;
+        report.product_lines_added += added_s.parse::<usize>().unwrap_or(0);
+        report.product_lines_deleted += deleted_s.parse::<usize>().unwrap_or(0);
+        tracked_product.insert(path.to_owned());
+        all_product.insert(path.to_owned());
     }
 
     let untracked = git_raw(
@@ -838,114 +1188,74 @@ fn measure_change_size(root: &Path, base: &str, binding: Option<&str>) -> Change
     )
     .unwrap_or_default();
     for path in split_nul(&untracked) {
-        if is_skipped_path(&path, &generated_globs) {
+        if is_skipped_path(&path, &generated_globs) || matches_any(&path, &test_globs) {
             continue;
         }
         let lines: Vec<String> = read_text_file(&root.join(&path))
             .map(|t| t.lines().map(String::from).collect())
             .unwrap_or_default();
-        if matches_any(&path, &test_globs) {
-            metrics.test_lines += lines.len();
-        } else {
-            metrics.product_files += 1;
-            metrics.product_lines += lines.len();
-            metrics.decision_points_added += lines
-                .iter()
-                .map(|l| count_decision_points(l))
-                .sum::<usize>();
-            all_product.insert(path);
-        }
+        report.product_files += 1;
+        report.product_lines_added += lines.len();
+        accumulate_block_metrics(
+            &lines,
+            &mut report.decision_points_added,
+            &mut report.cognitive_added,
+            &mut report.halstead_bugs_added,
+        );
+        all_product.insert(path);
     }
 
-    let (diff_added, diff_removed) = diff_decision_points(root, base, &tracked_product);
-    metrics.decision_points_added += diff_added;
-    metrics.decision_points_removed += diff_removed;
+    accumulate_tracked_diff_metrics(root, base, &tracked_product, &mut report);
 
     let parts = parse_architecture_parts(root, binding);
-    metrics.parts_touched = parts
+    report.parts_touched = parts
         .iter()
         .filter(|globs| all_product.iter().any(|p| matches_any(p, globs)))
         .count();
 
-    metrics
+    report
 }
 
-fn diff_decision_points(
-    root: &Path,
-    base: &str,
-    tracked_product: &BTreeSet<String>,
-) -> (usize, usize) {
-    if tracked_product.is_empty() {
-        return (0, 0);
-    }
-    let diff = git_raw(
-        root,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "-U0",
-            "--find-renames",
-            "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            base,
-        ],
-    )
-    .unwrap_or_default();
-    let mut added = 0;
-    let mut removed = 0;
-    let mut old_path: Option<String> = None;
-    let mut new_path: Option<String> = None;
-    let mut active = false;
-    for line in diff.lines() {
-        if line.starts_with("diff --git ") {
-            old_path = None;
-            new_path = None;
-            active = false;
-        } else if line.starts_with("@@ ") {
-            let target = new_path.as_deref().or(old_path.as_deref());
-            active = target.is_some_and(|t| tracked_product.contains(t));
-        } else if active && let Some(text) = line.strip_prefix('+') {
-            added += count_decision_points(text);
-        } else if active && let Some(text) = line.strip_prefix('-') {
-            removed += count_decision_points(text);
-        } else if !active && let Some(rest) = line.strip_prefix("--- a/") {
-            old_path = Some(rest.to_owned());
-        } else if !active && let Some(rest) = line.strip_prefix("+++ b/") {
-            new_path = Some(rest.to_owned());
-        }
-    }
-    (added, removed)
-}
-
-fn describe_size(size: &ChangeSizeMetrics, limits: &ChangeCeilings) -> String {
+fn describe_size(size: &ChangeSizeReport, limits: &ChangeCeilings) -> String {
     let dp_cap = limits
         .decision_points
         .map_or_else(|| String::from("no ceiling"), |c| format!("ceiling {c}"));
+    let cog_cap = limits
+        .cognitive_delta
+        .map_or_else(|| String::from("no ceiling"), |c| format!("ceiling {c}"));
+    let hb_cap = limits
+        .halstead_bugs_delta
+        .map_or_else(|| String::from("no ceiling"), |c| format!("ceiling {c:.3}"));
     let parts_cap = limits
         .architecture_parts
         .map_or_else(|| String::from("no ceiling"), |c| format!("ceiling {c}"));
-    let files_cap = limits
-        .product_files
-        .map_or_else(String::new, |c| format!(" (ceiling {c})"));
-    let lines_cap = limits
-        .product_lines
-        .map_or_else(String::new, |c| format!(", ceiling {c}"));
     format!(
-        "change-size: {} decision points added (delta {:+}) ({dp_cap}), {} architecture parts touched ({parts_cap}), {} product files{files_cap}, {} product lines added ({:+} net{lines_cap}), {} test lines added",
+        "change-size: {} decision points added (delta {:+}) ({dp_cap}), cognitive delta {:+} ({cog_cap}), halstead bugs delta {:+.3} ({hb_cap}), {} architecture parts touched ({parts_cap})",
         size.decision_points_added,
         size.decision_points_delta(),
+        size.cognitive_delta(),
+        size.halstead_bugs_delta(),
         size.parts_touched,
-        size.product_files,
-        size.product_lines,
-        size.net_product_lines(),
-        size.test_lines,
     )
 }
 
+fn push_ceiling_violation(
+    msg: String,
+    strict: bool,
+    hard_problems: &mut Vec<String>,
+    lines: &mut Vec<String>,
+) {
+    if strict {
+        hard_problems.push(msg);
+    } else {
+        lines.push(format!(
+            "change-size: warning: {msg}; passes green, escalates to merge: owner (ADR 0124)"
+        ));
+    }
+}
+
 fn evaluate_change_ceilings(
-    size: &ChangeSizeMetrics,
+    size: &ChangeSizeReport,
     limits: &ChangeCeilings,
     deployed: bool,
     strict: bool,
@@ -964,44 +1274,55 @@ fn evaluate_change_ceilings(
         };
     }
     let mut hard_problems = Vec::new();
-    let checks = [
-        (
-            "decision points",
-            "added",
-            size.decision_points_added,
-            limits.decision_points,
-        ),
-        (
-            "architecture parts",
-            "touched",
-            size.parts_touched,
-            limits.architecture_parts,
-        ),
-        (
-            "product files",
-            "changed",
-            size.product_files,
-            limits.product_files,
-        ),
-        (
-            "product lines",
-            "added",
-            size.product_lines,
-            limits.product_lines,
-        ),
-    ];
-    for (name, unit, value, ceiling) in checks {
-        if let Some(cap) = ceiling
-            && value > cap
-        {
-            if strict {
-                hard_problems.push(format!("{name}: {value} {unit}, over ceiling {cap}"));
-            } else {
-                lines.push(format!(
-                    "change-size: warning: {name}: {value} {unit}, over autonomous ceiling {cap}; passes green, escalates to merge: owner (ADR 0124)"
-                ));
-            }
-        }
+    if let Some(cap) = limits.decision_points
+        && size.decision_points_added > cap
+    {
+        push_ceiling_violation(
+            format!(
+                "decision points: {} added, over autonomous ceiling {cap}",
+                size.decision_points_added
+            ),
+            strict,
+            &mut hard_problems,
+            &mut lines,
+        );
+    }
+    let cog_delta_pos = usize::try_from(size.cognitive_delta().max(0)).unwrap_or(0);
+    if let Some(cap) = limits.cognitive_delta
+        && cog_delta_pos > cap
+    {
+        push_ceiling_violation(
+            format!("cognitive delta: +{cog_delta_pos}, over autonomous ceiling {cap}"),
+            strict,
+            &mut hard_problems,
+            &mut lines,
+        );
+    }
+    if let Some(cap) = limits.halstead_bugs_delta
+        && size.halstead_bugs_delta() > cap
+    {
+        push_ceiling_violation(
+            format!(
+                "halstead bugs delta: {:+.3}, over autonomous ceiling {cap:.3}",
+                size.halstead_bugs_delta()
+            ),
+            strict,
+            &mut hard_problems,
+            &mut lines,
+        );
+    }
+    if let Some(cap) = limits.architecture_parts
+        && size.parts_touched > cap
+    {
+        push_ceiling_violation(
+            format!(
+                "architecture parts: {} touched, over autonomous ceiling {cap}",
+                size.parts_touched
+            ),
+            strict,
+            &mut hard_problems,
+            &mut lines,
+        );
     }
     let mut outcome = GateOutcome::report("change-size", hard_problems, Some(base));
     lines.extend(outcome.lines);
@@ -1010,18 +1331,27 @@ fn evaluate_change_ceilings(
 }
 
 #[must_use]
-pub fn run_change_size(root: &Path, options: &ChangeSizeOptions) -> GateOutcome {
+pub fn evaluate_change_size(
+    root: &Path,
+    options: &ChangeSizeOptions,
+) -> (ChangeSizeReport, GateOutcome) {
     let (limits, config_problems) = load_change_ceilings(root);
     if !config_problems.is_empty() {
-        return GateOutcome::report("change-size", config_problems, None);
+        return (
+            ChangeSizeReport::default(),
+            GateOutcome::report("change-size", config_problems, None),
+        );
     }
     let Some(base) = base_commit(root, options.base.as_deref()) else {
-        return GateOutcome {
-            gate: String::from("change-size"),
-            passed: true,
-            lines: Vec::new(),
-            summary: Some(String::from("change-size: no base commit yet")),
-        };
+        return (
+            ChangeSizeReport::default(),
+            GateOutcome {
+                gate: String::from("change-size"),
+                passed: true,
+                lines: Vec::new(),
+                summary: Some(String::from("change-size: no base commit yet")),
+            },
+        );
     };
     let binding =
         git_show(root, &base, BINDING_PATH).or_else(|| read_text_file(&root.join(BINDING_PATH)));
@@ -1031,38 +1361,54 @@ pub fn run_change_size(root: &Path, options: &ChangeSizeOptions) -> GateOutcome 
         lines.push(String::from(
             "change-size: no ceiling recorded in quality/thresholds.toml or ratchet.toml",
         ));
-        return GateOutcome {
-            gate: String::from("change-size"),
-            passed: true,
-            lines,
-            summary: None,
-        };
+        return (
+            size,
+            GateOutcome {
+                gate: String::from("change-size"),
+                passed: true,
+                lines,
+                summary: None,
+            },
+        );
     }
     let subjects = commit_subjects(root, &base, "HEAD");
     if !subjects.is_empty() && subjects.iter().all(|s| s.starts_with(ADOPTION_PREFIX)) {
         lines.push(String::from(
             "change-size: the adoption commit is exempt; carry the size in the PR's Criticism",
         ));
-        return GateOutcome {
-            gate: String::from("change-size"),
-            passed: true,
-            lines,
-            summary: None,
-        };
+        return (
+            size,
+            GateOutcome {
+                gate: String::from("change-size"),
+                passed: true,
+                lines,
+                summary: None,
+            },
+        );
     }
     if size.is_net_negative_refactor() {
         lines.push(format!(
-            "change-size: net-negative refactor (net {:+} product lines, {:+} decision points); exempt",
-            size.net_product_lines(),
-            size.decision_points_delta()
+            "change-size: net-negative refactor ({:+} decision points, {:+} cognitive delta, {:+.3} halstead bugs delta); exempt",
+            size.decision_points_delta(),
+            size.cognitive_delta(),
+            size.halstead_bugs_delta()
         ));
-        return GateOutcome {
-            gate: String::from("change-size"),
-            passed: true,
-            lines,
-            summary: None,
-        };
+        return (
+            size,
+            GateOutcome {
+                gate: String::from("change-size"),
+                passed: true,
+                lines,
+                summary: None,
+            },
+        );
     }
     let deployed = options.enforce_pre_deployed || binding_is_deployed(root, binding.as_deref());
-    evaluate_change_ceilings(&size, &limits, deployed, options.strict, &base, lines)
+    let outcome = evaluate_change_ceilings(&size, &limits, deployed, options.strict, &base, lines);
+    (size, outcome)
+}
+
+#[must_use]
+pub fn run_change_size(root: &Path, options: &ChangeSizeOptions) -> GateOutcome {
+    evaluate_change_size(root, options).1
 }

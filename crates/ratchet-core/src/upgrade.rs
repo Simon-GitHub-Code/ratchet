@@ -18,6 +18,7 @@ use crate::triggers::{BINDING_REL, scan_repo_triggers};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpgradeOptions {
     pub apply: bool,
+    pub record_owed: bool,
     pub version: Option<String>,
     pub git_ref: Option<String>,
 }
@@ -299,8 +300,13 @@ pub fn run_upgrade(root: &Path, options: &UpgradeOptions) -> Result<UpgradeRepor
         collect_workflow_changes(root, target_ref, &mut changes, &mut fixed_pin_paths);
     }
 
-    let (newly_owed, pruned_owed, red_remaining) =
-        reconcile_upgrade_owed(root, &new_version, &fixed_pin_paths, &mut changes);
+    let (newly_owed, pruned_owed, red_remaining) = reconcile_upgrade_owed(
+        root,
+        &new_version,
+        &fixed_pin_paths,
+        options.record_owed,
+        &mut changes,
+    );
 
     changes.sort_by(|a, b| {
         (a.path == BINDING_REL)
@@ -325,10 +331,30 @@ pub fn run_upgrade(root: &Path, options: &UpgradeOptions) -> Result<UpgradeRepor
     })
 }
 
+fn is_fail_closed_verification_finding(finding: &ConformanceFinding) -> bool {
+    is_never_excused(&finding.rule, &finding.path)
+        || matches!(
+            finding.rule.as_str(),
+            "outbound_call"
+                | "markers"
+                | "manifest"
+                | "formal"
+                | "formal_verification"
+                | "anti_tautology"
+                | "vacuous_tests"
+                | "test_hygiene"
+        )
+        || (finding.rule == "bites" && finding.problem.contains("expect"))
+        || finding.problem.contains("Synced:")
+        || finding.problem.contains("vacuous")
+        || finding.problem.contains("assertion-free")
+}
+
 fn reconcile_upgrade_owed(
     root: &Path,
     new_version: &str,
     fixed_pin_paths: &[String],
+    record_owed: bool,
     changes: &mut Vec<UpgradeChange>,
 ) -> (Vec<OwedEntry>, Vec<OwedEntry>, Vec<ConformanceFinding>) {
     let conformance = run_conformance(root);
@@ -349,7 +375,7 @@ fn reconcile_upgrade_owed(
         let key = finding.key();
         active_keys.push(key.clone());
         if !finding.owed {
-            if is_never_excused(&finding.rule, &finding.path) {
+            if !record_owed || is_fail_closed_verification_finding(finding) {
                 red_remaining.push(finding.clone());
             } else {
                 candidate_add_keys.push(key);
@@ -358,16 +384,24 @@ fn reconcile_upgrade_owed(
     }
 
     for trig in &triggers_report.owed {
+        let problem = format!(
+            "gate '{}' is owed because `{}` fired",
+            trig.question, trig.trigger
+        );
         let key = (
             String::from("triggers"),
             String::from(BINDING_REL),
-            format!(
-                "gate '{}' is owed because `{}` fired",
-                trig.question, trig.trigger
-            ),
+            problem.clone(),
         );
         active_keys.push(key.clone());
-        candidate_add_keys.push(key);
+        let already_recorded = ledger.entries.iter().any(|e| e.key() == key);
+        if !already_recorded {
+            if !record_owed || trig.trigger.contains("code:outbound-call") {
+                red_remaining.push(ConformanceFinding::new("triggers", BINDING_REL, problem));
+            } else {
+                candidate_add_keys.push(key);
+            }
+        }
     }
 
     let (next_entries, newly_owed, pruned_owed) = if ledger.problems.is_empty() {
@@ -777,14 +811,15 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_dry_run_and_apply_bump_pins_workflows_and_owed_ledger() -> Result<(), String> {
+    fn upgrade_dry_run_fails_closed_by_default_without_populating_owed() -> Result<(), String> {
         let old_sha = "1111111111111111111111111111111111111111";
         let new_sha = "2222222222222222222222222222222222222222";
-        let dir = temp_dir("apply");
+        let dir = temp_dir("apply-dry");
         seed_upgrade_fixture(&dir, old_sha);
 
         let opts_dry = UpgradeOptions {
             apply: false,
+            record_owed: false,
             version: Some(String::from("0.29.0")),
             git_ref: Some(String::from(new_sha)),
         };
@@ -814,44 +849,63 @@ mod tests {
                 .iter()
                 .any(|c| c.path == ".github/workflows/weekly.yml")
         );
-        assert!(rep.changes.iter().any(|c| c.path == "quality/owed.toml"));
-        assert_ne!(rep.newly_owed.len(), 0);
+        assert_eq!(rep.newly_owed.len(), 0);
         assert_eq!(rep.pruned_owed.len(), 1);
+        assert_ne!(rep.red_remaining.len(), 0);
         assert!(rep.format_text().contains("Would write"));
+        assert!(rep.format_text().contains("Red until fixed"));
         assert!(rep.format_text().contains("In plain words:"));
         assert!(parse_json(&rep.to_json()).is_ok());
         let on_disk = fs::read_to_string(dir.join("ratchet.toml")).unwrap_or_default();
         assert!(on_disk.contains("0.28.0"));
 
-        let opts_apply = UpgradeOptions {
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_record_owed_blocks_fail_closed_verification_findings() -> Result<(), String> {
+        let old_sha = "1111111111111111111111111111111111111111";
+        let new_sha = "2222222222222222222222222222222222222222";
+        let dir = temp_dir("apply-record");
+        seed_upgrade_fixture(&dir, old_sha);
+        write(
+            &dir,
+            "quality/thresholds.toml",
+            "[ceilings.change]\nproduct_lines = 500\n",
+        );
+        write(
+            &dir,
+            "quality/bites.toml",
+            "[[bite]]\ngate = \"cfg\"\nname = \"missing-exp\"\n",
+        );
+        let opts_record = UpgradeOptions {
             apply: true,
+            record_owed: true,
             version: Some(String::from("0.29.0")),
             git_ref: Some(String::from(new_sha)),
         };
-        let rep2 = run_upgrade(&dir, &opts_apply)?;
+        let rep2 = run_upgrade(&dir, &opts_record)?;
         assert!(rep2.applied);
         assert!(rep2.format_text().contains("Wrote"));
+        assert!(parse_json(&rep2.to_json()).is_ok());
         assert!(
-            fs::read_to_string(dir.join("ratchet.toml"))
-                .unwrap_or_default()
-                .contains("ratchet_version = \"0.29.0\"")
+            rep2.red_remaining
+                .iter()
+                .any(|f| f.path == "quality/thresholds.toml" && f.problem.contains("product_lines"))
         );
         assert!(
-            fs::read_to_string(dir.join("docs/process/binding.md"))
-                .unwrap_or_default()
-                .contains(&format!("- Ratchet plugin: 0.29.0 at {new_sha}"))
-        );
-        assert!(
-            fs::read_to_string(dir.join(".github/workflows/ci.yml"))
-                .unwrap_or_default()
-                .contains(new_sha)
-        );
-        assert!(
-            fs::read_to_string(dir.join(".github/workflows/weekly.yml"))
-                .unwrap_or_default()
-                .contains(new_sha)
+            rep2.red_remaining
+                .iter()
+                .any(|f| f.rule == "bites" && f.problem.contains("expect"))
         );
         let ledger = read_ledger(&dir);
+        assert!(
+            !ledger
+                .entries
+                .iter()
+                .any(|e| e.path == "quality/thresholds.toml" || e.rule == "bites")
+        );
         assert!(
             ledger
                 .entries
@@ -859,8 +913,18 @@ mod tests {
                 .any(|e| e.rule == "triggers" && e.since == "0.29.0")
         );
 
-        // Re-running upgrade after --apply is idempotent (covers unchanged binding.md path)
-        let rep_idem = run_upgrade(&dir, &opts_apply)?;
+        for (rule, path, problem) in [
+            ("formal", "docs/process/binding.md", "- Synced: drifted"),
+            ("anti_tautology", "tests/t.rs", "vacuous test"),
+            ("custom", "docs/process/binding.md", "- Synced: missing"),
+            ("custom", "tests/t.rs", "vacuous branch"),
+            ("custom", "tests/t.rs", "assertion-free check"),
+        ] {
+            let finding = crate::conformance::ConformanceFinding::new(rule, path, problem);
+            assert!(super::is_fail_closed_verification_finding(&finding));
+        }
+
+        let rep_idem = run_upgrade(&dir, &opts_record)?;
         assert_eq!(rep_idem.changes.len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -874,6 +938,7 @@ mod tests {
             &dir,
             &UpgradeOptions {
                 apply: false,
+                record_owed: false,
                 version: None,
                 git_ref: Some(String::from("not-a-sha")),
             },
@@ -923,6 +988,7 @@ mod tests {
         write(&dir, "AGENTS.md", "load ratchet:method\n");
         let opts_noop = UpgradeOptions {
             apply: false,
+            record_owed: false,
             version: None,
             git_ref: Some(String::from(sha)),
         };
@@ -966,6 +1032,7 @@ mod tests {
         write(&dir2, "quality/owed.toml", "broken = [[\n");
         let opts_edge = UpgradeOptions {
             apply: false,
+            record_owed: false,
             version: Some(String::from("0.30.0")),
             git_ref: None,
         };
@@ -982,6 +1049,7 @@ mod tests {
         write(&dir3, ".github/workflows/plain.yml", "name: plain\n");
         let opts3 = UpgradeOptions {
             apply: false,
+            record_owed: false,
             version: Some(String::from("0.30.0")),
             git_ref: None,
         };
@@ -1028,6 +1096,7 @@ mod tests {
                 &bad_upg,
                 &UpgradeOptions {
                     apply: true,
+                    record_owed: true,
                     version: Some(String::from("0.29.0")),
                     git_ref: None,
                 }
@@ -1139,6 +1208,7 @@ mod tests {
 
         let mismatch_opts = UpgradeOptions {
             apply: false,
+            record_owed: false,
             version: Some(String::from("1.0.6")),
             git_ref: None,
         };
@@ -1147,6 +1217,7 @@ mod tests {
 
         let auto_opts = UpgradeOptions {
             apply: true,
+            record_owed: false,
             version: Some(String::from("1.0.5")),
             git_ref: None,
         };
@@ -1162,6 +1233,7 @@ mod tests {
         let sha3 = "dddddddddddddddddddddddddddddddddddddddd";
         let drop_tree_opts = UpgradeOptions {
             apply: true,
+            record_owed: false,
             version: Some(String::from("1.0.6")),
             git_ref: Some(String::from(sha3)),
         };
