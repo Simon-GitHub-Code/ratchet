@@ -3760,4 +3760,64 @@ ignored
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn outbound_call_handles_none_globs_non_outbound_deps_missing_files_and_merge() {
+        let binding = concat!(
+            "# Binding\n\n",
+            "## Test paths\n\n",
+            "- Tests: `tests/**`, `none: no extra tests`, `   `\n",
+        );
+        let globs = super::extract_binding_test_globs(binding);
+        assert_eq!(globs, vec![String::from("tests/**")]);
+
+        let dir = temp_dir("outbound-cov-edges");
+        let _ = fs::write(
+            dir.join("pyproject.toml"),
+            concat!(
+                "[project]\n",
+                "dependencies = [\"click>=8.0\", \"httpx>=0.27\"]\n",
+                "[tool.poetry.dependencies]\n",
+                "python = \"^3.12\"\n",
+                "aiohttp = \"^3.9\"\n",
+            ),
+        );
+        let tracked = vec![
+            String::from("pyproject.toml"),
+            String::from("sub/Cargo.toml"),
+            String::from("sub/package.json"),
+            String::from("sub/pyproject.toml"),
+            String::from("src/missing.rs"),
+        ];
+        let hits = super::find_outbound_call_evidence(&dir, binding, &tracked);
+        assert_eq!(
+            hits,
+            vec![
+                String::from("pyproject.toml:2"),
+                String::from("pyproject.toml:5"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut matches = vec![super::TriggerMatch {
+            name: String::from("outbound-call"),
+            count: 1,
+            never: String::new(),
+            instances: vec![String::from("src/existing.rs")],
+        }];
+        let mut problems = Vec::new();
+        super::apply_outbound_call_trigger(
+            &[String::from("src/new.rs:4")],
+            &mut matches,
+            &mut problems,
+        );
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(matches[0].count, 2);
+        assert!(
+            matches[0]
+                .instances
+                .contains(&String::from("src/existing.rs"))
+        );
+        assert!(matches[0].instances.contains(&String::from("src/new.rs:4")));
+    }
 }

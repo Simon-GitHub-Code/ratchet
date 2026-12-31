@@ -2827,3 +2827,100 @@ fn decision_points_exclude_rust_try_operator_and_count_ternary_and_coalesce() {
     assert!(out.passed, "{}", out.format_text());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn change_size_within_deployed_ceilings_and_repeated_boolean_operators() {
+    let dir = temp_repo("change-size-within-ceilings");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "docs/process/binding.md",
+        "# Binding\n\n- Life events: `deployed`\n",
+    );
+    write_file(
+        &dir,
+        "quality/thresholds.toml",
+        "[ceilings.change]\ndecision_points = 100\ncognitive_delta = 100\nhalstead_bugs_delta = 10.0\narchitecture_parts = 10\n",
+    );
+    write_file(&dir, "src/lib.rs", "pub fn f() -> bool {\n    true\n}\n");
+    commit_all(&dir, "feat(core): seed deployed repo");
+    git(&dir, &["checkout", "-q", "-b", "feat/within"]);
+
+    write_file(
+        &dir,
+        "src/lib.rs",
+        "pub fn f(a: bool, b: bool, c: bool, d: bool, e: bool) -> bool {\n    if a && b && c || d || e {\n        return true;\n    }\n    false\n}\n",
+    );
+    let (report, outcome) = super::guard_diff::evaluate_change_size(
+        &dir,
+        &ChangeSizeOptions {
+            strict: true,
+            ..ChangeSizeOptions::default()
+        },
+    );
+    assert!(outcome.passed, "{}", outcome.format_text());
+    assert_eq!(report.cognitive_delta(), 3);
+    assert!(!outcome.format_text().contains("over autonomous ceiling"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn base_expires_ignores_malformed_entries_and_parsers_handle_edge_lines() {
+    let dir = temp_repo("expires-base-malformed");
+    init_repo(&dir);
+    let today = SimpleDate::parse_iso("2026-05-01");
+    write_file(
+        &dir,
+        "src/init.rs",
+        concat!(
+            "// broken expires: not-a-date\n",
+            "// grandfathered expires: 2026-08-01 (#10)\n",
+            "pub fn f() {}\n",
+        ),
+    );
+    commit_all(&dir, "feat(core): seed base expires");
+    git(&dir, &["checkout", "-q", "-b", "feat/clean-malformed"]);
+    write_file(
+        &dir,
+        "src/init.rs",
+        concat!(
+            "// grandfathered expires: 2026-08-01 (#10)\n",
+            "pub fn f() {}\n",
+        ),
+    );
+    let outcome = run_markers(
+        &dir,
+        &DiffGateOptions {
+            base: Some(String::from("main")),
+            staged: false,
+            today,
+        },
+    );
+    assert!(outcome.passed, "{}", outcome.format_text());
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        super::markers::parse_grep_hit_line("src/a.rs:12:code", None),
+        Some(("src/a.rs", 12))
+    );
+    assert_eq!(
+        super::markers::parse_grep_hit_line("HEAD:src/a.rs:12:code", Some("HEAD")),
+        Some(("src/a.rs", 12))
+    );
+    assert_eq!(super::markers::parse_grep_hit_line("nocolon", None), None);
+    assert_eq!(
+        super::markers::parse_grep_hit_line("src/a.rs:nocolon", None),
+        None
+    );
+    assert_eq!(
+        super::markers::parse_grep_hit_line("src/a.rs:notnum:code", None),
+        None
+    );
+
+    let (renames, shrunk) = super::ops::parse_name_status_z(
+        "R100\0old.rs\0new.rs\0C100\0src.rs\0copy.rs\0D\0del.rs\0M\0mod.rs\0",
+    );
+    assert_eq!(renames.get("new.rs").map(String::as_str), Some("old.rs"));
+    assert!(!renames.contains_key("copy.rs"));
+    assert!(shrunk.contains("del.rs"));
+}

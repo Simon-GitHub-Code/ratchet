@@ -837,15 +837,10 @@ fn split_parent_prefix(parent: &str) -> Option<String> {
     Some(prefix)
 }
 
-#[must_use]
-pub fn detect_file_lineage(root: &Path, base: &str, staged: bool) -> FileLineage {
-    let mut status_args = vec!["diff", "-M", "--name-status", "-z"];
-    if staged {
-        status_args.push("--cached");
-    }
-    status_args.push(base);
-    let raw_status = git_raw(root, &status_args).unwrap_or_default();
-    let tokens = split_nul(&raw_status);
+pub(super) fn parse_name_status_z(
+    raw_status: &str,
+) -> (BTreeMap<String, String>, BTreeSet<String>) {
+    let tokens = split_nul(raw_status);
     let mut renames = BTreeMap::new();
     let mut shrunk_parents = BTreeSet::new();
     let mut idx = 0;
@@ -863,6 +858,18 @@ pub fn detect_file_lineage(root: &Path, base: &str, staged: bool) -> FileLineage
             idx += 2;
         }
     }
+    (renames, shrunk_parents)
+}
+
+#[must_use]
+pub fn detect_file_lineage(root: &Path, base: &str, staged: bool) -> FileLineage {
+    let mut status_args = vec!["diff", "-M", "--name-status", "-z"];
+    if staged {
+        status_args.push("--cached");
+    }
+    status_args.push(base);
+    let raw_status = git_raw(root, &status_args).unwrap_or_default();
+    let (renames, mut shrunk_parents) = parse_name_status_z(&raw_status);
 
     let mut stat_args = vec!["diff", "--numstat", "--no-renames", "-z"];
     if staged {

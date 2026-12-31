@@ -789,6 +789,23 @@ fn load_file_text(root: &Path, path: &str, rev: Option<&str>, staged: bool) -> O
     }
 }
 
+pub(super) fn parse_grep_hit_line<'a>(
+    raw_line: &'a str,
+    rev: Option<&str>,
+) -> Option<(&'a str, usize)> {
+    let trimmed = match rev {
+        Some(r) => raw_line
+            .strip_prefix(r)
+            .and_then(|s| s.strip_prefix(':'))
+            .unwrap_or(raw_line),
+        None => raw_line,
+    };
+    let (file_path, rest) = trimmed.split_once(':')?;
+    let (num_s, _) = rest.split_once(':')?;
+    let lineno = num_s.parse::<usize>().ok()?;
+    Some((file_path, lineno))
+}
+
 fn grep_suppression_items_for_paths(
     root: &Path,
     rule_name: &str,
@@ -817,23 +834,14 @@ fn grep_suppression_items_for_paths(
         let Some(out) = git_raw(root, &args) else {
             continue;
         };
-        for raw_line in out.lines() {
-            let trimmed = match rev {
-                Some(r) => raw_line
-                    .strip_prefix(r)
-                    .and_then(|s| s.strip_prefix(':'))
-                    .unwrap_or(raw_line),
-                None => raw_line,
-            };
-            if let Some((file_path, rest)) = trimmed.split_once(':')
-                && let Some((num_s, _)) = rest.split_once(':')
-                && let Ok(lineno) = num_s.parse::<usize>()
-            {
-                hits_by_file
-                    .entry(file_path.to_owned())
-                    .or_default()
-                    .push(lineno);
-            }
+        for (file_path, lineno) in out
+            .lines()
+            .filter_map(|raw_line| parse_grep_hit_line(raw_line, rev))
+        {
+            hits_by_file
+                .entry(file_path.to_owned())
+                .or_default()
+                .push(lineno);
         }
     }
     let mut items = Vec::new();
