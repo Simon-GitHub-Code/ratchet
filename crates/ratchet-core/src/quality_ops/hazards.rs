@@ -817,7 +817,7 @@ mod tests {
         write_rel(
             &dir,
             "quality/bites.d/extra.toml",
-            "[[bite]]\nname = \"short-bite\"\nexpect = \"FAIL\"\n",
+            "[[bite]]\nname = \"short-bite\"\nexpect = \"FAIL\"\n[[bite]]\nexpect = \"unnamed\"\n",
         );
         write_rel(&dir, "quality/bites.d/bad.toml", "not valid toml = [");
         write_rel(

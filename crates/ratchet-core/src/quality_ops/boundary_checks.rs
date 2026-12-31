@@ -636,9 +636,7 @@ fn transitive_dep_names(
     while let Some(cur) = queue.pop_front() {
         for child in adj.get(&cur).into_iter().flatten() {
             if visited.insert(child.clone()) {
-                if let Some(name) = id_to_name.get(child) {
-                    names.insert(name.clone());
-                }
+                names.extend(id_to_name.get(child).cloned());
                 queue.push_back(child.clone());
             }
         }
@@ -689,9 +687,12 @@ pub fn evaluate_crate_disjoint(root: &Path, opts: &CrateDisjointOptions) -> Crat
         {
             monitored = list;
         }
-        if let Some(list) = tbl.get("allow_shared").and_then(TomlValue::as_string_list) {
-            allow_shared.extend(list);
-        }
+        allow_shared.extend(
+            tbl.get("allow_shared")
+                .and_then(TomlValue::as_string_list)
+                .into_iter()
+                .flatten(),
+        );
     }
     if monitors.is_empty() || monitored.is_empty() {
         return CrateDisjointReport {
@@ -1148,13 +1149,14 @@ fn load_guard_globs(root: &Path, guards_path: &Path) -> Vec<String> {
         && let Some(groups) = parsed.get("group").and_then(TomlValue::as_array)
     {
         for group in groups {
-            if let Some(paths) = group
-                .as_table()
-                .and_then(|t| t.get("paths"))
-                .and_then(TomlValue::as_string_list)
-            {
-                globs.extend(paths);
-            }
+            globs.extend(
+                group
+                    .as_table()
+                    .and_then(|t| t.get("paths"))
+                    .and_then(TomlValue::as_string_list)
+                    .into_iter()
+                    .flatten(),
+            );
         }
     }
     if let Ok(raw) = fs::read_to_string(root.join("ratchet.toml"))
@@ -1162,13 +1164,14 @@ fn load_guard_globs(root: &Path, guards_path: &Path) -> Vec<String> {
         && let Some(guards) = parsed.get("guard").and_then(TomlValue::as_array)
     {
         for guard in guards {
-            if let Some(paths) = guard
-                .as_table()
-                .and_then(|t| t.get("paths"))
-                .and_then(TomlValue::as_string_list)
-            {
-                globs.extend(paths);
-            }
+            globs.extend(
+                guard
+                    .as_table()
+                    .and_then(|t| t.get("paths"))
+                    .and_then(TomlValue::as_string_list)
+                    .into_iter()
+                    .flatten(),
+            );
         }
     }
     globs
@@ -1198,23 +1201,21 @@ fn extract_python_imports(src: &str) -> Vec<(u32, String)> {
             }
         }
         if let Some(after_import) = trimmed.strip_prefix("import ") {
-            for item in after_import.split(',') {
-                let target = item.split_whitespace().next().unwrap_or("");
-                let top = target.split('.').next().unwrap_or("");
-                if !top.is_empty() {
-                    imports.push((line_no, top.to_owned()));
-                }
+            for top in after_import
+                .split(',')
+                .filter_map(|item| item.split_whitespace().next()?.split('.').next())
+                .filter(|s| !s.is_empty())
+            {
+                imports.push((line_no, top.to_owned()));
             }
         } else if let Some(after_from) = trimmed.strip_prefix("from ") {
             let mod_part = after_from.split_whitespace().next().unwrap_or("");
-            if mod_part.starts_with('.') {
-                imports.push((line_no, mod_part.to_owned()));
+            let target = if mod_part.starts_with('.') {
+                mod_part
             } else {
-                let top = mod_part.split('.').next().unwrap_or("");
-                if !top.is_empty() {
-                    imports.push((line_no, top.to_owned()));
-                }
-            }
+                mod_part.split('.').next().unwrap_or("")
+            };
+            imports.extend((!target.is_empty()).then(|| (line_no, target.to_owned())));
         }
     }
     imports
@@ -1228,12 +1229,17 @@ fn load_oracle_config_fallback(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let mut scripts = Vec::new();
     let mut cmd = Vec::new();
     if let Some(tbl) = read_quality_section(root, "clean_room_oracle") {
-        if let Some(list) = tbl.get("scripts").and_then(TomlValue::as_string_list) {
-            scripts.extend(list.into_iter().map(PathBuf::from));
-        }
-        if let Some(c) = tbl.get("command").and_then(TomlValue::as_string_list) {
-            cmd = c;
-        }
+        scripts.extend(
+            tbl.get("scripts")
+                .and_then(TomlValue::as_string_list)
+                .into_iter()
+                .flatten()
+                .map(PathBuf::from),
+        );
+        cmd = tbl
+            .get("command")
+            .and_then(TomlValue::as_string_list)
+            .unwrap_or_default();
     }
     if scripts.is_empty()
         && let Ok(raw) = fs::read_to_string(root.join(DEFAULT_ORACLES_REL))
@@ -1241,13 +1247,16 @@ fn load_oracle_config_fallback(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
         && let Some(arr) = parsed.get("oracle").and_then(TomlValue::as_array)
     {
         for tbl in arr.iter().filter_map(TomlValue::as_table) {
-            if let Some(s) = tbl.get("script").and_then(TomlValue::as_str) {
-                scripts.push(PathBuf::from(s));
-            }
-            if cmd.is_empty()
-                && let Some(c) = tbl.get("command").and_then(TomlValue::as_string_list)
-            {
-                cmd = c;
+            scripts.extend(
+                tbl.get("script")
+                    .and_then(TomlValue::as_str)
+                    .map(PathBuf::from),
+            );
+            if cmd.is_empty() {
+                cmd = tbl
+                    .get("command")
+                    .and_then(TomlValue::as_string_list)
+                    .unwrap_or_default();
             }
         }
     }
@@ -1758,7 +1767,7 @@ mod tests {
         write_rel(
             &dir,
             "quality/oracles.toml",
-            "[[oracle]]\nscript = \"specs/oracle.py\"\ncommand = [\"true\"]\n",
+            "[[oracle]]\nscript = \"specs/oracle.py\"\ncommand = [\"true\"]\n[[oracle]]\ncommand = [\"false\"]\n",
         );
         let green = evaluate_clean_room_oracle(&dir, &CleanRoomOracleOptions::default());
         assert!(green.ok);

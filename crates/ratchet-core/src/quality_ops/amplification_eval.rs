@@ -709,9 +709,7 @@ fn overlay_git_files(root: &Path, wt: &Path, commit: &str, files: &[String]) -> 
             _ => return Err(format!("git show {spec} failed")),
         };
         let dst = wt.join(rel);
-        if let Some(parent) = dst.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let _ = dst.parent().map(fs::create_dir_all);
         let _ = fs::write(&dst, &bytes);
     }
     Ok(())
@@ -942,12 +940,8 @@ pub fn evaluate_eval_falsify(root: &Path, opts: &EvalFalsifyOptions) -> EvalFals
                         &oracle_cmd,
                         &mut findings,
                     );
-                    if ok_oracle {
-                        oracle_passes += 1;
-                    }
-                    if ok_parity {
-                        parity_verified += 1;
-                    }
+                    oracle_passes += usize::from(ok_oracle);
+                    parity_verified += usize::from(ok_parity);
                 } else {
                     let (np, op, pp) =
                         run_git_worktree_task(root, &label, line, task, opts, &mut findings);
@@ -1207,10 +1201,12 @@ mod tests {
         write_rel(
             &dir,
             "n_plus_one.jsonl",
-            "{\"name\":\"load_tree\",\"n\":5,\"queries\":6}\n\
+            "INFO non-json trace header\n\
+{\"name\":\"load_tree\",\"n\":5,\"queries\":6}\n\
 {\"name\":\"load_tree\",\"n\":50,\"queries\":51}\n\
+QUERY_COUNT name=bad_n extra=ignored n=10 queries=2\n\
 QUERY_COUNT name=bad_n n=10 queries=2\n\
-QUERY_COUNT name=bad_n n=10 queries=2\n\
+QUERY_COUNT name=solo n=10 queries=2\n\
 {\"name\":\"zero_q\",\"small_n\":5,\"small_queries\":0,\"large_n\":50,\"large_queries\":0}\n",
         );
         let red = evaluate_query_amplification(
@@ -1274,7 +1270,7 @@ QUERY_COUNT name=bad_n n=10 queries=2\n\
         assert!(!cmd_missing.ok);
 
         assert_eq!(
-            parse_query_amplification_cases("{\"cases\":[]}", "x").len(),
+            parse_query_amplification_cases("{\"cases\":[{}]}", "x").len(),
             0
         );
         assert_eq!(parse_query_amplification_cases("{}", "x").len(), 0);

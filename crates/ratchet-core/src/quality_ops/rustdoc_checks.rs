@@ -326,19 +326,17 @@ fn discover_cargo_targets(root: &Path, graph: &WorkspaceGraph) -> Vec<CrateTarge
                 }
             }
         }
-        for p in parsed
-            .as_ref()
-            .and_then(|t| t.get("bin"))
-            .and_then(TomlValue::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|b| b.as_table()?.get("path")?.as_str())
-        {
-            let rel = prefix(p);
-            if root.join(&rel).is_file() {
-                bin_paths.push(rel);
-            }
-        }
+        bin_paths.extend(
+            parsed
+                .as_ref()
+                .and_then(|t| t.get("bin"))
+                .and_then(TomlValue::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|b| b.as_table()?.get("path")?.as_str())
+                .map(&prefix)
+                .filter(|rel| root.join(rel).is_file()),
+        );
         bin_paths.sort();
         bin_paths.dedup();
 
@@ -453,9 +451,10 @@ fn run_batch_cargo_rustdoc(
     if root.join("Cargo.lock").is_file() {
         cmd.arg("--locked");
     }
-    if let Some(j) = jobs {
-        cmd.arg("-j").arg(j.to_string());
-    }
+    cmd.args(
+        jobs.into_iter()
+            .flat_map(|j| [String::from("-j"), j.to_string()]),
+    );
     for pkg in packages {
         cmd.arg("-p").arg(&pkg.package);
     }
@@ -825,9 +824,7 @@ fn read_cached_violations(cache_path: &Path) -> Option<Vec<RustdocViolation>> {
 }
 
 fn write_cached_violations(cache_path: &Path, violations: &[RustdocViolation]) {
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = cache_path.parent().map(fs::create_dir_all);
     let payload = JsonValue::Object(vec![(
         String::from("violations"),
         JsonValue::Array(violations.iter().map(violation_to_json).collect()),
@@ -896,9 +893,7 @@ fn collect_encap_from_doc_dir(
                     )?;
                     if !ctx.no_cache {
                         write_cached_violations(cache_file, &found);
-                        if post_cache_file != *cache_file {
-                            write_cached_violations(&post_cache_file, &found);
-                        }
+                        write_cached_violations(&post_cache_file, &found);
                     }
                     Ok(found)
                 })
@@ -922,17 +917,18 @@ pub fn evaluate_rust_encapsulation(
     let mut wanted_crates = opts.crates.clone();
     let mut check_facades = opts.check_facades;
     if let Some(tbl) = read_quality_section(root, "rust_encapsulation") {
-        if wanted_crates.is_empty()
-            && let Some(list) = tbl.get("crates").and_then(TomlValue::as_string_list)
-        {
-            wanted_crates = list;
+        if wanted_crates.is_empty() {
+            wanted_crates = tbl
+                .get("crates")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default();
         }
-        if let Some(list) = tbl
-            .get("validated_structs")
-            .and_then(TomlValue::as_string_list)
-        {
-            validated.extend(list);
-        }
+        validated.extend(
+            tbl.get("validated_structs")
+                .and_then(TomlValue::as_string_list)
+                .into_iter()
+                .flatten(),
+        );
         check_facades = check_facades
             || tbl
                 .get("check_facades")
@@ -1110,11 +1106,7 @@ pub fn extract_pub_fns_from_rustdoc_json(
             && !matches!(impl_body.get("trait"), None | Some(JsonValue::Null))
             && let Some(items) = impl_body.get("items").and_then(JsonValue::as_array)
         {
-            for mid in items {
-                if let Some(k) = id_to_key(mid) {
-                    trait_impl_method_ids.insert(k);
-                }
-            }
+            trait_impl_method_ids.extend(items.iter().filter_map(id_to_key));
         }
     }
 
@@ -1186,9 +1178,7 @@ fn collect_reach_from_doc_dir(
                     ])
                 })
                 .collect();
-            if let Some(parent) = cache_file.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
+            let _ = cache_file.parent().map(fs::create_dir_all);
             let payload =
                 JsonValue::Object(vec![(String::from("pub_fns"), JsonValue::Array(arr))]).to_json();
             let _ = atomic_write(cache_file, &payload);
@@ -1201,9 +1191,7 @@ fn collect_reach_from_doc_dir(
                 "reachability-pub-fns",
             );
             let post_file = ctx.cache_dir.join(format!("{post_hash}.json"));
-            if post_file != *cache_file {
-                let _ = atomic_write(&post_file, &payload);
-            }
+            let _ = atomic_write(&post_file, &payload);
         }
         out.extend(items);
     }
@@ -1261,13 +1249,8 @@ fn propagate_reachable_symbols(
     root_refs: &BTreeSet<String>,
     fn_callees: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeSet<String> {
-    let mut reachable = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    for r in root_refs {
-        if reachable.insert(r.clone()) {
-            queue.push_back(r.clone());
-        }
-    }
+    let mut reachable = root_refs.clone();
+    let mut queue: VecDeque<String> = root_refs.iter().cloned().collect();
     while let Some(sym) = queue.pop_front() {
         if let Some(callees) = fn_callees.get(&sym) {
             for next in callees {
@@ -1278,6 +1261,15 @@ fn propagate_reachable_symbols(
         }
     }
     reachable
+}
+
+fn pub_fn_from_json(item: &JsonValue) -> Option<PubFnItem> {
+    Some(PubFnItem {
+        crate_name: item.get("crate_name")?.as_str()?.to_owned(),
+        name: item.get("name")?.as_str()?.to_owned(),
+        file: item.get("file")?.as_str()?.to_owned(),
+        line: u32::try_from(item.get("line")?.as_u64()?).unwrap_or(1),
+    })
 }
 
 fn is_entry_or_facade_file(
@@ -1328,24 +1320,32 @@ pub fn evaluate_reachability(root: &Path, opts: &ReachabilityOptions) -> Reachab
     let mut allow = opts.allow.clone();
 
     if let Some(tbl) = read_quality_section(root, "reachability") {
-        if wanted_crates.is_empty()
-            && let Some(list) = tbl.get("crates").and_then(TomlValue::as_string_list)
-        {
-            wanted_crates = list;
+        if wanted_crates.is_empty() {
+            wanted_crates = tbl
+                .get("crates")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default();
         }
-        if entry_crates.is_empty()
-            && let Some(list) = tbl.get("entry_crates").and_then(TomlValue::as_string_list)
-        {
-            entry_crates.extend(list);
+        if entry_crates.is_empty() {
+            entry_crates.extend(
+                tbl.get("entry_crates")
+                    .and_then(TomlValue::as_string_list)
+                    .into_iter()
+                    .flatten(),
+            );
         }
-        if facades.is_empty()
-            && let Some(list) = tbl.get("facades").and_then(TomlValue::as_string_list)
-        {
-            facades = list;
+        if facades.is_empty() {
+            facades = tbl
+                .get("facades")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default();
         }
-        if let Some(list) = tbl.get("allow").and_then(TomlValue::as_string_list) {
-            allow.extend(list);
-        }
+        allow.extend(
+            tbl.get("allow")
+                .and_then(TomlValue::as_string_list)
+                .into_iter()
+                .flatten(),
+        );
     }
 
     let all_files = list_workspace_files(root);
@@ -1400,21 +1400,7 @@ pub fn evaluate_reachability(root: &Path, opts: &ReachabilityOptions) -> Reachab
                 && let Some(arr) = doc.get("pub_fns").and_then(JsonValue::as_array)
             {
                 cache_hits += 1;
-                for item in arr {
-                    if let (Some(c), Some(n), Some(f), Some(l)) = (
-                        item.get("crate_name").and_then(JsonValue::as_str),
-                        item.get("name").and_then(JsonValue::as_str),
-                        item.get("file").and_then(JsonValue::as_str),
-                        item.get("line").and_then(JsonValue::as_u64),
-                    ) {
-                        pub_fns.push(PubFnItem {
-                            crate_name: c.to_owned(),
-                            name: n.to_owned(),
-                            file: f.to_owned(),
-                            line: u32::try_from(l).unwrap_or(1),
-                        });
-                    }
-                }
+                pub_fns.extend(arr.iter().filter_map(pub_fn_from_json));
             } else {
                 misses.push((info, cache_file));
             }
@@ -1473,10 +1459,9 @@ pub fn evaluate_reachability(root: &Path, opts: &ReachabilityOptions) -> Reachab
         if !is_rs_file(rel) || is_product_exempt_test_path(rel, &test_globs) {
             continue;
         }
-        if let Ok(src) = fs::read_to_string(root.join(rel)) {
-            let is_root = is_entry_or_facade_file(rel, &targets, &entry_crates, &facades);
-            collect_rust_call_graph_from_src(&src, is_root, &mut root_refs, &mut fn_callees);
-        }
+        let src = fs::read_to_string(root.join(rel)).unwrap_or_default();
+        let is_root = is_entry_or_facade_file(rel, &targets, &entry_crates, &facades);
+        collect_rust_call_graph_from_src(&src, is_root, &mut root_refs, &mut fn_callees);
     }
     let reachable = propagate_reachable_symbols(&root_refs, &fn_callees);
 
@@ -1556,9 +1541,10 @@ mod tests {
     "0": {"id": 0, "crate_id": 0, "name": "demo", "visibility": "public", "span": {"filename": "src/lib.rs", "begin": [1, 1], "end": [1, 1]}, "inner": {"module": {"is_crate": true, "items": []}}},
     "1": {"id": 1, "crate_id": 0, "name": "BadStruct", "visibility": "public", "span": {"filename": "src/model.rs", "begin": [2, 1], "end": [4, 1]}, "inner": {"struct": {"kind": {"plain": {"fields": [2]}}, "impls": [3, 4, 999, 16, 17]}}},
     "2": {"id": 2, "crate_id": 0, "name": "amount", "visibility": "public", "inner": {"struct_field": {}}},
-    "3": {"id": 3, "crate_id": 0, "inner": {"impl": {"trait": null, "items": [5]}}},
+    "3": {"id": 3, "crate_id": 0, "inner": {"impl": {"trait": null, "items": [5, 23]}}},
     "4": {"id": 4, "crate_id": 0, "span": {"filename": "src/model.rs", "begin": [1, 1], "end": [1, 30]}, "inner": {"impl": {"trait": {"path": "serde::Deserialize"}, "blanket_impl": null, "items": []}}},
     "5": {"id": 5, "crate_id": 0, "name": "try_new", "visibility": "public", "inner": {"function": {}}},
+    "23": {"id": 23, "crate_id": 0, "name": "helper", "visibility": "public", "inner": {"function": {}}},
     "6": {"id": 6, "crate_id": 0, "name": "SafeStruct", "visibility": "public", "span": {"filename": "src/safe.rs", "begin": [3, 1], "end": [5, 1]}, "inner": {"struct": {"kind": {"tuple": [7]}, "impls": [8, 9, 18, 21]}}},
     "7": {"id": 7, "crate_id": 0, "visibility": "default", "inner": {"struct_field": {}}},
     "8": {"id": 8, "crate_id": 0, "inner": {"impl": {"trait": null, "items": [10]}}},
@@ -1871,6 +1857,7 @@ mod tests {
         );
         write_rel(&dir, "crates/app/src/extra_main.rs", "fn main() {}\n");
         write_rel(&dir, "crates/app/src/bin/tool.rs", "fn main() {}\n");
+        write_rel(&dir, "crates/app/src/bin/README.txt", "notes\n");
         write_rel(
             &dir,
             "ratchet.toml",
@@ -1899,6 +1886,7 @@ mod tests {
         let encap_warm = evaluate_rust_encapsulation(
             &dir,
             &RustEncapsulationOptions {
+                crates: vec![String::from("dom")],
                 jobs: Some(2),
                 ..RustEncapsulationOptions::default()
             },
@@ -1919,6 +1907,9 @@ mod tests {
         let reach_warm = evaluate_reachability(
             &dir,
             &ReachabilityOptions {
+                crates: vec![String::from("dom")],
+                entry_crates: vec![String::from("app")],
+                facades: vec![String::from("crates/app/src/main.rs")],
                 jobs: Some(2),
                 ..ReachabilityOptions::default()
             },
@@ -1992,7 +1983,7 @@ mod tests {
                 &solo,
                 &RustEncapsulationOptions {
                     no_cache: true,
-                    jobs: Some(2),
+                    jobs: None,
                     ..RustEncapsulationOptions::default()
                 },
             )
