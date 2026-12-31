@@ -1325,12 +1325,10 @@ impl WorkspaceGraph {
             .then(|| worktree_dirty_fingerprint(root, cache))
             .flatten();
         if gate.paths.is_empty() {
-            if git_state.is_some() || worktree_dirty.is_some() {
+            if let Some(gs) = git_state {
                 let mut buf = Vec::new();
                 push_framed(&mut buf, "repo_fp", repo_fp.as_bytes());
-                if let Some(gs) = git_state {
-                    push_framed(&mut buf, "git_state", gs.as_bytes());
-                }
+                push_framed(&mut buf, "git_state", gs.as_bytes());
                 if let Some(wd) = worktree_dirty {
                     push_framed(&mut buf, "worktree_dirty", wd.as_bytes());
                 }
@@ -2409,6 +2407,12 @@ command = "echo all"
             pure_graph.affected_gates(&pure_cfg, &[String::from("package.json")]),
             vec![String::from("node-lint")]
         );
+        let root_node_pkg = pure_graph.packages[0].clone();
+        assert!(
+            !super::package_sample_files(&root_node_pkg, true)
+                .iter()
+                .any(|p| p == "src/index.ts")
+        );
         let _ = fs::remove_dir_all(&pure_node);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2502,6 +2506,10 @@ command = "echo all"
         run_git(&wt2, &["mv", "other/notes.txt", "other/renamed.txt"]);
         let renamed_wt2 = fps_for(&wt2);
         assert_ne!(clean_wt1[0], renamed_wt2[0]);
+
+        let _ = fs::remove_file(wt2.join("other/renamed.txt"));
+        let deleted_wt2 = fps_for(&wt2);
+        assert_ne!(renamed_wt2[0], deleted_wt2[0]);
 
         run_git(
             &dir,

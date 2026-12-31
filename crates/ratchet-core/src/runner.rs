@@ -4633,8 +4633,7 @@ fn is_default_base_ref(root: &Path, candidate: &str) -> bool {
 
 fn default_branch_ref(root: &Path) -> Option<String> {
     git_dirs(root)?;
-    let mut candidates = Vec::new();
-    if let Some(sym) = mr_git(
+    let mut candidates: Vec<String> = mr_git(
         root,
         &[
             "symbolic-ref",
@@ -4642,12 +4641,11 @@ fn default_branch_ref(root: &Path) -> Option<String> {
             "--short",
             "refs/remotes/origin/HEAD",
         ],
-    ) {
-        let trimmed = sym.trim();
-        if !trimmed.is_empty() {
-            candidates.push(trimmed.to_owned());
-        }
-    }
+    )
+    .map(|sym| sym.trim().to_owned())
+    .filter(|s| !s.is_empty())
+    .into_iter()
+    .collect();
     for name in [
         "origin/main",
         "main",

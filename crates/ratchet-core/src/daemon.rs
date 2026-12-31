@@ -3521,16 +3521,16 @@ command = "echo ran > '{}'"
         ));
 
         let leaks_dir = super::execute_gate_streaming_with_changed(
-            "gitleaks dir --config .gitleaks.toml --redact .",
+            "gitleaks dir --config .gitleaks.toml --log-level warn --redact=80 --redact .",
             &dir,
             &[String::from("web/app.ts")],
             &mut noop_out,
         );
         assert_eq!(leaks_dir.exit_code, 0);
         assert!(
-            leaks_dir
-                .stdout
-                .contains("LEAKS:dir --config .gitleaks.toml --redact ")
+            leaks_dir.stdout.contains(
+                "LEAKS:dir --config .gitleaks.toml --log-level warn --redact=80 --redact "
+            )
         );
         assert!(leaks_dir.stdout.contains("HAS_TS=yes"));
 
@@ -3729,9 +3729,7 @@ command = "echo ran > '{}'"
         );
         assert!(full_rep.is_ok_and(|r| !r.passed && r.cache_hits == 0));
 
-        if let Ok(h) = handle {
-            h.stop();
-        }
+        let _ = handle.map(super::DaemonHandle::stop);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3786,6 +3784,7 @@ command = "echo ran > '{}'"
             super::detect_rust_edition_for_file(&dir, "-dash.rs"),
             "2024"
         );
+        assert_eq!(super::normalize_rust_edition("2021"), Some("2021"));
         assert_eq!(super::normalize_rust_edition("unknown"), None);
         assert_eq!(
             super::detect_uniform_rust_edition(
