@@ -2914,11 +2914,7 @@ export function truncated(x: number): number
             "unwrapVal",
         ] {
             let found = ts_metrics.functions.iter().find(|f| f.name == expected);
-            assert!(
-                found.is_some_and(|f| f.cognitive > 0 && f.cyclomatic >= 2),
-                "expected {expected} with real complexity, got {:?}",
-                ts_metrics.functions
-            );
+            assert!(found.is_some_and(|f| f.cognitive > 0 && f.cyclomatic >= 2));
         }
     }
 
