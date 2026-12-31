@@ -15,6 +15,39 @@ use crate::crypto::sha256_hex;
 use crate::git::{atomic_write, default_branch_and_oid, git_output};
 use crate::json::{JsonValue, escape_json_string, parse_json};
 use crate::toml::{TomlValue, parse_toml};
+use crate::workspace::{Ecosystem, WorkspaceGraph};
+
+#[path = "quality_ops/antitautology_ext.rs"]
+pub mod antitautology_ext;
+#[path = "quality_ops/diff_cov.rs"]
+pub mod diff_cov;
+#[path = "quality_ops/lexer.rs"]
+pub mod lexer;
+#[path = "quality_ops/metrics.rs"]
+pub mod metrics;
+#[path = "quality_ops/mutants_ext.rs"]
+pub mod mutants_ext;
+
+pub use antitautology_ext::{KIND_VACUOUS_CONDITION, KIND_WEAK_ASSERTION};
+pub use diff_cov::{
+    DiffCoverageOptions, DiffCoverageReport, evaluate_diff_coverage, parse_llvm_cov_json,
+};
+pub use lexer::{
+    SourceLang, TokKind, Token, is_product_exempt_test_path, lex_source,
+    load_configured_test_globs, rust_has_cfg_test, strip_comments_preserving_lines,
+    strip_rust_cfg_test_tokens,
+};
+pub use metrics::{
+    CloneFinding, DiffClonesOptions, DiffClonesReport, FileMetrics, FunctionMetrics,
+    HalsteadMetrics, HotspotEntry, HotspotOptions, HotspotReport, MetricSummaryStats,
+    MetricViolation, MetricsCeilings, MetricsCeilingsOverride, MetricsOptions, MetricsReport,
+    analyze_source_metrics, evaluate_code_metrics, evaluate_diff_clones,
+    evaluate_hotspot_complexity, load_metrics_ceilings,
+};
+pub use mutants_ext::{
+    MutateHunksOptions, MutateHunksReport, clamp_effective_shards, compute_escalation_stages,
+    discover_paired_product_targets, parse_cargo_mutants_outcomes_json, plan_or_run_mutate_hunks,
+};
 
 pub const THRESHOLDS_REL: &str = "quality/thresholds.toml";
 pub const MUTATION_REGISTER_REL: &str = "quality/mutation-register.toml";
@@ -447,56 +480,117 @@ fn git_tracked_files(root: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
+fn parse_git_ls_files_tagged(root: &Path, raw: Option<String>) -> (Vec<String>, Vec<String>) {
+    let Some(raw) = raw else {
+        let mut disk = Vec::new();
+        walk_files_recursive(root, &mut disk);
+        let mut files: Vec<String> = disk
+            .into_iter()
+            .filter_map(|p| p.strip_prefix(root).ok().map(path_to_posix))
+            .collect();
+        files.sort();
+        files.dedup();
+        return (files, Vec::new());
+    };
+    let mut deleted = BTreeSet::new();
+    let mut untracked = Vec::new();
+    let mut entries = Vec::new();
+    for rec in raw.split('\0').filter(|s| s.len() > 2) {
+        let tag = rec.as_bytes()[0];
+        let path = &rec[2..];
+        if tag == b'R' {
+            deleted.insert(path);
+        } else {
+            if tag == b'?' {
+                untracked.push(path.to_owned());
+            }
+            entries.push(path);
+        }
+    }
+    let mut files: Vec<String> = entries
+        .into_iter()
+        .filter(|p| !deleted.contains(p))
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    files.dedup();
+    (files, untracked)
+}
+
 fn git_seen_files(root: &Path) -> Vec<String> {
-    let mut files: Vec<String> = git_raw_output(
+    let raw = git_raw_output(
         root,
         &[
             "ls-files",
             "-z",
+            "-t",
             "--cached",
+            "--deleted",
             "--others",
             "--exclude-standard",
         ],
-    )
-    .map_or_else(
-        || {
-            let mut disk = Vec::new();
-            walk_files_recursive(root, &mut disk);
-            disk.into_iter()
-                .filter_map(|p| p.strip_prefix(root).ok().map(path_to_posix))
-                .collect()
-        },
-        |raw| {
-            raw.split('\0')
-                .filter(|s| !s.is_empty() && root.join(s).is_file())
-                .map(str::to_owned)
-                .collect()
-        },
     );
-    files.sort();
-    files.dedup();
-    files
+    parse_git_ls_files_tagged(root, raw).0
 }
 
-fn git_changed_files(root: &Path, base: &str) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for raw in [
-        git_raw_output(
+fn parse_git_status_porcelain_z(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut it = raw.split('\0');
+    while let Some(rec) = it.next() {
+        if rec.len() > 3 {
+            let x = rec.as_bytes()[0];
+            out.push(&rec[3..]);
+            if matches!(x, b'R' | b'C') {
+                let _ = it.next();
+            }
+        }
+    }
+    out
+}
+
+fn git_changed_and_seen_files(root: &Path, base: &str) -> (Vec<String>, Vec<String>) {
+    let (committed, dirty, ls_raw) = std::thread::scope(|s| {
+        let h_committed = (base != "HEAD").then(|| {
+            s.spawn(|| {
+                git_raw_output(
+                    root,
+                    &[
+                        "diff",
+                        "--name-only",
+                        "-z",
+                        "--no-renames",
+                        "--diff-filter=d",
+                        base,
+                        "HEAD",
+                    ],
+                )
+            })
+        });
+        let h_dirty = s.spawn(|| {
+            git_raw_output(
+                root,
+                &["status", "--porcelain=v1", "-z", "-uno", "--no-renames"],
+            )
+        });
+        let ls_raw = git_raw_output(
             root,
             &[
-                "diff",
-                "--name-only",
+                "ls-files",
                 "-z",
-                "--no-renames",
-                "--diff-filter=d",
-                base,
+                "-t",
+                "--cached",
+                "--deleted",
+                "--others",
+                "--exclude-standard",
             ],
-        ),
-        git_raw_output(root, &["ls-files", "-z", "--others", "--exclude-standard"]),
-    ]
-    .into_iter()
-    .flatten()
-    {
+        );
+        let committed = h_committed.and_then(|h| h.join().ok().flatten());
+        let dirty = h_dirty.join().ok().flatten();
+        (committed, dirty, ls_raw)
+    });
+    let (all_files, untracked) = parse_git_ls_files_tagged(root, ls_raw);
+    let mut set = BTreeSet::new();
+    if let Some(raw) = committed {
         for item in raw
             .split('\0')
             .filter(|s| !s.is_empty() && root.join(s).is_file())
@@ -504,7 +598,20 @@ fn git_changed_files(root: &Path, base: &str) -> Vec<String> {
             set.insert(item.to_owned());
         }
     }
-    set.into_iter().collect()
+    if let Some(raw) = dirty {
+        for item in parse_git_status_porcelain_z(&raw)
+            .into_iter()
+            .filter(|s| root.join(s).is_file())
+        {
+            set.insert(item.to_owned());
+        }
+    }
+    set.extend(untracked);
+    (set.into_iter().collect(), all_files)
+}
+
+fn git_changed_files(root: &Path, base: &str) -> Vec<String> {
+    git_changed_and_seen_files(root, base).0
 }
 
 fn shlex_split(input: &str) -> Vec<String> {
@@ -1182,10 +1289,12 @@ fn strip_c_comments(text: &str) -> String {
     let mut quote = None;
     while i < bytes.len() {
         if let Some(q) = quote {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i] as char);
-                out.push(bytes[i + 1] as char);
-                i += 2;
+            if bytes[i] == b'\\'
+                && let Some(escaped) = text[i + 1..].chars().next()
+            {
+                out.push('\\');
+                out.push(escaped);
+                i += 1 + escaped.len_utf8();
                 continue;
             }
             if bytes[i] == q {
@@ -1306,20 +1415,7 @@ pub fn evaluate_coverage_groups(root: &Path, options: &CoverageOptions) -> Cover
             Ok(t) => t,
             Err(e) => return CoverageReport::fail(vec![format!("{}: {e}", report.display())]),
         };
-        let res = if raw.trim_start().starts_with('<') {
-            parse_cobertura_xml(&raw, root, &mut files)
-        } else {
-            parse_lcov(&raw, root, &mut files).and_then(|n| {
-                if n == 0 {
-                    Err(format!(
-                        "{}: neither a Cobertura report nor an LCOV tracefile naming a source file",
-                        report.display()
-                    ))
-                } else {
-                    Ok(n)
-                }
-            })
-        };
+        let res = diff_cov::parse_any_coverage_report(&raw, report, root, false, &mut files);
         if let Err(err) = res {
             return CoverageReport::fail(vec![err]);
         }
@@ -1382,6 +1478,12 @@ pub fn evaluate_coverage_groups(root: &Path, options: &CoverageOptions) -> Cover
             let rate = tally.rate(kind);
             if group.absolute {
                 if rate < 100.0 {
+                    for loc in diff_cov::collect_absolute_uncovered_items(group, &files, kind) {
+                        problems.push(format!(
+                            "{loc}: uncovered {kind} on absolute path ({}, needs 100%)",
+                            group.key
+                        ));
+                    }
                     problems.push(format!(
                         "{}: {kind} coverage {}% on an absolute path, needs 100%",
                         group.key,
@@ -1456,6 +1558,7 @@ pub enum MutationPlanFormat {
     Lines,
     Csv,
     Diff,
+    Json,
 }
 
 #[derive(Debug, Clone)]
@@ -1468,6 +1571,29 @@ pub struct MutationPlanOptions {
     pub weights: BTreeMap<String, f64>,
     pub balance: bool,
     pub format: MutationPlanFormat,
+    pub base: Option<String>,
+    pub hunk_scoped: bool,
+    pub include_paired_tests: bool,
+    pub min_per_shard: usize,
+}
+
+impl Default for MutationPlanOptions {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            includes: Vec::new(),
+            excludes: Vec::new(),
+            shard_index: 1,
+            shard_total: 1,
+            weights: BTreeMap::new(),
+            balance: false,
+            format: MutationPlanFormat::Lines,
+            base: None,
+            hunk_scoped: false,
+            include_paired_tests: false,
+            min_per_shard: 1,
+        }
+    }
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -1628,50 +1754,52 @@ pub fn load_mutation_weights(path: &Path) -> Result<BTreeMap<String, f64>, Strin
         .collect())
 }
 
-#[must_use]
-pub fn run_mutation_plan(root: &Path, options: &MutationPlanOptions) -> String {
-    let planned = normalize_mutation_items(&options.items, &options.includes, &options.excludes);
-    let sliced: Vec<String> = if !options.weights.is_empty() || options.balance {
-        let mut scored: Vec<(usize, &str, f64)> = planned
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.as_str(), mutation_item_cost(s, &options.weights, root)))
-            .collect();
-        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        let mut loads = vec![0.0f64; options.shard_total];
-        let mut bins: Vec<Vec<(usize, String)>> = vec![Vec::new(); options.shard_total];
-        for (pos, item, cost) in scored {
-            let best = (0..options.shard_total)
-                .min_by(|&a, &b| {
-                    loads[a]
-                        .total_cmp(&loads[b])
-                        .then_with(|| bins[a].len().cmp(&bins[b].len()))
-                        .then_with(|| a.cmp(&b))
-                })
-                .unwrap_or(0);
-            bins[best].push((pos, item.to_owned()));
-            loads[best] += cost;
+fn render_mutation_plan_output(
+    root: &Path,
+    sliced: &[String],
+    eff_shards: usize,
+    format: MutationPlanFormat,
+) -> String {
+    if format == MutationPlanFormat::Json {
+        let ws = WorkspaceGraph::discover(root);
+        let mut pkgs = BTreeSet::new();
+        for item in sliced {
+            let p = parse_range_suffix(item).map_or(item.as_str(), |(path, _, _)| path);
+            for owner in ws
+                .owner_packages(p)
+                .into_iter()
+                .filter(|o| o.ecosystem == Ecosystem::Cargo)
+            {
+                pkgs.insert(owner.name.clone());
+            }
         }
-        let mut chosen = bins.swap_remove(options.shard_index - 1);
-        chosen.sort_by_key(|(p, _)| *p);
-        chosen.into_iter().map(|(_, s)| s).collect()
-    } else {
-        planned
-            .into_iter()
-            .enumerate()
-            .filter(|(pos, _)| (pos % options.shard_total) + 1 == options.shard_index)
-            .map(|(_, s)| s)
-            .collect()
-    };
+        let pkg_vec: Vec<String> = pkgs.into_iter().collect();
+        let stages: Vec<JsonValue> = compute_escalation_stages(root, &pkg_vec)
+            .iter()
+            .map(|s| json_strings(s))
+            .collect();
+        return JsonValue::Object(vec![
+            (String::from("idle"), JsonValue::Bool(false)),
+            (
+                String::from("effective_shards"),
+                JsonValue::U64(eff_shards as u64),
+            ),
+            (String::from("packages"), json_strings(&pkg_vec)),
+            (String::from("items"), json_strings(sliced)),
+            (String::from("stages"), JsonValue::Array(stages)),
+        ])
+        .to_json()
+            + "\n";
+    }
     if sliced.is_empty() {
         return String::new();
     }
-    match options.format {
-        MutationPlanFormat::Lines => format!("{}\n", sliced.join("\n")),
+    match format {
+        MutationPlanFormat::Lines | MutationPlanFormat::Json => format!("{}\n", sliced.join("\n")),
         MutationPlanFormat::Csv => format!("{}\n", sliced.join(",")),
         MutationPlanFormat::Diff => {
             let mut by_file: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-            for item in &sliced {
+            for item in sliced {
                 if let Some((p, s, e)) = parse_range_suffix(item) {
                     by_file.entry(p.to_owned()).or_default().push((s, e));
                 } else {
@@ -1696,6 +1824,75 @@ pub fn run_mutation_plan(root: &Path, options: &MutationPlanOptions) -> String {
             out
         }
     }
+}
+
+#[must_use]
+pub fn run_mutation_plan(root: &Path, options: &MutationPlanOptions) -> String {
+    let source_items = if options.hunk_scoped || options.include_paired_tests {
+        mutants_ext::collect_hunk_mutation_items(
+            root,
+            options.base.as_deref(),
+            &options.items,
+            options.include_paired_tests,
+            options.hunk_scoped,
+        )
+        .0
+    } else {
+        options.items.clone()
+    };
+    let planned = normalize_mutation_items(&source_items, &options.includes, &options.excludes);
+    let eff_shards =
+        clamp_effective_shards(options.shard_total, planned.len(), options.min_per_shard);
+    if options.shard_index > eff_shards {
+        return if options.format == MutationPlanFormat::Json {
+            JsonValue::Object(vec![
+                (String::from("idle"), JsonValue::Bool(true)),
+                (
+                    String::from("effective_shards"),
+                    JsonValue::U64(eff_shards as u64),
+                ),
+                (String::from("items"), JsonValue::Array(Vec::new())),
+                (String::from("stages"), JsonValue::Array(Vec::new())),
+            ])
+            .to_json()
+                + "\n"
+        } else {
+            String::new()
+        };
+    }
+    let sliced: Vec<String> = if !options.weights.is_empty() || options.balance {
+        let mut scored: Vec<(usize, &str, f64)> = planned
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.as_str(), mutation_item_cost(s, &options.weights, root)))
+            .collect();
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let mut loads = vec![0.0f64; eff_shards];
+        let mut bins: Vec<Vec<(usize, String)>> = vec![Vec::new(); eff_shards];
+        for (pos, item, cost) in scored {
+            let best = (0..eff_shards)
+                .min_by(|&a, &b| {
+                    loads[a]
+                        .total_cmp(&loads[b])
+                        .then_with(|| bins[a].len().cmp(&bins[b].len()))
+                        .then_with(|| a.cmp(&b))
+                })
+                .unwrap_or(0);
+            bins[best].push((pos, item.to_owned()));
+            loads[best] += cost;
+        }
+        let mut chosen = bins.swap_remove(options.shard_index - 1);
+        chosen.sort_by_key(|(p, _)| *p);
+        chosen.into_iter().map(|(_, s)| s).collect()
+    } else {
+        planned
+            .into_iter()
+            .enumerate()
+            .filter(|(pos, _)| (pos % eff_shards) + 1 == options.shard_index)
+            .map(|(_, s)| s)
+            .collect()
+    };
+    render_mutation_plan_output(root, &sliced, eff_shards, options.format)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2225,7 +2422,8 @@ pub fn evaluate_mutation_survivors(
         }
     };
 
-    let (mutants, unread) = parse_neutral_mutants(&raw_mutants, root);
+    let (mutants, unread) = parse_cargo_mutants_outcomes_json(&raw_mutants, root)
+        .unwrap_or_else(|| parse_neutral_mutants(&raw_mutants, root));
     problems.extend(unread);
     let scope_files: BTreeSet<String> = options
         .only
@@ -2436,13 +2634,28 @@ impl ChangedTestsReport {
 }
 
 fn is_test_file_heuristic(path: &str) -> bool {
+    if !SOURCE_SUFFIXES.iter().any(|ext| path.ends_with(ext)) {
+        return false;
+    }
     let fname = Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
+    if has_ext_ci(path, "rs") {
+        return fname == "tests.rs"
+            || fname.ends_with("_test.rs")
+            || fname.ends_with("_tests.rs")
+            || path.starts_with("tests/")
+            || path.contains("/tests/");
+    }
+    if TS_JS_SUFFIXES.iter().any(|ext| path.ends_with(ext)) {
+        return fname.contains(".test.")
+            || fname.contains(".spec.")
+            || fname.starts_with("test_")
+            || path.contains("/__tests__/");
+    }
     fname.starts_with("test_")
         || fname.ends_with("_test.py")
-        || fname.ends_with("_test.rs")
         || fname.ends_with("_test.go")
         || fname.contains(".test.")
         || fname.contains(".spec.")
@@ -2451,34 +2664,290 @@ fn is_test_file_heuristic(path: &str) -> bool {
         || path.contains("/__tests__/")
 }
 
+fn pkg_tests_prefix(pkg_root: &str) -> String {
+    if pkg_root == "." {
+        String::from("tests")
+    } else {
+        format!("{pkg_root}/tests")
+    }
+}
+
+fn is_rust_integration_entrypoint(cand: &str, tests_prefix: &str) -> bool {
+    let Some(rest) = cand
+        .strip_prefix(tests_prefix)
+        .and_then(|s| s.strip_prefix('/'))
+    else {
+        return false;
+    };
+    if !has_ext_ci(rest, "rs") {
+        return false;
+    }
+    match rest.split_once('/') {
+        None => true,
+        Some((_, tail)) => tail == "main.rs",
+    }
+}
+
+fn is_rust_integration_submodule(path: &str, cargo_roots: &[String]) -> bool {
+    if !has_ext_ci(path, "rs") {
+        return false;
+    }
+    for proot in cargo_roots {
+        let tpref = pkg_tests_prefix(proot);
+        if let Some(rest) = path.strip_prefix(&tpref).and_then(|s| s.strip_prefix('/'))
+            && let Some((_, tail)) = rest.split_once('/')
+            && tail != "main.rs"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_rust_test_path_to_entrypoints(
+    root: &Path,
+    path: &str,
+    cargo_roots: &[String],
+    all_set: &BTreeSet<&str>,
+) -> Vec<String> {
+    for proot in cargo_roots {
+        let tpref = pkg_tests_prefix(proot);
+        if let Some(rest) = path.strip_prefix(&tpref).and_then(|s| s.strip_prefix('/'))
+            && let Some((subdir, tail)) = rest.split_once('/')
+        {
+            if tail == "main.rs" {
+                return vec![path.to_owned()];
+            }
+            let main_cand = format!("{tpref}/{subdir}/main.rs");
+            if all_set.contains(main_cand.as_str()) {
+                return vec![main_cand];
+            }
+            let mod_decl = format!("mod {subdir};");
+            let mut importers = Vec::new();
+            for &cand in all_set {
+                if is_rust_integration_entrypoint(cand, &tpref)
+                    && fs::read_to_string(root.join(cand)).is_ok_and(|c| c.contains(&mod_decl))
+                {
+                    importers.push(cand.to_owned());
+                }
+            }
+            if !importers.is_empty() {
+                return importers;
+            }
+        }
+    }
+    vec![path.to_owned()]
+}
+
+fn collect_same_crate_unit_tests(
+    path: &str,
+    stem: &str,
+    tests_prefix: &str,
+    all_set: &BTreeSet<&str>,
+    impacted: &mut BTreeSet<String>,
+) {
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    for cand in [
+        format!("{prefix}{stem}_tests.rs"),
+        format!("{prefix}{stem}_test.rs"),
+        format!("{prefix}tests.rs"),
+        format!("{prefix}{stem}/tests.rs"),
+    ] {
+        if all_set.contains(cand.as_str()) {
+            impacted.insert(cand);
+        }
+    }
+    if stem != "mod" && stem != "main" {
+        for exact in [
+            format!("{tests_prefix}/{stem}.rs"),
+            format!("{tests_prefix}/{stem}_test.rs"),
+            format!("{tests_prefix}/{stem}_tests.rs"),
+        ] {
+            if all_set.contains(exact.as_str()) {
+                impacted.insert(exact);
+            }
+        }
+        if stem != "lib" {
+            let pref = format!("{tests_prefix}/{stem}_");
+            for &cand in all_set {
+                if cand.starts_with(&pref) && is_rust_integration_entrypoint(cand, tests_prefix) {
+                    impacted.insert(cand.to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn pkg_src_prefix(pkg_root: &str) -> String {
+    if pkg_root == "." {
+        String::from("src")
+    } else {
+        format!("{pkg_root}/src")
+    }
+}
+
+fn expand_cargo_reverse_cone(
+    root: &Path,
+    ws: &WorkspaceGraph,
+    cone_trigger_paths: &[String],
+    all_set: &BTreeSet<&str>,
+    impacted: &mut BTreeSet<String>,
+) {
+    if cone_trigger_paths.is_empty() {
+        return;
+    }
+    let affected_names: BTreeSet<String> = ws
+        .affected_packages(cone_trigger_paths)
+        .into_iter()
+        .collect();
+    for pkg in ws
+        .packages
+        .iter()
+        .filter(|p| p.ecosystem == Ecosystem::Cargo)
+    {
+        if !affected_names.contains(&pkg.name) {
+            continue;
+        }
+        let tpref = pkg_tests_prefix(&pkg.root);
+        for &cand in all_set.range(tpref.as_str()..) {
+            if !cand.starts_with(&tpref) {
+                break;
+            }
+            if is_rust_integration_entrypoint(cand, &tpref) {
+                impacted.insert(cand.to_owned());
+            }
+        }
+        let src_pref = format!("{}/", pkg_src_prefix(&pkg.root));
+        let lib_rs = format!("{src_pref}lib.rs");
+        let main_rs = format!("{src_pref}main.rs");
+        let mut src_files = Vec::new();
+        let mut first_unit_test: Option<&str> = None;
+        for &cand in all_set.range(src_pref.as_str()..) {
+            if !cand.starts_with(&src_pref) {
+                break;
+            }
+            if has_ext_ci(cand, "rs") {
+                if is_test_file_heuristic(cand) {
+                    first_unit_test = Some(cand);
+                    break;
+                }
+                src_files.push(cand);
+            }
+        }
+        if first_unit_test.is_none() {
+            let mut probe = Vec::with_capacity(src_files.len());
+            for entry in [lib_rs.as_str(), main_rs.as_str()] {
+                if let Some(&cand) = all_set.get(entry) {
+                    probe.push(cand);
+                }
+            }
+            for cand in src_files {
+                if cand != lib_rs && cand != main_rs {
+                    probe.push(cand);
+                }
+            }
+            first_unit_test = probe.into_iter().find(|&cand| {
+                fs::read_to_string(root.join(cand)).is_ok_and(|c| rust_has_cfg_test(&c))
+            });
+        }
+        if let Some(found) = first_unit_test {
+            let bin_pref = format!("{src_pref}bin/");
+            if found.starts_with(&bin_pref)
+                || (!all_set.contains(lib_rs.as_str()) && !all_set.contains(main_rs.as_str()))
+            {
+                impacted.insert(found.to_owned());
+            } else {
+                if all_set.contains(lib_rs.as_str()) {
+                    impacted.insert(lib_rs);
+                }
+                if all_set.contains(main_rs.as_str()) {
+                    impacted.insert(main_rs);
+                }
+            }
+        }
+    }
+}
+
 #[must_use]
 pub fn map_changed_files_to_tests(
     root: &Path,
     changed: &[String],
     all_files: &[String],
 ) -> Vec<String> {
-    let mut impacted = BTreeSet::new();
+    let ws = WorkspaceGraph::discover_from_files(root, all_files);
+    let cargo_roots: Vec<String> = ws
+        .packages
+        .iter()
+        .filter(|p| p.ecosystem == Ecosystem::Cargo)
+        .map(|p| p.root.clone())
+        .collect();
+    let effective_roots = if cargo_roots.is_empty() {
+        vec![String::from(".")]
+    } else {
+        cargo_roots
+    };
+    let all_set: BTreeSet<&str> = all_files.iter().map(String::as_str).collect();
     let test_candidates: Vec<&String> = all_files
         .iter()
         .filter(|p| is_test_file_heuristic(p))
         .collect();
+
+    let mut impacted = BTreeSet::new();
+    let mut cone_trigger_paths: Vec<String> = Vec::new();
+
     for path in changed {
         if is_test_file_heuristic(path) {
-            impacted.insert(path.clone());
+            if has_ext_ci(path, "rs") {
+                for ep in
+                    resolve_rust_test_path_to_entrypoints(root, path, &effective_roots, &all_set)
+                {
+                    impacted.insert(ep);
+                }
+            } else {
+                impacted.insert(path.clone());
+            }
             continue;
         }
         let p = Path::new(path);
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
         if ext == "rs" {
-            if fs::read_to_string(root.join(path)).is_ok_and(|c| c.contains("#[cfg(test)]")) {
+            if path.contains("/benches/")
+                || path.starts_with("benches/")
+                || path.contains("/examples/")
+                || path.starts_with("examples/")
+            {
+                continue;
+            }
+            if fs::read_to_string(root.join(path)).is_ok_and(|c| rust_has_cfg_test(&c)) {
                 impacted.insert(path.clone());
             }
-            for cand in &test_candidates {
-                if has_ext_ci(cand, "rs") && cand.contains(stem) {
-                    impacted.insert((*cand).clone());
+            let owners: Vec<_> = ws
+                .owner_packages(path)
+                .into_iter()
+                .filter(|pkg| pkg.ecosystem == Ecosystem::Cargo)
+                .collect();
+            if owners.is_empty() {
+                collect_same_crate_unit_tests(path, stem, "tests", &all_set, &mut impacted);
+                for &cand in &all_set {
+                    if is_rust_integration_entrypoint(cand, "tests") {
+                        impacted.insert(cand.to_owned());
+                    }
                 }
+            } else {
+                for owner in owners {
+                    let tpref = pkg_tests_prefix(&owner.root);
+                    collect_same_crate_unit_tests(path, stem, &tpref, &all_set, &mut impacted);
+                }
+                cone_trigger_paths.push(path.clone());
             }
+        } else if path.ends_with("Cargo.toml") {
+            cone_trigger_paths.push(path.clone());
         } else if ext == "py" {
             let (a, b) = (format!("test_{stem}.py"), format!("{stem}_test.py"));
             for cand in &test_candidates {
@@ -2503,6 +2972,7 @@ pub fn map_changed_files_to_tests(
             }
         }
     }
+    expand_cargo_reverse_cone(root, &ws, &cone_trigger_paths, &all_set, &mut impacted);
     impacted.into_iter().collect()
 }
 
@@ -2589,10 +3059,85 @@ fn select_suites<'a>(
     }
 }
 
+fn build_batched_cargo_test_args(
+    root: &Path,
+    parts: &[String],
+    files: &[String],
+    ws: &WorkspaceGraph,
+) -> Option<Vec<String>> {
+    if parts.first().map(String::as_str) != Some("cargo")
+        || !matches!(parts.get(1).map(String::as_str), Some("nextest" | "test"))
+        || !files.iter().all(|f| has_ext_ci(f, "rs"))
+    {
+        return None;
+    }
+    let mut pkgs = BTreeSet::new();
+    let mut all_pkgs_have_lib = true;
+    let mut has_unit = false;
+    let mut has_bin_unit = false;
+    let mut has_integ = false;
+    for f in files {
+        let owners: Vec<_> = ws
+            .owner_packages(f)
+            .into_iter()
+            .filter(|p| p.ecosystem == Ecosystem::Cargo)
+            .collect();
+        for owner in owners {
+            pkgs.insert(owner.name.clone());
+            let src_pref = pkg_src_prefix(&owner.root);
+            if !root.join(format!("{src_pref}/lib.rs")).is_file() {
+                all_pkgs_have_lib = false;
+            }
+            let tpref = pkg_tests_prefix(&owner.root);
+            if f.starts_with(&format!("{tpref}/")) {
+                has_integ = true;
+            } else {
+                has_unit = true;
+                if f == &format!("{src_pref}/main.rs") || f.starts_with(&format!("{src_pref}/bin/"))
+                {
+                    has_bin_unit = true;
+                }
+            }
+        }
+    }
+    if pkgs.is_empty() {
+        return None;
+    }
+    let (head, tail) = parts
+        .iter()
+        .position(|p| p == "--")
+        .map_or((parts, &[][..]), |idx| (&parts[..idx], &parts[idx..]));
+    let mut argv: Vec<String> = head
+        .iter()
+        .filter(|p| p.as_str() != "--workspace")
+        .cloned()
+        .collect();
+    for pkg in &pkgs {
+        argv.push(String::from("-p"));
+        argv.push(pkg.clone());
+    }
+    if has_unit && !has_integ && all_pkgs_have_lib && !has_bin_unit {
+        argv.push(String::from("--lib"));
+    } else if has_integ {
+        argv.push(String::from("--tests"));
+    }
+    let trailing: Vec<String> = tail
+        .iter()
+        .skip_while(|p| p.as_str() == "--")
+        .cloned()
+        .collect();
+    if !trailing.is_empty() {
+        argv.push(String::from("--"));
+        argv.extend(trailing);
+    }
+    Some(argv)
+}
+
 fn execute_suite_files(
     root: &Path,
     suite: &BindingSuiteRow,
     files: &[String],
+    ws: &WorkspaceGraph,
     messages: &mut Vec<String>,
 ) -> bool {
     let Some(ref cmd_str) = suite.run_files else {
@@ -2610,7 +3155,11 @@ fn execute_suite_files(
         files.len()
     ));
     let mut parts = shlex_split(cmd_str);
-    parts.extend(files.iter().cloned());
+    if let Some(batched) = build_batched_cargo_test_args(root, &parts, files, ws) {
+        parts = batched;
+    } else {
+        parts.extend(files.iter().cloned());
+    }
     let prog = &parts[0];
     let args = &parts[1..];
     match Command::new(prog).args(args).current_dir(root).output() {
@@ -2649,8 +3198,7 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
             )],
         };
     };
-    let changed = git_changed_files(root, &base_ref);
-    let all_files = git_seen_files(root);
+    let (changed, all_files) = git_changed_and_seen_files(root, &base_ref);
     let mut impacted: BTreeSet<String> = map_changed_files_to_tests(root, &changed, &all_files)
         .into_iter()
         .collect();
@@ -2730,13 +3278,24 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
         }
     };
 
+    let ws = WorkspaceGraph::discover_from_files(root, &all_files);
+    let cargo_roots: Vec<String> = ws
+        .packages
+        .iter()
+        .filter(|p| p.ecosystem == Ecosystem::Cargo)
+        .map(|p| p.root.clone())
+        .collect();
     let mut messages = Vec::new();
     let mut ran_suites = 0usize;
     let mut all_ok = true;
     let mut scoped_impacted = BTreeSet::new();
     for suite in &scoped {
         let mut suite_files = BTreeSet::new();
-        for path in impacted.iter().chain(changed.iter()) {
+        for path in impacted.iter().chain(
+            changed
+                .iter()
+                .filter(|p| !is_rust_integration_submodule(p, &cargo_roots)),
+        ) {
             if matches_any_glob(path, &suite.globs) {
                 suite_files.insert(path.clone());
                 scoped_impacted.insert(path.clone());
@@ -2744,7 +3303,7 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
         }
         if !suite_files.is_empty() {
             let files_vec: Vec<String> = suite_files.into_iter().collect();
-            if !execute_suite_files(root, suite, &files_vec, &mut messages) {
+            if !execute_suite_files(root, suite, &files_vec, &ws, &mut messages) {
                 all_ok = false;
             }
             ran_suites += 1;
@@ -3630,6 +4189,8 @@ pub struct WireCompatOptions {
     pub head_version: Option<String>,
     pub reader_cmd: Option<String>,
     pub payload_path: Option<PathBuf>,
+    pub lifecycle: Option<String>,
+    pub root: Option<PathBuf>,
 }
 
 fn load_json_object(path: &Path, label: &str) -> Result<JsonValue, String> {
@@ -3646,10 +4207,122 @@ fn load_json_object(path: &Path, label: &str) -> Result<JsonValue, String> {
     Ok(val)
 }
 
+fn openapi_type_sig(schema: Option<&JsonValue>) -> String {
+    let Some(obj) = schema else {
+        return String::from("unknown");
+    };
+    if let Some(r) = obj.get("$ref").and_then(JsonValue::as_str) {
+        return format!("ref:{r}");
+    }
+    let ty = obj
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("object");
+    if ty == "array" {
+        return format!("array<{}>", openapi_type_sig(obj.get("items")));
+    }
+    if let Some(fmt) = obj.get("format").and_then(JsonValue::as_str) {
+        return format!("{ty}:{fmt}");
+    }
+    ty.to_owned()
+}
+
+fn project_openapi_doc_fields(doc: &JsonValue) -> Option<BTreeMap<String, (String, bool)>> {
+    let paths = doc.get("paths")?.as_object()?;
+    let mut fields = BTreeMap::new();
+    for (route, methods_val) in paths {
+        let Some(methods) = methods_val.as_object() else {
+            continue;
+        };
+        for (method, op_val) in methods {
+            let upper = method.to_ascii_uppercase();
+            if !HTTP_METHODS.contains(&upper.as_str()) {
+                continue;
+            }
+            let op_key = format!("op:{upper} {route}");
+            fields.insert(op_key.clone(), (String::from("operation"), true));
+            if let Some(params) = op_val.get("parameters").and_then(JsonValue::as_array) {
+                for p in params {
+                    if let Some(pname) = p.get("name").and_then(JsonValue::as_str) {
+                        let pin = p.get("in").and_then(JsonValue::as_str).unwrap_or("query");
+                        let req = p
+                            .get("required")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        fields.insert(
+                            format!("{op_key}:param:{pin}:{pname}"),
+                            (openapi_type_sig(p.get("schema")), req),
+                        );
+                    }
+                }
+            }
+            if let Some(rb) = op_val.get("requestBody") {
+                let req = rb
+                    .get("required")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let sch = rb
+                    .get("content")
+                    .and_then(|c| c.get("application/json"))
+                    .and_then(|m| m.get("schema"));
+                fields.insert(format!("{op_key}:req"), (openapi_type_sig(sch), req));
+            }
+            if let Some(resps) = op_val.get("responses").and_then(JsonValue::as_object) {
+                for (code, rval) in resps {
+                    let sch = rval
+                        .get("content")
+                        .and_then(|c| c.get("application/json"))
+                        .and_then(|m| m.get("schema"));
+                    let rty = if sch.is_some() {
+                        openapi_type_sig(sch)
+                    } else {
+                        String::from("empty")
+                    };
+                    fields.insert(format!("{op_key}:resp:{code}"), (rty, true));
+                }
+            }
+        }
+    }
+    if let Some(schemas) = doc
+        .get("components")
+        .and_then(|c| c.get("schemas"))
+        .and_then(JsonValue::as_object)
+    {
+        for (sname, sdef) in schemas {
+            let skey = format!("schema:{sname}");
+            fields.insert(skey.clone(), (openapi_type_sig(Some(sdef)), true));
+            let req_set: BTreeSet<&str> = sdef
+                .get("required")
+                .and_then(JsonValue::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(JsonValue::as_str)
+                .collect();
+            if let Some(props) = sdef.get("properties").and_then(JsonValue::as_object) {
+                for (pname, pdef) in props {
+                    fields.insert(
+                        format!("{skey}.{pname}"),
+                        (
+                            openapi_type_sig(Some(pdef)),
+                            req_set.contains(pname.as_str()),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    Some(fields)
+}
+
 fn normalize_schema_fields(
     schema: &JsonValue,
     label: &str,
 ) -> (BTreeMap<String, (String, bool)>, Vec<String>) {
+    if schema.get("fields").is_none()
+        && let Some(projected) = project_openapi_doc_fields(schema)
+    {
+        return (projected, Vec::new());
+    }
     let Some(obj) = schema.get("fields").and_then(JsonValue::as_object) else {
         return (
             BTreeMap::new(),
@@ -3676,6 +4349,94 @@ fn normalize_schema_fields(
     (parsed, errors)
 }
 
+fn extract_schema_refs_from_type(ty: &str, out: &mut BTreeSet<String>) {
+    let marker = "#/components/schemas/";
+    let mut rest = ty;
+    while let Some(idx) = rest.find(marker) {
+        let after = &rest[idx + marker.len()..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .unwrap_or(after.len());
+        if end > 0 {
+            out.insert(format!("schema:{}", &after[..end]));
+        }
+        rest = &after[end..];
+    }
+}
+
+fn collect_request_bound_schemas(
+    base_fields: &BTreeMap<String, (String, bool)>,
+    base_ops: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    let mut req_schemas = BTreeSet::new();
+    for (k, (ty, _)) in base_fields {
+        if let Some(op_pos) = k.strip_prefix("op:").and_then(|s| s.find(':')) {
+            let op_key = &k[..3 + op_pos];
+            let tail = &k[4 + op_pos..];
+            if base_ops.contains(op_key) && (tail == "req" || tail.starts_with("param:")) {
+                extract_schema_refs_from_type(ty, &mut req_schemas);
+            }
+        }
+    }
+    loop {
+        let before = req_schemas.len();
+        let current: Vec<String> = req_schemas.iter().cloned().collect();
+        for (k, (ty, _)) in base_fields {
+            let top = k.split(['.', '#']).next().unwrap_or(k.as_str());
+            if current.iter().any(|s| s == top) {
+                extract_schema_refs_from_type(ty, &mut req_schemas);
+            }
+        }
+        if req_schemas.len() == before {
+            break;
+        }
+    }
+    req_schemas
+}
+
+fn is_additive_wire_addition(
+    name: &str,
+    base_ops: &BTreeSet<&str>,
+    base_schemas: &BTreeSet<&str>,
+    req_schemas: &BTreeSet<String>,
+) -> bool {
+    if let Some(after_op) = name.strip_prefix("op:") {
+        return match after_op.split_once(':') {
+            None => !base_ops.contains(name),
+            Some((route_part, tail)) => {
+                let op_key = format!("op:{route_part}");
+                !base_ops.contains(op_key.as_str()) || tail.starts_with("resp:")
+            }
+        };
+    }
+    if name.starts_with("schema:") {
+        let top = name.split(['.', '#']).next().unwrap_or(name);
+        if !base_schemas.contains(top) {
+            return true;
+        }
+        if !base_ops.is_empty() && !req_schemas.contains(top) {
+            return true;
+        }
+    }
+    false
+}
+
+#[must_use]
+pub fn resolve_wire_lifecycle(explicit: Option<&str>, root: Option<&Path>) -> Option<String> {
+    if let Some(lc) = explicit {
+        return Some(lc.to_owned());
+    }
+    let root_dir = root?;
+    let text = fs::read_to_string(root_dir.join("ratchet.toml")).ok()?;
+    let parsed = parse_toml(&text).ok()?;
+    parsed
+        .get("project")
+        .and_then(TomlValue::as_table)
+        .and_then(|t| t.get("lifecycle"))
+        .and_then(TomlValue::as_str)
+        .map(str::to_owned)
+}
+
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn check_wire_compat(
@@ -3684,6 +4445,16 @@ pub fn check_wire_compat(
     options: &WireCompatOptions,
 ) -> Vec<String> {
     let mut errors = Vec::new();
+    let effective_lifecycle =
+        resolve_wire_lifecycle(options.lifecycle.as_deref(), options.root.as_deref());
+    if let Some(ref lc) = effective_lifecycle
+        && !matches!(lc.as_str(), "draft" | "active" | "deployed")
+    {
+        errors.push(format!(
+            "invalid lifecycle '{lc}'; expected draft, active, or deployed"
+        ));
+        return errors;
+    }
     let base_obj = load_json_object(base_schema_path, "base-schema")
         .map_err(|e| errors.push(e))
         .ok();
@@ -3700,11 +4471,23 @@ pub fn check_wire_compat(
     let raw_b = options
         .base_version
         .as_deref()
-        .or_else(|| base_obj.get("version").and_then(JsonValue::as_str));
+        .or_else(|| base_obj.get("version").and_then(JsonValue::as_str))
+        .or_else(|| {
+            base_obj
+                .get("info")
+                .and_then(|i| i.get("version"))
+                .and_then(JsonValue::as_str)
+        });
     let raw_h = options
         .head_version
         .as_deref()
-        .or_else(|| head_obj.get("version").and_then(JsonValue::as_str));
+        .or_else(|| head_obj.get("version").and_then(JsonValue::as_str))
+        .or_else(|| {
+            head_obj
+                .get("info")
+                .and_then(|i| i.get("version"))
+                .and_then(JsonValue::as_str)
+        });
     let (bver, hver) = (raw_b.and_then(parse_semver), raw_h.and_then(parse_semver));
     if bver.is_none() {
         errors.push(format!(
@@ -3723,6 +4506,19 @@ pub fn check_wire_compat(
         return errors;
     }
 
+    let is_draft = effective_lifecycle.as_deref() == Some("draft");
+    let base_ops: BTreeSet<&str> = base_fields
+        .keys()
+        .map(String::as_str)
+        .filter(|k| k.starts_with("op:") && !k[3..].contains(':'))
+        .collect();
+    let base_schemas: BTreeSet<&str> = base_fields
+        .keys()
+        .filter(|k| k.starts_with("schema:"))
+        .map(|k| k.split(['.', '#']).next().unwrap_or(k.as_str()))
+        .collect();
+    let req_schemas = collect_request_bound_schemas(&base_fields, &base_ops);
+
     let mut findings = Vec::new();
     let mut breaking = Vec::new();
     for (name, (bty, breq)) in &base_fields {
@@ -3734,19 +4530,24 @@ pub fn check_wire_compat(
                 ));
             }
             Some((_, true)) if !breq => {
-                breaking.push(format!(
-                    "tightened field '{name}' from optional to required"
-                ));
+                if !is_additive_wire_addition(name, &base_ops, &base_schemas, &req_schemas) {
+                    breaking.push(format!(
+                        "tightened field '{name}' from optional to required"
+                    ));
+                }
             }
             Some(_) => {}
         }
     }
     for (name, (_, hreq)) in &head_fields {
-        if !base_fields.contains_key(name) && *hreq {
+        if !base_fields.contains_key(name)
+            && *hreq
+            && !is_additive_wire_addition(name, &base_ops, &base_schemas, &req_schemas)
+        {
             breaking.push(format!("added required field '{name}'"));
         }
     }
-    if !breaking.is_empty() && hv.0 <= bv.0 {
+    if !is_draft && !breaking.is_empty() && hv.0 <= bv.0 {
         findings.push(format!(
             "breaking wire change without major version bump ({}.{}.{} -> {}.{}.{}): {}",
             bv.0,
@@ -4257,9 +5058,7 @@ fn is_allowed_skip_reason(reason: &str, allow_reasons: &[String]) -> bool {
     let bytes = reason.as_bytes();
     let has_ticket = (0..bytes.len()).any(|i| {
         (bytes[i] == b'#' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
-            || reason[i..]
-                .strip_prefix("owner:")
-                .is_some_and(|r| !r.trim_start().is_empty())
+            || (bytes[i..].starts_with(b"owner:") && !reason[i + 6..].trim_start().is_empty())
             || (bytes[i].is_ascii_uppercase() && {
                 let mut j = i + 1;
                 while j < bytes.len()
@@ -4489,6 +5288,7 @@ pub fn check_python_tautologies(
     findings
 }
 
+#[cfg(test)]
 fn extract_brace_body_from(text: &str, open_idx: usize) -> &str {
     let bytes = text.as_bytes();
     let (mut depth, mut quote, mut i) = (0usize, None, open_idx);
@@ -4517,182 +5317,13 @@ fn extract_brace_body_from(text: &str, open_idx: usize) -> &str {
     &text[open_idx + 1..]
 }
 
-fn brace_has_mock(body: &str) -> bool {
-    [".toHaveBeenCalled", ".toHaveReturned", ".assert_called"]
-        .iter()
-        .any(|p| body.contains(p))
-}
-
-fn brace_has_observable(body: &str, attrs: &str) -> bool {
-    attrs.contains("#[should_panic")
-        || body.lines().any(|l| {
-            let t = l.trim();
-            [
-                "assert!(",
-                "assert_eq!(",
-                "assert_ne!(",
-                "assert(",
-                "t.Error",
-                "t.Fatal",
-                "require.",
-            ]
-            .iter()
-            .any(|p| t.contains(p))
-                || t.find("expect(")
-                    .is_some_and(|i| !brace_has_mock(&t[i..]) && t[i..].contains(")."))
-        })
-}
-
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn check_brace_tautologies(
     label: &str,
     text: &str,
     allow_skip_reasons: &[String],
 ) -> Vec<TautologyFinding> {
-    let clean = strip_c_comments(text);
-    let lines: Vec<&str> = clean.lines().collect();
-    let mut offsets = Vec::with_capacity(lines.len());
-    let mut acc = 0usize;
-    for l in &lines {
-        offsets.push(acc);
-        acc += l.len() + 1;
-    }
-    let mut findings = Vec::new();
-    let mut pending_attrs = String::new();
-    for (idx, &raw) in lines.iter().enumerate() {
-        let t = raw.trim();
-        if t.starts_with("#[") {
-            pending_attrs.push_str(t);
-            pending_attrs.push('\n');
-            continue;
-        }
-        let attrs = std::mem::take(&mut pending_attrs);
-        let found: Option<(String, &str, usize)> = if let Some(fp) = t.find("fn ")
-            && (fp == 0 || t[..fp].ends_with("pub ") || t[..fp].ends_with("async "))
-        {
-            let name = t[fp + 3..].split('(').next().unwrap_or("").trim();
-            ((attrs.contains("#[test]") || name.starts_with("test_")) && !name.is_empty())
-                .then(|| {
-                    clean[offsets[idx]..]
-                        .find('{')
-                        .map(|b| (name.to_owned(), "", offsets[idx] + b))
-                })
-                .flatten()
-        } else if let Some(rest) = t.strip_prefix("func Test") {
-            let name = format!("Test{}", rest.split('(').next().unwrap_or("").trim());
-            clean[offsets[idx]..]
-                .find('{')
-                .map(|b| (name, "", offsets[idx] + b))
-        } else {
-            [
-                ("test.skip(", "skip"),
-                ("it.skip(", "skip"),
-                ("test(", ""),
-                ("it(", ""),
-            ]
-            .into_iter()
-            .find_map(|(pref, m)| {
-                let rest = t.strip_prefix(pref)?;
-                let q = rest
-                    .chars()
-                    .next()
-                    .filter(|c| matches!(c, '\'' | '"' | '`'))?;
-                let end_q = rest[1..].find(q)?;
-                let b = clean[offsets[idx]..].find('{')?;
-                Some((rest[1..=end_q].to_owned(), m, offsets[idx] + b))
-            })
-        };
-        let Some((name, modifier, open)) = found else {
-            continue;
-        };
-        let base_line = idx + 1;
-        let body = extract_brace_body_from(&clean, open);
-        let mut bf = Vec::new();
-        if (modifier == "skip" || attrs.contains("#[ignore]"))
-            && !is_allowed_skip_reason(&format!("{attrs} {name}"), allow_skip_reasons)
-        {
-            bf.push(TautologyFinding::new(
-                label,
-                base_line,
-                KIND_EARLY_RETURN_SKIP,
-                &name,
-                "unconditional skip marker without ticket or owner",
-            ));
-        }
-        let mut depth = 0isize;
-        for (off, bl) in body.lines().enumerate() {
-            let bt = bl.trim();
-            if depth == 0 && (bt == "return;" || bt == "return" || bt.starts_with("return ")) {
-                bf.push(TautologyFinding::new(
-                    label,
-                    base_line + off,
-                    KIND_EARLY_RETURN_SKIP,
-                    &name,
-                    "unconditional return before assert",
-                ));
-                break;
-            }
-            if brace_has_observable(bt, "") || brace_has_mock(bt) {
-                break;
-            }
-            depth += isize::try_from(bt.bytes().filter(|&b| b == b'{').count()).unwrap_or(0)
-                - isize::try_from(bt.bytes().filter(|&b| b == b'}').count()).unwrap_or(0);
-        }
-        for (off, bl) in body.lines().enumerate() {
-            let bt = bl.trim();
-            let line_no = base_line + off;
-            if bt.contains("assert!(true)") || bt.contains("assert(true)") {
-                bf.push(TautologyFinding::new(
-                    label,
-                    line_no,
-                    KIND_SELF_COMPARISON,
-                    &name,
-                    "tautological constant assertion",
-                ));
-            } else if let Some(inner) = ["assert_eq!(", "assert_eq(", "assertEqual("]
-                .iter()
-                .find_map(|p| {
-                    let i = bt.find(p)?;
-                    let c = bt[i + p.len()..].rfind(')')?;
-                    Some(&bt[i + p.len()..i + p.len() + c])
-                })
-            {
-                let args = split_top_level_args(inner);
-                if args.len() >= 2 && collapse_ws(&args[0]) == collapse_ws(&args[1]) {
-                    bf.push(TautologyFinding::new(
-                        label,
-                        line_no,
-                        KIND_SELF_COMPARISON,
-                        &name,
-                        "self-comparison assertion",
-                    ));
-                }
-            }
-        }
-        let has_mock = brace_has_mock(body);
-        let has_obs = brace_has_observable(body, &attrs);
-        let has_skip = bf.iter().any(|f| f.kind == KIND_EARLY_RETURN_SKIP);
-        if !has_obs && has_mock {
-            bf.push(TautologyFinding::new(
-                label,
-                base_line,
-                KIND_MOCK_ONLY,
-                &name,
-                "test only asserts mock calls with no observable state or output assertion",
-            ));
-        } else if !has_obs && !has_mock && !has_skip {
-            bf.push(TautologyFinding::new(
-                label,
-                base_line,
-                KIND_ZERO_ASSERTION,
-                &name,
-                "test has zero assertions",
-            ));
-        }
-        findings.extend(bf);
-    }
-    findings
+    antitautology_ext::check_brace_tautologies_upgraded(label, text, allow_skip_reasons)
 }
 
 #[must_use]
@@ -5094,105 +5725,7 @@ pub fn is_assertion_line(line: &str) -> bool {
 
 #[must_use]
 pub fn detect_test_tamper(root: &Path, base: Option<&str>, head: Option<&str>) -> TestTamperReport {
-    let head_label = head.unwrap_or("WORKTREE").to_owned();
-    let Some(resolved_base) = resolve_base_commit(root, base) else {
-        return TestTamperReport {
-            base: None,
-            head: head_label,
-            findings: Vec::new(),
-        };
-    };
-    let globs: Vec<String> = git_show_file(root, &resolved_base, BINDING_REL)
-        .map(|b| {
-            let bullets = markdown_bullets(&markdown_section(&b, "## Test paths"));
-            ["Tests", "Generated"]
-                .iter()
-                .filter_map(|k| bullets.get(*k))
-                .filter(|v| !v.starts_with("none:"))
-                .flat_map(|v| extract_backticked(v))
-                .collect::<Vec<_>>()
-        })
-        .filter(|g| !g.is_empty())
-        .unwrap_or_else(|| {
-            DEFAULT_TEST_PATTERNS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect()
-        });
-
-    let mut diff_args = vec![
-        "diff",
-        "--name-status",
-        "--no-renames",
-        "-z",
-        &resolved_base,
-    ];
-    if let Some(h) = head {
-        diff_args.push(h);
-    }
-    let raw_status = git_raw_output(root, &diff_args).unwrap_or_default();
-    let fields: Vec<&str> = raw_status.split('\0').filter(|s| !s.is_empty()).collect();
-    let (mut findings, mut modified) = (Vec::new(), Vec::new());
-    for pair in fields.chunks_exact(2) {
-        if pair[0] != "A" && matches_any_glob(pair[1], &globs) {
-            if pair[0] == "D" {
-                findings.push(TamperFinding {
-                    path: pair[1].to_owned(),
-                    line: 0,
-                    text: String::from("(deleted test file)"),
-                    deleted_file: true,
-                });
-            } else {
-                modified.push(pair[1].to_owned());
-            }
-        }
-    }
-    if !modified.is_empty() {
-        let mut args = vec![
-            "-c",
-            "core.quotepath=off",
-            "--literal-pathspecs",
-            "diff",
-            "--unified=0",
-            "--no-renames",
-            &resolved_base,
-        ];
-        if let Some(h) = head {
-            args.push(h);
-        }
-        args.push("--");
-        args.extend(modified.iter().map(String::as_str));
-        let diff = git_raw_output(root, &args).unwrap_or_default();
-        let (mut cur, mut old_line) = (String::new(), 0usize);
-        for raw in diff.lines() {
-            if let Some(p) = raw.strip_prefix("--- a/") {
-                cur.clear();
-                cur.push_str(p);
-            } else if let Some(rest) = raw.strip_prefix("@@ -") {
-                old_line = rest
-                    .split(|c: char| !c.is_ascii_digit())
-                    .next()
-                    .unwrap_or("0")
-                    .parse()
-                    .unwrap_or(0);
-            } else if !cur.is_empty() && raw.starts_with('-') && !raw.starts_with("---") {
-                if is_assertion_line(&raw[1..]) {
-                    findings.push(TamperFinding {
-                        path: cur.clone(),
-                        line: old_line,
-                        text: raw[1..].trim().to_owned(),
-                        deleted_file: false,
-                    });
-                }
-                old_line += 1;
-            }
-        }
-    }
-    TestTamperReport {
-        base: Some(resolved_base),
-        head: head_label,
-        findings,
-    }
+    antitautology_ext::detect_test_tamper_upgraded(root, base, head)
 }
 
 #[derive(Debug, Clone)]
@@ -7664,6 +8197,7 @@ mod tests {
                 weights: BTreeMap::from([(String::from("src/a.rs"), 10.0)]),
                 balance: true,
                 format: MutationPlanFormat::Lines,
+                ..MutationPlanOptions::default()
             },
         );
         assert!(plan_lines.contains("src/a.rs"));
@@ -7679,6 +8213,7 @@ mod tests {
                     weights: BTreeMap::new(),
                     balance: false,
                     format: MutationPlanFormat::Csv,
+                    ..MutationPlanOptions::default()
                 }
             ),
             ""
@@ -7694,6 +8229,7 @@ mod tests {
                 weights: BTreeMap::new(),
                 balance: false,
                 format: MutationPlanFormat::Diff,
+                ..MutationPlanOptions::default()
             },
         );
         assert!(diff_out.contains("+++ b/src/a.rs"));
@@ -8278,6 +8814,7 @@ not-json
                 head_version: None,
                 reader_cmd: Some(String::from("sh -c 'exit 1'")),
                 payload_path: Some(root.join("payload.json")),
+                ..WireCompatOptions::default()
             },
         );
         assert!(wc_fail.len() >= 3);
@@ -8289,6 +8826,7 @@ not-json
                 head_version: Some(String::from("2.0.0")),
                 reader_cmd: Some(String::from("sh -c 'cat >/dev/null'")),
                 payload_path: None,
+                ..WireCompatOptions::default()
             },
         );
         assert_eq!(wc_ok_reader.len(), 1);
@@ -8300,6 +8838,7 @@ not-json
                 head_version: None,
                 reader_cmd: Some(String::from("true")),
                 payload_path: Some(root.join("missing.json")),
+                ..WireCompatOptions::default()
             },
         );
         assert_ne!(wc_bad_payload, Vec::<String>::new());
@@ -8961,6 +9500,7 @@ fn test_panic() {
                 ]),
                 balance: true,
                 format: MutationPlanFormat::Csv,
+                ..MutationPlanOptions::default()
             },
         );
         assert_eq!(tied.trim(), "src/a.rs,src/z.rs");
@@ -9953,6 +10493,8 @@ def test_self_var():
         );
         assert_eq!(parse_lcov("\nTN\n", &root, &mut t3), Ok(0));
         assert_eq!(strip_c_comments("/* open"), "       ");
+        assert_eq!(strip_c_comments("\"\\é\" // c"), "\"\\é\"     ");
+        assert!(is_allowed_skip_reason("café owner:alice", &[]));
         write_rel(
             &root,
             "mixed_w.jsonl",
@@ -10533,5 +11075,666 @@ def test_self_var():
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn r4_cone_changed_tests_isolates_unrelated_crates_and_batches_cargo() {
+        let ws_dir = temp_dir("r4-cone");
+        init_git(&ws_dir);
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/unrelated\"]\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "crates/b/Cargo.toml",
+                "[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\npkg-a = { path = \"../a\" }\n",
+            ),
+            (
+                "crates/unrelated/Cargo.toml",
+                "[package]\nname = \"pkg-unrelated\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("crates/a/src/mod.rs", "pub fn fa() -> i32 { 1 }\n"),
+            (
+                "crates/a/src/mod_tests.rs",
+                "#[test]\nfn ta() { assert_eq!(1, 1); }\n",
+            ),
+            (
+                "crates/a/tests/int_a.rs",
+                "mod support;\n#[test]\nfn ia() { assert_eq!(1, 1); }\n",
+            ),
+            ("crates/a/tests/support/helper.rs", "pub fn h() {}\n"),
+            (
+                "crates/b/tests/integration/main.rs",
+                "#[test]\nfn ib() { assert_eq!(1, 1); }\n",
+            ),
+            ("crates/b/tests/integration/sub.rs", "pub fn s() {}\n"),
+            (
+                "crates/unrelated/src/models_tests.rs",
+                "#[test]\nfn tu() { assert_eq!(1, 1); }\n",
+            ),
+            (
+                "crates/unrelated/tests/modern.rs",
+                "#[test]\nfn iu() { assert_eq!(1, 1); }\n",
+            ),
+        ] {
+            write_rel(&ws_dir, rel, body);
+        }
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "ws-init"]);
+
+        write_rel(&ws_dir, "crates/a/src/mod.rs", "pub fn fa() -> i32 { 2 }\n");
+        let all_files = git_seen_files(&ws_dir);
+        let mapped =
+            map_changed_files_to_tests(&ws_dir, &[String::from("crates/a/src/mod.rs")], &all_files);
+        assert!(mapped.contains(&String::from("crates/a/src/mod_tests.rs")));
+        assert!(mapped.contains(&String::from("crates/a/tests/int_a.rs")));
+        assert!(mapped.contains(&String::from("crates/b/tests/integration/main.rs")));
+        assert!(
+            !mapped.iter().any(|p| p.contains("unrelated")),
+            "{mapped:?}"
+        );
+        assert!(
+            !mapped
+                .iter()
+                .any(|p| p.ends_with("sub.rs") || p.ends_with("helper.rs"))
+        );
+
+        let sub_mapped = map_changed_files_to_tests(
+            &ws_dir,
+            &[
+                String::from("crates/b/tests/integration/sub.rs"),
+                String::from("crates/a/tests/support/helper.rs"),
+            ],
+            &all_files,
+        );
+        assert!(sub_mapped.contains(&String::from("crates/b/tests/integration/main.rs")));
+        assert!(sub_mapped.contains(&String::from("crates/a/tests/int_a.rs")));
+
+        let ws_graph = WorkspaceGraph::discover_from_files(&ws_dir, &all_files);
+        let batched = build_batched_cargo_test_args(
+            &ws_dir,
+            &[
+                String::from("cargo"),
+                String::from("nextest"),
+                String::from("run"),
+            ],
+            &[
+                String::from("crates/a/src/mod_tests.rs"),
+                String::from("crates/b/tests/integration/main.rs"),
+            ],
+            &ws_graph,
+        );
+        assert!(batched.is_some_and(
+            |a| a.contains(&String::from("pkg-a")) && a.contains(&String::from("pkg-b"))
+        ));
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_changed_tests_includes_src_only_reverse_dependents_and_handles_bin_crates() {
+        let ws_dir = temp_dir("r4-cone-src-bin");
+        git_run(&ws_dir, &["init", "-b", "main"]);
+        git_run(&ws_dir, &["config", "user.email", "t@example.com"]);
+        git_run(&ws_dir, &["config", "user.name", "Test"]);
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/core\", \"crates/guards\", \"crates/cli\"]\n",
+            ),
+            (
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "crates/guards/Cargo.toml",
+                "[package]\nname = \"demo-guards\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            (
+                "crates/cli/Cargo.toml",
+                "[package]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            ("crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n"),
+            (
+                "crates/guards/src/lib.rs",
+                "pub fn check() -> i32 { demo_core::val() }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() { assert_eq!(1, 1); }\n}\n",
+            ),
+            (
+                "crates/cli/src/main.rs",
+                "fn main() { let _ = demo_core::val(); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_cli() { assert_eq!(1, 1); }\n}\n",
+            ),
+        ] {
+            write_rel(&ws_dir, rel, body);
+        }
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "init"]);
+
+        let all_files = git_seen_files(&ws_dir);
+        let mapped = map_changed_files_to_tests(
+            &ws_dir,
+            &[String::from("crates/core/src/lib.rs")],
+            &all_files,
+        );
+        assert!(
+            mapped.contains(&String::from("crates/guards/src/lib.rs")),
+            "{mapped:?}"
+        );
+        assert!(
+            mapped.contains(&String::from("crates/cli/src/main.rs")),
+            "{mapped:?}"
+        );
+
+        let ws_graph = WorkspaceGraph::discover_from_files(&ws_dir, &all_files);
+        let lib_args = build_batched_cargo_test_args(
+            &ws_dir,
+            &[
+                String::from("cargo"),
+                String::from("test"),
+                String::from("--workspace"),
+            ],
+            &[String::from("crates/guards/src/lib.rs")],
+            &ws_graph,
+        );
+        assert_eq!(
+            lib_args,
+            Some(vec![
+                String::from("cargo"),
+                String::from("test"),
+                String::from("-p"),
+                String::from("demo-guards"),
+                String::from("--lib"),
+            ])
+        );
+
+        let bin_args = build_batched_cargo_test_args(
+            &ws_dir,
+            &[
+                String::from("cargo"),
+                String::from("test"),
+                String::from("--workspace"),
+                String::from("--"),
+                String::from("--"),
+                String::from("--nocapture"),
+            ],
+            &[String::from("crates/cli/src/main.rs")],
+            &ws_graph,
+        );
+        assert_eq!(
+            bin_args,
+            Some(vec![
+                String::from("cargo"),
+                String::from("test"),
+                String::from("-p"),
+                String::from("demo-cli"),
+                String::from("--"),
+                String::from("--nocapture"),
+            ])
+        );
+        assert_eq!(pkg_src_prefix("."), "src");
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_changed_tests_sidecar_submod_and_deleted_ls_files() {
+        let ws_dir = temp_dir("r4-cone-sidecar");
+        init_git(&ws_dir);
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/core\", \"crates/sidecar\", \"crates/submod\", \"crates/tool\"]\n",
+            ),
+            (
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "crates/sidecar/Cargo.toml",
+                "[package]\nname = \"demo-sidecar\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            (
+                "crates/submod/Cargo.toml",
+                "[package]\nname = \"demo-submod\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            (
+                "crates/tool/Cargo.toml",
+                "[package]\nname = \"demo-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            ("crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n"),
+            (
+                "crates/sidecar/src/lib.rs",
+                "pub fn s() -> i32 { demo_core::val() }\n",
+            ),
+            (
+                "crates/sidecar/src/extra_tests.rs",
+                "#[test]\nfn ok_sidecar() { assert_eq!(1, 1); }\n",
+            ),
+            (
+                "crates/submod/src/lib.rs",
+                "mod inner;\npub fn m() -> i32 { demo_core::val() }\n",
+            ),
+            ("crates/submod/src/notes.txt", "doc\n"),
+            (
+                "crates/submod/src/inner.rs",
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_sub() { assert_eq!(1, 1); }\n}\n",
+            ),
+            (
+                "crates/tool/src/bin/run.rs",
+                "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_bin() { assert_eq!(1, 1); }\n}\n",
+            ),
+        ] {
+            write_rel(&ws_dir, rel, body);
+        }
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "init"]);
+
+        write_rel(
+            &ws_dir,
+            "crates/core/src/lib.rs",
+            "pub fn val() -> i32 { 2 }\n",
+        );
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "bump"]);
+
+        let (committed_changed, all_files) = git_changed_and_seen_files(&ws_dir, "HEAD~1");
+        assert!(committed_changed.contains(&String::from("crates/core/src/lib.rs")));
+        let mapped = map_changed_files_to_tests(
+            &ws_dir,
+            &[String::from("crates/core/src/lib.rs")],
+            &all_files,
+        );
+        assert!(mapped.contains(&String::from("crates/sidecar/src/lib.rs")));
+        assert!(mapped.contains(&String::from("crates/submod/src/lib.rs")));
+        assert!(mapped.contains(&String::from("crates/tool/src/bin/run.rs")));
+
+        write_rel(&ws_dir, "untracked.txt", "u\n");
+        let _ = fs::remove_file(ws_dir.join("crates/sidecar/src/extra_tests.rs"));
+        let after_del = git_seen_files(&ws_dir);
+        assert!(after_del.contains(&String::from("untracked.txt")));
+        assert!(!after_del.contains(&String::from("crates/sidecar/src/extra_tests.rs")));
+        assert_eq!(
+            parse_git_status_porcelain_z("M  a.rs\0R  b.rs\0old.rs\0"),
+            vec!["a.rs", "b.rs"]
+        );
+        let no_git = temp_dir("r4-no-git-changed");
+        assert_eq!(git_changed_files(&no_git, "HEAD"), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&no_git);
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_changed_tests_emits_both_integ_and_src_unit_tests_and_bin_entry() {
+        let ws_dir = temp_dir("r4-cone-both-and-bin");
+        init_git(&ws_dir);
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/core\", \"crates/both\", \"crates/libbin\"]\n",
+            ),
+            (
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "crates/both/Cargo.toml",
+                "[package]\nname = \"demo-both\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            (
+                "crates/libbin/Cargo.toml",
+                "[package]\nname = \"demo-libbin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            ("crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n"),
+            (
+                "crates/both/src/lib.rs",
+                "pub fn b() -> i32 { demo_core::val() }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_unit() { assert_eq!(1, 1); }\n}\n",
+            ),
+            (
+                "crates/both/tests/cli.rs",
+                "#[test]\nfn ok_integ() { assert_eq!(1, 1); }\n",
+            ),
+            (
+                "crates/libbin/src/lib.rs",
+                "pub fn helper() -> i32 { demo_core::val() }\n",
+            ),
+            (
+                "crates/libbin/src/bin/tool.rs",
+                "fn main() { let _ = demo_libbin::helper(); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_tool() { assert_eq!(1, 1); }\n}\n",
+            ),
+        ] {
+            write_rel(&ws_dir, rel, body);
+        }
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "init"]);
+
+        let all_files = git_seen_files(&ws_dir);
+        let mapped = map_changed_files_to_tests(
+            &ws_dir,
+            &[String::from("crates/core/src/lib.rs")],
+            &all_files,
+        );
+        assert!(
+            mapped.contains(&String::from("crates/both/tests/cli.rs")),
+            "{mapped:?}"
+        );
+        assert!(
+            mapped.contains(&String::from("crates/both/src/lib.rs")),
+            "{mapped:?}"
+        );
+        assert!(
+            mapped.contains(&String::from("crates/libbin/src/bin/tool.rs")),
+            "{mapped:?}"
+        );
+        assert!(
+            !mapped.contains(&String::from("crates/libbin/src/lib.rs")),
+            "{mapped:?}"
+        );
+
+        let ws_graph = WorkspaceGraph::discover_from_files(&ws_dir, &all_files);
+        let tool_args = build_batched_cargo_test_args(
+            &ws_dir,
+            &[
+                String::from("cargo"),
+                String::from("test"),
+                String::from("--workspace"),
+            ],
+            &[String::from("crates/libbin/src/bin/tool.rs")],
+            &ws_graph,
+        );
+        assert_eq!(
+            tool_args,
+            Some(vec![
+                String::from("cargo"),
+                String::from("test"),
+                String::from("-p"),
+                String::from("demo-libbin"),
+            ])
+        );
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_wire_compat_draft_additive_openapi_and_absolute_cov_lines() {
+        let ws_dir = temp_dir("r4-wire-cov");
+        write_rel(
+            &ws_dir,
+            "oa_base.json",
+            r##"{"openapi":"3.1.0","info":{"version":"1.0.0-draft"},"paths":{"/items":{"get":{"parameters":[{"$ref":"#/components/parameters/P"},{"name":"q","in":"query","required":false,"schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ItemResp"}}}},"400":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/"}}}}}}}},"components":{"schemas":{"ItemResp":{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"extra":{"type":"integer"}}}}}}"##,
+        );
+        write_rel(
+            &ws_dir,
+            "oa_head.json",
+            r##"{"openapi":"3.1.0","info":{"version":"1.0.0-draft"},"paths":{"/items":{"get":{"parameters":[{"$ref":"#/components/parameters/P"},{"name":"q","in":"query","required":false,"schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ItemResp"}}}},"400":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/"}}}}}}},"/orders":{"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewOrder"}}}},"responses":{"201":{}}}}},"components":{"schemas":{"ItemResp":{"type":"object","required":["id","extra"],"properties":{"id":{"type":"string"},"extra":{"type":"integer"}}},"NewOrder":{"type":"object","required":["sku"],"properties":{"sku":{"type":"string"}}}}}}"##,
+        );
+        assert_eq!(
+            check_wire_compat(
+                &ws_dir.join("oa_base.json"),
+                &ws_dir.join("oa_head.json"),
+                &WireCompatOptions {
+                    lifecycle: Some(String::from("deployed")),
+                    ..WireCompatOptions::default()
+                }
+            ),
+            Vec::<String>::new()
+        );
+        write_rel(
+            &ws_dir,
+            "ratchet.toml",
+            "[project]\nname = \"demo\"\nschema_version = 1\nlifecycle = \"draft\"\n",
+        );
+        write_rel(
+            &ws_dir,
+            "oa_break.json",
+            r#"{"openapi":"3.1.0","info":{"version":"1.0.0-draft"},"paths":{}}"#,
+        );
+        assert_eq!(
+            check_wire_compat(
+                &ws_dir.join("oa_base.json"),
+                &ws_dir.join("oa_break.json"),
+                &WireCompatOptions {
+                    root: Some(ws_dir.clone()),
+                    ..WireCompatOptions::default()
+                }
+            ),
+            Vec::<String>::new()
+        );
+        assert_ne!(
+            check_wire_compat(
+                &ws_dir.join("oa_base.json"),
+                &ws_dir.join("oa_break.json"),
+                &WireCompatOptions {
+                    lifecycle: Some(String::from("deployed")),
+                    ..WireCompatOptions::default()
+                }
+            ),
+            Vec::<String>::new()
+        );
+
+        write_rel(&ws_dir, "crates/a/src/mod.rs", "pub fn fa() -> i32 { 1 }\n");
+        write_rel(
+            &ws_dir,
+            THRESHOLDS_REL,
+            "[rust.coverage.abs]\npaths = [\"crates/a/**\"]\nabsolute = true\n",
+        );
+        write_rel(
+            &ws_dir,
+            "abs.lcov",
+            "SF:crates/a/src/mod.rs\nDA:1,0\nDA:2,1\nBRDA:1,0,0,0\nBRDA:2,0,0,1\nend_of_record\n",
+        );
+        let abs_rep = evaluate_coverage_groups(
+            &ws_dir,
+            &CoverageOptions {
+                reports: vec![PathBuf::from("abs.lcov")],
+                write_back: false,
+                check_unrecorded: false,
+                only: vec![],
+                ignore: vec![],
+            },
+        );
+        assert!(!abs_rep.ok);
+        assert!(
+            abs_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("crates/a/src/mod.rs:1:"))
+        );
+        let mut empty_refs = BTreeSet::new();
+        extract_schema_refs_from_type("#/components/schemas/", &mut empty_refs);
+        assert_eq!(empty_refs.len(), 0);
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_changed_tests_mutation_plan_and_openapi_edge_paths() {
+        let ws_dir = temp_dir("r4-edges");
+        init_git(&ws_dir);
+        write_rel(
+            &ws_dir,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\n",
+        );
+        write_rel(
+            &ws_dir,
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_rel(&ws_dir, "root_lib.rs", "pub fn r() -> i32 { 1 }\n");
+        write_rel(&ws_dir, "crates/a/src/calc.rs", "pub fn c() -> i32 { 1 }\n");
+        write_rel(
+            &ws_dir,
+            "crates/a/src/calc_tests.rs",
+            "#[test]\nfn u() {}\n",
+        );
+        write_rel(&ws_dir, "crates/a/benches/b.rs", "fn main() {}\n");
+        write_rel(
+            &ws_dir,
+            "crates/a/tests/calc_extra.rs",
+            "#[test]\nfn e() {}\n",
+        );
+        write_rel(&ws_dir, "crates/a/tests/top.rs", "#[test]\nfn t() {}\n");
+        write_rel(
+            &ws_dir,
+            "crates/a/tests/suite/main.rs",
+            "#[test]\nfn m() {}\n",
+        );
+        write_rel(&ws_dir, "crates/a/tests/suite/helper.rs", "pub fn h() {}\n");
+        write_rel(&ws_dir, "crates/a/tests/unlinked/sub.rs", "pub fn u() {}\n");
+        write_rel(&ws_dir, "tests/readme.txt", "note\n");
+        write_rel(
+            &ws_dir,
+            BINDING_REL,
+            "## Tests\n| Suite | Gate | Test files | Run files |\n| --- | --- | --- | --- |\n| unit | `just u` | `crates/a/src/*_tests.rs` | `cargo test --help` |\n| orphan | `just o` | `root_*.rs` | `cargo test --help` |\n",
+        );
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "init"]);
+
+        write_rel(&ws_dir, "crates/a/src/calc.rs", "pub fn c() -> i32 { 2 }\n");
+        write_rel(
+            &ws_dir,
+            "crates/a/tests/suite/helper.rs",
+            "pub fn h() { let _ = 1; }\n",
+        );
+        write_rel(&ws_dir, "tests/readme.txt", "note2\n");
+        write_rel(&ws_dir, "root_lib.rs", "pub fn r() -> i32 { 2 }\n");
+
+        let all = git_seen_files(&ws_dir);
+        let mapped = map_changed_files_to_tests(
+            &ws_dir,
+            &[
+                String::from("root_lib.rs"),
+                String::from("crates/a/src/calc.rs"),
+                String::from("crates/a/benches/b.rs"),
+                String::from("crates/a/Cargo.toml"),
+                String::from("crates/a/tests/top.rs"),
+                String::from("crates/a/tests/suite/main.rs"),
+                String::from("crates/a/tests/unlinked/sub.rs"),
+            ],
+            &all,
+        );
+        assert!(mapped.contains(&String::from("crates/a/tests/calc_extra.rs")));
+        assert!(mapped.contains(&String::from("crates/a/tests/top.rs")));
+        assert!(mapped.contains(&String::from("crates/a/tests/suite/main.rs")));
+
+        let exec_rep = run_changed_tests(
+            &ws_dir,
+            &ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                suites: vec![String::from("all")],
+                include_tier1: true,
+                list_only: false,
+            },
+        );
+        assert!(exec_rep.ok, "{:?}", exec_rep.messages);
+
+        let plan_hunk_scoped = run_mutation_plan(
+            &ws_dir,
+            &MutationPlanOptions {
+                base: Some(String::from("HEAD")),
+                hunk_scoped: true,
+                include_paired_tests: true,
+                shard_index: 1,
+                shard_total: 2,
+                min_per_shard: 1,
+                format: MutationPlanFormat::Lines,
+                ..MutationPlanOptions::default()
+            },
+        );
+        assert!(plan_hunk_scoped.contains("crates/a/src/calc.rs:1-1"));
+
+        let plan_active = run_mutation_plan(
+            &ws_dir,
+            &MutationPlanOptions {
+                items: vec![String::from("crates/a/src/calc.rs:1-1")],
+                shard_index: 1,
+                shard_total: 4,
+                min_per_shard: 5,
+                format: MutationPlanFormat::Json,
+                ..MutationPlanOptions::default()
+            },
+        );
+        assert!(plan_active.contains("\"pkg-a\""));
+        let plan_idle_json = run_mutation_plan(
+            &ws_dir,
+            &MutationPlanOptions {
+                items: vec![String::from("crates/a/src/calc.rs:1-1")],
+                shard_index: 4,
+                shard_total: 4,
+                min_per_shard: 5,
+                format: MutationPlanFormat::Json,
+                ..MutationPlanOptions::default()
+            },
+        );
+        assert!(plan_idle_json.contains("\"idle\":true"));
+        let plan_idle_lines = run_mutation_plan(
+            &ws_dir,
+            &MutationPlanOptions {
+                items: vec![String::from("crates/a/src/calc.rs:1-1")],
+                shard_index: 4,
+                shard_total: 4,
+                min_per_shard: 5,
+                format: MutationPlanFormat::Lines,
+                ..MutationPlanOptions::default()
+            },
+        );
+        assert_eq!(plan_idle_lines, "");
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_openapi_transitive_ref_and_flat_field_edges() {
+        let ws_dir = temp_dir("r4-oa-edges");
+        write_rel(
+            &ws_dir,
+            "oa1.json",
+            r##"{"info":{"version":"1.0.0"},"paths":{"/bad":"str","/x":{"summary":"x","delete":{},"post":{"parameters":[{"name":"p"}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ReqA"}}}},"responses":{"204":{},"200":{"content":{"application/json":{"schema":{"type":"array","items":{"type":"integer","format":"int64"}}}}}}}}},"components":{"schemas":{"Token":{"type":"string"},"ReqA":{"type":"object","properties":{"addr":{"$ref":"#/components/schemas/Addr"}}},"Addr":{"type":"object","properties":{"zip":{"type":"string"}}}}}}"##,
+        );
+        write_rel(
+            &ws_dir,
+            "oa2.json",
+            r##"{"info":{"version":"1.1.0"},"paths":{"/x":{"post":{"parameters":[{"name":"p"}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ReqA"}}}},"responses":{"204":{},"200":{"content":{"application/json":{"schema":{"type":"array","items":{"type":"integer","format":"int64"}}}}}}}}},"components":{"schemas":{"ReqA":{"type":"object","properties":{"addr":{"$ref":"#/components/schemas/Addr"}}},"Addr":{"type":"object","required":["street"],"properties":{"zip":{"type":"string"},"street":{"type":"string"}}}}}}"##,
+        );
+        assert_ne!(
+            check_wire_compat(
+                &ws_dir.join("oa1.json"),
+                &ws_dir.join("oa2.json"),
+                &WireCompatOptions {
+                    lifecycle: Some(String::from("active")),
+                    ..WireCompatOptions::default()
+                }
+            ),
+            Vec::<String>::new()
+        );
+        assert_ne!(
+            check_wire_compat(
+                &ws_dir.join("oa1.json"),
+                &ws_dir.join("oa2.json"),
+                &WireCompatOptions {
+                    lifecycle: Some(String::from("invalid-lc")),
+                    ..WireCompatOptions::default()
+                }
+            ),
+            Vec::<String>::new()
+        );
+        write_rel(
+            &ws_dir,
+            "flat1.json",
+            r#"{"version":"1.0.0","fields":{"op:GET /a":{"type":"operation","required":true}}}"#,
+        );
+        write_rel(
+            &ws_dir,
+            "flat2.json",
+            r#"{"version":"1.1.0","fields":{"op:GET /a":{"type":"operation","required":true},"op:POST /b":{"type":"operation","required":true},"schema:Resp.id":{"type":"string","required":true}}}"#,
+        );
+        assert_eq!(
+            check_wire_compat(
+                &ws_dir.join("flat1.json"),
+                &ws_dir.join("flat2.json"),
+                &WireCompatOptions::default()
+            ),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_dir_all(&ws_dir);
     }
 }
