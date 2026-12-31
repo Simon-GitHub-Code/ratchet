@@ -1825,7 +1825,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn synthetic_brownfield_end_to_end_shadow_report_and_enforce()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = temp_dir("brownfield-e2e");
@@ -2043,7 +2042,6 @@ def giant(a, b, c, d, e, f):
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn parsers_overrides_edge_cases_and_errors_are_covered()
     -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
@@ -2177,7 +2175,6 @@ def giant(a, b, c, d, e, f):
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn non_git_working_tree_fallback_and_enforce_error_and_open_pr_paths()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = temp_dir("working-tree");

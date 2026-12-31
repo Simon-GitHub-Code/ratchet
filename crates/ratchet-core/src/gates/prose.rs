@@ -786,7 +786,6 @@ fn suppression_matched_lines(
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_comments_records(
     root: &Path,
     lister_output: &str,

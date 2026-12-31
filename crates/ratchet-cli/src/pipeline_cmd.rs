@@ -621,7 +621,6 @@ pub fn run_plugin_pin_command(
     if ok { ExitCode::Ok } else { ExitCode::Error }
 }
 
-#[allow(clippy::too_many_lines)]
 pub fn run_release_command(
     args: &[&str],
     cwd: &Path,
@@ -780,7 +779,6 @@ pub fn run_publish_check_command(
     map_exit(code)
 }
 
-#[allow(clippy::too_many_lines)]
 pub fn run_telemetry_sink_command(
     args: &[&str],
     cwd: &Path,
@@ -1427,7 +1425,6 @@ pub fn run_drain_command(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -2261,7 +2258,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn cli_parity_commands_cover_telemetry_app_types_runtime_criteria_and_publish_check() {
         struct BadReader;
         impl std::io::Read for BadReader {

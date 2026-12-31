@@ -704,7 +704,6 @@ fn bite_changed_args_env_and_live_unix_socket() -> Result<(), Box<dyn std::error
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn bite_changed_parallel_polyglot_sandbox_isolation_and_remove_root()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = temp_repo("bite-polyglot-v107");

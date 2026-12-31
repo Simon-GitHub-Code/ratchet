@@ -2331,7 +2331,6 @@ fn held_before(root: &Path, base: &str, kind: &TriggerKind) -> Option<String> {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn judge_triggers(root: &Path, explicit_base: Option<&str>) -> TriggerJudgeOutcome {
     let Some(base) = crate::gates::base_commit(root, explicit_base) else {
         return TriggerJudgeOutcome {

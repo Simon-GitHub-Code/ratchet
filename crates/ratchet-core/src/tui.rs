@@ -528,7 +528,6 @@ impl TuiSnapshot {
     }
 
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn to_json(&self) -> String {
         let timings = self
             .timings
@@ -723,7 +722,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn renders_all_five_panels_in_text_ansi_and_json() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_repo("full");
         write_file(

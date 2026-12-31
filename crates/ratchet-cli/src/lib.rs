@@ -77,7 +77,7 @@ Commands:
   conformance [--incidents] [--json]       Audit method conformance, bites, workflows, and incidents
   triggers [--count] [--reviews] [--json]  Scan repository code:* capability triggers or owed architecture reviews
   owed [--fill-first] [--comments] [--json]  Inspect and prioritize quality/owed.toml ledger
-  upgrade [--apply] [--version <v>] [--ref <sha>] [--json]  Upgrade Ratchet pins, workflows, and owed ledger
+  upgrade [--apply] [--record-owed] [--version <v>] [--ref <sha>] [--json]  Upgrade Ratchet pins, workflows, and fail-closed checks
   doctor [--root <d>] [--repair-pins] [--prune-pins] [--repair-locks] [--json]  Check environment and configuration health
   status [--json]                          Show concise repository ratchet status
   dispute [--list | --new <s> --reason <t>]  List or create dispute records
@@ -89,7 +89,7 @@ Commands:
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
   formal <init|audit|check|trace|dst|trace-check|policy|refine|conservation> [...]  Run executable formal verification and DST
-  quality <subcommand> [args...]           Run coverage, mutation, high-assurance, holdout, universe, and smoke engines
+  quality <subcommand> [args...]           Run metrics, reachability, encapsulation, hazards, purity, coverage, mutation, and eval engines
   merge [<branch>|--records|--deep]        Merge local branch, records, or run deep tip proof
   drain <action> [ref] [options]           Drain queued tickets across parallel worktrees
   feature-preflight <ref> [options]        Verify ticket, branch, and working-tree readiness
@@ -318,7 +318,6 @@ fn consume_gate_tokens(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn parse_check_args(
     args: &[&str],
     default_tiers: &[&str],
@@ -612,7 +611,6 @@ fn run_check_command(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_bite_command(
     args: &[&str],
     cwd: &Path,
@@ -892,7 +890,6 @@ fn run_merge_ready_record_command(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_merge_ready_command(
     args: &[&str],
     cwd: &Path,
@@ -4119,7 +4116,6 @@ tool = "demo"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn shadow_adopt_report_and_enforce_commands_end_to_end() {
         let dir = temp_workspace("shadow-cli");
         let repo = dir.join("brownfield");
@@ -4253,7 +4249,6 @@ tool = "demo"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn formal_and_dst_cli_subcommands_cover_happy_and_error_paths() {
         let dir = temp_workspace("formal-cli");
         let sys = SystemExecutor;
@@ -4534,7 +4529,6 @@ tool = "demo"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn daemon_tui_and_check_daemon_integration_paths() -> Result<(), Box<dyn std::error::Error>> {
         use ratchet_core::daemon::{DaemonConfig, ping, send_shutdown, start_daemon_background};
         use std::thread;
@@ -4965,7 +4959,6 @@ paths = ["crates/b/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn attest_and_merge_ready_attestation_cli_subcommands() {
         let dir = temp_workspace("attest-cli");
         let repo = dir.join("repo");
@@ -6257,7 +6250,7 @@ command = "echo g3"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    #[allow(clippy::similar_names)]
     fn check_first_serial_bite_and_merge_ready_workflow_parity() {
         let dir = temp_workspace("parity-flags");
         let ds = dir.to_string_lossy().into_owned();

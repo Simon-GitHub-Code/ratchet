@@ -504,6 +504,21 @@ fn core_guards() -> Vec<GuardConfig> {
             ],
             mode: String::from("additive"),
         },
+        GuardConfig {
+            name: String::from("allowlists-and-oracles"),
+            reason: String::from(
+                "Allowlists, exemptions, waivers, and clean-room reference oracles belong to the owner.",
+            ),
+            paths: vec![
+                String::from("quality/**"),
+                String::from("deny.toml"),
+                String::from("**/*allowlist*"),
+                String::from("**/*exempt*"),
+                String::from("**/*waiver*"),
+                String::from("specs/**oracle*/**"),
+            ],
+            mode: String::from("immutable"),
+        },
     ]
 }
 
@@ -525,6 +540,18 @@ edit = "append"
 paths = [
     "tests/contracts/**",
     "tests/ground-truth/**",
+]
+
+[[group]]
+name = "allowlists-and-oracles"
+reason = "Allowlists, exemptions, waivers, and clean-room reference oracles belong to the owner."
+paths = [
+    "quality/**",
+    "deny.toml",
+    "**/*allowlist*",
+    "**/*exempt*",
+    "**/*waiver*",
+    "specs/**oracle*/**",
 ]
 "#,
     )

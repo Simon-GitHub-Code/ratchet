@@ -1,6 +1,6 @@
 [pack]
 id = "ts-pnpm"
-version = "1.0.0"
+version = "1.1.0"
 schema_version = 1
 description = "First-party TypeScript and pnpm signed stack pack with Tier 0-2, UI, and high-assurance gates"
 detect_files = ["package.json", "tsconfig.json"]
@@ -43,6 +43,15 @@ command = "pnpm exec knip"
 timeout_seconds = 60
 paths = ["**/*.ts", "**/*.tsx", "package.json"]
 tool = "knip"
+
+[[gate]]
+name = "metrics"
+question = "Are Cyclomatic, Cognitive, Halstead, LCOM4, and fan-out ceilings respected?"
+tier = "0"
+command = "ratchet quality metrics"
+timeout_seconds = 30
+paths = ["**/*.ts", "**/*.tsx", "quality/thresholds.toml"]
+tool = "ratchet"
 
 [[gate]]
 name = "secrets"
@@ -234,4 +243,5 @@ target_glob = "src/**/*.ts"
 [helpers]
 formal = "pnpm exec vitest run tests/properties"
 browser = "pnpm exec playwright test --reporter=junit"
-anti_tautology = "pnpm exec eslint --rule 'vitest/expect-expect: error' tests"
+anti_tautology = "ratchet quality anti-tautology"
+metrics = "ratchet quality metrics"

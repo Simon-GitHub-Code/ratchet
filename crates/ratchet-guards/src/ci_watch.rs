@@ -960,7 +960,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn detects_push_pr_create_pr_ready_and_clear_triggers() {
         let cwd = Path::new("/tmp");
         assert_eq!(detect_action("echo hi", cwd), None);
@@ -1179,7 +1178,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn post_tool_and_stop_cover_push_pr_list_and_run_states() {
         assert!(run_cmd("true", &[], Path::new("/tmp")).is_some());
         assert_eq!(run_cmd("false", &[], Path::new("/tmp")), None);

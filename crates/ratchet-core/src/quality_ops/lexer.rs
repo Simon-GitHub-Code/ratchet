@@ -312,7 +312,7 @@ pub fn strip_comments_preserving_lines(lang: SourceLang, src: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         if lang == SourceLang::Python && b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                 out.push(' ');
                 i += 1;
             }
@@ -542,7 +542,7 @@ fn try_lex_string_or_comment<'a>(
     let b = bytes[i];
     if lang == SourceLang::Python && b == b'#' {
         let mut j = i + 1;
-        while j < bytes.len() && bytes[j] != b'\n' {
+        while j < bytes.len() && !matches!(bytes[j], b'\n' | b'\r') {
             j += 1;
         }
         return Some((None, j));
@@ -699,9 +699,13 @@ pub fn lex_source(lang: SourceLang, src: &str) -> Vec<Token<'_>> {
             i += 1;
             continue;
         }
-        if lang == SourceLang::Python && b == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+        if lang == SourceLang::Python
+            && b == b'\\'
+            && matches!(bytes.get(i + 1), Some(b'\n' | b'\r'))
+        {
+            let crlf = bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n');
+            i += 2 + usize::from(crlf);
             line += 1;
-            i += 2;
             continue;
         }
         if let Some((opt_tok, next_i)) = try_lex_string_or_comment(lang, src, i, &mut line) {
@@ -1134,6 +1138,25 @@ def calc(x):
         let py_toks = lex_source(SourceLang::Python, py);
         assert!(py_toks.iter().any(|t| t.kind == TokKind::OpenBrace));
         assert!(py_toks.iter().any(|t| t.kind == TokKind::CloseBrace));
+        for cont in [
+            "from thirdparty \\\r\n    import os\r\n",
+            "from thirdparty \\\r    import os\r",
+        ] {
+            let texts: Vec<&str> = lex_source(SourceLang::Python, cont)
+                .into_iter()
+                .map(|t| t.text)
+                .collect();
+            assert_eq!(texts, vec!["from", "thirdparty", "import", "os"]);
+        }
+        let cr_comment = "# note\rimport thirdparty\r";
+        let cr_texts: Vec<&str> = lex_source(SourceLang::Python, cr_comment)
+            .into_iter()
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(cr_texts, vec!["import", "thirdparty"]);
+        let cr_stripped = strip_comments_preserving_lines(SourceLang::Python, cr_comment);
+        assert!(!cr_stripped.contains("# note"));
+        assert!(cr_stripped.contains("import thirdparty"));
 
         let ts = "// c1\n/* c2 */\nconst $f = (x) => `tpl ${x}`; const ok = x === 1;\n";
         let ts_clean = strip_comments_preserving_lines(SourceLang::TsJs, ts);

@@ -6690,7 +6690,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn init_check_caching_and_prove_bite_work_across_backends()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_dir("init-check");
@@ -6778,7 +6777,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn bfs_tla_proof_scanner_external_prover_and_trace_rendering()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_dir("bfs-trace");
@@ -6943,7 +6941,6 @@ State 2: <Bump line 10>
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn manifest_and_spec_validation_errors_are_covered() -> Result<(), Box<dyn std::error::Error>> {
         for bad_manifest in [
             "not = [",
@@ -7112,7 +7109,6 @@ State 2: <Bump line 10>
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn formal_audit_enforces_all_seven_tier0_anti_tautology_checks() {
         let dir = temp_dir("audit-all");
         let _ = fs::create_dir_all(dir.join("formal/lean"));
@@ -7279,7 +7275,6 @@ State 2: <Bump line 10>
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn four_wall_formal_check_drives_tla_lean_aeneas_and_kani()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_dir("four-wall");

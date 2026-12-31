@@ -189,8 +189,8 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "upgrade",
-        "[--root <d>] [--apply] [--version <v>] [--ref <sha>] [--json]",
-        "Upgrade Ratchet pins, workflows, and owed ledger",
+        "[--root <d>] [--apply] [--record-owed] [--version <v>] [--ref <sha>] [--json]",
+        "Upgrade Ratchet pins, workflows, and fail-closed verification checks (opt-in --record-owed)",
     ),
     (
         "doctor",
@@ -315,7 +315,77 @@ pub const ENTRIES: &[Entry] = &[
     (
         "quality",
         "<subcommand> [args...]",
-        "Run coverage, mutation, high-assurance, holdout, universe, and smoke engines",
+        "Run metrics, reachability, encapsulation, hazards, purity, coverage, mutation, high-assurance, holdout, and eval engines",
+    ),
+    (
+        "quality metrics",
+        "[--root <d>] [--include-tests] [--report-only] [--max-cognitive <n>] [--max-cyclomatic <n>] [--max-halstead-volume <f>] [--max-halstead-difficulty <f>] [--max-halstead-bugs <f>] [--max-halstead-effort <f>] [--max-nesting <n>] [--max-params <n>] [--max-lcom4 <n>] [--max-fanout <n>] [--json] [paths...]",
+        "Measure Cyclomatic, Cognitive, Halstead, LCOM4 cohesion, nesting, and fan-out metrics on product code",
+    ),
+    (
+        "quality hotspot-complexity",
+        "[--root <d>] [--base <r>] [--top <n>] [--window <n>] [--min-commits <n>] [--min-complexity <n>] [--json] [files...]",
+        "Rank complexity hotspots by commit churn multiplied by cognitive complexity",
+    ),
+    (
+        "quality diff-clones",
+        "[--root <d>] [--base <r>] [--min-tokens <n>] [--json] [paths...]",
+        "Detect duplicated code blocks introduced in changed product files",
+    ),
+    (
+        "quality diff-coverage",
+        "[--root <d>] [--base <r>] [--report <p>...] [--min-pct <f>] [--files <p...>] [--ignore-rust-try-regions] [--no-branches] [--json] [files...]",
+        "Enforce hunk-scoped diff coverage against LLVM/LCOV/Cobertura reports",
+    ),
+    (
+        "quality mutate-hunks",
+        "[--root <d>] [--base <r>] [--include-paired-tests] [--glob <g>...] [--exclude <g>...] [--shard <k/n>] [--min-per-shard <n>] [--out-diff <p>] [--out-ranges <p>] [--outcomes <p>] [--mutants-bin <bin>] [--json] [items...]",
+        "Plan or execute hunk-scoped mutation testing with 3-stage escalation",
+    ),
+    (
+        "quality reachability",
+        "[--root <d>] [--crate <n>...] [--entry-crate <n>...] [--facade <p|c>...] [--allow <sym>...] [--rustdoc-json <p>...] [--jobs <n>] [--no-cache] [--json]",
+        "Verify every pub fn in configured crates reaches a non-test binary, route, CLI command, or public facade",
+    ),
+    (
+        "quality rust-encapsulation",
+        "[--root <d>] [--crate <n>...] [--validated-struct <n>...] [--check-facades] [--rustdoc-json <p>...] [--jobs <n>] [--no-cache] [--json]",
+        "Verify types with try_new/parse forbid pub fields and raw #[derive(Deserialize)] via cone-cached rustdoc JSON",
+    ),
+    (
+        "quality hazards",
+        "[--root <d>] [--file <p>] [--min-expect-len <n>] [--json]",
+        "Verify STPA UCA-* rows link to live AST symbols, boundary tests, and concrete quality/bites*.toml proofs",
+    ),
+    (
+        "quality rust-purity",
+        "[--root <d>] [--crate <n>...] [--target <triple>] [--cargo-bin <bin>] [--json]",
+        "Verify pure/kernel Rust crates compile cleanly for wasm32-unknown-unknown",
+    ),
+    (
+        "quality crate-disjoint",
+        "[--root <d>] [--monitor <c>...] [--monitored <c>...] [--allow-shared <c>...] [--metadata <p>] [--json]",
+        "Verify monitor crates share zero dependencies with monitored crates via cargo metadata",
+    ),
+    (
+        "quality kernel-anchors",
+        "[--root <d>] [--manifest <p>] [--json]",
+        "Verify every declared anchor exists in Kernel, Reference, and Test AST locations",
+    ),
+    (
+        "quality clean-room-oracle",
+        "[--root <d>] [--script <p>...] [--guards <p>] [--allow-import <m>...] [--static-only] [--json] [-- <cmd...>]",
+        "Verify stdlib-only reference oracle scripts are guard-protected and pass their verification command",
+    ),
+    (
+        "quality query-amplification",
+        "[--root <d>] [--trace <p>] [--max-delta <n>] [--max-ratio <f>] [--json] [-- <cmd...>]",
+        "Verify Q(10N) SQL query count stays within constant bounds of Q(N) without N+1 amplification",
+    ),
+    (
+        "quality eval-falsify",
+        "[--root <d>] [--suite <p>] [--noop-cmd <cmd>] [--oracle-cmd <cmd>] [--bench-cmd <cmd>] [--bench-small-cmd <cmd>] [--bench-large-cmd <cmd>] [--bench-n <n>] [--bench-runs <n>] [--min-scale <f>] [--max-scale <f>] [--parity-runs <n>] [--skip-parity] [--json]",
+        "Verify eval noop == 0.0, oracle == 1.0, output SHA-256 parity, and benchmark liveness scaling T(10N)/T(N)",
     ),
     (
         "quality coverage-groups",
@@ -324,12 +394,12 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "quality mutation-plan",
-        "[--shard <k/n>] [--input <p>] [--glob <g>] [--exclude <g>] [--weights <p>] [--weight <t=c>] [--balance] [--format <lines|csv|diff>] [--root <d>] [items...]",
+        "[--shard <k/n>] [--base <r>] [--hunk-scoped] [--include-paired-tests] [--min-per-shard <n>] [--escalation] [--input <p>] [--glob <g>] [--exclude <g>] [--weights <p>] [--weight <t=c>] [--balance] [--format <lines|csv|diff|json>] [--root <d>] [--json] [items...]",
         "Plan mutation testing shards",
     ),
     (
         "quality mutation-survivors",
-        "[--register <p>] [--tool <n>] [--mutants <p>] [--only <t...>] [--changed] [--ranges] [--base <r>] [--black-box-prefix <p>] [--min-black-box-kill-rate <f>] [--root <d>] [--json]",
+        "[--register <p>] [--tool <n>] [--mutants <p>] [--only <t...>] [--changed] [--ranges] [--include-paired-tests] [--base <r>] [--black-box-prefix <p>] [--min-black-box-kill-rate <f>] [--root <d>] [--json]",
         "Compare mutation survivors against the survivor register",
     ),
     (
@@ -364,7 +434,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "quality high-assurance check-wire-compat",
-        "--base-schema <p> --head-schema <p> [--base-version <v>] [--head-version <v>] [--reader-cmd <cmd>] [--payload <p>...] [--json]",
+        "[--root <d>] [--lifecycle <draft|active|deployed>] --base-schema <p> --head-schema <p> [--base-version <v>] [--head-version <v>] [--reader-cmd <cmd>] [--payload <p>...] [--json]",
         "Check wire compatibility between schema versions",
     ),
     (

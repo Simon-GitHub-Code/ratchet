@@ -1924,7 +1924,6 @@ src/internal.py\t3\tcomment\tprose comment\n\
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn parity_guard_diff_additive_change_size_set_and_comments_record() {
     let dir = temp_repo("parity-gd-cs-cm");
     init_repo(&dir);

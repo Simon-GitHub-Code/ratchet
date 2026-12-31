@@ -550,7 +550,6 @@ impl RepoGuardContext {
     }
 
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn classify_with_root(
         &self,
         path: &Path,
@@ -852,7 +851,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn canonicalize_expand_globs_and_disposable_checks() {
         assert_eq!(normalize_lexical(Path::new("./a/../b")), PathBuf::from("b"));
         assert_eq!(canonicalize_loose(Path::new("")), PathBuf::from(""));

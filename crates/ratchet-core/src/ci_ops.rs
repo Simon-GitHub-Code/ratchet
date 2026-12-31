@@ -6714,7 +6714,7 @@ pub fn run_with_service(opts: &WithServiceOptions) -> WithServiceOutcome {
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+#[allow(clippy::unnecessary_wraps)]
 mod tests {
     use super::*;
 

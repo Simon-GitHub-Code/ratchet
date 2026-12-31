@@ -93,6 +93,8 @@ pub struct PackHelpers {
     pub formal: String,
     pub browser: String,
     pub anti_tautology: String,
+    pub metrics: String,
+    pub cargo_profile: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,6 +423,8 @@ fn parse_helpers(root: &BTreeMap<String, TomlValue>) -> Result<PackHelpers, Pack
         formal: opt_toml_str(table, "formal", "helpers")?,
         browser: opt_toml_str(table, "browser", "helpers")?,
         anti_tautology: opt_toml_str(table, "anti_tautology", "helpers")?,
+        metrics: opt_toml_str(table, "metrics", "helpers")?,
+        cargo_profile: opt_toml_str(table, "cargo_profile", "helpers")?,
     })
 }
 
@@ -1514,6 +1518,23 @@ tool = "checker"
         assert_eq!(manifest.packs.len(), 4);
         let ids: Vec<&str> = packs.iter().map(|p| p.manifest.pack.id.as_str()).collect();
         assert_eq!(ids, vec!["go", "python-uv", "rust-cargo", "ts-pnpm"]);
+        for vp in &packs {
+            assert!(
+                vp.manifest.gates.iter().any(|g| g.name == "metrics"),
+                "pack {} missing metrics gate",
+                vp.manifest.pack.id
+            );
+            assert_eq!(vp.manifest.helpers.metrics, "ratchet quality metrics");
+        }
+        assert!(packs.iter().any(|rp| {
+            rp.manifest.pack.id == "rust-cargo"
+                && !rp.manifest.helpers.cargo_profile.is_empty()
+                && rp
+                    .manifest
+                    .gates
+                    .iter()
+                    .all(|g| !g.command.contains("cargo audit") && !g.command.contains("trivy"))
+        }));
 
         let dir = temp_dir("first-party-detect");
         for (sub, marker, expected) in [

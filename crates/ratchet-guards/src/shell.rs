@@ -147,7 +147,6 @@ fn scan_unquoted_heredoc_nested(body: &str, nested: &mut Vec<String>, unclosed: 
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn parse_shell(input: &str) -> ParsedScript {
     let bytes = input.as_bytes();
     let mut pos = 0;
@@ -521,7 +520,6 @@ pub fn parse_shell(input: &str) -> ParsedScript {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn scan_command_sub(input: &str, start: usize) -> Option<(String, usize)> {
     let bytes = input.as_bytes();
     let mut pos = start;

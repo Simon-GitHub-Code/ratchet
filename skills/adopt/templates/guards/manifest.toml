@@ -20,6 +20,18 @@ paths = [
 ]
 
 [[group]]
+name = "allowlists-and-oracles"
+reason = "Allowlists, exemption registries, waivers, dependency policies, and clean-room reference oracles belong to the owner."
+paths = [
+    "deny.toml",
+    "**/*allowlist*",
+    "**/*exempt*",
+    "**/*waiver*",
+    "specs/**oracle*/**",
+    "**/reference_calculator.py",
+]
+
+[[group]]
 name = "ci"
 reason = "CI config and the pull-request template decide what runs before a change merges, and the merge job is the one agent path to the default branch."
 paths = [
