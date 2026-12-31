@@ -4666,12 +4666,27 @@ fn is_hex_base_on_default_branch(root: &Path, sha: &str) -> bool {
     mr_git(root, &["merge-base", "--is-ancestor", sha, &default_ref]).is_some()
 }
 
+#[derive(Clone, Copy)]
+struct GitHubBaseEnv<'a> {
+    event: Option<&'a str>,
+    base_ref: Option<&'a str>,
+    workspace: Option<&'a str>,
+}
+
+fn github_env_applies_to_root(root: &Path, gh_workspace: Option<&str>) -> bool {
+    let Some(ws) = gh_workspace.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let ws_canon = fs::canonicalize(ws).unwrap_or_else(|_| PathBuf::from(ws));
+    root_canon.starts_with(&ws_canon)
+}
+
 fn check_non_default_base_reasons(
     root: &Path,
     base: &str,
     target: Option<&str>,
-    gh_event: Option<&str>,
-    gh_base_ref: Option<&str>,
+    gh: GitHubBaseEnv<'_>,
     reasons: &mut Vec<String>,
 ) {
     if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty())
@@ -4694,8 +4709,9 @@ fn check_non_default_base_reasons(
             ));
         }
     }
-    if matches!(gh_event, Some("pull_request" | "pull_request_target"))
-        && let Some(gh_b) = gh_base_ref.map(str::trim).filter(|s| !s.is_empty())
+    if github_env_applies_to_root(root, gh.workspace)
+        && matches!(gh.event, Some("pull_request" | "pull_request_target"))
+        && let Some(gh_b) = gh.base_ref.map(str::trim).filter(|s| !s.is_empty())
         && !is_default_base_ref(root, gh_b)
     {
         reasons.push(format!(
@@ -4723,12 +4739,16 @@ pub fn evaluate_merge_ready_with_options(
     }
     let gh_event = std::env::var("GITHUB_EVENT_NAME").ok();
     let gh_base_ref = std::env::var("GITHUB_BASE_REF").ok();
+    let gh_workspace = std::env::var("GITHUB_WORKSPACE").ok();
     check_non_default_base_reasons(
         root,
         base,
         opts.target.as_deref(),
-        gh_event.as_deref(),
-        gh_base_ref.as_deref(),
+        GitHubBaseEnv {
+            event: gh_event.as_deref(),
+            base_ref: gh_base_ref.as_deref(),
+            workspace: gh_workspace.as_deref(),
+        },
         &mut reasons,
     );
     if git_dirs(root).is_some() {
@@ -10051,13 +10071,34 @@ paths = ["src/**"]
         ));
         let _ = fs::remove_dir_all(&no_default);
 
+        let dir_str = dir.to_string_lossy().into_owned();
+        let other_ws = temp_dir("r3-other-workspace");
+        let _ = fs::create_dir_all(&other_ws);
+        let other_ws_str = other_ws.to_string_lossy().into_owned();
+        assert!(super::github_env_applies_to_root(&dir, None));
+        assert!(super::github_env_applies_to_root(&dir, Some("")));
+        assert!(super::github_env_applies_to_root(&dir, Some(&dir_str)));
+        assert!(!super::github_env_applies_to_root(
+            &dir,
+            Some(&other_ws_str)
+        ));
+        let missing_a = dir.join("missing-root-a");
+        let missing_b = other_ws.join("missing-ws-b");
+        assert!(!super::github_env_applies_to_root(
+            &missing_a,
+            Some(&missing_b.to_string_lossy()),
+        ));
+
         let mut reasons = Vec::new();
         super::check_non_default_base_reasons(
             &dir,
             "feat/stacked-parent",
             Some("feat/stacked-parent"),
-            Some("pull_request"),
-            Some("feat/stacked-parent"),
+            super::GitHubBaseEnv {
+                event: Some("pull_request"),
+                base_ref: Some("feat/stacked-parent"),
+                workspace: Some(&dir_str),
+            },
             &mut reasons,
         );
         assert_eq!(reasons.len(), 3);
@@ -10068,8 +10109,11 @@ paths = ["src/**"]
             &dir,
             &stacked_sha,
             None,
-            Some("pull_request_target"),
-            Some("feat/stacked-parent"),
+            super::GitHubBaseEnv {
+                event: Some("pull_request_target"),
+                base_ref: Some("feat/stacked-parent"),
+                workspace: None,
+            },
             &mut pr_target_reasons,
         );
         assert_eq!(pr_target_reasons.len(), 2);
@@ -10080,16 +10124,41 @@ paths = ["src/**"]
         );
 
         let mut default_sha_reasons = Vec::new();
-        super::check_non_default_base_reasons(&dir, "", None, None, None, &mut default_sha_reasons);
+        super::check_non_default_base_reasons(
+            &dir,
+            "",
+            None,
+            super::GitHubBaseEnv {
+                event: None,
+                base_ref: None,
+                workspace: None,
+            },
+            &mut default_sha_reasons,
+        );
         super::check_non_default_base_reasons(
             &dir,
             &default_sha,
             None,
-            Some("pull_request_target"),
-            Some("develop"),
+            super::GitHubBaseEnv {
+                event: Some("pull_request_target"),
+                base_ref: Some("develop"),
+                workspace: Some(&dir_str),
+            },
+            &mut default_sha_reasons,
+        );
+        super::check_non_default_base_reasons(
+            &dir,
+            &default_sha,
+            None,
+            super::GitHubBaseEnv {
+                event: Some("pull_request"),
+                base_ref: Some("feat/stacked-parent"),
+                workspace: Some(&other_ws_str),
+            },
             &mut default_sha_reasons,
         );
         assert_eq!(default_sha_reasons, Vec::<String>::new());
+        let _ = fs::remove_dir_all(&other_ws);
 
         let stacked_mr = evaluate_merge_ready_with_options(
             &cfg,

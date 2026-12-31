@@ -15,7 +15,7 @@ Done when you can name the project's parts and what each may depend on, its decl
    - **With a forge:** open one pull request with every section of the template filled and the tail of `check` pasted, then watch the forge CI run for `HEAD` to completion (`ratchet watch-ci` or `gh run list` + `gh run watch`, never `gh pr checks`). If CI goes red, inspect `gh run view <id> --log-failed` and fix + push (then re-watch) or report the external blocker/dispute to the owner.
    - **With no forge:** write the change description at `.scratch/changes/<branch>.md` (the branch's `/` written as `-`) with every section of the template filled and the tail of `check` pasted, then run `just merge <branch>`.
 
-A change is one pull request against the default branch, and a pull request opened on top of another branch is not supported: the gates that measure a change's size and reach compare it with the default branch, so it is measured as everything below it plus itself, and the merge judge counts only a run that tested it against the default branch. Open the next change after the one below has merged.
+A change normally targets the default branch. When you stack a pull request on a parent branch, `ratchet ci changed --base <parent>` (or `GITHUB_BASE_REF` in CI) diffs against the parent branch so incremental gates judge only that slice. The merge judge (`ratchet merge-ready`) still requires a green check tested against the default branch before the pull request can land on the default branch.
 
 Leave the merge to the merge judge: the merge job, or with no forge the `merge` entry point, merges a change the judge passes, and the owner merges the rest. Never merge by hand.
 
