@@ -657,10 +657,12 @@ pub fn plan_or_run_mutate_hunks(root: &Path, options: &MutateHunksOptions) -> Mu
     let mut pkg_set = BTreeSet::new();
     for item in &ranges {
         let path = parse_range_suffix(item).map_or(item.as_str(), |(p, _, _)| p);
-        for owner in ws.owner_packages(path) {
-            if owner.ecosystem == Ecosystem::Cargo {
-                pkg_set.insert(owner.name.clone());
-            }
+        for owner in ws
+            .owner_packages(path)
+            .into_iter()
+            .filter(|o| o.ecosystem == Ecosystem::Cargo)
+        {
+            pkg_set.insert(owner.name.clone());
         }
     }
     let packages: Vec<String> = pkg_set.into_iter().collect();
@@ -898,10 +900,12 @@ mod tests {
             String::from("crates/demo/src/tests.rs"),
             String::from("crates/demo/tests/calc.rs"),
             String::from("crates/demo/tests/calc_test.rs"),
+            String::from("crates/demo/tests/orphan_test.rs"),
             String::from("src/web/coloc.test.ts"),
             String::from("tests/unit/util.test.ts"),
             String::from("tests/test_math.py"),
             String::from("pkg/srv_test.go"),
+            String::from("pkg/orphan_test.go"),
         ];
         let paired = discover_paired_product_targets(&dir, &changed_tests, &all_files, true);
         let paired_plain = discover_paired_product_targets(&dir, &changed_tests, &all_files, false);
@@ -1306,6 +1310,11 @@ mod tests {
             },
         );
         assert!(with_outcomes.ok, "{:?}", with_outcomes.problems);
+        let neg_end = crate::json::parse_json(
+            r#"{"span":{"start":{"line":1,"column":1},"end":{"line":-1,"column":1}}}"#,
+        )
+        .unwrap_or(JsonValue::Null);
+        assert_eq!(read_span_line_col(neg_end.get("span")), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

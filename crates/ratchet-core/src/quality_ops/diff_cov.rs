@@ -95,9 +95,7 @@ pub fn parse_llvm_cov_json(
         }
     }
     for path in &seen {
-        if let Some(t) = tallies.get_mut(path) {
-            t.sync();
-        }
+        tallies.entry(path.clone()).and_modify(FileTally::sync);
     }
     Ok(seen.len())
 }
@@ -901,6 +899,7 @@ fn multi(v: i32) -> Result<i32, &'static str> { Ok(v) }
             dir.join("src/lib.rs"),
             "pub fn live() -> i32 {\n    1\n}\n\npub fn dead(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    b\n}\n",
         );
+        let _ = fs::write(dir.join("src/other.rs"), "pub fn o() -> i32 { 1 }\n");
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-q", "-m", "init"]);
 
@@ -908,7 +907,8 @@ fn multi(v: i32) -> Result<i32, &'static str> { Ok(v) }
             dir.join("src/lib.rs"),
             "pub fn live() -> i32 {\n    1\n}\n\npub fn dead(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 3;\n    b\n}\n",
         );
-        let llvm_json = r#"{"data":[{"files":[{"filename":"src/lib.rs","segments":[[0,1,1,true,true,false],[1,1,4,true,true,false],[3,2,0,false,false,false],[5,1,0,true,true,false],[9,2,0,false,false,false]]}]}]}"#;
+        let _ = fs::write(dir.join("src/other.rs"), "pub fn o() -> i32 { 2 }\n");
+        let llvm_json = r#"{"data":[{"files":[{"filename":"src/lib.rs","segments":[[0,1,1,true,true,false],[1,1,4,true,true,false],[2,1,4,true,false,false],[3,2,0,false,false,false],[5,1,0,true,true,false],[9,2,0,false,false,false]]}]}]}"#;
         let _ = fs::write(dir.join("cov.json"), llvm_json);
 
         let rep = evaluate_diff_coverage(
@@ -917,7 +917,7 @@ fn multi(v: i32) -> Result<i32, &'static str> { Ok(v) }
                 base: Some(String::from("HEAD")),
                 reports: vec![PathBuf::from("cov.json")],
                 min_pct: 100.0,
-                files: vec![String::from("src/lib.rs")],
+                files: vec![],
                 ignore_rust_try_regions: true,
                 check_branches: false,
             },
@@ -939,6 +939,30 @@ fn multi(v: i32) -> Result<i32, &'static str> { Ok(v) }
         assert_eq!(t.line_hits.get("6").copied(), Some(false));
         assert_eq!(t.line_hits.get("7").copied(), Some(false));
         assert_eq!(t.line_hits.get("8").copied(), Some(false));
+
+        let mix_group = CoverageGroup {
+            key: String::from("mix"),
+            paths: vec![String::from("src/**")],
+            absolute: true,
+            line: None,
+            branch: None,
+        };
+        let mut mix_tally = FileTally::default();
+        mix_tally.record_line("1", true);
+        mix_tally.record_line("2", false);
+        mix_tally.record_branch("1", "b0", true);
+        mix_tally.record_branch("2", "b0", false);
+        mix_tally.record_branch_counts("3", 2, 2);
+        mix_tally.record_branch_counts("4", 1, 2);
+        let mut mix_map = BTreeMap::new();
+        mix_map.insert(String::from("src/mix.rs"), mix_tally);
+        let uncov_lines = collect_absolute_uncovered_items(&mix_group, &mix_map, "line");
+        assert_eq!(uncov_lines, vec![String::from("src/mix.rs:2")]);
+        let uncov_br = collect_absolute_uncovered_items(&mix_group, &mix_map, "branch");
+        assert_eq!(
+            uncov_br,
+            vec![String::from("src/mix.rs:2"), String::from("src/mix.rs:4"),]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

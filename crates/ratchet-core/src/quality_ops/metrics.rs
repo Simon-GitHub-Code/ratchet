@@ -2944,12 +2944,34 @@ export function truncated(x: number): number
             ("src/a.ts", SourceLang::TsJs, "function f() {"),
             ("src/a.ts", SourceLang::TsJs, "class C { m("),
             ("src/a.ts", SourceLang::TsJs, "class C { m() {"),
+            ("src/a.ts", SourceLang::TsJs, "class Foo"),
+            (
+                "src/a.ts",
+                SourceLang::TsJs,
+                "function f(x: number) { if (x > 0) return 1; else return 0; }",
+            ),
+            (
+                "src/a.rs",
+                SourceLang::Rust,
+                "fn f(xs: Vec<i32>, a: bool, b: bool, c: bool) -> bool { let _ = xs.iter().map(|x| x + 1); a && b && c }\nfn dup() {}\nfn dup() {}",
+            ),
+            (
+                "src/a.py",
+                SourceLang::Python,
+                "from import x\nimport , os ;,\n",
+            ),
             ("src/a.go", SourceLang::Go, "import ("),
+            ("src/a.go", SourceLang::Go, "package p\nimport\n"),
             ("src/a.go", SourceLang::Go, "func ("),
             ("src/a.go", SourceLang::Go, "func f("),
             ("src/a.go", SourceLang::Go, "func f() {"),
         ] {
             let _ = analyze_source_metrics(path, lang, src);
         }
+        let mut ceilings = MetricsCeilings::default();
+        apply_toml_metrics_table(&BTreeMap::new(), &mut ceilings);
+        assert_eq!(ceilings.max_cognitive, Some(25));
+        let empty_stats = compute_summary_stats(&[]);
+        assert_eq!(empty_stats.peak_cognitive, 0);
     }
 }

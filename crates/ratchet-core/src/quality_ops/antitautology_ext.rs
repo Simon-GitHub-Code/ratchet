@@ -1578,5 +1578,12 @@ fn t6() {
         ] {
             let _ = check_brace_tautologies_upgraded("tests/trunc.rs", truncated, &[]);
         }
+
+        let mut flush_findings = Vec::new();
+        scan_tamper_diff(
+            "--- a/tests/t.rs\n+++ b/tests/t.rs\n@@ -1,2 +1,2 @@\n-assert_eq!(a, 1);\n+assert!(true); // [\n",
+            &mut flush_findings,
+        );
+        assert_eq!(flush_findings.len(), 1);
     }
 }

@@ -1765,10 +1765,12 @@ fn render_mutation_plan_output(
         let mut pkgs = BTreeSet::new();
         for item in sliced {
             let p = parse_range_suffix(item).map_or(item.as_str(), |(path, _, _)| path);
-            for owner in ws.owner_packages(p) {
-                if owner.ecosystem == Ecosystem::Cargo {
-                    pkgs.insert(owner.name.clone());
-                }
+            for owner in ws
+                .owner_packages(p)
+                .into_iter()
+                .filter(|o| o.ecosystem == Ecosystem::Cargo)
+            {
+                pkgs.insert(owner.name.clone());
             }
         }
         let pkg_vec: Vec<String> = pkgs.into_iter().collect();
@@ -11459,12 +11461,12 @@ def test_self_var():
         write_rel(
             &ws_dir,
             "oa_base.json",
-            r##"{"openapi":"3.1.0","info":{"version":"1.0.0-draft"},"paths":{"/items":{"get":{"parameters":[{"name":"q","in":"query","required":false,"schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ItemResp"}}}}}}}},"components":{"schemas":{"ItemResp":{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}}}}"##,
+            r##"{"openapi":"3.1.0","info":{"version":"1.0.0-draft"},"paths":{"/items":{"get":{"parameters":[{"$ref":"#/components/parameters/P"},{"name":"q","in":"query","required":false,"schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ItemResp"}}}},"400":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/"}}}}}}}},"components":{"schemas":{"ItemResp":{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"extra":{"type":"integer"}}}}}}"##,
         );
         write_rel(
             &ws_dir,
             "oa_head.json",
-            r##"{"openapi":"3.1.0","info":{"version":"1.0.0-draft"},"paths":{"/items":{"get":{"parameters":[{"name":"q","in":"query","required":false,"schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ItemResp"}}}}}}},"/orders":{"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewOrder"}}}},"responses":{"201":{}}}}},"components":{"schemas":{"ItemResp":{"type":"object","required":["id","extra"],"properties":{"id":{"type":"string"},"extra":{"type":"integer"}}},"NewOrder":{"type":"object","required":["sku"],"properties":{"sku":{"type":"string"}}}}}}"##,
+            r##"{"openapi":"3.1.0","info":{"version":"1.0.0-draft"},"paths":{"/items":{"get":{"parameters":[{"$ref":"#/components/parameters/P"},{"name":"q","in":"query","required":false,"schema":{"type":"string"}}],"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ItemResp"}}}},"400":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/"}}}}}}},"/orders":{"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewOrder"}}}},"responses":{"201":{}}}}},"components":{"schemas":{"ItemResp":{"type":"object","required":["id","extra"],"properties":{"id":{"type":"string"},"extra":{"type":"integer"}}},"NewOrder":{"type":"object","required":["sku"],"properties":{"sku":{"type":"string"}}}}}}"##,
         );
         assert_eq!(
             check_wire_compat(
@@ -11519,7 +11521,7 @@ def test_self_var():
         write_rel(
             &ws_dir,
             "abs.lcov",
-            "SF:crates/a/src/mod.rs\nDA:1,0\nBRDA:1,0,0,0\nend_of_record\n",
+            "SF:crates/a/src/mod.rs\nDA:1,0\nDA:2,1\nBRDA:1,0,0,0\nBRDA:2,0,0,1\nend_of_record\n",
         );
         let abs_rep = evaluate_coverage_groups(
             &ws_dir,
