@@ -13,6 +13,7 @@ mod tests;
 pub use commits::{
     COMMIT_TYPES, CommitsOptions, MAX_SUBJECT_LEN, extract_subject, run_commits, subject_faults,
 };
+pub(crate) use common::rust_char_literal_end;
 pub use common::{
     BINDING_PATH, GateOutcome, MANIFEST_PATH, SimpleDate, THRESHOLDS_PATH, base_commit, glob_match,
 };
@@ -22,6 +23,7 @@ pub use guard_diff::{
     run_guard_diff,
 };
 pub use lowered::{LoweredOptions, run_ratchet_lowered};
+pub(crate) use markers::check_expires_markers;
 pub use markers::{DiffGateOptions, MARKERS, run_markers, run_suppressions};
 pub use ops::{
     DEFAULT_SNAPSHOT_GROUP, SETTINGS_PATH, SNAPSHOTS_DIR, SettingsMode, SnapshotMode,

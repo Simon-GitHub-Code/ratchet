@@ -249,6 +249,10 @@ pub fn run_upgrade_command(
                 options.apply = true;
                 i += 1;
             }
+            "--record-owed" => {
+                options.record_owed = true;
+                i += 1;
+            }
             "--version" => {
                 let Some(val) = next_flag_value(args, i, "upgrade", "--version", stderr) else {
                     return ExitCode::Usage;
@@ -506,7 +510,15 @@ mod tests {
         out.clear();
         assert_eq!(
             run_upgrade_command(
-                &["--apply", "--version", "0.29.0", "--ref", sha, "--json"],
+                &[
+                    "--apply",
+                    "--record-owed",
+                    "--version",
+                    "0.29.0",
+                    "--ref",
+                    sha,
+                    "--json"
+                ],
                 &dir,
                 &mut out,
                 &mut err

@@ -538,7 +538,7 @@ trigger = "code:flag"
 name = "rolls back safely"
 applies-to = ["service", "app", "cli", "job"]
 trigger = "life:deployed and code:stored-format"
-high-consequence-trigger = "code:stored-format"
+high-consequence-trigger = "(life:deployed or life:irreplaceable-data) and code:stored-format"
 
 [[question]]
 name = "survives storage faults and aborted requests"

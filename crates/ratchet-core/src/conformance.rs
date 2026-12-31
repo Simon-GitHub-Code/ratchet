@@ -5,14 +5,14 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::config::{CONFIG_FILENAME, RatchetConfig, glob_matches};
-use crate::gates::{SettingsMode, run_settings};
+use crate::gates::{SettingsMode, base_commit, check_expires_markers, run_settings};
 use crate::json::JsonValue;
 use crate::owed::{self, LEDGER_REL, OwedKey};
 use crate::toml::{TomlValue, parse_toml};
 use crate::triggers::{
-    BINDING_REL, BindingGateRow, extract_markdown_section, list_tracked_files,
-    parse_binding_gate_rows, parse_markdown_table_rows, parse_trigger_expr, parse_triggers_table,
-    unwrap_cell,
+    BINDING_REL, BindingGateRow, extract_markdown_section, find_outbound_call_evidence,
+    format_listing, list_tracked_files, parse_binding_gate_rows, parse_markdown_table_rows,
+    parse_trigger_expr, parse_triggers_table, unbound_outbound_call_rows, unwrap_cell,
 };
 
 pub const MANIFEST_REL: &str = "guards/manifest.toml";
@@ -643,7 +643,21 @@ pub fn run_conformance(root: &Path) -> ConformanceReport {
         check_justfile(root, jf, has_binding, &mut findings);
     }
     check_workflows(root, binding_text.as_deref(), has_binding, &mut findings);
-    check_guards_and_doors(root, ratchet_cfg.as_ref(), has_binding, &mut findings);
+    check_guards_and_doors(
+        root,
+        ratchet_cfg.as_ref(),
+        has_binding,
+        &tracked,
+        &mut findings,
+    );
+    check_outbound_call_safeguards(
+        root,
+        binding_text.as_deref(),
+        ratchet_cfg.as_ref(),
+        &tracked,
+        &mut findings,
+    );
+    check_expires_markers_conformance(root, &mut findings);
     check_bites(
         root,
         binding_text.as_deref(),
@@ -656,7 +670,23 @@ pub fn run_conformance(root: &Path) -> ConformanceReport {
 
     let incidents = check_incidents(root);
     findings.extend(incidents.findings);
+    reconcile_conformance_owed_ledger(root, &mut findings);
 
+    let owed_count = findings.iter().filter(|f| f.owed).count();
+    let red_count = findings.len() - owed_count;
+    let waiting = compute_waiting(binding_text.as_deref());
+    let drift = measure_drift_summary(root);
+
+    ConformanceReport {
+        findings,
+        red_count,
+        owed_count,
+        waiting,
+        drift,
+    }
+}
+
+fn reconcile_conformance_owed_ledger(root: &Path, findings: &mut Vec<ConformanceFinding>) {
     let ledger = owed::read_ledger(root);
     for prob in &ledger.problems {
         findings.push(ConformanceFinding::new(
@@ -692,19 +722,6 @@ pub fn run_conformance(root: &Path) -> ConformanceReport {
                 named.join("; ")
             ),
         ));
-    }
-
-    let owed_count = findings.iter().filter(|f| f.owed).count();
-    let red_count = findings.len() - owed_count;
-    let waiting = compute_waiting(binding_text.as_deref());
-    let drift = measure_drift_summary(root);
-
-    ConformanceReport {
-        findings,
-        red_count,
-        owed_count,
-        waiting,
-        drift,
     }
 }
 
@@ -1215,7 +1232,7 @@ fn check_suppressions_section(binding: &str, findings: &mut Vec<ConformanceFindi
         }
         if row.len() >= 3 {
             let rule = unwrap_cell(&row[2]).to_ascii_lowercase();
-            if !matches!(rule.as_str(), "rises" | "never") && !rule.starts_with("none:") {
+            if !matches!(rule.as_str(), "rises" | "never" | "kept") && !rule.starts_with("none:") {
                 findings.push(ConformanceFinding::new(
                     "suppressions",
                     BINDING_REL,
@@ -1230,11 +1247,13 @@ fn check_suppressions_section(binding: &str, findings: &mut Vec<ConformanceFindi
 }
 
 fn check_signs_section(binding: &str, findings: &mut Vec<ConformanceFinding>) {
-    let Some(section) = extract_markdown_section(binding, "## Signs") else {
+    let Some(section) = extract_markdown_section(binding, "## Life event signs")
+        .or_else(|| extract_markdown_section(binding, "## Signs"))
+    else {
         findings.push(ConformanceFinding::new(
             "signs",
             BINDING_REL,
-            "has no '## Signs' section",
+            "has no '## Signs' or '## Life event signs' section",
         ));
         return;
     };
@@ -2550,10 +2569,102 @@ pub fn extract_ratchet_workflow_refs(text: &str) -> Vec<String> {
     refs
 }
 
+fn is_custom_allowlist_path(path: &str) -> bool {
+    if !path.starts_with("scripts/") && !path.starts_with("quality/") {
+        return false;
+    }
+    if path.starts_with("quality/snapshots/") {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    lower.contains("allowlist") || lower.contains("exempt") || lower.contains("waiver")
+}
+
+fn check_unguarded_allowlist_files(
+    tracked: &[String],
+    manifest_groups: &[(Vec<String>, Vec<String>)],
+    findings: &mut Vec<ConformanceFinding>,
+) {
+    for path in tracked {
+        if !is_custom_allowlist_path(path) {
+            continue;
+        }
+        let protected = manifest_groups.iter().any(|(paths, exclude)| {
+            paths.iter().any(|pat| glob_matches(pat, path))
+                && !exclude.iter().any(|ex| glob_matches(ex, path))
+        });
+        if !protected {
+            findings.push(ConformanceFinding::new(
+                "manifest",
+                path.clone(),
+                format!(
+                    "custom allowlist/exemption file '{path}' is not protected by a [[group]] in {MANIFEST_REL}"
+                ),
+            ));
+        }
+    }
+}
+
+fn check_outbound_call_safeguards(
+    root: &Path,
+    binding_text: Option<&str>,
+    ratchet_cfg: Option<&RatchetConfig>,
+    tracked: &[String],
+    findings: &mut Vec<ConformanceFinding>,
+) {
+    if let Some(binding) = binding_text {
+        let unbound = unbound_outbound_call_rows(binding);
+        if unbound.is_empty() {
+            return;
+        }
+        let evidence = find_outbound_call_evidence(root, binding, tracked);
+        if !evidence.is_empty() {
+            let names: Vec<&str> = unbound.iter().map(|r| r.question.as_str()).collect();
+            findings.push(ConformanceFinding::new(
+                "outbound_call",
+                BINDING_REL,
+                format!(
+                    "outbound HTTP/network client usage detected ({}) while `code:outbound-call` row(s) remain unbound as `later:`: {}",
+                    format_listing(&evidence),
+                    names.join(", ")
+                ),
+            ));
+        }
+    } else if let Some(cfg) = ratchet_cfg
+        && !cfg
+            .project
+            .application_types
+            .iter()
+            .any(|t| t == "code:outbound-call")
+    {
+        let evidence = find_outbound_call_evidence(root, "", tracked);
+        if !evidence.is_empty() {
+            findings.push(ConformanceFinding::new(
+                "outbound_call",
+                CONFIG_FILENAME,
+                format!(
+                    "outbound HTTP/network client usage detected ({}) while {CONFIG_FILENAME} lacks `code:outbound-call` safeguards; run `ratchet safeguard --apply`",
+                    format_listing(&evidence)
+                ),
+            ));
+        }
+    }
+}
+
+fn check_expires_markers_conformance(root: &Path, findings: &mut Vec<ConformanceFinding>) {
+    let base = base_commit(root, None);
+    for line in check_expires_markers(root, base.as_deref(), false, None) {
+        let loc = line.split_once(": ").map_or(line.as_str(), |(l, _)| l);
+        let path = loc.split(':').next().unwrap_or(loc).to_owned();
+        findings.push(ConformanceFinding::new("markers", path, line));
+    }
+}
+
 fn check_guards_and_doors(
     root: &Path,
     ratchet_cfg: Option<&RatchetConfig>,
     is_full_binding: bool,
+    tracked: &[String],
     findings: &mut Vec<ConformanceFinding>,
 ) {
     let manifest_path = root.join(MANIFEST_REL);
@@ -2561,6 +2672,15 @@ fn check_guards_and_doors(
         if is_full_binding && ratchet_cfg.is_none_or(|c| c.guards.is_empty()) {
             findings.push(ConformanceFinding::new("manifest", MANIFEST_REL, "missing"));
         }
+        let cfg_groups: Vec<(Vec<String>, Vec<String>)> = ratchet_cfg
+            .map(|c| {
+                c.guards
+                    .iter()
+                    .map(|g| (g.paths.clone(), Vec::new()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        check_unguarded_allowlist_files(tracked, &cfg_groups, findings);
         return;
     };
     let table = match parse_toml(&text) {
@@ -2575,6 +2695,7 @@ fn check_guards_and_doors(
         }
     };
     let mut guards_protected = false;
+    let mut manifest_groups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     if let Some(groups) = table.get("group").and_then(TomlValue::as_array) {
         let mut seen = BTreeSet::new();
         for (idx, item) in groups.iter().enumerate() {
@@ -2607,12 +2728,18 @@ fn check_guards_and_doors(
                 .get("paths")
                 .and_then(TomlValue::as_string_list)
                 .unwrap_or_default();
+            let exclude = g
+                .get("exclude")
+                .and_then(TomlValue::as_string_list)
+                .unwrap_or_default();
             if paths.is_empty() {
                 findings.push(ConformanceFinding::new(
                     "manifest",
                     MANIFEST_REL,
                     format!("group '{name}' has empty paths list"),
                 ));
+            } else {
+                manifest_groups.push((paths.clone(), exclude));
             }
             if paths.iter().any(|p| p == "guards/**" || p == MANIFEST_REL) {
                 guards_protected = true;
@@ -2625,6 +2752,7 @@ fn check_guards_and_doors(
             "defines no [[group]] entries",
         ));
     }
+    check_unguarded_allowlist_files(tracked, &manifest_groups, findings);
     if !guards_protected {
         findings.push(ConformanceFinding::new(
             "manifest",
@@ -2632,6 +2760,13 @@ fn check_guards_and_doors(
             "no guard group protects `guards/**`",
         ));
     }
+    check_manifest_doors(&table, findings);
+}
+
+fn check_manifest_doors(
+    table: &BTreeMap<String, TomlValue>,
+    findings: &mut Vec<ConformanceFinding>,
+) {
     if let Some(doors) = table.get("door").and_then(TomlValue::as_array) {
         let mut seen_doors = BTreeSet::new();
         for (idx, item) in doors.iter().enumerate() {
@@ -3021,14 +3156,29 @@ fn validate_thresholds_table(
             "missing `[ceilings.change]` section",
         ));
     }
-    if let Some(ct) = change_tbl
-        && (ct.contains_key("files") || ct.contains_key("lines"))
-    {
-        findings.push(ConformanceFinding::new(
-            "quality",
-            THRESHOLDS_REL,
-            "`[ceilings.change]` holds legacy `files`/`lines`; move to `product_files`/`product_lines` (ADR 0045)",
-        ));
+    if let Some(ct) = change_tbl {
+        let legacy_raw_keys: Vec<&str> = [
+            "files",
+            "lines",
+            "product_files",
+            "product_files_hard",
+            "product_lines",
+            "product_lines_hard",
+            "test_lines",
+        ]
+        .into_iter()
+        .filter(|k| ct.contains_key(*k))
+        .collect();
+        if !legacy_raw_keys.is_empty() {
+            findings.push(ConformanceFinding::new(
+                "quality",
+                THRESHOLDS_REL,
+                format!(
+                    "`[ceilings.change]` holds raw line/file ceiling key(s) ({}); migrate `[ceilings.change]` to `decision_points` and `architecture_parts` (and optional `cognitive_delta` / `halstead_bugs_delta`)",
+                    legacy_raw_keys.join(", ")
+                ),
+            ));
+        }
     }
     if let Some(secs) = ceilings
         .and_then(|c| c.get("seconds"))
@@ -3878,7 +4028,8 @@ expect = \"clone\"
             "quality/thresholds.toml",
             "\
 [ceilings.change]
-product_files = 40
+decision_points = 40
+architecture_parts = 4
 
 [rust.coverage.core]
 paths = [\"src/**\"]
@@ -4936,7 +5087,7 @@ jobs:
             "ADR 0001 records adopting",
             "docs/adr/0088-missing.md",
             "cites ADR 0077",
-            "legacy `files`/`lines`",
+            "raw line/file ceiling key(s)",
             "no `bite-all` ceiling",
         ] {
             assert!(adr_rep.findings.iter().any(|f| f.problem.contains(needle)));
@@ -5103,7 +5254,7 @@ jobs:
         write(
             &pos,
             "quality/thresholds.toml",
-            "[ceilings.change]\nproduct_files = 40\n# ADR 0001\n\n[rust.coverage.core]\npaths = [\"src/**\"]\nabsolute = true\nline = 100.0\n",
+            "[ceilings.change]\ndecision_points = 40\n# ADR 0001\n\n[rust.coverage.core]\npaths = [\"src/**\"]\nabsolute = true\nline = 100.0\n",
         );
         write(
             &pos,
@@ -5188,5 +5339,168 @@ jobs:
         assert_eq!(bad_findings.len(), 1);
         assert_eq!(bad_findings[0].rule, "trigger_kinds");
         assert!(bad_findings[0].problem.contains("code:outbound-call"));
+    }
+
+    #[test]
+    fn accepts_life_event_signs_and_kept_suppressions_and_catches_outbound_and_expires() {
+        let dir = temp_dir("r2-conformance");
+        build_pristine_repo(&dir);
+        write(&dir, "Dockerfile", "FROM scratch\n");
+        write(&dir, "Containerfile", "FROM scratch\n");
+        let base_binding =
+            fs::read_to_string(dir.join("docs/process/binding.md")).unwrap_or_default();
+        let aligned_binding = base_binding
+            .replace("## Signs", "## Life event signs")
+            .replace(
+                "| `allow` | `#\\[allow\\(` | `rises` |",
+                "| `allow` | `#\\[allow\\(` | `rises` |\n| `shebang` | `^#!` | `kept` |",
+            )
+            .replace(
+                "| fuzzing | later: code:untrusted-input | 2 | `none` | `just fuzz` |",
+                "| fuzzing | later: code:untrusted-input | 2 | `none` | `just fuzz` |\n| survives failing dependencies | later: code:outbound-call | 1 | `none` | `just dependency-faults` |\n| outbound SSRF refusal | later: code:outbound-call and code:untrusted-input | 1 | `none` | `just ssrf-refusal` |",
+            )
+            .replace(
+                "| untrusted-input | `none: no parser yet` | |",
+                "| untrusted-input | `none: no parser yet` | |\n| outbound-call | `src/**/*.rs` | `reqwest` |",
+            );
+        write(&dir, "docs/process/binding.md", &aligned_binding);
+        let clean = run_conformance(&dir);
+        assert!(clean.is_green(), "{}", clean.format_text());
+
+        write(
+            &dir,
+            "quality/thresholds.toml",
+            "[ceilings.change]\nproduct_lines = 500\nproduct_files = 10\ntest_lines = 1000\n\n[rust.coverage.core]\npaths = [\"src/**\"]\nline = 100.0\nbranch = 100.0\n",
+        );
+        write(
+            &dir,
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nreqwest = \"0.12\"\n",
+        );
+        write(
+            &dir,
+            "src/lib.rs",
+            "// TODO: remove shim expires: 2020-01-01 (#12)\npub fn ok() -> i32 { 1 }\n",
+        );
+        let red = run_conformance(&dir);
+        assert!(!red.is_green());
+        assert!(red.findings.iter().any(|f| {
+            f.rule == "quality"
+                && f.problem.contains("product_lines")
+                && f.problem.contains("decision_points")
+        }));
+        assert!(red.findings.iter().any(|f| {
+            f.rule == "outbound_call"
+                && f.problem.contains("Cargo.toml:6")
+                && f.problem.contains("survives failing dependencies")
+                && f.problem.contains("outbound SSRF refusal")
+        }));
+        assert!(
+            red.findings
+                .iter()
+                .any(|f| { f.rule == "markers" && f.problem.contains("expired before") })
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catches_unguarded_custom_allowlist_and_toml_only_outbound_calls() {
+        let dir = temp_dir("r2-allowlists");
+        build_pristine_repo(&dir);
+        write(&dir, "scripts/lint_allowlist.toml", "exempt = []\n");
+        write(&dir, "quality/waiver_list.toml", "waivers = []\n");
+        let _ = crate::gates::run_snapshots(
+            &dir,
+            &crate::gates::SnapshotsOptions {
+                group: String::from("guards"),
+                mode: crate::gates::SnapshotMode::Write,
+            },
+        );
+        write(
+            &dir,
+            "quality/snapshots/ignored_allowlist.toml",
+            "snap = 1\n",
+        );
+        let red = run_conformance(&dir);
+        assert!(
+            red.findings
+                .iter()
+                .any(|f| { f.rule == "manifest" && f.path == "scripts/lint_allowlist.toml" })
+        );
+        assert!(
+            red.findings
+                .iter()
+                .any(|f| { f.rule == "manifest" && f.path == "quality/waiver_list.toml" })
+        );
+        assert!(
+            !red.findings
+                .iter()
+                .any(|f| { f.path == "quality/snapshots/ignored_allowlist.toml" })
+        );
+
+        write(
+            &dir,
+            "guards/manifest.toml",
+            "[[group]]\nname = \"guards\"\nedit = \"deny\"\npaths = [\"guards/**\", \"scripts/**\", \"quality/**\"]\nexclude = [\"quality/waiver_list.toml\"]\n",
+        );
+        let _ = crate::gates::run_settings(&dir, crate::gates::SettingsMode::Write);
+        let partial = run_conformance(&dir);
+        assert!(
+            !partial
+                .findings
+                .iter()
+                .any(|f| f.path == "scripts/lint_allowlist.toml")
+        );
+        assert!(
+            partial
+                .findings
+                .iter()
+                .any(|f| f.path == "quality/waiver_list.toml")
+        );
+
+        let minimal = temp_dir("r2-conf-toml-only");
+        write(&minimal, "AGENTS.md", "load `ratchet:method`\n");
+        write(
+            &minimal,
+            "ratchet.toml",
+            "[project]\nname = \"m\"\nratchet_version = \"1.0.12\"\nschema_version = 1\napplication_types = [\"code:source\"]\nlifecycle = \"draft\"\nmerge = \"owner\"\ndefault_branch = \"main\"\n",
+        );
+        write(
+            &minimal,
+            "Cargo.toml",
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\n[dependencies]\nureq = \"2\"\n",
+        );
+        write(&minimal, "scripts/exemptions.txt", "x\n");
+        let min_rep = run_conformance(&minimal);
+        assert!(min_rep.findings.iter().any(|f| f.rule == "outbound_call"));
+        assert!(
+            min_rep
+                .findings
+                .iter()
+                .any(|f| f.rule == "manifest" && f.path == "scripts/exemptions.txt")
+        );
+
+        write(
+            &minimal,
+            "ratchet.toml",
+            "[project]\nname = \"m\"\nratchet_version = \"1.0.12\"\nschema_version = 1\napplication_types = [\"code:source\"]\nlifecycle = \"draft\"\nmerge = \"owner\"\ndefault_branch = \"main\"\n\n[[guard]]\nname = \"allowlists\"\npaths = [\"scripts/**\"]\n",
+        );
+        write(&minimal, "quality/waiver.toml", "waivers = []\n");
+        let guarded_rep = run_conformance(&minimal);
+        assert!(
+            !guarded_rep
+                .findings
+                .iter()
+                .any(|f| f.rule == "manifest" && f.path == "scripts/exemptions.txt")
+        );
+        assert!(
+            guarded_rep
+                .findings
+                .iter()
+                .any(|f| f.rule == "manifest" && f.path == "quality/waiver.toml")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&minimal);
     }
 }

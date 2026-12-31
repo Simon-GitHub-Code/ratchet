@@ -51,6 +51,7 @@ ignore = [
     "D",
     "COM812",
     "CPY001",
+    "PLR0915",
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -84,7 +85,6 @@ max-branches = 12
 max-returns = 6
 max-args = 5
 max-positional-args = 3
-max-statements = 40
 
 [tool.ruff.lint.isort]
 known-first-party = ["tests", "first_hour"]

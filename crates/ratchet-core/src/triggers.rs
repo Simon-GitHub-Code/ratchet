@@ -1255,8 +1255,18 @@ const DEFAULT_TRIGGER_DEFS: [(&str, &[&str], Option<&str>); 22] = [
     ),
     (
         "outbound-call",
-        &["src/**/*", "crates/**/src/**/*.rs", "scripts/**/*.py"],
-        Some(r"reqwest::|urllib\.request|http\.client|fetch\("),
+        &[
+            "Cargo.toml",
+            "crates/*/Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "src/**/*",
+            "crates/**/src/**/*.rs",
+            "scripts/**/*.py",
+        ],
+        Some(
+            r"reqwest|hyper|ureq|axios|httpx|aiohttp|urllib\.request|http\.client|\bfetch\(|http\.Get",
+        ),
     ),
     (
         "config-read",
@@ -1508,6 +1518,16 @@ pub fn compute_owed_triggers(
     matches: &[TriggerMatch],
     life_events: &BTreeSet<String>,
 ) -> Vec<OwedTrigger> {
+    compute_owed_triggers_for_lifecycle(gate_rows, matches, life_events, "draft")
+}
+
+#[must_use]
+pub fn compute_owed_triggers_for_lifecycle(
+    gate_rows: &[BindingGateRow],
+    matches: &[TriggerMatch],
+    life_events: &BTreeSet<String>,
+    lifecycle: &str,
+) -> Vec<OwedTrigger> {
     let counts: BTreeMap<&str, usize> =
         matches.iter().map(|m| (m.name.as_str(), m.count)).collect();
     let fired_code: BTreeSet<String> = matches
@@ -1515,12 +1535,19 @@ pub fn compute_owed_triggers(
         .filter(|m| m.count > 0)
         .map(|m| m.name.clone())
         .collect();
+    let pre_launch = crate::application_types::is_pre_launch_draft(lifecycle, life_events);
     let mut owed = Vec::new();
     for row in gate_rows {
-        let Some(trigger) = row.later_trigger() else {
+        let Some(raw_trigger) = row.later_trigger() else {
             continue;
         };
-        let Ok(expr) = parse_trigger_expr(trigger) else {
+        let effective = if pre_launch && row.question == crate::application_types::ROLLS_BACK_SAFELY
+        {
+            "life:deployed and code:stored-format"
+        } else {
+            raw_trigger
+        };
+        let Ok(expr) = parse_trigger_expr(effective) else {
             continue;
         };
         if !eval_trigger_expr(&expr, &fired_code, life_events) {
@@ -1534,7 +1561,7 @@ pub fn compute_owed_triggers(
             };
             owed.push(OwedTrigger {
                 question: row.question.clone(),
-                trigger: trigger.to_owned(),
+                trigger: effective.to_owned(),
                 name,
                 count,
             });
@@ -1557,17 +1584,50 @@ fn unix_secs_to_iso_date(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-fn is_deployment_file(rel: &str) -> bool {
+fn is_container_recipe_file(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower == "dockerfile"
+        || lower.starts_with("dockerfile.")
+        || lower.ends_with(".dockerfile")
+        || lower == "containerfile"
+        || lower.starts_with("containerfile.")
+        || lower.ends_with(".containerfile")
+}
+
+fn is_deployment_file(rel: &str, pre_launch_draft: bool) -> bool {
     let segments: Vec<&str> = rel.split('/').collect();
+    let file_name = segments.last().copied().unwrap_or("");
+    if is_container_recipe_file(file_name) {
+        return false;
+    }
     let has_deploy_dir = segments[..segments.len().saturating_sub(1)]
         .iter()
         .any(|seg| matches!(*seg, "deploy" | "k8s" | "helm"));
-    let file_name = segments.last().copied().unwrap_or("");
-    has_deploy_dir
-        || matches!(
-            file_name,
-            "Dockerfile" | "fly.toml" | "docker-compose.yml" | "docker-compose.yaml"
-        )
+    if has_deploy_dir {
+        return true;
+    }
+    if matches!(
+        file_name,
+        "fly.toml" | "render.yaml" | "railway.toml" | "vercel.json" | "netlify.toml"
+    ) {
+        return true;
+    }
+    !pre_launch_draft && matches!(file_name, "docker-compose.yml" | "docker-compose.yaml")
+}
+
+fn read_project_lifecycle(root: &Path) -> String {
+    let Ok(text) = fs::read_to_string(root.join(crate::config::CONFIG_FILENAME)) else {
+        return String::from("draft");
+    };
+    let Ok(parsed) = crate::toml::parse_toml(&text) else {
+        return String::from("draft");
+    };
+    parsed
+        .get("project")
+        .and_then(|p| p.get("lifecycle"))
+        .and_then(crate::toml::TomlValue::as_str)
+        .unwrap_or("draft")
+        .to_owned()
 }
 
 fn latest_declined_deployed_date(root: &Path) -> Option<String> {
@@ -1619,6 +1679,7 @@ fn check_declined_deployed_reevaluation(
     root: &Path,
     tracked: &[String],
     life_events: &BTreeSet<String>,
+    lifecycle: &str,
     problems: &mut Vec<String>,
     owed: &mut Vec<OwedTrigger>,
 ) {
@@ -1628,9 +1689,10 @@ fn check_declined_deployed_reevaluation(
     let Some(declined_date) = latest_declined_deployed_date(root) else {
         return;
     };
+    let pre_launch = crate::application_types::is_pre_launch_draft(lifecycle, life_events);
     let newer: Vec<String> = tracked
         .iter()
-        .filter(|rel| is_deployment_file(rel))
+        .filter(|rel| is_deployment_file(rel, pre_launch))
         .filter(|rel| {
             file_last_modified_date(root, rel).is_some_and(|d| d.as_str() > declined_date.as_str())
         })
@@ -1646,6 +1708,413 @@ fn check_declined_deployed_reevaluation(
             trigger: String::from("life:deployed"),
             name: String::from("deployed"),
             count: newer.len(),
+        });
+    }
+}
+
+const OUTBOUND_PACKAGES: [&str; 6] = ["reqwest", "hyper", "ureq", "axios", "httpx", "aiohttp"];
+const OUTBOUND_GATE_RECIPES: [&str; 4] = [
+    "dependency-faults",
+    "double-parity",
+    "ssrf-refusal",
+    "fail-closed",
+];
+
+fn extract_binding_test_globs(binding_text: &str) -> Vec<String> {
+    let Some(section) = extract_markdown_section(binding_text, "## Test paths") else {
+        return Vec::new();
+    };
+    let mut globs = Vec::new();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("- Tests:") || trimmed.starts_with("- Generated:"))
+            && !trimmed.contains('<')
+        {
+            for (idx, seg) in trimmed.split('`').enumerate() {
+                if idx % 2 == 1 {
+                    let item = seg.trim();
+                    if !item.is_empty() && !item.starts_with("none:") {
+                        globs.push(item.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    globs
+}
+
+fn is_non_product_source_path(path: &str, test_globs: &[String]) -> bool {
+    if test_globs.iter().any(|g| glob_matches(g, path)) {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    for seg in lower.split('/') {
+        if matches!(
+            seg,
+            "tests" | "test" | "__tests__" | "benches" | "examples" | "fixtures" | "evals"
+        ) {
+            return true;
+        }
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    file_name.starts_with("test_")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.py")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+}
+
+fn scan_cargo_toml_outbound(path: &str, content: &str, hits: &mut Vec<String>) {
+    let mut in_prod_deps = false;
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let sec_trim = sec.trim();
+            let is_non_prod =
+                sec_trim.contains("dev-dependencies") || sec_trim.contains("build-dependencies");
+            in_prod_deps = !is_non_prod && sec_trim.contains("dependencies");
+            if in_prod_deps
+                && let Some((_, pkg)) = sec_trim.rsplit_once('.')
+                && OUTBOUND_PACKAGES.contains(&pkg.trim())
+            {
+                hits.push(format!("{path}:{}", idx + 1));
+            }
+            continue;
+        }
+        if in_prod_deps && let Some((lhs, _)) = line.split_once('=') {
+            let key = lhs
+                .trim()
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim_matches('"')
+                .trim_matches('\'');
+            if OUTBOUND_PACKAGES.contains(&key) {
+                hits.push(format!("{path}:{}", idx + 1));
+            }
+        }
+    }
+}
+
+fn find_line_containing(content: &str, needle: &str) -> usize {
+    content
+        .lines()
+        .position(|l| l.contains(needle))
+        .map_or(1, |idx| idx + 1)
+}
+
+fn scan_package_json_outbound(path: &str, content: &str, hits: &mut Vec<String>) {
+    let Ok(parsed) = crate::json::parse_json(content) else {
+        return;
+    };
+    for field in ["dependencies", "peerDependencies"] {
+        let Some(entries) = parsed.get(field).and_then(JsonValue::as_object) else {
+            continue;
+        };
+        for (pkg, _) in entries {
+            if OUTBOUND_PACKAGES.contains(&pkg.as_str()) {
+                let lineno = find_line_containing(content, &format!("\"{pkg}\""));
+                hits.push(format!("{path}:{lineno}"));
+            }
+        }
+    }
+}
+
+fn dep_spec_package_name(spec: &str) -> &str {
+    let end = spec
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .unwrap_or(spec.len());
+    &spec[..end]
+}
+
+fn scan_pyproject_outbound(path: &str, content: &str, hits: &mut Vec<String>) {
+    let Ok(parsed) = crate::toml::parse_toml(content) else {
+        return;
+    };
+    if let Some(deps) = parsed
+        .get("project")
+        .and_then(|p| p.get("dependencies"))
+        .and_then(crate::toml::TomlValue::as_array)
+    {
+        for spec in deps.iter().filter_map(crate::toml::TomlValue::as_str) {
+            let pkg = dep_spec_package_name(spec.trim());
+            if OUTBOUND_PACKAGES.contains(&pkg) {
+                let lineno = find_line_containing(content, pkg);
+                hits.push(format!("{path}:{lineno}"));
+            }
+        }
+    }
+    if let Some(poetry_deps) = parsed
+        .get("tool")
+        .and_then(|t| t.get("poetry"))
+        .and_then(|p| p.get("dependencies"))
+        .and_then(crate::toml::TomlValue::as_table)
+    {
+        for pkg in poetry_deps.keys() {
+            if OUTBOUND_PACKAGES.contains(&pkg.as_str()) {
+                let lineno = find_line_containing(content, pkg);
+                hits.push(format!("{path}:{lineno}"));
+            }
+        }
+    }
+}
+
+fn strip_line_strings_and_comments(ext: &str, line: &str) -> String {
+    let bytes = line.as_bytes();
+    let is_py = ext == "py";
+    let is_rs = ext == "rs";
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_rs && b == b'\'' {
+            if let Some(end) = crate::gates::rust_char_literal_end(line, i) {
+                i = end;
+                out.push(' ');
+            } else {
+                out.push('\'');
+                i += 1;
+            }
+        } else if matches!(b, b'"' | b'`') || (!is_rs && b == b'\'') {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == q {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+        } else if (is_py && b == b'#') || (!is_py && b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            break;
+        } else if !is_py && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else {
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn has_word_token(cleaned: &str, token: &str) -> bool {
+    let bytes = cleaned.as_bytes();
+    let n = token.len();
+    let mut start = 0;
+    while let Some(rel) = cleaned[start..].find(token) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !is_word_char(bytes[idx - 1] as char);
+        let after_idx = idx + n;
+        let after_ok = after_idx == bytes.len() || !is_word_char(bytes[after_idx] as char);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn line_has_outbound_usage(ext: &str, raw_line: &str) -> bool {
+    let trimmed = raw_line.trim();
+    let is_py = ext == "py";
+    if trimmed.is_empty()
+        || (is_py && trimmed.starts_with('#'))
+        || (!is_py && trimmed.starts_with("//"))
+    {
+        return false;
+    }
+    if (trimmed.starts_with("import ") || trimmed.contains("require("))
+        && (trimmed.contains("\"axios\"") || trimmed.contains("'axios'"))
+    {
+        return true;
+    }
+    let cleaned = strip_line_strings_and_comments(ext, raw_line);
+    if OUTBOUND_PACKAGES
+        .iter()
+        .any(|pkg| has_word_token(&cleaned, pkg))
+    {
+        return true;
+    }
+    if has_word_token(&cleaned, "http.Get")
+        || has_word_token(&cleaned, "urllib.request")
+        || has_word_token(&cleaned, "http.client")
+    {
+        return true;
+    }
+    let bytes = cleaned.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = cleaned[start..].find("fetch(") {
+        let idx = start + rel;
+        if idx == 0 || (!is_word_char(bytes[idx - 1] as char) && bytes[idx - 1] != b'.') {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn scan_source_file_outbound(path: &str, ext: &str, content: &str, hits: &mut Vec<String>) {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if ext == "rs" && trimmed.starts_with("#[cfg(test)]") {
+            let after_cfg = trimmed.trim_start_matches("#[cfg(test)]").trim();
+            let mod_pos = if after_cfg.starts_with("mod ") || after_cfg.starts_with("pub mod ") {
+                Some((idx, after_cfg))
+            } else {
+                lines
+                    .iter()
+                    .enumerate()
+                    .skip(idx + 1)
+                    .map(|(j, l)| (j, l.trim()))
+                    .find(|(_, l)| !l.is_empty() && !l.starts_with("#["))
+                    .filter(|(_, l)| l.starts_with("mod ") || l.starts_with("pub mod "))
+            };
+            if let Some((mod_idx, mod_line)) = mod_pos {
+                if strip_line_strings_and_comments(ext, mod_line)
+                    .trim()
+                    .ends_with(';')
+                {
+                    idx = mod_idx + 1;
+                    continue;
+                }
+                let mut depth: i32 = 0;
+                let mut saw_brace = false;
+                idx = mod_idx;
+                while idx < lines.len() {
+                    let cleaned = strip_line_strings_and_comments(ext, lines[idx]);
+                    for ch in cleaned.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            saw_brace = true;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    idx += 1;
+                    if saw_brace && depth <= 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if line_has_outbound_usage(ext, lines[idx]) {
+            hits.push(format!("{path}:{}", idx + 1));
+        }
+        idx += 1;
+    }
+}
+
+#[must_use]
+pub fn find_outbound_call_evidence(
+    root: &Path,
+    binding_text: &str,
+    tracked: &[String],
+) -> Vec<String> {
+    let test_globs = extract_binding_test_globs(binding_text);
+    let mut hits = Vec::new();
+    for path in tracked {
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        match file_name {
+            "Cargo.toml" => {
+                if let Ok(content) = fs::read_to_string(root.join(path)) {
+                    scan_cargo_toml_outbound(path, &content, &mut hits);
+                }
+                continue;
+            }
+            "package.json" => {
+                if let Ok(content) = fs::read_to_string(root.join(path)) {
+                    scan_package_json_outbound(path, &content, &mut hits);
+                }
+                continue;
+            }
+            "pyproject.toml" => {
+                if let Ok(content) = fs::read_to_string(root.join(path)) {
+                    scan_pyproject_outbound(path, &content, &mut hits);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if is_non_product_source_path(path, &test_globs) {
+            continue;
+        }
+        let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            ext,
+            "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go"
+        ) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(root.join(path)) {
+            scan_source_file_outbound(path, ext, &content, &mut hits);
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+#[must_use]
+pub fn unbound_outbound_call_rows(binding_text: &str) -> Vec<BindingGateRow> {
+    parse_binding_gate_rows(binding_text)
+        .into_iter()
+        .filter(|row| {
+            let Some(trig) = row.later_trigger() else {
+                return false;
+            };
+            trig == "code:outbound-call"
+                || (trig.contains("code:outbound-call")
+                    && OUTBOUND_GATE_RECIPES.contains(&row.gate()))
+        })
+        .collect()
+}
+
+fn apply_outbound_call_trigger(
+    evidence: &[String],
+    matches: &mut Vec<TriggerMatch>,
+    problems: &mut Vec<String>,
+) {
+    if evidence.is_empty() {
+        return;
+    }
+    if let Some(existing) = matches.iter_mut().find(|m| m.name == "outbound-call") {
+        if !existing.never.is_empty() {
+            problems.push(format!(
+                "Triggers row 'outbound-call' declares `none: {}`, but outbound HTTP/network client usage exists ({})",
+                existing.never,
+                format_listing(evidence)
+            ));
+            existing.never.clear();
+        }
+        let mut merged: BTreeSet<String> = existing.instances.iter().cloned().collect();
+        merged.extend(evidence.iter().cloned());
+        existing.instances = merged.into_iter().collect();
+        existing.count = existing.instances.len();
+    } else {
+        matches.push(TriggerMatch {
+            name: String::from("outbound-call"),
+            count: evidence.len(),
+            never: String::new(),
+            instances: evidence.to_vec(),
         });
     }
 }
@@ -1890,16 +2359,34 @@ pub fn judge_triggers(root: &Path, explicit_base: Option<&str>) -> TriggerJudgeO
         .map(|row| row.question)
         .collect();
     let at_base = scan_kinds_at_ref(root, &kinds, &base);
-    let at_head = scan_kinds(root, &kinds, &list_tracked_files(root));
+    let head_tracked = list_tracked_files(root);
+    let at_head = scan_kinds(root, &kinds, &head_tracked);
     let before_rows = parse_binding_gate_rows(&before_binding);
     let before_events = parse_life_events(&before_binding);
-    let owing: Vec<OwedTrigger> = compute_owed_triggers(&before_rows, &at_head, &before_events)
-        .into_iter()
-        .filter(|row| !bound_at_head.contains(&row.question))
-        .collect();
+    let lifecycle = read_project_lifecycle(root);
+    let owing: Vec<OwedTrigger> =
+        compute_owed_triggers_for_lifecycle(&before_rows, &at_head, &before_events, &lifecycle)
+            .into_iter()
+            .filter(|row| !bound_at_head.contains(&row.question))
+            .collect();
 
     let mut notes = Vec::new();
     let mut problems = Vec::new();
+    let unbound_outbound = unbound_outbound_call_rows(&head_binding);
+    if !unbound_outbound.is_empty() {
+        let outbound_ev = find_outbound_call_evidence(root, &head_binding, &head_tracked);
+        if !outbound_ev.is_empty() {
+            let names: Vec<&str> = unbound_outbound
+                .iter()
+                .map(|r| r.question.as_str())
+                .collect();
+            problems.push(format!(
+                "triggers: 'outbound-call' detected ({}) while outbound safeguard rows remain `later:`: {}",
+                format_listing(&outbound_ev),
+                names.join(", ")
+            ));
+        }
+    }
     for (idx, kind) in kinds.iter().enumerate() {
         let rows: Vec<&OwedTrigger> = owing.iter().filter(|r| r.name == kind.name).collect();
         let before_inst = &at_base[idx].instances;
@@ -1995,10 +2482,36 @@ pub fn scan_repo_triggers(root: &Path) -> TriggersReport {
     let tracked = list_tracked_files(root);
     let mut matches = scan_kinds(root, &kinds, &tracked);
     apply_ui_e2e_trigger(root, &tracked, &mut matches);
+    let outbound_ev = find_outbound_call_evidence(root, &binding_text, &tracked);
+    apply_outbound_call_trigger(&outbound_ev, &mut matches, &mut problems);
     let gate_rows = parse_binding_gate_rows(&binding_text);
     let life_events = parse_life_events(&binding_text);
-    let mut owed = compute_owed_triggers(&gate_rows, &matches, &life_events);
-    check_declined_deployed_reevaluation(root, &tracked, &life_events, &mut problems, &mut owed);
+    let lifecycle = read_project_lifecycle(root);
+    let mut owed =
+        compute_owed_triggers_for_lifecycle(&gate_rows, &matches, &life_events, &lifecycle);
+    if !outbound_ev.is_empty() {
+        for row in unbound_outbound_call_rows(&binding_text) {
+            if !owed.iter().any(|o| o.question == row.question) {
+                owed.push(OwedTrigger {
+                    question: row.question.clone(),
+                    trigger: row
+                        .later_trigger()
+                        .unwrap_or("code:outbound-call")
+                        .to_owned(),
+                    name: String::from("outbound-call"),
+                    count: outbound_ev.len(),
+                });
+            }
+        }
+    }
+    check_declined_deployed_reevaluation(
+        root,
+        &tracked,
+        &life_events,
+        &lifecycle,
+        &mut problems,
+        &mut owed,
+    );
     TriggersReport {
         source,
         kinds: matches,
@@ -2628,9 +3141,22 @@ ignored
         let dir = temp_dir("deployed-reeval");
         let _ = fs::create_dir_all(dir.join(".ratchet"));
         let _ = fs::write(dir.join("Dockerfile"), "FROM scratch\n");
+        let _ = fs::write(dir.join("Containerfile"), "FROM scratch\n");
         let _ = fs::write(
             dir.join(".ratchet/events.tsv"),
-            "date\tevent\tsign\tstatus\n2099-01-01\tlife:deployed\tDockerfile\tdeclined\n",
+            concat!(
+                "date\tevent\tsign\tstatus\n",
+                "2020-01-01\tlife:deployed\tDockerfile\tdeclined\n",
+            ),
+        );
+        let draft_containers = scan_repo_triggers(&dir);
+        assert_eq!(draft_containers.problems.len(), 0);
+        assert_eq!(draft_containers.owed.len(), 0);
+
+        let _ = fs::write(dir.join("fly.toml"), "app = \"demo\"\n");
+        let _ = fs::write(
+            dir.join(".ratchet/events.tsv"),
+            "date\tevent\tsign\tstatus\n2099-01-01\tlife:deployed\tfly.toml\tdeclined\n",
         );
         let future_decline = scan_repo_triggers(&dir);
         assert_eq!(future_decline.problems.len(), 0);
@@ -2639,9 +3165,9 @@ ignored
             dir.join(".ratchet/events.tsv"),
             concat!(
                 "date\tevent\tsign\tstatus\n",
-                "2020-01-01\tlife:deployed\tDockerfile\tdeclined\n",
-                "2019-06-01\tlife:deployed\tDockerfile\tdeclined\n",
-                "2021-01-01\tlife:deployed\tDockerfile\tdeclined\n",
+                "2020-01-01\tlife:deployed\tfly.toml\tdeclined\n",
+                "2019-06-01\tlife:deployed\tfly.toml\tdeclined\n",
+                "2021-01-01\tlife:deployed\tfly.toml\tdeclined\n",
             ),
         );
         let stale_decline = scan_repo_triggers(&dir);
@@ -2649,7 +3175,7 @@ ignored
             stale_decline
                 .problems
                 .iter()
-                .any(|p| p.contains("life:deployed") && p.contains("Dockerfile")),
+                .any(|p| p.contains("life:deployed") && p.contains("fly.toml")),
             "problems={:?}",
             stale_decline.problems
         );
@@ -2669,6 +3195,192 @@ ignored
         );
         let already_deployed = scan_repo_triggers(&dir);
         assert_eq!(already_deployed.problems.len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbound_call_ignores_dev_deps_and_pre_launch_rollback_stays_gated() {
+        let dir = temp_dir("outbound-clean");
+        let run_git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::create_dir_all(dir.join("migrations"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("custom_tests"));
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            "[project]\nname = \"demo\"\nlifecycle = \"draft\"\n",
+        );
+        let _ = fs::write(dir.join("migrations/001.sql"), "CREATE TABLE t (id INT);\n");
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            concat!(
+                "# Binding\n\n- Application types: `service`\n- Life events: none\n- Stakes: high-consequence\n\n",
+                "## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| rolls back safely | later: code:stored-format | 1 | `none` | `just rollback` |\n",
+                "| survives failing dependencies | later: code:outbound-call | 1 | `none` | `just dependency-faults` |\n\n",
+                "## Triggers\n\n",
+                "| Kind | Paths | Pattern |\n",
+                "| --- | --- | --- |\n",
+                "| stored-format | `migrations/**/*.sql` | |\n\n",
+                "## Test paths\n\n",
+                "- Tests: `custom_tests/**`\n",
+            ),
+        );
+        let _ = fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\nreqwest = \"0.12\"\n",
+        );
+        let _ = fs::write(
+            dir.join("custom_tests/helper.rs"),
+            "pub fn t() { let _ = reqwest::get(\"http://localhost\"); }\n",
+        );
+        let _ = fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn prefetch(x: i32) -> i32 { let _ = \"reqwest in string\"; x }\n\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = reqwest::Client::new(); }\n}\n",
+        );
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "chore: baseline"]);
+        run_git(&["checkout", "-q", "-b", "feat/net"]);
+
+        let clean_rep = scan_repo_triggers(&dir);
+        assert!(!clean_rep.fired_code_kinds().contains("outbound-call"));
+        assert_eq!(clean_rep.owed.len(), 0);
+        assert!(judge_triggers(&dir, Some("main")).passed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbound_call_detection_fails_closed_across_manifests_and_sources() {
+        let dir = temp_dir("outbound-stacks");
+        let put = |rel: &str, s: &str| {
+            let _ = fs::write(dir.join(rel), s);
+        };
+        let run_git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        put(
+            "docs/process/binding.md",
+            concat!(
+                "# Binding\n\n- Application types: `service`\n- Life events: none\n\n",
+                "## Gates\n\n",
+                "| Question | Tool | Tier | Threshold source | Entry point |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| survives failing dependencies | later: code:outbound-call | 1 | `none` | `just dependency-faults` |\n",
+                "| test doubles match real adapters | later: code:outbound-call | 1 | `none` | `just double-parity` |\n",
+                "| outbound SSRF refusal | later: code:outbound-call and code:untrusted-input | 1 | `none` | `just ssrf-refusal` |\n",
+                "| fail-closed on stale or out-of-bounds input | later: code:outbound-call | 1 | `none` | `just fail-closed` |\n\n",
+                "## Triggers\n\n",
+                "| Kind | Paths | Pattern |\n",
+                "| --- | --- | --- |\n",
+                "| outbound-call | `none: claimed offline` | |\n",
+            ),
+        );
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "chore: baseline"]);
+        run_git(&["checkout", "-q", "-b", "feat/net"]);
+
+        put(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies.hyper]\nversion = \"1\"\n",
+        );
+        put("package.json", "{\"dependencies\":{\"axios\":\"^1.7\"}}\n");
+        put(
+            "pyproject.toml",
+            "[project]\nname = \"demo\"\ndependencies = [\"httpx>=0.27\"]\n\n[tool.poetry.dependencies]\naiohttp = \"^3.9\"\n",
+        );
+        put(
+            "src/web.ts",
+            "import axios from \"axios\";\nexport async function call(u: string) { return fetch(u); }\n",
+        );
+        put(
+            "src/client.go",
+            "package main\nimport \"net/http\"\nfunc f() { _, _ = http.Get(\"https://example.com\") }\n",
+        );
+        put("src/pyclient.py", "# comment\nimport urllib.request\n");
+        put(
+            "src/net.rs",
+            "pub fn call() {\n    let _s = \"escaped \\\"reqwest\\\"\"; // trailing\n    let _b = /* reqwest */ my_reqwest_helper();\n    let _ = reqwest::get(\"https://example.com\");\n}\n#[cfg(test)]\nfn helper_only() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = ureq::get(\"https://example.com\"); }\n}\n",
+        );
+        run_git(&["add", "-A"]);
+
+        let fired_rep = scan_repo_triggers(&dir);
+        assert!(fired_rep.fired_code_kinds().contains("outbound-call"));
+        assert!(
+            fired_rep
+                .problems
+                .iter()
+                .any(|p| p.contains("outbound-call") && p.contains("claimed offline"))
+        );
+        for q in [
+            "survives failing dependencies",
+            "test doubles match real adapters",
+            "outbound SSRF refusal",
+            "fail-closed on stale or out-of-bounds input",
+        ] {
+            assert!(fired_rep.owed.iter().any(|o| o.question == q));
+        }
+        let judged = judge_triggers(&dir, Some("main"));
+        assert!(!judged.passed, "{}", judged.format_text());
+        assert!(
+            judged
+                .format_text()
+                .contains("outbound safeguard rows remain `later:`")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbound_call_handles_unmentioned_binding_and_malformed_configs() {
+        let dir = temp_dir("outbound-malformed");
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\nreqwest = \"0.12\"\n",
+        );
+        let _ = fs::write(dir.join("ratchet.toml"), "broken = [\n");
+        let _ = fs::write(dir.join("package.json"), "not-json\n");
+        let _ = fs::write(dir.join("pyproject.toml"), "[project]\nname = \"clean\"\n");
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "# Binding\n\n## Triggers\n\n| Kind | Paths | Pattern |\n| --- | --- | --- |\n| source | `src/**` | |\n",
+        );
+        let unmentioned_rep = scan_repo_triggers(&dir);
+        assert!(unmentioned_rep.fired_code_kinds().contains("outbound-call"));
+        let _ = fs::write(dir.join("pyproject.toml"), "broken = [\n");
+        assert!(!super::is_deployment_file("docker-compose.yml", true));
+        assert!(super::is_deployment_file("docker-compose.yml", false));
+        assert!(!super::is_deployment_file("Dockerfile.prod", false));
+        assert!(!super::is_deployment_file("Containerfile.dev", false));
+        let _ = scan_repo_triggers(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3004,5 +3716,108 @@ ignored
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&nogit);
+    }
+
+    #[test]
+    fn outbound_call_handles_external_cfg_test_mod_rust_lifetimes_and_attributes() {
+        let dir = temp_dir("outbound-rs-edge");
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(
+            dir.join("src/lib.rs"),
+            concat!(
+                "#[cfg(test)]\n",
+                "mod tests; // external test module\n",
+                "#[cfg(test)] mod more_tests;\n",
+                "#[cfg(test)]\n",
+                "mod inline_tests {\n",
+                "    fn t() { let _ = ureq::get(\"https://ignored\"); }\n",
+                "}\n",
+                "pub fn with_lifetime<'a>(url: &'a str) { let _ = 'x'; let _ = '\\x7f'; let _ = reqwest::get(url); }\n",
+                "#[inline] pub fn attr_on_same_line(u: &str) { let _ = reqwest::get(u); }\n",
+            ),
+        );
+        let _ = fs::write(
+            dir.join("src/py_div.py"),
+            "q = 10 // 2; import httpx # comment\n",
+        );
+        let tracked = vec![String::from("src/lib.rs"), String::from("src/py_div.py")];
+        let hits = super::find_outbound_call_evidence(&dir, "", &tracked);
+        assert!(
+            hits.contains(&String::from("src/lib.rs:8")),
+            "hits={hits:?}"
+        );
+        assert!(
+            hits.contains(&String::from("src/lib.rs:9")),
+            "hits={hits:?}"
+        );
+        assert!(
+            hits.contains(&String::from("src/py_div.py:1")),
+            "hits={hits:?}"
+        );
+        assert!(
+            !hits.contains(&String::from("src/lib.rs:6")),
+            "hits={hits:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbound_call_handles_none_globs_non_outbound_deps_missing_files_and_merge() {
+        let binding = concat!(
+            "# Binding\n\n",
+            "## Test paths\n\n",
+            "- Tests: `tests/**`, `none: no extra tests`, `   `\n",
+        );
+        let globs = super::extract_binding_test_globs(binding);
+        assert_eq!(globs, vec![String::from("tests/**")]);
+
+        let dir = temp_dir("outbound-cov-edges");
+        let _ = fs::write(
+            dir.join("pyproject.toml"),
+            concat!(
+                "[project]\n",
+                "dependencies = [\"click>=8.0\", \"httpx>=0.27\"]\n",
+                "[tool.poetry.dependencies]\n",
+                "python = \"^3.12\"\n",
+                "aiohttp = \"^3.9\"\n",
+            ),
+        );
+        let tracked = vec![
+            String::from("pyproject.toml"),
+            String::from("sub/Cargo.toml"),
+            String::from("sub/package.json"),
+            String::from("sub/pyproject.toml"),
+            String::from("src/missing.rs"),
+        ];
+        let hits = super::find_outbound_call_evidence(&dir, binding, &tracked);
+        assert_eq!(
+            hits,
+            vec![
+                String::from("pyproject.toml:2"),
+                String::from("pyproject.toml:5"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut matches = vec![super::TriggerMatch {
+            name: String::from("outbound-call"),
+            count: 1,
+            never: String::new(),
+            instances: vec![String::from("src/existing.rs")],
+        }];
+        let mut problems = Vec::new();
+        super::apply_outbound_call_trigger(
+            &[String::from("src/new.rs:4")],
+            &mut matches,
+            &mut problems,
+        );
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(matches[0].count, 2);
+        assert!(
+            matches[0]
+                .instances
+                .contains(&String::from("src/existing.rs"))
+        );
+        assert!(matches[0].instances.contains(&String::from("src/new.rs:4")));
     }
 }
