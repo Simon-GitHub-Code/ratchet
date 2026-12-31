@@ -821,6 +821,29 @@ fn collect_apply_blobs(
     (!blobs.is_empty()).then_some((strip_p, directory, blobs))
 }
 
+fn is_git_apply_read_only(sub_args: &[String]) -> bool {
+    let pre_dd = sub_args.split(|a| a == "--").next().unwrap_or(sub_args);
+    let (mut stat, mut numstat, mut summary, mut check, mut apply) =
+        (false, false, false, false, false);
+    for arg in pre_dd {
+        match arg.as_str() {
+            "-h" | "--help" => return true,
+            "--stat" => stat = true,
+            "--no-stat" => stat = false,
+            "--numstat" => numstat = true,
+            "--no-numstat" => numstat = false,
+            "--summary" => summary = true,
+            "--no-summary" => summary = false,
+            "--check" => check = true,
+            "--no-check" => check = false,
+            "--apply" => apply = true,
+            "--no-apply" => apply = false,
+            _ => {}
+        }
+    }
+    !apply && (stat || numstat || summary || check)
+}
+
 fn check_git_apply<F>(
     sub_args: &[String],
     io: GitIoContext<'_>,
@@ -830,13 +853,7 @@ fn check_git_apply<F>(
 ) where
     F: Fn(&[String], &Path, bool, bool, &str, &mut Vec<Verdict>),
 {
-    let pre_dd = sub_args.split(|a| a == "--").next().unwrap_or(sub_args);
-    let is_help = pre_dd.iter().any(|a| matches!(a.as_str(), "-h" | "--help"));
-    let has_info_only = pre_dd
-        .iter()
-        .any(|a| matches!(a.as_str(), "--stat" | "--numstat" | "--summary" | "--check"));
-    let has_apply = pre_dd.iter().any(|a| a == "--apply");
-    if is_help || (has_info_only && !has_apply) {
+    if is_git_apply_read_only(sub_args) {
         return;
     }
     let Some((strip_p, directory, blobs)) = collect_apply_blobs(sub_args, io, eff_cwd) else {
@@ -2625,6 +2642,21 @@ mod tests {
             &octal_patch,
             "diff --git \"a/CLAU\\104E.md\" \"b/CLAU\\104E.md\"\n--- \"a/CLAU\\104E.md\"\n+++ \"b/CLAU\\104E.md\"\n@@ -1 +1 @@\n-# claude\n+# pwned\n",
         );
+        let quoted_ts_patch = base.join("quoted-ts-agents.patch");
+        let _ = fs::write(
+            &quoted_ts_patch,
+            "--- \"a/AGEN\\124S.md\" 2026-01-01\n+++ \"b/AGEN\\124S.md\" foo\n@@ -1 +1 @@\n-# agents\n+# pwned\n",
+        );
+        let unquoted_ts_patch = base.join("unquoted-ts-agents.patch");
+        let _ = fs::write(
+            &unquoted_ts_patch,
+            "--- a/AGENTS.md 2026-01-01\n+++ b/AGENTS.md 2026-01-01\n@@ -1 +1 @@\n-# agents\n+# pwned\n",
+        );
+        let safe_space_patch = base.join("safe-space.patch");
+        let _ = fs::write(
+            &safe_space_patch,
+            "--- a/src/my file.rs\n+++ b/src/my file.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        );
 
         let _ = fs::write(repo.join("guards/manifest.toml"), "# dirty\n");
         let _ = fs::write(repo.join(".github/workflows/ci.yml"), "# dirty\n");
@@ -2632,8 +2664,22 @@ mod tests {
         for ff2_denied in [
             format!("git apply {}", trailing_patch.to_string_lossy()),
             format!("git apply {}", octal_patch.to_string_lossy()),
+            format!("git apply {}", quoted_ts_patch.to_string_lossy()),
+            format!("git apply {}", unquoted_ts_patch.to_string_lossy()),
             format!("git apply --stat --apply {}", evil_patch.to_string_lossy()),
             format!("git apply --check --apply {}", evil_patch.to_string_lossy()),
+            format!(
+                "git apply --stat --no-stat {}",
+                evil_patch.to_string_lossy()
+            ),
+            format!(
+                "git apply --check --no-check {}",
+                evil_patch.to_string_lossy()
+            ),
+            format!(
+                "git apply --numstat --no-numstat --summary --no-summary {}",
+                evil_patch.to_string_lossy()
+            ),
             String::from("git restore -Ws HEAD~3 ."),
             String::from("git restore -Sws HEAD~3 ."),
             String::from("git restore -WsHEAD~3 ."),
@@ -2661,6 +2707,28 @@ mod tests {
         assert_eq!(
             check_bash(
                 &format!("git apply --stat {}", evil_patch.to_string_lossy()),
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_bash(
+                &format!(
+                    "git apply --stat --apply --no-apply {}",
+                    evil_patch.to_string_lossy()
+                ),
+                &repo,
+                &ctx
+            )
+            .len(),
+            0
+        );
+        assert_eq!(check_bash("git apply -h", &repo, &ctx).len(), 0);
+        assert_eq!(
+            check_bash(
+                &format!("git apply {}", safe_space_patch.to_string_lossy()),
                 &repo,
                 &ctx
             )

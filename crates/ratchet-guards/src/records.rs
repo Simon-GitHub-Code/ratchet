@@ -68,10 +68,24 @@ fn decode_c_quoted_path(inner: &str) -> String {
 
 fn unquote_diff_path(raw: &str) -> String {
     let field = raw.trim().split('\t').next().unwrap_or("").trim();
-    if let Some(inner) = field.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return decode_c_quoted_path(inner);
+    if field.starts_with('"')
+        && let Some(close) = find_closing_quote(field)
+    {
+        return decode_c_quoted_path(&field[1..close]);
     }
     String::from(field)
+}
+
+fn unquoted_first_token(raw: &str) -> Option<String> {
+    let field = raw.trim().split('\t').next().unwrap_or("").trim();
+    if field.starts_with('"') {
+        return None;
+    }
+    field
+        .split_whitespace()
+        .next()
+        .filter(|first| *first != field && *first != "/dev/null")
+        .map(String::from)
 }
 
 fn find_closing_quote(s: &str) -> Option<usize> {
@@ -170,6 +184,8 @@ struct UnifiedBlock {
     rename_to: Option<String>,
     minus_header: HeaderPath,
     plus_header: HeaderPath,
+    minus_first_token: Option<String>,
+    plus_first_token: Option<String>,
     in_hunk: bool,
     hunk_lines: Vec<String>,
 }
@@ -187,25 +203,18 @@ impl UnifiedBlock {
         if !self.has_any() {
             return;
         }
+        let strip = |opt: Option<String>, n: usize| opt.map(|p| strip_leading_components(&p, n));
         let minus_was_null = self.minus_header == HeaderPath::DevNull;
         let plus_was_null = self.plus_header == HeaderPath::DevNull;
-        let git_old = self.git_old.map(|p| strip_leading_components(&p, strip_p));
-        let git_new = self.git_new.map(|p| strip_leading_components(&p, strip_p));
-        let minus = self
-            .minus_header
-            .into_path()
-            .map(|p| strip_leading_components(&p, strip_p));
-        let plus = self
-            .plus_header
-            .into_path()
-            .map(|p| strip_leading_components(&p, strip_p));
+        let git_old = strip(self.git_old, strip_p);
+        let git_new = strip(self.git_new, strip_p);
+        let minus = strip(self.minus_header.into_path(), strip_p);
+        let plus = strip(self.plus_header.into_path(), strip_p);
+        let minus_first = strip(self.minus_first_token, strip_p);
+        let plus_first = strip(self.plus_first_token, strip_p);
         let rename_strip = strip_p.saturating_sub(1);
-        let rename_from = self
-            .rename_from
-            .map(|p| strip_leading_components(&p, rename_strip));
-        let rename_to = self
-            .rename_to
-            .map(|p| strip_leading_components(&p, rename_strip));
+        let rename_from = strip(self.rename_from, rename_strip);
+        let rename_to = strip(self.rename_to, rename_strip);
         let old_p = if self.mode == UnifiedFileMode::New || minus_was_null {
             None
         } else {
@@ -276,7 +285,16 @@ impl UnifiedBlock {
             (None, None) => {}
         }
         push_extra_unified_targets(
-            [git_old, git_new, minus, plus, rename_from, rename_to],
+            [
+                git_old,
+                git_new,
+                minus,
+                plus,
+                minus_first,
+                plus_first,
+                rename_from,
+                rename_to,
+            ],
             &mut covered,
             out,
         );
@@ -284,7 +302,7 @@ impl UnifiedBlock {
 }
 
 fn push_extra_unified_targets(
-    candidates: [Option<String>; 6],
+    candidates: [Option<String>; 8],
     covered: &mut Vec<String>,
     out: &mut Vec<PatchSection>,
 ) {
@@ -344,8 +362,10 @@ pub fn parse_unified_diff_sections(text: &str, strip_p: usize) -> Vec<PatchSecti
                 std::mem::take(&mut cur).finish(strip_p, &mut sections);
             }
             cur.minus_header = clean_unified_path(raw_old);
+            cur.minus_first_token = unquoted_first_token(raw_old);
             idx += 1;
             cur.plus_header = clean_unified_path(raw_new);
+            cur.plus_first_token = unquoted_first_token(raw_new);
             cur.in_hunk = false;
         } else if (cur.plus_header != HeaderPath::Unset || cur.in_git) && line.starts_with("@@") {
             cur.in_hunk = true;
@@ -1927,6 +1947,32 @@ mod tests {
             super::unquote_diff_path("\"a/CLAU\\104E.md\"\t2026-01-01"),
             "a/CLAUDE.md"
         );
+        assert_eq!(
+            super::unquote_diff_path("\"a/AGEN\\124S.md\" 2026-01-01"),
+            "a/AGENTS.md"
+        );
+        assert_eq!(
+            super::unquote_diff_path("\"a/AGEN\\124S.md\" foo"),
+            "a/AGENTS.md"
+        );
+        let quoted_ts = super::parse_unified_diff_sections(
+            "--- \"a/AGEN\\124S.md\" 2026-01-01\n+++ \"b/AGEN\\124S.md\" foo\n@@ -1 +1 @@\n-a\n+b\n",
+            1,
+        );
+        assert_eq!(quoted_ts.len(), 1);
+        assert_eq!(quoted_ts[0].path, "AGENTS.md");
+        let unquoted_ts = super::parse_unified_diff_sections(
+            "--- a/AGENTS.md 2026-01-01\n+++ b/AGENTS.md 2026-01-01\n@@ -1 +1 @@\n-a\n+b\n",
+            1,
+        );
+        assert!(unquoted_ts.iter().any(|s| s.path == "AGENTS.md 2026-01-01"));
+        assert!(unquoted_ts.iter().any(|s| s.path == "AGENTS.md"));
+        let dev_null_ts = super::parse_unified_diff_sections(
+            "--- /dev/null 1970-01-01\n+++ b/AGENTS.md 2026-01-01\n@@ -0,0 +1 @@\n+x\n",
+            1,
+        );
+        assert!(dev_null_ts.iter().any(|s| s.path == "AGENTS.md"));
+        assert!(!dev_null_ts.iter().any(|s| s.path == "/dev/null"));
         assert_eq!(
             super::unquote_diff_path("\"\\a\\b\\f\\n\\r\\t\\v\\\\\\\"\\303\\274\""),
             "\x07\x08\x0c\n\r\t\x0b\\\"ü"

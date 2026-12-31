@@ -1133,6 +1133,10 @@ const BUILTIN_PY_MODULES: [&str; 14] = [
     "shelve",
 ];
 
+const MODULE_OPENERS: [&str; 10] = [
+    "io", "builtins", "codecs", "_io", "gzip", "bz2", "lzma", "tarfile", "zipfile", "shelve",
+];
+
 #[derive(Default)]
 struct PyImports {
     module_aliases: HashMap<String, String>,
@@ -1153,11 +1157,15 @@ impl PyImports {
         if let Some((m, s)) = self.imported_symbols.get(name) {
             return Some((m.as_str(), s.as_str()));
         }
+        if name == "open" && self.star_imports.contains("os") {
+            return Some(("os", "open"));
+        }
         for star_mod in &self.star_imports {
             let m = star_mod.as_str();
             if module_mutation_kind(m, name).is_some()
                 || is_spawn_member(m, name).is_some()
                 || is_opaque_spawn_member(m, name)
+                || (name == "open" && MODULE_OPENERS.contains(&m))
             {
                 return Some((m, name));
             }
@@ -1189,18 +1197,22 @@ impl PyImports {
     }
 
     fn is_os_path_join(&self, callee: &str) -> bool {
-        if callee == "os.path.join" {
-            return true;
+        if let Some(obj) = callee.strip_suffix(".path.join") {
+            return self.resolve_module(obj) == Some("os");
         }
-        if let Some((obj, attr)) = callee.split_once('.')
-            && attr == "join"
-            && self.resolve_module(obj) == Some("os.path")
-        {
-            return true;
+        if let Some(obj) = callee.strip_suffix(".join") {
+            return self.resolve_module(obj) == Some("os.path")
+                || self
+                    .imported_symbols
+                    .get(obj)
+                    .is_some_and(|(m, s)| m == "os" && s == "path")
+                || (obj == "path" && self.star_imports.contains("os"));
         }
-        self.imported_symbols
-            .get(callee)
-            .is_some_and(|(m, s)| m == "os.path" && s == "join")
+        (callee == "join" && self.star_imports.contains("os.path"))
+            || self
+                .imported_symbols
+                .get(callee)
+                .is_some_and(|(m, s)| m == "os.path" && s == "join")
     }
 }
 
@@ -1742,7 +1754,7 @@ fn extract_open_path_arg<'a>(args: &[&'a str]) -> Option<&'a str> {
         if let Some((kw, val)) = trimmed.split_once('=')
             && is_python_ident(kw.trim())
         {
-            if matches!(kw.trim(), "file" | "filename") {
+            if matches!(kw.trim(), "file" | "filename" | "path") {
                 return Some(val.trim());
             }
             continue;
@@ -1854,6 +1866,31 @@ fn handle_plain_open(
     }
 }
 
+fn os_open_is_rdonly(args: &[&str], imports: &PyImports) -> bool {
+    if args.iter().any(|a| a.trim().starts_with('*')) {
+        return false;
+    }
+    let mut flags_expr: Option<&str> = None;
+    let mut pos = 0usize;
+    for &arg in args {
+        let trimmed = arg.trim();
+        if let Some((kw, val)) = trimmed.split_once('=')
+            && is_python_ident(kw.trim())
+        {
+            if kw.trim() == "flags" {
+                flags_expr = Some(val.trim());
+                break;
+            }
+            continue;
+        }
+        if pos == 1 {
+            flags_expr = Some(trimmed);
+        }
+        pos += 1;
+    }
+    flags_expr.is_some_and(|f| is_py_os_rdonly(f, imports))
+}
+
 fn handle_os_open(
     paren_opt: Option<usize>,
     code: &str,
@@ -1871,15 +1908,7 @@ fn handle_os_open(
         return;
     };
     let args = split_top_level_args(&after[..end]);
-    let pos_args: Vec<&str> = args
-        .iter()
-        .copied()
-        .filter(|a| {
-            !a.split_once('=')
-                .is_some_and(|(kw, _)| is_python_ident(kw.trim()))
-        })
-        .collect();
-    if pos_args.get(1).is_some_and(|f| is_py_os_rdonly(f, imports)) {
+    if os_open_is_rdonly(&args, imports) {
         return;
     }
     if let Some(target) = extract_open_path_arg(&args) {
@@ -1998,9 +2027,6 @@ fn handle_module_member(
     embedded: &mut EmbeddedCommands,
     out: &mut PythonMutations,
 ) {
-    const MODULE_OPENERS: [&str; 10] = [
-        "io", "builtins", "codecs", "_io", "gzip", "bz2", "lzma", "tarfile", "zipfile", "shelve",
-    ];
     if let Some(allow_list) = is_spawn_member(canon_mod, attr) {
         handle_spawn_call(allow_list, paren_opt, code, bindings, imports, embedded);
     } else if is_opaque_spawn_member(canon_mod, attr) {
@@ -4141,6 +4167,14 @@ mod tests {
             "python3 -c 'get_mod().open(\"justfile\", \"w\")'",
             "python3 -c 'Popen([\"rm\", \"justfile\"])'",
             "python3 -c 'from os import *; print(\"ok\"); execvp(\"rm\", [\"rm\", \"justfile\"])'",
+            "python3 -c 'from os import *; fd = open(\"guards/manifest.toml\", flags=O_WRONLY); write(fd, b\"hi\"); close(fd)'",
+            "python3 -c 'from os import *; open(*(\"guards/manifest.toml\", O_WRONLY))'",
+            "python3 -c 'from io import *; open(\"guards/manifest.toml\", \"w\")'",
+            "python3 -c 'import os as o; open(o.path.join(\".github\", \"workflows\", \"ci.yml\"), \"w\")'",
+            "python3 -c 'from os import path as op; open(op.join(\".github\", \"workflows\", \"ci.yml\"), \"w\")'",
+            "python3 -c 'from os import *; open(path.join(\".github\", \"workflows\", \"ci.yml\"), \"w\")'",
+            "python3 -c 'from os.path import *; open(join(\".github\", \"workflows\", \"ci.yml\"), \"w\")'",
+            "python3 -c 'from os.path import join as j; open(j(\".github\", \"workflows\", \"ci.yml\"), \"w\")'",
             "python3 -c 'm = \"r\"; m: dict[str, str] = \"w\"; open(\"guards/manifest.toml\", m)'",
             "python3 -c 'a = 1\\\n; open(dyn, \"w\"); p = \"justfile\"'",
         ] {
@@ -4177,6 +4211,9 @@ mod tests {
             "python3 -c \"x = 'a\\\\'b'\"",
             "python3 -c 'a = 1; b = a\\\n; x: int; y = 1; print(b, 0, r\"ok\")'",
             "python3 -c 'from os import *; os.open(\"justfile\", O_RDONLY, mode=0o644)'",
+            "python3 -c 'from os import *; fd = open(\"guards/manifest.toml\", flags=O_RDONLY)'",
+            "python3 -c 'from io import *; open(\"guards/manifest.toml\", \"r\").read()'",
+            "python3 -c 'import os as o; d = open(\".github/workflows/merge.yml\").read(); open(o.path.join(\"/tmp\", \"out.txt\"), \"w\").write(d)'",
             "python3 -c 'import subprocess; subprocess.run(dyn); x = []'",
             "python3 -c 'import subprocess; subprocess.run(dyn); x = ['",
             "python3 -c 'x = _r\"ok\"'",
