@@ -2333,8 +2333,8 @@ fn run_accept_loop(
     if let Some(handle) = watcher {
         let _ = handle.join();
     }
-    let state = lock_state(state_arc);
-    state.disk_cache.save(&state.cache_path);
+    let mut state = lock_state(state_arc);
+    state.persist_disk_cache();
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -3950,6 +3950,56 @@ command = "echo ran > '{}'"
                 "lost {nb}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_shutdown_preserves_peer_cache_entries_written_after_startup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("shutdown-preserves-peer-cache");
+        let init_status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q"])
+            .status()?;
+        assert!(init_status.success());
+        let cache_path = cache_path_for_repo(&dir);
+        assert!(cache_path.ends_with(".git/ratchet-daemon-cache.json"));
+
+        let sock = dir.join(".ratchet/shutdown.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        assert!(ping(&sock).is_ok());
+
+        let mut peer_state = DaemonState::new(dir.clone(), dir.join(".ratchet/peer.sock"));
+        peer_state.disk_cache.record_entry(CachedGateEntry {
+            gate_name: String::from("peer-gate"),
+            tier: String::from("0"),
+            command: String::from("echo peer-ok"),
+            command_hash: command_hash("echo peer-ok"),
+            input_fingerprint: String::from("peer-fp"),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 3,
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+        peer_state.persist_disk_cache();
+
+        handle.stop();
+
+        let loaded = DaemonCacheDisk::load(&cache_path);
+        assert!(
+            loaded
+                .lookup("peer-gate", "peer-fp", &command_hash("echo peer-ok"))
+                .is_some(),
+            "daemon shutdown clobbered peer cache entry"
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
