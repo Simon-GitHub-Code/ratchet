@@ -264,7 +264,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "formal",
-        "<init|check|trace|dst|trace-check|policy|refine|conservation> [args...]",
+        "<init|audit|check|trace|dst|trace-check|policy|refine|conservation> [args...]",
         "Run executable formal verification and DST",
     ),
     (
@@ -273,8 +273,13 @@ pub const ENTRIES: &[Entry] = &[
         "Scaffold a formal model and manifest",
     ),
     (
+        "formal audit",
+        "[--root <d>] [--manifest <p>] [--json] [paths...]",
+        "Run Tier-0 static anti-tautology and mirror-sync checks on formal models",
+    ),
+    (
         "formal check",
-        "[--manifest <p>] [--model <n>] [--prover-cmd <cmd>] [--trace-out <p>] [--no-cache] [--prove-bite] [--json]",
+        "[--root <d>] [--manifest <p>] [--model <n>|--only <n>] [--prover-cmd <cmd>] [--seed <s>] [--model-bites-only] [--allow-bounded] [--trace-out <p>] [--no-cache] [--prove-bite] [--json]",
         "Model-check the manifest's formal models",
     ),
     (
@@ -284,7 +289,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "formal dst",
-        "[--scenario <n>] [--seeds <n>] [--seed <u64>] [--inject-bug] [--trace-out <p>] [--json]",
+        "[--root <d>] [--cmd <cmd>] [--seeds <n|a..b>] [--seed <u64>] [--seed-env <v>] [--swarm-mask-env <v>] [--step-limit <n>] [--reach-site <kind:name>...] [--replay <rt1_tok>] [--require-diversity] [--builtin-demo] [--scenario <n>] [--inject-bug] [--trace-out <p>] [--json]",
         "Run deterministic simulation testing scenarios",
     ),
     (
@@ -299,7 +304,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "formal refine",
-        "--spec <p> [--impl-cmd <cmd>] [--seeds <n>] [--seed <u64>] [--steps <n>] [--inject-drift <action>] [--out-test <p>] [--lang <l>] [--json]",
+        "--spec <p> [--impl-cmd <cmd>] [--allow-self-model] [--seeds <n>] [--seed <u64>] [--steps <n>] [--inject-drift <action>] [--out-test <p>] [--lang <l>] [--json]",
         "Check that an implementation refines a state-machine spec",
     ),
     (

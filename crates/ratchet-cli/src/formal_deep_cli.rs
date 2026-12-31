@@ -281,9 +281,24 @@ struct RefineCliArgs {
     json_mode: bool,
 }
 
+fn parse_refine_num<T: std::str::FromStr>(
+    args: &[&str],
+    idx: usize,
+    flag: &str,
+    stderr: &mut dyn Write,
+) -> Option<T> {
+    let val = next_arg(args, idx, "refine", flag, stderr)?;
+    let Ok(n) = val.parse::<T>() else {
+        let _ = writeln!(stderr, "ratchet formal refine: invalid {flag} '{val}'");
+        return None;
+    };
+    Some(n)
+}
+
 fn parse_refine_cli_args(args: &[&str], stderr: &mut dyn Write) -> Option<RefineCliArgs> {
     let mut spec_path: Option<PathBuf> = None;
     let mut impl_cmd: Option<String> = None;
+    let mut allow_self_model = false;
     let mut inject_drift: Option<String> = None;
     let mut seeds = 16_u64;
     let mut exact_seed: Option<u64> = None;
@@ -304,36 +319,25 @@ fn parse_refine_cli_args(args: &[&str], stderr: &mut dyn Write) -> Option<Refine
                 impl_cmd = Some(next_arg(args, i, "refine", "--impl-cmd", stderr)?.to_owned());
                 i += 2;
             }
+            "--allow-self-model" => {
+                allow_self_model = true;
+                i += 1;
+            }
             "--inject-drift" => {
                 inject_drift =
                     Some(next_arg(args, i, "refine", "--inject-drift", stderr)?.to_owned());
                 i += 2;
             }
             "--seeds" => {
-                let val = next_arg(args, i, "refine", "--seeds", stderr)?;
-                let Ok(n) = val.parse::<u64>() else {
-                    let _ = writeln!(stderr, "ratchet formal refine: invalid --seeds '{val}'");
-                    return None;
-                };
-                seeds = n;
+                seeds = parse_refine_num(args, i, "--seeds", stderr)?;
                 i += 2;
             }
             "--seed" => {
-                let val = next_arg(args, i, "refine", "--seed", stderr)?;
-                let Ok(n) = val.parse::<u64>() else {
-                    let _ = writeln!(stderr, "ratchet formal refine: invalid --seed '{val}'");
-                    return None;
-                };
-                exact_seed = Some(n);
+                exact_seed = Some(parse_refine_num(args, i, "--seed", stderr)?);
                 i += 2;
             }
             "--steps" => {
-                let val = next_arg(args, i, "refine", "--steps", stderr)?;
-                let Ok(n) = val.parse::<usize>() else {
-                    let _ = writeln!(stderr, "ratchet formal refine: invalid --steps '{val}'");
-                    return None;
-                };
-                steps = n;
+                steps = parse_refine_num(args, i, "--steps", stderr)?;
                 i += 2;
             }
             "--out-test" => {
@@ -374,6 +378,7 @@ fn parse_refine_cli_args(args: &[&str], stderr: &mut dyn Write) -> Option<Refine
             exact_seed,
             steps,
             impl_cmd,
+            allow_self_model,
             inject_drift,
             lang,
         },
