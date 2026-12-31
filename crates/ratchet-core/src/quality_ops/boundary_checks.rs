@@ -1206,9 +1206,8 @@ fn same_py_logical_line(src: &str, prev: &Token<'_>, next: &Token<'_>) -> bool {
             let bytes = gap.as_bytes();
             let mut k = 0usize;
             while k < bytes.len() {
-                if bytes[k] == b'\\' && matches!(bytes.get(k + 1), Some(b'\n' | b'\r')) {
-                    let crlf = bytes.get(k + 1) == Some(&b'\r') && bytes.get(k + 2) == Some(&b'\n');
-                    k += 2 + usize::from(crlf);
+                if bytes[k] == b'\\' && bytes.get(k + 1) == Some(&b'\n') {
+                    k += 2;
                 } else if matches!(bytes[k], b' ' | b'\t' | b'\x0c') {
                     k += 1;
                 } else {
@@ -1229,6 +1228,8 @@ fn starts_py_stmt(src: &str, tokens: &[Token<'_>], i: usize) -> bool {
 }
 
 fn scan_python_oracle_source(src: &str) -> PyOracleScan {
+    let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+    let src = normalized.as_str();
     let tokens = lex_source(SourceLang::Python, src);
     let mut imports = Vec::new();
     let mut escapes = Vec::new();
@@ -2166,6 +2167,61 @@ mod tests {
                 },
             );
             assert!(rep.ok && rep.findings.is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_clean_room_oracle_normalizes_universal_newlines_after_comments() {
+        let dir = temp_dir("oracle-cr-comments");
+        write_rel(
+            &dir,
+            "guards/manifest.toml",
+            "[[group]]\nname = \"oracles\"\npaths = [\"specs/**\"]\n",
+        );
+
+        let cases: &[(&str, &str, u32, &str, &str)] = &[
+            (
+                "comment_cr_from.py",
+                "# comment\rfrom thirdparty import os\r",
+                2,
+                "stdlib-only",
+                "non-stdlib import 'thirdparty'",
+            ),
+            (
+                "shebang_cr_import.py",
+                "#!/usr/bin/env python3\rimport thirdparty\r",
+                2,
+                "stdlib-only",
+                "non-stdlib import 'thirdparty'",
+            ),
+            (
+                "inline_comment_cr_eval.py",
+                "x = 1 # note\reval(\"1\")\r",
+                2,
+                "dynamic-import",
+                "dynamic import/eval primitive 'eval'",
+            ),
+        ];
+        for &(name, body, expected_line, expected_rule, expected_detail) in cases {
+            let rel = format!("specs/{name}");
+            write_rel(&dir, &rel, body);
+            let rep = evaluate_clean_room_oracle(
+                &dir,
+                &CleanRoomOracleOptions {
+                    scripts: vec![PathBuf::from(&rel)],
+                    command: Vec::new(),
+                    guards_path: PathBuf::from("guards/manifest.toml"),
+                    allow_imports: Vec::new(),
+                    static_only: true,
+                },
+            );
+            assert!(!rep.ok);
+            assert_eq!(rep.findings.len(), 1);
+            assert_eq!(rep.findings[0].line, expected_line);
+            assert_eq!(rep.findings[0].rule, expected_rule);
+            assert!(rep.findings[0].detail.contains(expected_detail));
         }
 
         let _ = fs::remove_dir_all(&dir);
