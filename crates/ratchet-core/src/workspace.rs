@@ -5,6 +5,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::config::{CONFIG_FILENAME, GateConfig, RatchetConfig, glob_matches};
 use crate::crypto::{encode_hex, sha256};
+use crate::git::{find_repo_root, git_dirs, git_output, read_head, resolve_ref};
 use crate::json::{JsonValue, parse_json};
 use crate::toml::{TomlValue, parse_toml};
 
@@ -40,7 +41,28 @@ pub const SKIPPED_DIRS: [&str; 27] = [
 
 pub const SKIPPED_REL_DIRS: [&str; 1] = ["quality/snapshots"];
 pub const SKIPPED_FILE_SUFFIXES: [&str; 1] = [".tsbuildinfo"];
+pub const TRACKED_COMPILATION_ENV_VARS: [&str; 5] = [
+    "RUSTFLAGS",
+    "CARGO_PROFILE_DEV_DEBUG",
+    "CARGO_PROFILE_TEST_DEBUG",
+    "CARGO_TARGET_DIR",
+    "SQLX_OFFLINE",
+];
 const JUSTFILE_NAMES: [&str; 3] = ["justfile", "Justfile", ".justfile"];
+const ROOT_NODE_EXCLUDED_DIRS: [&str; 5] = ["docs", "formal", "quality", "crates", "db"];
+const ROOT_NODE_EXACT_FILES: [&str; 10] = [
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "biome.json",
+    "biome.jsonc",
+    "index.html",
+];
+const ROOT_NODE_WEB_EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "css", "html"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ecosystem {
@@ -164,6 +186,7 @@ impl FileFingerprintCache {
 pub struct WorkspaceGraph {
     pub packages: Vec<WorkspacePackage>,
     pub workspace_members: Vec<String>,
+    has_root_src_cargo: bool,
 }
 
 struct RawPackage {
@@ -319,10 +342,191 @@ pub fn list_workspace_files(root: &Path) -> Vec<String> {
     list_workspace_files_with_meta(root).into_keys().collect()
 }
 
+pub fn push_framed(buf: &mut Vec<u8>, tag: &str, value: &[u8]) {
+    buf.extend_from_slice(&(tag.len() as u64).to_le_bytes());
+    buf.extend_from_slice(tag.as_bytes());
+    buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+    buf.extend_from_slice(value);
+}
+
+#[must_use]
+pub fn resolve_git_common_dir(repo_root: &Path) -> Option<PathBuf> {
+    if let Some(dirs) = git_dirs(repo_root) {
+        return Some(dirs.common_dir);
+    }
+    if !repo_root.join(CONFIG_FILENAME).is_file() {
+        return find_repo_root(repo_root)
+            .and_then(|r| git_dirs(&r))
+            .map(|d| d.common_dir);
+    }
+    None
+}
+
+fn pnpm_biome_platform_suffix(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("cli-linux-x64"),
+        ("linux", "aarch64") => Some("cli-linux-arm64"),
+        ("macos", "aarch64") => Some("cli-darwin-arm64"),
+        ("macos", "x86_64") => Some("cli-darwin-x64"),
+        _ => None,
+    }
+}
+
+fn find_pnpm_native_biome(pnpm_dir: &Path) -> Option<PathBuf> {
+    let suffix = pnpm_biome_platform_suffix(std::env::consts::OS, std::env::consts::ARCH)?;
+    let prefix = format!("@biomejs+{suffix}@");
+    let entries = fs::read_dir(pnpm_dir).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    dirs.pop()
+        .map(|pkg_dir| {
+            pkg_dir
+                .join("node_modules")
+                .join("@biomejs")
+                .join(suffix)
+                .join("biome")
+        })
+        .filter(|bin| bin.is_file())
+}
+
+#[must_use]
+pub fn resolve_node_tool_binary(repo_root: &Path, tool: &str) -> Option<PathBuf> {
+    if tool.is_empty() || tool.contains('/') || tool.contains('\\') {
+        return None;
+    }
+    if tool == "biome"
+        && let Some(native) = find_pnpm_native_biome(&repo_root.join("node_modules/.pnpm"))
+    {
+        return Some(native);
+    }
+    let bin = repo_root.join("node_modules/.bin").join(tool);
+    bin.is_file().then_some(bin)
+}
+
+#[must_use]
+pub fn resolve_local_or_path_tool(repo_root: &Path, tool: &str) -> Option<PathBuf> {
+    if tool.is_empty() {
+        return None;
+    }
+    if tool.contains('/') || tool.contains('\\') {
+        let p = Path::new(tool);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo_root.join(p)
+        };
+        return candidate.is_file().then_some(candidate);
+    }
+    if let Some(local) = resolve_node_tool_binary(repo_root, tool) {
+        return Some(local);
+    }
+    let path_env = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_env)
+        .map(|dir| dir.join(tool))
+        .find(|candidate| candidate.is_file())
+}
+
+#[must_use]
+pub fn tool_stat_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime_ns))
+}
+
+fn extract_command_tools(command: &str) -> Vec<String> {
+    let mut tools = Vec::new();
+    let tokens: Vec<&str> = command
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "env" || tok == "export" || tok.contains('=') || tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        tools.push(tok.to_owned());
+        if (tok == "pnpm" || tok.ends_with("/pnpm"))
+            && tokens.get(idx + 1) == Some(&"exec")
+            && let Some(&sub) = tokens.get(idx + 2)
+            && !sub.starts_with('-')
+        {
+            tools.push(sub.to_owned());
+        } else if (tok == "npx" || tok.ends_with("/npx"))
+            && let Some(&sub) = tokens.get(idx + 1)
+            && !sub.starts_with('-')
+        {
+            tools.push(sub.to_owned());
+        }
+        break;
+    }
+    tools.sort();
+    tools.dedup();
+    tools
+}
+
 fn command_references_just(command: &str) -> bool {
     command
         .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
         .any(|tok| tok == "just" || tok.ends_with("/just"))
+}
+
+#[must_use]
+pub fn effective_command_hash_with_env(
+    repo_root: &Path,
+    command: &str,
+    file_cache: &mut FileFingerprintCache,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let mut buf = Vec::new();
+    push_framed(&mut buf, "schema", b"ratchet-cache-key-v2");
+    push_framed(&mut buf, "cmd", command.as_bytes());
+    if let Some(cfg_digest) = file_cache.hash_file(repo_root, CONFIG_FILENAME) {
+        push_framed(&mut buf, "cfg", cfg_digest.as_bytes());
+    } else {
+        push_framed(&mut buf, "cfg", b"none");
+    }
+    if command_references_just(command) {
+        for candidate in JUSTFILE_NAMES {
+            if let Some(just_digest) = file_cache.hash_file(repo_root, candidate) {
+                let tag = format!("just:{candidate}");
+                push_framed(&mut buf, &tag, just_digest.as_bytes());
+            }
+        }
+    }
+    for env_name in TRACKED_COMPILATION_ENV_VARS {
+        let tag = format!("env:{env_name}");
+        match env_lookup(env_name) {
+            Some(val) => {
+                let mut v = Vec::with_capacity(4 + val.len());
+                v.extend_from_slice(b"set:");
+                v.extend_from_slice(val.as_bytes());
+                push_framed(&mut buf, &tag, &v);
+            }
+            None => push_framed(&mut buf, &tag, b"unset"),
+        }
+    }
+    for tool in extract_command_tools(command) {
+        let tag = format!("tool:{tool}");
+        if let Some(resolved) = resolve_local_or_path_tool(repo_root, &tool)
+            && let Some((size, mtime_ns)) = tool_stat_stamp(&resolved)
+        {
+            let stamp = format!("{size}:{mtime_ns}");
+            push_framed(&mut buf, &tag, stamp.as_bytes());
+        } else {
+            push_framed(&mut buf, &tag, b"missing");
+        }
+    }
+    encode_hex(&sha256(&buf))
 }
 
 #[must_use]
@@ -331,25 +535,9 @@ pub fn effective_command_hash(
     command: &str,
     file_cache: &mut FileFingerprintCache,
 ) -> String {
-    let mut payload = String::from("cmd:");
-    payload.push_str(command);
-    if let Some(cfg_digest) = file_cache.hash_file(repo_root, CONFIG_FILENAME) {
-        payload.push_str("\ncfg:");
-        payload.push_str(&cfg_digest);
-    } else {
-        payload.push_str("\ncfg:none");
-    }
-    if command_references_just(command) {
-        for candidate in JUSTFILE_NAMES {
-            if let Some(just_digest) = file_cache.hash_file(repo_root, candidate) {
-                payload.push_str("\njust:");
-                payload.push_str(candidate);
-                payload.push('=');
-                payload.push_str(&just_digest);
-            }
-        }
-    }
-    encode_hex(&sha256(payload.as_bytes()))
+    effective_command_hash_with_env(repo_root, command, file_cache, &|name| {
+        std::env::var(name).ok()
+    })
 }
 
 fn normalize_python_name(raw: &str) -> String {
@@ -648,6 +836,46 @@ fn resolve_raw_packages(raws: Vec<RawPackage>) -> Vec<WorkspacePackage> {
     packages
 }
 
+#[must_use]
+pub fn root_node_owns_path(rel_path: &str, cargo_owns_root_src: bool) -> bool {
+    let norm = normalize_rel_path(rel_path);
+    if norm == "." {
+        return false;
+    }
+    let top = norm.split('/').next().unwrap_or("");
+    if ROOT_NODE_EXCLUDED_DIRS.contains(&top) {
+        return false;
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    let ext_lower = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext_lower.as_deref(), Some("md" | "toml" | "rs")) {
+        return false;
+    }
+    if ROOT_NODE_EXACT_FILES.contains(&norm.as_str()) {
+        return true;
+    }
+    if !norm.contains('/')
+        && ((file_name.starts_with("tsconfig") && ext_lower.as_deref() == Some("json"))
+            || file_name.starts_with("eslint")
+            || file_name.starts_with(".eslint")
+            || file_name.starts_with("vite.config.")
+            || file_name.starts_with("vitest.config."))
+    {
+        return true;
+    }
+    if norm.contains('/')
+        && (matches!(top, "web" | "app" | "frontend") || (top == "src" && !cargo_owns_root_src))
+    {
+        return true;
+    }
+    ext_lower
+        .as_deref()
+        .is_some_and(|ext| ROOT_NODE_WEB_EXTS.contains(&ext))
+}
+
 fn path_in_root(rel_path: &str, pkg_root: &str) -> bool {
     if pkg_root == "." {
         true
@@ -656,19 +884,194 @@ fn path_in_root(rel_path: &str, pkg_root: &str) -> bool {
     }
 }
 
-fn gate_overlaps_package(gate_paths: &[String], pkg: &WorkspacePackage) -> bool {
-    let root_prefix = format!("{}/", pkg.root);
-    let sample_file = if pkg.root == "." {
-        pkg.manifest_path.clone()
+const fn ecosystem_sample_rel(ecosystem: Ecosystem) -> &'static str {
+    match ecosystem {
+        Ecosystem::Cargo => "src/lib.rs",
+        Ecosystem::Python => "mod.py",
+        Ecosystem::Node => "index.ts",
+        Ecosystem::Go => "main.go",
+    }
+}
+
+fn package_sample_files(pkg: &WorkspacePackage, has_root_src_cargo: bool) -> Vec<String> {
+    if pkg.root == "." {
+        if pkg.ecosystem == Ecosystem::Node {
+            let mut samples = vec![
+                pkg.manifest_path.clone(),
+                String::from("index.ts"),
+                String::from("web/index.ts"),
+                String::from("app/index.ts"),
+                String::from("frontend/index.ts"),
+                String::from("src/web/index.ts"),
+            ];
+            if !has_root_src_cargo {
+                samples.push(String::from("src/index.ts"));
+            }
+            samples
+        } else {
+            vec![
+                pkg.manifest_path.clone(),
+                String::from(ecosystem_sample_rel(pkg.ecosystem)),
+            ]
+        }
     } else {
-        format!("{}/file", pkg.root)
-    };
+        vec![
+            pkg.manifest_path.clone(),
+            format!("{}/file", pkg.root),
+            format!("{}/{}", pkg.root, ecosystem_sample_rel(pkg.ecosystem)),
+        ]
+    }
+}
+
+fn gate_overlaps_package(
+    gate_paths: &[String],
+    pkg: &WorkspacePackage,
+    has_root_src_cargo: bool,
+) -> bool {
+    let root_prefix = format!("{}/", pkg.root);
+    let samples = package_sample_files(pkg, has_root_src_cargo);
     gate_paths.iter().any(|pat| {
         let norm_pat = normalize_rel_path(pat);
-        glob_matches(&norm_pat, &pkg.manifest_path)
-            || glob_matches(&norm_pat, &sample_file)
+        samples.iter().any(|s| glob_matches(&norm_pat, s))
             || (pkg.root != "." && (norm_pat == pkg.root || norm_pat.starts_with(&root_prefix)))
     })
+}
+
+fn is_worktree_diff_git_state_gate(gate: &GateConfig) -> bool {
+    matches!(
+        gate.name.as_str(),
+        "markers" | "suppressions" | "guard-diff" | "change-size" | "ratchet-lowered"
+    ) || [
+        "gate markers",
+        "gate suppressions",
+        "gate guard-diff",
+        "gate change-size",
+        "gate ratchet-lowered",
+    ]
+    .iter()
+    .any(|needle| gate.command.contains(needle))
+}
+
+fn worktree_dirty_fingerprint(root: &Path, cache: &mut FileFingerprintCache) -> Option<String> {
+    git_dirs(root)?;
+    let raw = git_output(root, &["status", "--porcelain", "-z"])?;
+    let mut buf = Vec::new();
+    push_framed(&mut buf, "status_z", raw.as_bytes());
+    let mut tokens = raw.split('\0').filter(|s| !s.is_empty());
+    while let Some(entry) = tokens.next() {
+        let status = entry.get(..2).unwrap_or("");
+        let rel = entry.get(3..).unwrap_or("");
+        if status.bytes().any(|b| matches!(b, b'R' | b'C')) {
+            let _ = tokens.next();
+        }
+        if !rel.is_empty()
+            && let Some(digest) = cache.hash_file(root, rel)
+        {
+            push_framed(&mut buf, rel, digest.as_bytes());
+        }
+    }
+    Some(encode_hex(&sha256(&buf)))
+}
+
+#[must_use]
+pub fn is_git_state_gate(gate: &GateConfig) -> bool {
+    matches!(
+        gate.name.as_str(),
+        "commits"
+            | "markers"
+            | "markers-staged"
+            | "suppressions"
+            | "suppressions-staged"
+            | "guard-diff"
+            | "change-size"
+            | "secrets-staged"
+            | "ratchet-lowered"
+    ) || [
+        "gate commits",
+        "gate markers",
+        "gate suppressions",
+        "gate guard-diff",
+        "gate change-size",
+        "gate ratchet-lowered",
+    ]
+    .iter()
+    .any(|needle| gate.command.contains(needle))
+}
+
+fn parse_dirc_index_logical_digest(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 12 || bytes.get(0..4) != Some(b"DIRC") {
+        return None;
+    }
+    let version = u32::from_be_bytes(bytes.get(4..8)?.try_into().ok()?);
+    if !matches!(version, 2 | 3) {
+        return None;
+    }
+    let count = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?);
+    let mut offset = 12usize;
+    let mut buf = Vec::new();
+    push_framed(&mut buf, "dirc_count", &count.to_be_bytes());
+    for _ in 0..count {
+        let mode = bytes.get(offset + 24..offset + 28)?;
+        let size = bytes.get(offset + 36..offset + 40)?;
+        let oid = bytes.get(offset + 40..offset + 60)?;
+        let flags = u16::from_be_bytes(bytes.get(offset + 60..offset + 62)?.try_into().ok()?);
+        let name_start = if (flags & 0x4000) != 0 {
+            offset + 64
+        } else {
+            offset + 62
+        };
+        let rel_nul = bytes.get(name_start..)?.iter().position(|&b| b == 0)?;
+        let nul_pos = name_start + rel_nul;
+        let path = bytes.get(name_start..nul_pos)?;
+        let stage = (flags >> 12) & 0x3;
+        let mut entry = Vec::with_capacity(26 + path.len());
+        entry.extend_from_slice(mode);
+        entry.extend_from_slice(size);
+        entry.extend_from_slice(oid);
+        entry.extend_from_slice(&stage.to_be_bytes());
+        push_framed(&mut buf, &String::from_utf8_lossy(path), &entry);
+        let unpadded = (nul_pos + 1) - offset;
+        offset = offset.checked_add((unpadded + 7) & !7)?;
+    }
+    Some(encode_hex(&sha256(&buf)))
+}
+
+#[must_use]
+pub fn git_state_fingerprint(root: &Path) -> Option<String> {
+    let dirs = git_dirs(root)?;
+    let (git_dir, common_dir) = (dirs.git_dir, dirs.common_dir);
+    let head_raw = fs::read_to_string(git_dir.join("HEAD")).unwrap_or_default();
+    let resolved_oid = match read_head(&git_dir) {
+        Some(crate::git::HeadState::Symbolic(ref r)) => {
+            resolve_ref(&git_dir, &common_dir, r).unwrap_or_default()
+        }
+        Some(crate::git::HeadState::Detached(oid)) => oid,
+        None => String::new(),
+    };
+    let subject = git_output(root, &["log", "-1", "--format=%s", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .or_else(|| {
+            fs::read_to_string(git_dir.join("COMMIT_EDITMSG"))
+                .ok()
+                .map(|s| s.lines().next().unwrap_or("").trim().to_owned())
+        })
+        .unwrap_or_default();
+    let index_digest = fs::read(git_dir.join("index"))
+        .ok()
+        .map(|b| parse_dirc_index_logical_digest(&b).unwrap_or_else(|| encode_hex(&sha256(&b))))
+        .unwrap_or_default();
+    if head_raw.is_empty() && resolved_oid.is_empty() && index_digest.is_empty() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    if resolved_oid.is_empty() {
+        push_framed(&mut buf, "head_raw", head_raw.trim().as_bytes());
+    } else {
+        push_framed(&mut buf, "head_oid", resolved_oid.as_bytes());
+    }
+    push_framed(&mut buf, "subject", subject.as_bytes());
+    push_framed(&mut buf, "index", index_digest.as_bytes());
+    Some(encode_hex(&sha256(&buf)))
 }
 
 fn fingerprint_file_list(
@@ -676,17 +1079,14 @@ fn fingerprint_file_list(
     files: &[String],
     cache: &mut FileFingerprintCache,
 ) -> String {
-    let mut payload = String::new();
+    let mut buf = Vec::new();
     for (rel, digest) in files
         .iter()
         .filter_map(|rel| cache.hash_file(root, rel).map(|d| (rel, d)))
     {
-        payload.push_str(rel);
-        payload.push('\0');
-        payload.push_str(&digest);
-        payload.push('\n');
+        push_framed(&mut buf, rel, digest.as_bytes());
     }
-    encode_hex(&sha256(payload.as_bytes()))
+    encode_hex(&sha256(&buf))
 }
 
 impl WorkspaceGraph {
@@ -700,7 +1100,11 @@ impl WorkspaceGraph {
     pub fn discover_from_files(root: &Path, files: &[String]) -> Self {
         let mut raws = Vec::new();
         let mut workspace_members = Vec::new();
+        let mut has_src_cargo_toml = false;
         for rel in files {
+            if rel == "src/Cargo.toml" {
+                has_src_cargo_toml = true;
+            }
             let file_name = rel.rsplit_once('/').map_or(rel.as_str(), |(_, n)| n);
             if !matches!(
                 file_name,
@@ -728,9 +1132,15 @@ impl WorkspaceGraph {
         }
         workspace_members.sort();
         workspace_members.dedup();
+        let packages = resolve_raw_packages(raws);
+        let has_root_src_cargo = has_src_cargo_toml
+            || packages
+                .iter()
+                .any(|p| p.ecosystem == Ecosystem::Cargo && matches!(p.root.as_str(), "." | "src"));
         Self {
-            packages: resolve_raw_packages(raws),
+            packages,
             workspace_members,
+            has_root_src_cargo,
         }
     }
 
@@ -739,13 +1149,21 @@ impl WorkspaceGraph {
         self.packages.iter().find(|p| p.name == name)
     }
 
+    fn package_owns_path(&self, pkg: &WorkspacePackage, norm_rel_path: &str) -> bool {
+        if pkg.root == "." && pkg.ecosystem == Ecosystem::Node {
+            root_node_owns_path(norm_rel_path, self.has_root_src_cargo)
+        } else {
+            path_in_root(norm_rel_path, &pkg.root)
+        }
+    }
+
     #[must_use]
     pub fn owner_packages(&self, rel_path: &str) -> Vec<&WorkspacePackage> {
         let norm = normalize_rel_path(rel_path);
         let mut matching: Vec<&WorkspacePackage> = self
             .packages
             .iter()
-            .filter(|p| path_in_root(&norm, &p.root))
+            .filter(|p| self.package_owns_path(p, &norm))
             .collect();
         if matching.is_empty() {
             return matching;
@@ -846,7 +1264,7 @@ impl WorkspaceGraph {
             });
             let pkg_match = affected_pkgs
                 .iter()
-                .any(|pkg| gate_overlaps_package(&gate.paths, pkg));
+                .any(|pkg| gate_overlaps_package(&gate.paths, pkg, self.has_root_src_cargo));
             if direct_match || pkg_match {
                 out.push(gate.name.clone());
             }
@@ -899,12 +1317,28 @@ impl WorkspaceGraph {
         repo_fp: &str,
         cache: &mut FileFingerprintCache,
     ) -> String {
+        let worktree_diff = is_worktree_diff_git_state_gate(gate);
+        let git_state = is_git_state_gate(gate)
+            .then(|| git_state_fingerprint(root))
+            .flatten();
+        let worktree_dirty = worktree_diff
+            .then(|| worktree_dirty_fingerprint(root, cache))
+            .flatten();
         if gate.paths.is_empty() {
+            if let Some(gs) = git_state {
+                let mut buf = Vec::new();
+                push_framed(&mut buf, "repo_fp", repo_fp.as_bytes());
+                push_framed(&mut buf, "git_state", gs.as_bytes());
+                if let Some(wd) = worktree_dirty {
+                    push_framed(&mut buf, "worktree_dirty", wd.as_bytes());
+                }
+                return encode_hex(&sha256(&buf));
+            }
             return repo_fp.to_owned();
         }
         let mut related_pkgs = BTreeSet::new();
         for pkg in &self.packages {
-            if gate_overlaps_package(&gate.paths, pkg) {
+            if gate_overlaps_package(&gate.paths, pkg, self.has_root_src_cargo) {
                 for dep in self.transitive_dependencies(&pkg.name) {
                     related_pkgs.insert(dep);
                 }
@@ -919,29 +1353,32 @@ impl WorkspaceGraph {
             })
             .cloned()
             .collect();
-        let mut payload = String::new();
+        let mut buf = Vec::new();
         for (pkg_name, fp) in related_pkgs
             .iter()
             .filter_map(|n| pkg_fingerprints.get(n).map(|f| (n, f)))
         {
-            payload.push_str("pkg:");
-            payload.push_str(pkg_name);
-            payload.push('=');
-            payload.push_str(fp);
-            payload.push('\n');
+            let tag = format!("pkg:{pkg_name}");
+            push_framed(&mut buf, &tag, fp.as_bytes());
         }
         let files_fp = fingerprint_file_list(root, &matched_files, cache);
-        payload.push_str("files:");
-        payload.push_str(&files_fp);
+        push_framed(&mut buf, "files", files_fp.as_bytes());
         for meta_file in [CONFIG_FILENAME, "justfile", "Justfile", ".justfile"] {
             if let Some(digest) = cache.hash_file(root, meta_file) {
-                payload.push_str("\nmeta:");
-                payload.push_str(meta_file);
-                payload.push('=');
-                payload.push_str(&digest);
+                let tag = format!("meta:{meta_file}");
+                push_framed(&mut buf, &tag, digest.as_bytes());
             }
         }
-        encode_hex(&sha256(payload.as_bytes()))
+        if worktree_diff {
+            push_framed(&mut buf, "repo_fp", repo_fp.as_bytes());
+        }
+        if let Some(gs) = git_state {
+            push_framed(&mut buf, "git_state", gs.as_bytes());
+        }
+        if let Some(wd) = worktree_dirty {
+            push_framed(&mut buf, "worktree_dirty", wd.as_bytes());
+        }
+        encode_hex(&sha256(&buf))
     }
 
     #[must_use]
@@ -1543,5 +1980,541 @@ command = "echo all"
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn root_node_package_owns_only_web_files_and_never_docs_formal_quality_crates_or_md() {
+        let dir = temp_dir("root-node-scope");
+        write_file(
+            &dir,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        );
+        write_file(
+            &dir,
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(&dir, "crates/core/src/lib.rs", "pub fn ok() {}\n");
+        write_file(
+            &dir,
+            "package.json",
+            "{\"name\":\"root-web\",\"dependencies\":{}}",
+        );
+        write_file(&dir, "tsconfig.base.json", "{}\n");
+        write_file(&dir, "eslint.config.mjs", "export default [];\n");
+        write_file(&dir, "vite.config.ts", "export default {};\n");
+        write_file(&dir, "biome.json", "{}\n");
+        write_file(&dir, "index.html", "<html></html>\n");
+        write_file(&dir, "src/web/App.tsx", "export const App = 1;\n");
+        write_file(&dir, "web/style.css", "body {}\n");
+        write_file(&dir, "app/main.js", "const a = 1;\n");
+        write_file(&dir, "frontend/view.jsx", "export const V = 1;\n");
+        write_file(&dir, "docs/guide.md", "# Guide\n");
+        write_file(&dir, "formal/spec.tla", "---- MODULE spec ----\n");
+        write_file(&dir, "quality/thresholds.toml", "[cov]\nmin = 100\n");
+        write_file(&dir, "db/001.sql", "SELECT 1;\n");
+        write_file(&dir, "README.md", "# Readme\n");
+
+        let files = list_workspace_files(&dir);
+        let graph = WorkspaceGraph::discover_from_files(&dir, &files);
+        assert_eq!(graph.packages.len(), 2);
+
+        for owned in [
+            "package.json",
+            "tsconfig.base.json",
+            "eslint.config.mjs",
+            "vite.config.ts",
+            "biome.json",
+            "index.html",
+            "src/web/App.tsx",
+            "web/style.css",
+            "app/main.js",
+            "frontend/view.jsx",
+        ] {
+            let owners = graph.owner_packages(owned);
+            assert_eq!(
+                owners.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                vec!["root-web"],
+                "expected root-web to own {owned}"
+            );
+        }
+
+        for unowned in [
+            ".",
+            "docs/guide.md",
+            "formal/spec.tla",
+            "quality/thresholds.toml",
+            "db/001.sql",
+            "README.md",
+            "Cargo.toml",
+            "scripts/check.py",
+        ] {
+            assert!(
+                graph.owner_packages(unowned).is_empty(),
+                "expected no package owner for {unowned}"
+            );
+        }
+        assert_eq!(
+            graph
+                .owner_packages("crates/core/src/lib.rs")
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["demo-core"]
+        );
+
+        let cfg = RatchetConfig::parse(
+            "[project]\nname = \"p\"\nschema_version = 1\n\
+             [[gate]]\nname = \"rust-lint\"\ntier = \"0\"\ncommand = \"cargo clippy\"\npaths = [\"Cargo.toml\", \"crates/*/Cargo.toml\", \"package.json\"]\n",
+        )
+        .unwrap_or_default();
+        let mut cache = FileFingerprintCache::new();
+        let repo_fp1 = WorkspaceGraph::repo_fingerprint(&dir, &files, &mut cache);
+        let pkg_fps1 = graph.package_fingerprints(&dir, &files, &mut cache);
+        let gfp1 = graph.gate_fingerprint(
+            &dir,
+            &files,
+            &cfg.gates[0],
+            &pkg_fps1,
+            &repo_fp1,
+            &mut cache,
+        );
+
+        write_file(&dir, "docs/guide.md", "# Updated Guide\n");
+        let files2 = list_workspace_files(&dir);
+        let repo_fp2 = WorkspaceGraph::repo_fingerprint(&dir, &files2, &mut cache);
+        let pkg_fps2 = graph.package_fingerprints(&dir, &files2, &mut cache);
+        let gfp2 = graph.gate_fingerprint(
+            &dir,
+            &files2,
+            &cfg.gates[0],
+            &pkg_fps2,
+            &repo_fp2,
+            &mut cache,
+        );
+        assert_eq!(gfp1, gfp2);
+        assert_eq!(
+            graph.affected_gates(&cfg, &[String::from("docs/guide.md")]),
+            Vec::<String>::new()
+        );
+
+        assert!(!super::root_node_owns_path("src/data.json", true));
+        assert!(super::root_node_owns_path("src/data.json", false));
+
+        let src_cargo_dir = temp_dir("src-cargo-root");
+        write_file(&src_cargo_dir, "src/Cargo.toml", "[workspace]\n");
+        write_file(
+            &src_cargo_dir,
+            "package.json",
+            "{\"name\":\"w\",\"dependencies\":{}}",
+        );
+        let sc_files = list_workspace_files(&src_cargo_dir);
+        let sc_graph = WorkspaceGraph::discover_from_files(&src_cargo_dir, &sc_files);
+        assert_eq!(sc_graph.owner_packages("src/data.json").len(), 0);
+
+        let _ = fs::remove_dir_all(&src_cargo_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_common_dir_and_git_state_gates_invalidate_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("git-state-gates");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status();
+            assert!(status.is_ok_and(|s| s.success()));
+        };
+        assert!(super::resolve_git_common_dir(&dir).is_none());
+        assert!(super::git_state_fingerprint(&dir).is_none());
+
+        let empty_git_dir = temp_dir("empty-dotgit");
+        let _ = fs::create_dir_all(empty_git_dir.join(".git"));
+        assert!(super::git_state_fingerprint(&empty_git_dir).is_none());
+        let _ = fs::write(
+            empty_git_dir.join(".git/COMMIT_EDITMSG"),
+            "chore: fallback\n",
+        );
+        let _ = fs::write(empty_git_dir.join(".git/HEAD"), "0123456789abcdef\n");
+        assert!(super::git_state_fingerprint(&empty_git_dir).is_some());
+        let _ = fs::remove_dir_all(&empty_git_dir);
+
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        write_file(&dir, "docs/process/binding.md", "# Binding\n");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            "[project]\nname = \"g\"\nschema_version = 1\n\
+             [[gate]]\nname = \"commits\"\ntier = \"0\"\ncommand = \"just commits\"\npaths = [\"docs/process/binding.md\"]\n\
+             [[gate]]\nname = \"commits-wide\"\ntier = \"0\"\ncommand = \"ratchet gate commits\"\n",
+        );
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "feat(core): initial"]);
+
+        let sub = dir.join("nested/sub");
+        let _ = fs::create_dir_all(&sub);
+        let common_main = super::resolve_git_common_dir(&dir);
+        assert!(common_main.is_some());
+        assert_eq!(common_main, super::resolve_git_common_dir(&sub));
+
+        let wt = temp_dir("linked-wt");
+        let _ = fs::remove_dir_all(&wt);
+        run_git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/wt",
+                &wt.to_string_lossy(),
+            ],
+        );
+        assert_eq!(super::resolve_git_common_dir(&wt), common_main);
+
+        let cfg = RatchetConfig::load(&dir.join("ratchet.toml"))?;
+        let files = list_workspace_files(&dir);
+        let graph = WorkspaceGraph::discover_from_files(&dir, &files);
+        let mut cache = FileFingerprintCache::new();
+        let repo_fp = WorkspaceGraph::repo_fingerprint(&dir, &files, &mut cache);
+        let pkg_fps = graph.package_fingerprints(&dir, &files, &mut cache);
+        let fp_commit_1 =
+            graph.gate_fingerprint(&dir, &files, &cfg.gates[0], &pkg_fps, &repo_fp, &mut cache);
+        let fp_wide_1 =
+            graph.gate_fingerprint(&dir, &files, &cfg.gates[1], &pkg_fps, &repo_fp, &mut cache);
+
+        write_file(&dir, "notes.txt", "staged change\n");
+        run_git(&dir, &["add", "notes.txt"]);
+        let fp_staged =
+            graph.gate_fingerprint(&dir, &files, &cfg.gates[0], &pkg_fps, &repo_fp, &mut cache);
+        assert_ne!(fp_commit_1, fp_staged);
+
+        run_git(&dir, &["commit", "-q", "-m", "bad subject"]);
+        let fp_commit_2 =
+            graph.gate_fingerprint(&dir, &files, &cfg.gates[0], &pkg_fps, &repo_fp, &mut cache);
+        let fp_wide_2 =
+            graph.gate_fingerprint(&dir, &files, &cfg.gates[1], &pkg_fps, &repo_fp, &mut cache);
+        assert_ne!(fp_staged, fp_commit_2);
+        assert_ne!(fp_wide_1, fp_wide_2);
+
+        let _ = fs::remove_dir_all(&wt);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn env_tool_stamps_and_dirc_index_digest_work() {
+        let dir = temp_dir("env-tool-stamps");
+        let mut cache = FileFingerprintCache::new();
+        let h_env_a = super::effective_command_hash_with_env(
+            &dir,
+            "ENV=1 pnpm exec biome check",
+            &mut cache,
+            &|_| None,
+        );
+        let h_env_b = super::effective_command_hash_with_env(
+            &dir,
+            "ENV=1 pnpm exec biome check",
+            &mut cache,
+            &|k| (k == "RUSTFLAGS").then(|| String::from("-D warnings")),
+        );
+        assert_ne!(h_env_a, h_env_b);
+
+        let suffix =
+            super::pnpm_biome_platform_suffix(std::env::consts::OS, std::env::consts::ARCH)
+                .unwrap_or("cli-linux-x64");
+        let native_biome = dir
+            .join("node_modules/.pnpm")
+            .join(format!("@biomejs+{suffix}@1.9.0"))
+            .join("node_modules/@biomejs")
+            .join(suffix)
+            .join("biome");
+        write_file(
+            &dir,
+            &native_biome
+                .strip_prefix(&dir)
+                .unwrap_or(&native_biome)
+                .to_string_lossy(),
+            "#!/bin/sh\n",
+        );
+        write_file(&dir, "node_modules/.bin/vitest", "#!/bin/sh\n");
+        assert_eq!(
+            super::resolve_local_or_path_tool(&dir, "biome"),
+            Some(native_biome)
+        );
+        assert_eq!(
+            super::resolve_local_or_path_tool(&dir, "vitest"),
+            Some(dir.join("node_modules/.bin/vitest"))
+        );
+        assert_eq!(
+            super::resolve_local_or_path_tool(&dir, "node_modules/.bin/vitest"),
+            Some(dir.join("node_modules/.bin/vitest"))
+        );
+        let abs_vitest = dir.join("node_modules/.bin/vitest");
+        assert_eq!(
+            super::resolve_local_or_path_tool(&dir, &abs_vitest.to_string_lossy()),
+            Some(abs_vitest)
+        );
+        assert!(super::resolve_local_or_path_tool(&dir, "").is_none());
+        assert!(super::resolve_node_tool_binary(&dir, "a/b").is_none());
+        let h_npx =
+            super::effective_command_hash_with_env(&dir, "npx vitest run", &mut cache, &|_| None);
+        assert_eq!(h_npx.len(), 64);
+        assert!(super::parse_dirc_index_logical_digest(b"short").is_none());
+        assert!(
+            super::parse_dirc_index_logical_digest(b"DIRC\x00\x00\x00\x04\x00\x00\x00\x00")
+                .is_none()
+        );
+        let mut ext_dirc = Vec::new();
+        ext_dirc.extend_from_slice(b"DIRC\x00\x00\x00\x03\x00\x00\x00\x01");
+        ext_dirc.extend_from_slice(&[0u8; 60]);
+        ext_dirc.extend_from_slice(&0x4000u16.to_be_bytes());
+        ext_dirc.extend_from_slice(&[0u8; 2]);
+        ext_dirc.extend_from_slice(b"a.rs\0\0\0\0");
+        assert!(super::parse_dirc_index_logical_digest(&ext_dirc).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn platform_suffixes_and_root_node_config_patterns_covered() {
+        assert_eq!(
+            super::pnpm_biome_platform_suffix("linux", "x86_64"),
+            Some("cli-linux-x64")
+        );
+        assert_eq!(
+            super::pnpm_biome_platform_suffix("linux", "aarch64"),
+            Some("cli-linux-arm64")
+        );
+        assert_eq!(
+            super::pnpm_biome_platform_suffix("macos", "aarch64"),
+            Some("cli-darwin-arm64")
+        );
+        assert_eq!(
+            super::pnpm_biome_platform_suffix("macos", "x86_64"),
+            Some("cli-darwin-x64")
+        );
+        assert_eq!(super::pnpm_biome_platform_suffix("windows", "x86_64"), None);
+
+        for owned in [
+            "tsconfig.app.json",
+            "eslint.config.mjs",
+            ".eslintrc.cjs",
+            "vite.config.mts",
+            "vitest.config.mts",
+            "scripts/helper.ts",
+        ] {
+            assert!(super::root_node_owns_path(owned, true), "{owned}");
+        }
+        assert!(!super::root_node_owns_path("scripts/blob.bin", true));
+        assert_eq!(super::ecosystem_sample_rel(Ecosystem::Python), "mod.py");
+        assert_eq!(super::ecosystem_sample_rel(Ecosystem::Node), "index.ts");
+        assert_eq!(super::ecosystem_sample_rel(Ecosystem::Go), "main.go");
+    }
+
+    #[test]
+    fn root_node_src_web_and_pure_node_src_invalidate_on_manifest_edits() {
+        let dir = temp_dir("morpheus-web-invalidation");
+        write_file(
+            &dir,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/core\"]\n",
+        );
+        write_file(
+            &dir,
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"morpheus-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(&dir, "crates/core/src/lib.rs", "pub fn core() {}\n");
+        write_file(
+            &dir,
+            "package.json",
+            "{\"name\":\"morpheus-web\",\"version\":\"1.0.0\"}\n",
+        );
+        write_file(&dir, "tsconfig.json", "{\"compilerOptions\":{}}\n");
+        write_file(&dir, "biome.json", "{\"linter\":{\"enabled\":true}}\n");
+        write_file(&dir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        write_file(&dir, "vite.config.ts", "export default { base: '/' };\n");
+        write_file(&dir, "src/web/app.ts", "export const ok = true;\n");
+
+        let cfg = RatchetConfig::parse(concat!(
+            "[project]\nname = \"morpheus\"\nschema_version = 1\n",
+            "[[gate]]\nname = \"web-lint\"\ntier = \"0\"\ncommand = \"biome check src/web\"\npaths = [\"src/web/**\"]\n",
+            "[[gate]]\nname = \"rust-lint\"\ntier = \"0\"\ncommand = \"cargo clippy\"\npaths = [\"crates/**/*.rs\"]\n",
+        ))
+        .unwrap_or_default();
+
+        let compute_fps = |root: &Path| {
+            let files = list_workspace_files(root);
+            let graph = WorkspaceGraph::discover_from_files(root, &files);
+            let mut cache = FileFingerprintCache::new();
+            let repo_fp = WorkspaceGraph::repo_fingerprint(root, &files, &mut cache);
+            let pkg_fps = graph.package_fingerprints(root, &files, &mut cache);
+            let web_fp =
+                graph.gate_fingerprint(root, &files, &cfg.gates[0], &pkg_fps, &repo_fp, &mut cache);
+            let rust_fp =
+                graph.gate_fingerprint(root, &files, &cfg.gates[1], &pkg_fps, &repo_fp, &mut cache);
+            (graph, web_fp, rust_fp)
+        };
+
+        let (graph0, mut prev_web, base_rust) = compute_fps(&dir);
+        for (rel, body) in [
+            (
+                "package.json",
+                "{\"name\":\"morpheus-web\",\"version\":\"1.0.1\"}\n",
+            ),
+            ("biome.json", "{\"linter\":{\"enabled\":false}}\n"),
+            ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.1'\n"),
+            ("vite.config.ts", "export default { base: '/app' };\n"),
+        ] {
+            assert_eq!(
+                graph0.affected_gates(&cfg, &[String::from(rel)]),
+                vec![String::from("web-lint")],
+                "expected {rel} to affect only web-lint"
+            );
+            write_file(&dir, rel, body);
+            let (_, next_web, next_rust) = compute_fps(&dir);
+            assert_ne!(
+                next_web, prev_web,
+                "expected {rel} edit to invalidate web-lint"
+            );
+            assert_eq!(
+                next_rust, base_rust,
+                "expected {rel} edit not to invalidate rust-lint"
+            );
+            prev_web = next_web;
+        }
+
+        let pure_node = temp_dir("pure-node-src");
+        write_file(&pure_node, "package.json", "{\"name\":\"only-node\"}\n");
+        write_file(&pure_node, "src/index.ts", "export const x = 1;\n");
+        let pure_cfg = RatchetConfig::parse(
+            "[project]\nname = \"n\"\nschema_version = 1\n[[gate]]\nname = \"node-lint\"\ntier = \"0\"\ncommand = \"biome check src\"\npaths = [\"src/**\"]\n",
+        )
+        .unwrap_or_default();
+        let pure_files = list_workspace_files(&pure_node);
+        let pure_graph = WorkspaceGraph::discover_from_files(&pure_node, &pure_files);
+        assert_eq!(
+            pure_graph.affected_gates(&pure_cfg, &[String::from("package.json")]),
+            vec![String::from("node-lint")]
+        );
+        let root_node_pkg = pure_graph.packages[0].clone();
+        assert!(
+            !super::package_sample_files(&root_node_pkg, true)
+                .iter()
+                .any(|p| p == "src/index.ts")
+        );
+        let _ = fs::remove_dir_all(&pure_node);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worktree_diffing_git_state_gates_invalidate_on_unstaged_edits_even_with_paths() {
+        let dir = temp_dir("wt-git-state-invalidation");
+        let wt2 = temp_dir("wt-git-state-invalidation-wt2");
+        let _ = fs::remove_dir_all(&wt2);
+        write_file(&dir, "src/lib.rs", "pub fn clean() -> i32 { 1 }\n");
+        write_file(&dir, "other/notes.txt", "clean note\n");
+        write_file(&dir, ".claude/settings.json", "{}\n");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status();
+            assert!(st.is_ok_and(|s| s.success()), "git {args:?} failed");
+        };
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        run_git(
+            &dir,
+            &[
+                "add",
+                "-f",
+                "src/lib.rs",
+                "other/notes.txt",
+                ".claude/settings.json",
+            ],
+        );
+        run_git(&dir, &["commit", "-q", "--no-gpg-sign", "-m", "feat: base"]);
+        run_git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt2.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+
+        let cfg = RatchetConfig::parse(concat!(
+            "[project]\nname = \"wt\"\nschema_version = 1\n",
+            "[[gate]]\nname = \"markers\"\ntier = \"0\"\ncommand = \"ratchet gate markers\"\npaths = [\"src/**\"]\n",
+            "[[gate]]\nname = \"markers-all\"\ntier = \"0\"\ncommand = \"ratchet gate markers\"\n",
+            "[[gate]]\nname = \"suppressions\"\ntier = \"0\"\ncommand = \"ratchet gate suppressions\"\npaths = [\"src/**\"]\n",
+            "[[gate]]\nname = \"guard-diff\"\ntier = \"0\"\ncommand = \"ratchet gate guard-diff\"\npaths = [\"src/**\"]\n",
+        ))
+        .unwrap_or_default();
+
+        let fps_for = |root: &Path| -> Vec<String> {
+            let files = list_workspace_files(root);
+            let graph = WorkspaceGraph::discover_from_files(root, &files);
+            let mut cache = FileFingerprintCache::new();
+            let repo_fp = WorkspaceGraph::repo_fingerprint(root, &files, &mut cache);
+            let pkg_fps = graph.package_fingerprints(root, &files, &mut cache);
+            cfg.gates
+                .iter()
+                .map(|g| graph.gate_fingerprint(root, &files, g, &pkg_fps, &repo_fp, &mut cache))
+                .collect()
+        };
+
+        let clean_wt1 = fps_for(&dir);
+        let clean_wt2 = fps_for(&wt2);
+        assert_eq!(clean_wt1, clean_wt2);
+
+        write_file(
+            &wt2,
+            "other/notes.txt",
+            "TODO unstaged edit outside gate paths\n",
+        );
+        let dirty_outside_wt2 = fps_for(&wt2);
+        assert_ne!(clean_wt1[0], dirty_outside_wt2[0]);
+        assert_ne!(clean_wt1[1], dirty_outside_wt2[1]);
+        assert_ne!(clean_wt1[2], dirty_outside_wt2[2]);
+        assert_ne!(clean_wt1[3], dirty_outside_wt2[3]);
+
+        run_git(&wt2, &["checkout", "--", "other/notes.txt"]);
+        write_file(&wt2, ".claude/settings.json", "{\"bypass\":true}\n");
+        let dirty_claude_wt2 = fps_for(&wt2);
+        assert_ne!(clean_wt1[3], dirty_claude_wt2[3]);
+
+        run_git(&wt2, &["checkout", "--", ".claude/settings.json"]);
+        run_git(&wt2, &["mv", "other/notes.txt", "other/renamed.txt"]);
+        let renamed_wt2 = fps_for(&wt2);
+        assert_ne!(clean_wt1[0], renamed_wt2[0]);
+
+        let _ = fs::remove_file(wt2.join("other/renamed.txt"));
+        let deleted_wt2 = fps_for(&wt2);
+        assert_ne!(renamed_wt2[0], deleted_wt2[0]);
+
+        run_git(
+            &dir,
+            &["worktree", "remove", "--force", &wt2.to_string_lossy()],
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

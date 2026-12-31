@@ -565,6 +565,161 @@ fn run_daemon_invalidate(
 }
 
 #[must_use]
+pub fn render_systemd_user_unit(exe: &Path) -> String {
+    let exec_start = resolve_ratchetd_near(exe).map_or_else(
+        || format!("\"{}\" daemon start --foreground", exe.display()),
+        |bin| format!("\"{}\"", bin.display()),
+    );
+    format!(
+        "[Unit]\n\
+         Description=Ratchet background gate daemon for %f\n\
+         After=default.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         WorkingDirectory=%f\n\
+         ExecStart={exec_start} --repo %f\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+fn resolve_systemd_user_dir(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(val) = xdg.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(val).join("systemd/user"));
+    }
+    home.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/systemd/user"))
+}
+
+fn default_systemd_user_dir() -> Option<PathBuf> {
+    resolve_systemd_user_dir(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+#[derive(Default)]
+struct InstallServiceArgs {
+    unit_dir: Option<PathBuf>,
+    bin_override: Option<PathBuf>,
+    repo: Option<PathBuf>,
+    print_only: bool,
+    no_systemctl: bool,
+}
+
+fn parse_install_service_args(args: &[&str]) -> Result<InstallServiceArgs, String> {
+    let mut parsed = InstallServiceArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--unit-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(String::from("--unit-dir requires a directory"));
+                };
+                parsed.unit_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--bin" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(String::from("--bin requires a path"));
+                };
+                parsed.bin_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--repo" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(String::from("--repo requires a directory"));
+                };
+                parsed.repo = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--print-only" | "--dry-run" => {
+                parsed.print_only = true;
+                i += 1;
+            }
+            "--no-systemctl" => {
+                parsed.no_systemctl = true;
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn resolve_install_exe(bin_override: Option<PathBuf>, current_exe: Option<PathBuf>) -> PathBuf {
+    bin_override
+        .or(current_exe)
+        .unwrap_or_else(|| PathBuf::from("ratchet"))
+}
+
+fn install_systemd_service_with(
+    parsed: InstallServiceArgs,
+    default_dir: Option<PathBuf>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let exe = resolve_install_exe(parsed.bin_override, std::env::current_exe().ok());
+    let unit_body = render_systemd_user_unit(&exe);
+    if parsed.print_only {
+        return write_text(stdout, &unit_body);
+    }
+    let Some(target_dir) = parsed.unit_dir.or(default_dir) else {
+        let _ = writeln!(
+            stderr,
+            "ratchet daemon install-service: cannot determine ~/.config/systemd/user"
+        );
+        return ExitCode::Error;
+    };
+    if let Err(err) = fs::create_dir_all(&target_dir) {
+        let _ = writeln!(stderr, "ratchet daemon install-service: {err}");
+        return ExitCode::Error;
+    }
+    let unit_path = target_dir.join("ratchetd@.service");
+    if let Err(err) = fs::write(&unit_path, &unit_body) {
+        let _ = writeln!(stderr, "ratchet daemon install-service: {err}");
+        return ExitCode::Error;
+    }
+    if !parsed.no_systemctl {
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = writeln!(stdout, "installed {}", unit_path.display());
+    if let Some(repo_dir) = parsed.repo {
+        let abs_repo = fs::canonicalize(&repo_dir).unwrap_or(repo_dir);
+        let _ = writeln!(
+            stdout,
+            "enable with: systemctl --user enable --now \"ratchetd@$(systemd-escape --path '{}').service\"",
+            abs_repo.display()
+        );
+    }
+    ExitCode::Ok
+}
+
+fn run_daemon_install_service(
+    args: &[&str],
+    _cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let parsed = match parse_install_service_args(args) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = writeln!(stderr, "ratchet daemon install-service: {msg}");
+            return ExitCode::Usage;
+        }
+    };
+    install_systemd_service_with(parsed, default_systemd_user_dir(), stdout, stderr)
+}
+
+#[must_use]
 pub fn run_daemon_command(
     args: &[&str],
     cwd: &Path,
@@ -577,10 +732,11 @@ pub fn run_daemon_command(
         ["status", rest @ ..] => run_daemon_status(rest, cwd, stdout, stderr),
         ["workspace", rest @ ..] => run_daemon_workspace(rest, cwd, stdout, stderr),
         ["invalidate", rest @ ..] => run_daemon_invalidate(rest, cwd, stdout, stderr),
+        ["install-service", rest @ ..] => run_daemon_install_service(rest, cwd, stdout, stderr),
         [] => {
             let _ = writeln!(
                 stderr,
-                "ratchet daemon: missing subcommand (start|stop|status|workspace|invalidate)"
+                "ratchet daemon: missing subcommand (start|stop|status|workspace|invalidate|install-service)"
             );
             ExitCode::Usage
         }
@@ -889,6 +1045,161 @@ mod tests {
         assert!(String::from_utf8(out)?.contains("not running"));
         assert!(!sock.exists());
         assert!(!pid.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn install_service_renders_and_writes_systemd_user_unit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ratchet-dcli-systemd-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            super::run_daemon_command(
+                &["install-service", "--print-only"],
+                &dir,
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Ok
+        );
+        let printed = String::from_utf8(out)?;
+        assert!(printed.contains("[Service]") && printed.contains("Restart=on-failure"));
+
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir)?;
+        fs::write(bin_dir.join("ratchetd"), "")?;
+        assert!(
+            super::render_systemd_user_unit(&bin_dir.join("ratchet"))
+                .contains("ratchetd\" --repo %f")
+        );
+
+        let unit_dir = dir.join("systemd-user");
+        let unit_dir_s = unit_dir.to_string_lossy().into_owned();
+        let fake_bin_s = dir.join("custom-ratchet").to_string_lossy().into_owned();
+        let repo_s = dir.to_string_lossy().into_owned();
+        let mut out2 = Vec::new();
+        assert_eq!(
+            super::run_daemon_command(
+                &[
+                    "install-service",
+                    "--unit-dir",
+                    &unit_dir_s,
+                    "--bin",
+                    &fake_bin_s,
+                    "--repo",
+                    &repo_s,
+                    "--no-systemctl",
+                ],
+                &dir,
+                &mut out2,
+                &mut err,
+            ),
+            ExitCode::Ok
+        );
+        assert!(unit_dir.join("ratchetd@.service").is_file());
+        let out2_s = String::from_utf8(out2)?;
+        assert!(out2_s.contains("installed ") && out2_s.contains("systemctl --user enable --now"));
+
+        let mut out_sys = Vec::new();
+        assert_eq!(
+            super::run_daemon_command(
+                &["install-service", "--unit-dir", &unit_dir_s],
+                &dir,
+                &mut out_sys,
+                &mut err,
+            ),
+            ExitCode::Ok
+        );
+        assert!(super::default_systemd_user_dir().is_some());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn install_service_rejects_invalid_flags_and_io_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("ratchet-dcli-err-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+
+        for bad_args in [
+            &["install-service", "--unit-dir"][..],
+            &["install-service", "--bin"][..],
+            &["install-service", "--repo"][..],
+            &["install-service", "--bogus"][..],
+        ] {
+            let (mut b_out, mut b_err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                super::run_daemon_command(bad_args, &dir, &mut b_out, &mut b_err),
+                ExitCode::Usage
+            );
+        }
+
+        let blocker = dir.join("blocker-file");
+        fs::write(&blocker, "x")?;
+        let blocker_s = blocker.to_string_lossy().into_owned();
+        let (mut e_out, mut e_err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            super::run_daemon_command(
+                &[
+                    "install-service",
+                    "--unit-dir",
+                    &blocker_s,
+                    "--no-systemctl"
+                ],
+                &dir,
+                &mut e_out,
+                &mut e_err,
+            ),
+            ExitCode::Error
+        );
+
+        let dir_as_unit = dir.join("dir-unit");
+        fs::create_dir_all(dir_as_unit.join("ratchetd@.service"))?;
+        let dau_s = dir_as_unit.to_string_lossy().into_owned();
+        assert_eq!(
+            super::run_daemon_command(
+                &["install-service", "--unit-dir", &dau_s, "--no-systemctl"],
+                &dir,
+                &mut e_out,
+                &mut e_err,
+            ),
+            ExitCode::Error
+        );
+
+        assert_eq!(
+            super::resolve_systemd_user_dir(Some("/tmp/xdg"), Some("/tmp/h")),
+            Some(std::path::PathBuf::from("/tmp/xdg/systemd/user"))
+        );
+        assert_eq!(
+            super::resolve_systemd_user_dir(Some("  "), Some("/tmp/h")),
+            Some(std::path::PathBuf::from("/tmp/h/.config/systemd/user"))
+        );
+        assert_eq!(super::resolve_systemd_user_dir(None, None), None);
+        assert_eq!(
+            super::resolve_install_exe(None, None),
+            std::path::PathBuf::from("ratchet")
+        );
+        let (mut n_out, mut n_err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            super::install_systemd_service_with(
+                super::InstallServiceArgs::default(),
+                None,
+                &mut n_out,
+                &mut n_err,
+            ),
+            ExitCode::Error
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

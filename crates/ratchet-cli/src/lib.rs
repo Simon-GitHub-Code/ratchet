@@ -3092,7 +3092,7 @@ mod tests {
         );
         let _ = fs::write(
             dir.join("quality/bites.toml"),
-            "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nexpect = \"fail\"\nwrite = { path = \"x.txt\", content = \"bad\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nexpect = \"lint-failed\"\nwrite = { path = \"x.txt\", content = \"bad\" }\n",
         );
 
         let sys = SystemExecutor;
@@ -3136,7 +3136,7 @@ mod tests {
 
         let fail_exec = StubExec {
             code: 1,
-            out: String::from("fail"),
+            out: String::from("lint-failed"),
         };
         let (c, _, _) = invoke_dir(&["check"], &dir, &fail_exec);
         assert_eq!(c, ExitCode::Error);
@@ -5831,13 +5831,13 @@ command = "echo g2"
 gate = "g0"
 name = "b0"
 write = { path = "x.txt", content = "bad\n" }
-expect = "ERR"
+expect = "lint-error"
 
 [[bite]]
 gate = "g1"
 name = "b1"
 write = { path = "y.txt", content = "bad\n" }
-expect = "ERR"
+expect = "lint-error"
 "#,
         );
         let sys = SystemExecutor;
