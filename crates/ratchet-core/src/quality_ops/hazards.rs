@@ -17,7 +17,7 @@ const ALLOWED_KINDS: [&str; 5] = [
     "gate",
 ];
 const UNLINKED_TOKENS: [&str; 6] = ["", "-", "none", "tbd", "todo", "n/a"];
-const GENERIC_EXPECTS: [&str; 3] = ["FAIL", "ERROR", "FAILED"];
+const GENERIC_EXPECTS: [&str; 3] = ["fail", "error", "failed"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HazardFinding {
@@ -273,10 +273,11 @@ pub fn symbol_declared_in_file(rel_path: &str, symbol: &str, content: &str) -> b
 
 #[must_use]
 pub fn is_boundary_test_path(file_part: &str) -> bool {
-    file_part.starts_with("tests/")
-        || file_part.starts_with("e2e/")
-        || (file_part.starts_with("crates/") && file_part.contains("/tests/"))
-        || file_part.contains("/tests/")
+    let norm = file_part.replace('\\', "/");
+    if norm.starts_with('/') || norm.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    norm.starts_with("tests/") || norm.starts_with("e2e/") || norm.contains("/tests/")
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -392,7 +393,7 @@ fn is_unlinked(token: &str) -> bool {
 
 fn is_generic_expect(expect: &str, min_len: usize) -> bool {
     let trimmed = expect.trim();
-    trimmed.len() < min_len || GENERIC_EXPECTS.contains(&trimmed)
+    trimmed.len() < min_len || GENERIC_EXPECTS.contains(&trimmed.to_ascii_lowercase().as_str())
 }
 
 #[must_use]
@@ -872,5 +873,19 @@ mod tests {
         assert!(txt.contains("must be 'LIVE' or 'PLANNED"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_boundary_path_traversal_and_case_insensitive_generic_expect() {
+        assert!(!super::is_boundary_test_path("tests/../src/lib.rs"));
+        assert!(!super::is_boundary_test_path(
+            "crates/a/tests/../../src/lib.rs"
+        ));
+        assert!(!super::is_boundary_test_path("/tests/abs.rs"));
+        assert!(super::is_boundary_test_path("e2e/smoke.ts"));
+        assert!(super::is_generic_expect("failed", 4));
+        assert!(super::is_generic_expect("FAILED", 4));
+        assert!(super::is_generic_expect("Error", 4));
+        assert!(!super::is_generic_expect("limit_exceeded_err", 6));
     }
 }

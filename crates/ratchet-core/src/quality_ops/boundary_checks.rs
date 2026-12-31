@@ -11,6 +11,7 @@ use crate::workspace::normalize_rel_path;
 
 use super::THRESHOLDS_REL;
 use super::hazards::check_symbol_anchor;
+use super::lexer::{SourceLang, TokKind, Token, lex_source};
 
 pub const DEFAULT_PURITY_TARGET: &str = "wasm32-unknown-unknown";
 pub const DEFAULT_KERNEL_ANCHORS_REL: &str = "quality/kernel-anchors.toml";
@@ -36,7 +37,6 @@ const PYTHON_STDLIB: &[&str] = &[
     "_functools",
     "_hashlib",
     "_heapq",
-    "_imp",
     "_io",
     "_json",
     "_locale",
@@ -161,8 +161,6 @@ const PYTHON_STDLIB: &[&str] = &[
     "idlelib",
     "imaplib",
     "imghdr",
-    "imp",
-    "importlib",
     "inspect",
     "io",
     "ipaddress",
@@ -1175,48 +1173,104 @@ fn load_guard_globs(root: &Path, guards_path: &Path) -> Vec<String> {
     globs
 }
 
-fn extract_python_imports(src: &str) -> Vec<(u32, String)> {
+fn is_py_dot(tok: &Token<'_>) -> bool {
+    tok.kind == TokKind::Op && matches!(tok.text, "." | ".." | "...")
+}
+
+fn is_forbidden_dynamic_primitive(tokens: &[Token<'_>], idx: usize) -> bool {
+    let text = tokens[idx].text;
+    if matches!(text, "__import__" | "importlib") {
+        return true;
+    }
+    if matches!(text, "exec" | "eval" | "compile") {
+        let preceded_by_dot =
+            idx > 0 && tokens[idx - 1].kind == TokKind::Op && tokens[idx - 1].text == ".";
+        if !preceded_by_dot {
+            return true;
+        }
+        return idx >= 2
+            && tokens[idx - 2].kind == TokKind::Ident
+            && tokens[idx - 2].text == "builtins";
+    }
+    false
+}
+
+struct PyOracleScan {
+    imports: Vec<(u32, String)>,
+    escapes: Vec<(u32, String)>,
+}
+
+fn scan_python_oracle_source(src: &str) -> PyOracleScan {
+    let tokens = lex_source(SourceLang::Python, src);
     let mut imports = Vec::new();
-    let mut in_triple: Option<&str> = None;
-    for (idx, line) in src.lines().enumerate() {
-        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        let mut rest = line;
-        if let Some(delim) = in_triple {
-            if let Some(end) = rest.find(delim) {
-                in_triple = None;
-                rest = &rest[end + 3..];
-            } else {
+    let mut escapes = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].kind == TokKind::Ident && tokens[i].text == "from" {
+            let line = tokens[i].line;
+            let mut j = i + 1;
+            let mut dots = String::new();
+            while j < tokens.len() && is_py_dot(&tokens[j]) {
+                dots.push_str(tokens[j].text);
+                j += 1;
+            }
+            let mut first_mod = None;
+            if j < tokens.len() && tokens[j].kind == TokKind::Ident && tokens[j].text != "import" {
+                first_mod = Some(tokens[j].text);
+                j += 1;
+                while j + 1 < tokens.len()
+                    && tokens[j].kind == TokKind::Op
+                    && tokens[j].text == "."
+                    && tokens[j + 1].kind == TokKind::Ident
+                {
+                    j += 2;
+                }
+            }
+            if tokens
+                .get(j)
+                .is_some_and(|t| t.kind == TokKind::Ident && t.text == "import")
+            {
+                imports.extend(
+                    (!dots.is_empty())
+                        .then(|| (line, format!("{dots}{}", first_mod.unwrap_or(""))))
+                        .or_else(|| first_mod.map(|m| (line, m.to_owned()))),
+                );
+                i = j + 1;
                 continue;
             }
-        }
-        let code = rest.find('#').map_or(rest, |pos| &rest[..pos]);
-        let mut trimmed = code.trim();
-        for delim in ["\"\"\"", "'''"] {
-            let count = trimmed.matches(delim).count();
-            if count % 2 == 1 {
-                in_triple = Some(delim);
-                trimmed = trimmed.split(delim).next().unwrap_or("").trim();
+        } else if tokens[i].kind == TokKind::Ident && tokens[i].text == "import" {
+            let mut j = i + 1;
+            while j < tokens.len() && tokens[j].kind == TokKind::Ident {
+                imports.push((tokens[j].line, tokens[j].text.to_owned()));
+                j += 1;
+                while j + 1 < tokens.len()
+                    && tokens[j].kind == TokKind::Op
+                    && tokens[j].text == "."
+                    && tokens[j + 1].kind == TokKind::Ident
+                {
+                    j += 2;
+                }
+                if j + 1 < tokens.len()
+                    && tokens[j].kind == TokKind::Ident
+                    && tokens[j].text == "as"
+                {
+                    j += 2;
+                }
+                if j < tokens.len() && tokens[j].kind == TokKind::Comma {
+                    j += 1;
+                } else {
+                    break;
+                }
             }
+            i = j;
+            continue;
         }
-        if let Some(after_import) = trimmed.strip_prefix("import ") {
-            for top in after_import
-                .split(',')
-                .filter_map(|item| item.split_whitespace().next()?.split('.').next())
-                .filter(|s| !s.is_empty())
-            {
-                imports.push((line_no, top.to_owned()));
-            }
-        } else if let Some(after_from) = trimmed.strip_prefix("from ") {
-            let mod_part = after_from.split_whitespace().next().unwrap_or("");
-            let target = if mod_part.starts_with('.') {
-                mod_part
-            } else {
-                mod_part.split('.').next().unwrap_or("")
-            };
-            imports.extend((!target.is_empty()).then(|| (line_no, target.to_owned())));
+        if tokens[i].kind == TokKind::Ident && is_forbidden_dynamic_primitive(&tokens, i) {
+            escapes.push((tokens[i].line, tokens[i].text.to_owned()));
         }
+        i += 1;
     }
-    imports
+    PyOracleScan { imports, escapes }
 }
 
 fn is_python_stdlib(module: &str) -> bool {
@@ -1319,7 +1373,8 @@ pub fn evaluate_clean_room_oracle(
         };
         scripts_checked += 1;
 
-        for (line_no, module) in extract_python_imports(&src) {
+        let scan = scan_python_oracle_source(&src);
+        for (line_no, module) in scan.imports {
             if !is_python_stdlib(&module) && !allow_set.contains(module.as_str()) {
                 findings.push(CleanRoomFinding {
                     file: rel.clone(),
@@ -1330,6 +1385,16 @@ pub fn evaluate_clean_room_oracle(
                     ),
                 });
             }
+        }
+        for (line_no, primitive) in scan.escapes {
+            findings.push(CleanRoomFinding {
+                file: rel.clone(),
+                line: line_no,
+                rule: "dynamic-import",
+                detail: format!(
+                    "dynamic import/eval primitive '{primitive}' forbidden in clean-room oracle script"
+                ),
+            });
         }
 
         let protected = guard_globs.iter().any(|g| glob_matches(g, &rel));
@@ -1874,6 +1939,93 @@ mod tests {
         assert!(!ext_res.ok);
         let _ = fs::remove_dir_all(&outside);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_clean_room_oracle_catches_all_python_import_and_eval_bypasses() {
+        let dir = temp_dir("oracle-bypasses");
+        write_rel(
+            &dir,
+            "guards/manifest.toml",
+            "[[group]]\nname = \"oracles\"\npaths = [\"specs/**\"]\n",
+        );
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "triple_hash.py",
+                "s = \"\"\"#\"\"\"\nimport thirdparty\n",
+                "non-stdlib import 'thirdparty'",
+            ),
+            (
+                "triple_mixed.py",
+                "s = \"\"\"'''\"\"\"\nimport thirdparty\n",
+                "non-stdlib import 'thirdparty'",
+            ),
+            (
+                "semicolon.py",
+                "x = 1; import thirdparty\n",
+                "non-stdlib import 'thirdparty'",
+            ),
+            (
+                "inline_if.py",
+                "if True: import thirdparty\n",
+                "non-stdlib import 'thirdparty'",
+            ),
+            (
+                "tab_import.py",
+                "import\tthirdparty\n",
+                "non-stdlib import 'thirdparty'",
+            ),
+            (
+                "tab_from.py",
+                "from\tthirdparty import x\n",
+                "non-stdlib import 'thirdparty'",
+            ),
+            (
+                "from_dot_no_space.py",
+                "from.pkg import x\nfrom . import y\n",
+                "non-stdlib import '.pkg'",
+            ),
+            (
+                "dynamic_escapes.py",
+                "import importlib\nfrom importlib import import_module\nimportlib.import_module('thirdparty')\n__import__('thirdparty')\nexec('import thirdparty')\neval('1+1')\ncompile('1', '<x>', 'eval')\nbuiltins.eval('1')\n",
+                "dynamic import/eval primitive",
+            ),
+        ];
+        for (name, body, expected) in cases {
+            let rel = format!("specs/{name}");
+            write_rel(&dir, &rel, body);
+            let rep = evaluate_clean_room_oracle(
+                &dir,
+                &CleanRoomOracleOptions {
+                    scripts: vec![PathBuf::from(&rel)],
+                    command: Vec::new(),
+                    guards_path: PathBuf::from("guards/manifest.toml"),
+                    allow_imports: Vec::new(),
+                    static_only: true,
+                },
+            );
+            assert!(!rep.ok);
+            let txt = rep.format_text();
+            assert!(txt.contains(expected));
+        }
+
+        write_rel(
+            &dir,
+            "specs/legit.py",
+            "import os.path as p, re\nfrom decimal import Decimal\ndef run(items):\n    pat = re.compile(r'\\d+')\n    yield from items\n    if not pat:\n        raise ValueError('bad') from None\n",
+        );
+        let legit = evaluate_clean_room_oracle(
+            &dir,
+            &CleanRoomOracleOptions {
+                scripts: vec![PathBuf::from("specs/legit.py")],
+                command: Vec::new(),
+                guards_path: PathBuf::from("guards/manifest.toml"),
+                allow_imports: Vec::new(),
+                static_only: true,
+            },
+        );
+        assert!(legit.ok);
         let _ = fs::remove_dir_all(&dir);
     }
 }

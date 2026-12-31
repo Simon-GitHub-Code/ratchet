@@ -348,7 +348,8 @@ pub fn evaluate_query_amplification(
         let max_ratio = case.max_ratio.unwrap_or(opts.max_ratio);
         let delta = case.large_queries.saturating_sub(case.small_queries);
         let ratio = case.large_queries as f64 / case.small_queries as f64;
-        if delta > max_delta || ratio > max_ratio {
+        if delta > max_delta || !(max_ratio.is_finite() && ratio.is_finite() && ratio <= max_ratio)
+        {
             findings.push(QueryAmpFinding {
                 file: case.source.clone(),
                 line: case.line,
@@ -507,10 +508,10 @@ fn parse_reported_elapsed_ms(stdout: &[u8]) -> Option<f64> {
     let text = String::from_utf8_lossy(stdout);
     let trimmed = text.trim();
     if let Ok(doc) = parse_json(trimmed) {
-        if let Some(ms) = json_f64_field(&doc, "elapsed_ms").filter(|&m| m > 0.0) {
+        if let Some(ms) = json_f64_field(&doc, "elapsed_ms").filter(|m| m.is_finite() && *m > 0.0) {
             return Some(ms);
         }
-        if let Some(ns) = json_f64_field(&doc, "elapsed_ns").filter(|&n| n > 0.0) {
+        if let Some(ns) = json_f64_field(&doc, "elapsed_ns").filter(|n| n.is_finite() && *n > 0.0) {
             return Some(ns / 1_000_000.0);
         }
     }
@@ -604,7 +605,12 @@ fn verify_bench_scaling(
         }
     };
     let ratio = large_ms / small_ms.max(f64::MIN_POSITIVE);
-    if ratio < spec.min_scale || ratio > spec.max_scale {
+    if !(spec.min_scale.is_finite()
+        && spec.max_scale.is_finite()
+        && ratio.is_finite()
+        && ratio >= spec.min_scale
+        && ratio <= spec.max_scale)
+    {
         findings.push(EvalFalsifyFinding {
             file: spec.source.to_owned(),
             line: spec.line,
@@ -1018,12 +1024,13 @@ pub fn evaluate_eval_falsify(root: &Path, opts: &EvalFalsifyOptions) -> EvalFals
     }
 
     if let (Some(noop_cmd), Some(oracle_cmd)) = (&opts.noop_cmd, &opts.oracle_cmd) {
+        let noop_label = noop_cmd.first().map_or("", String::as_str);
         tasks_checked += 1;
         match run_argv(root, noop_cmd) {
             Ok((true, _, _, _)) => {
                 noop_passes += 1;
                 findings.push(EvalFalsifyFinding {
-                    file: noop_cmd[0].clone(),
+                    file: noop_label.to_owned(),
                     line: 1,
                     check: "noop",
                     detail: String::from(
@@ -1034,7 +1041,7 @@ pub fn evaluate_eval_falsify(root: &Path, opts: &EvalFalsifyOptions) -> EvalFals
             Ok((false, _, _, _)) => {}
             Err(err) => {
                 findings.push(EvalFalsifyFinding {
-                    file: noop_cmd[0].clone(),
+                    file: noop_label.to_owned(),
                     line: 1,
                     check: "noop",
                     detail: format!("--noop-cmd error: {err}"),
@@ -1044,7 +1051,7 @@ pub fn evaluate_eval_falsify(root: &Path, opts: &EvalFalsifyOptions) -> EvalFals
         let (ok_oracle, ok_parity) = check_oracle_and_parity(
             root,
             &OracleCheckCtx {
-                source: &oracle_cmd[0],
+                source: oracle_cmd.first().map_or("", String::as_str),
                 line: 1,
                 task_id: "cli-oracle",
                 check_parity: opts.check_parity,
@@ -1068,7 +1075,7 @@ pub fn evaluate_eval_falsify(root: &Path, opts: &EvalFalsifyOptions) -> EvalFals
         verify_bench_scaling(
             root,
             &BenchScaleSpec {
-                source: &bench_cmd[0],
+                source: bench_cmd.first().map_or("", String::as_str),
                 line: 1,
                 name: "cli-bench",
                 runs: opts.bench_runs,
@@ -1084,7 +1091,7 @@ pub fn evaluate_eval_falsify(root: &Path, opts: &EvalFalsifyOptions) -> EvalFals
         verify_bench_scaling(
             root,
             &BenchScaleSpec {
-                source: &sc[0],
+                source: sc.first().map_or("", String::as_str),
                 line: 1,
                 name: "cli-bench",
                 runs: opts.bench_runs,
@@ -1546,5 +1553,83 @@ QUERY_COUNT name=solo n=10 queries=2\n\
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn regression_nan_infinity_fail_closed_and_empty_cmds_do_not_panic() {
+        let dir = temp_dir("nan-inf-empty");
+        assert_eq!(parse_reported_elapsed_ms(b"{\"elapsed_ms\": 1e309}"), None);
+        assert_eq!(parse_reported_elapsed_ms(b"{\"elapsed_ns\": 1e309}"), None);
+
+        write_rel(
+            &dir,
+            "inf_ratio.json",
+            r#"{"cases":[{"name":"inf_case","small_n":5,"small_queries":4,"large_n":50,"large_queries":4,"max_ratio":1e309}]}"#,
+        );
+        let inf_q = evaluate_query_amplification(
+            &dir,
+            &QueryAmplificationOptions {
+                trace_file: Some(PathBuf::from("inf_ratio.json")),
+                ..QueryAmplificationOptions::default()
+            },
+        );
+        assert!(!inf_q.ok);
+
+        write_rel(
+            &dir,
+            "plain.json",
+            r#"{"cases":[{"name":"nan_case","small_n":5,"small_queries":4,"large_n":50,"large_queries":4}]}"#,
+        );
+        let nan_q = evaluate_query_amplification(
+            &dir,
+            &QueryAmplificationOptions {
+                trace_file: Some(PathBuf::from("plain.json")),
+                max_ratio: f64::NAN,
+                ..QueryAmplificationOptions::default()
+            },
+        );
+        assert!(!nan_q.ok);
+
+        let nan_scale = evaluate_eval_falsify(
+            &dir,
+            &EvalFalsifyOptions {
+                bench_cmd: Some(vec![
+                    String::from("sh"),
+                    String::from("-c"),
+                    String::from("echo ELAPSED_MS={n}"),
+                ]),
+                bench_n: 10,
+                bench_runs: 1,
+                min_scale: f64::NAN,
+                max_scale: f64::INFINITY,
+                ..EvalFalsifyOptions::default()
+            },
+        );
+        assert!(!nan_scale.ok);
+
+        let empty_noop_oracle = evaluate_eval_falsify(
+            &dir,
+            &EvalFalsifyOptions {
+                noop_cmd: Some(Vec::new()),
+                oracle_cmd: Some(Vec::new()),
+                bench_cmd: Some(Vec::new()),
+                ..EvalFalsifyOptions::default()
+            },
+        );
+        assert!(!empty_noop_oracle.ok);
+        assert!(empty_noop_oracle.format_text().contains("empty command"));
+
+        let empty_pair = evaluate_eval_falsify(
+            &dir,
+            &EvalFalsifyOptions {
+                bench_small_cmd: Some(Vec::new()),
+                bench_large_cmd: Some(Vec::new()),
+                ..EvalFalsifyOptions::default()
+            },
+        );
+        assert!(!empty_pair.ok);
+        assert!(empty_pair.format_text().contains("empty command"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

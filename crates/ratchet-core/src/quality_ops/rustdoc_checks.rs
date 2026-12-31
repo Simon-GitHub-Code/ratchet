@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 
+use crate::config::glob_matches;
 use crate::crypto::{encode_hex, sha256};
 use crate::git::atomic_write;
 use crate::json::{JsonValue, parse_json};
@@ -16,8 +17,9 @@ use crate::workspace::{
 
 use super::THRESHOLDS_REL;
 use super::lexer::{
-    SourceLang, TokKind, is_product_exempt_test_path, lex_source, load_configured_test_globs,
-    skip_balanced, strip_comments_preserving_lines, strip_rust_cfg_test_tokens,
+    SourceLang, TokKind, Token, inner_span, is_product_exempt_test_path, lex_source,
+    load_configured_test_globs, skip_balanced, strip_comments_preserving_lines,
+    strip_rust_cfg_test_tokens,
 };
 
 const RUSTDOC_CACHE_VERSION: &str = "ratchet-rustdoc-cache-v2";
@@ -275,7 +277,70 @@ fn is_rs_file(path: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
 }
 
+enum CargoWorkspaceScope {
+    Unrestricted,
+    RootPackageOnly,
+    Workspace {
+        members: Vec<String>,
+        exclude: Vec<String>,
+    },
+}
+
+fn load_cargo_workspace_scope(root: &Path) -> CargoWorkspaceScope {
+    let Some(parsed) = fs::read_to_string(root.join("Cargo.toml"))
+        .ok()
+        .and_then(|s| parse_toml(&s).ok())
+    else {
+        return CargoWorkspaceScope::Unrestricted;
+    };
+    if let Some(ws) = parsed.get("workspace").and_then(TomlValue::as_table) {
+        let members = ws
+            .get("members")
+            .and_then(TomlValue::as_string_list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| normalize_rel_path(&m))
+            .collect();
+        let exclude = ws
+            .get("exclude")
+            .and_then(TomlValue::as_string_list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| normalize_rel_path(&e))
+            .collect();
+        return CargoWorkspaceScope::Workspace { members, exclude };
+    }
+    CargoWorkspaceScope::RootPackageOnly
+}
+
+fn is_workspace_member(
+    scope: &CargoWorkspaceScope,
+    pkg_root: &str,
+    pkg_manifest: Option<&BTreeMap<String, TomlValue>>,
+) -> bool {
+    if pkg_root == "." {
+        return true;
+    }
+    match scope {
+        CargoWorkspaceScope::Unrestricted => true,
+        CargoWorkspaceScope::RootPackageOnly => false,
+        CargoWorkspaceScope::Workspace { members, exclude } => {
+            if pkg_manifest.and_then(|t| t.get("workspace")).is_some() {
+                return false;
+            }
+            if exclude
+                .iter()
+                .any(|ex| glob_matches(ex, pkg_root) || pkg_root.starts_with(&format!("{ex}/")))
+            {
+                return false;
+            }
+            members.is_empty() || members.iter().any(|m| glob_matches(m, pkg_root))
+        }
+    }
+}
+
 fn discover_cargo_targets(root: &Path, graph: &WorkspaceGraph) -> Vec<CrateTargetInfo> {
+    let scope = load_cargo_workspace_scope(root);
     let mut out = Vec::new();
     for pkg in &graph.packages {
         if pkg.ecosystem != Ecosystem::Cargo {
@@ -285,6 +350,9 @@ fn discover_cargo_targets(root: &Path, graph: &WorkspaceGraph) -> Vec<CrateTarge
         let parsed = fs::read_to_string(&manifest_abs)
             .ok()
             .and_then(|s| parse_toml(&s).ok());
+        if !is_workspace_member(&scope, &pkg.root, parsed.as_ref()) {
+            continue;
+        }
         let crate_dir = if pkg.root == "." {
             String::new()
         } else {
@@ -525,33 +593,160 @@ fn snippet_lines(lines: &[String], start_line: u32, end_line: u32) -> String {
     lines[s..e].join("\n")
 }
 
-fn attr_blocks_match(snippet: &str, prefix: &str, pred: fn(&str) -> bool) -> bool {
-    let clean = strip_comments_preserving_lines(SourceLang::Rust, snippet);
-    let compact: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
-    let mut rest = compact.as_str();
-    while let Some(pos) = rest.find(prefix) {
-        let after = &rest[pos + prefix.len()..];
-        let Some((inside, tail)) = after.split_once(")]") else {
-            break;
-        };
-        if pred(inside) {
+fn line_bracket_counts(clean_line: &str) -> (usize, usize) {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    for tok in lex_source(SourceLang::Rust, clean_line) {
+        if tok.kind == TokKind::OpenBracket {
+            opens += 1;
+        } else if tok.kind == TokKind::CloseBracket {
+            closes += 1;
+        }
+    }
+    (opens, closes)
+}
+
+fn collect_attached_struct_attrs(lines: &[String], struct_line: u32) -> (u32, String) {
+    let struct_idx = (struct_line.max(1) as usize).saturating_sub(1);
+    if struct_idx >= lines.len() {
+        return (struct_line.max(1), String::new());
+    }
+    let prefix_src = lines[..=struct_idx].join("\n");
+    let clean_src = strip_comments_preserving_lines(SourceLang::Rust, &prefix_src);
+    let clean_lines: Vec<&str> = clean_src.split('\n').collect();
+    let mut first_idx = struct_idx;
+    let mut cur = struct_idx;
+    let mut bracket_depth = 0usize;
+    while cur > 0 {
+        cur -= 1;
+        let trimmed = clean_lines.get(cur).copied().unwrap_or("").trim();
+        if bracket_depth > 0 {
+            let (opens, closes) = line_bracket_counts(trimmed);
+            bracket_depth = bracket_depth.saturating_add(closes).saturating_sub(opens);
+            if bracket_depth == 0 {
+                if trimmed.starts_with("#[") {
+                    first_idx = cur;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.ends_with(']') {
+            let (opens, closes) = line_bracket_counts(trimmed);
+            if trimmed.starts_with("#[") && opens == closes {
+                first_idx = cur;
+                continue;
+            }
+            if closes > opens {
+                bracket_depth = closes - opens;
+                continue;
+            }
+        }
+        break;
+    }
+    let attr_start = u32::try_from(first_idx + 1).unwrap_or(1);
+    (attr_start, lines[first_idx..=struct_idx].join("\n"))
+}
+
+fn attr_meta_matches(meta: &[Token<'_>], pred: fn(&[Token<'_>]) -> bool) -> bool {
+    if pred(meta) {
+        return true;
+    }
+    if meta
+        .first()
+        .is_some_and(|t| t.kind == TokKind::Ident && t.text == "cfg_attr")
+        && meta.get(1).is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        let close = skip_balanced(meta, 1, TokKind::OpenParen, TokKind::CloseParen);
+        let args = inner_span(meta, 1, close, TokKind::CloseParen);
+        let mut depth = 0usize;
+        let mut seg_start = 0usize;
+        let mut seen_cond = false;
+        for (idx, tok) in args.iter().enumerate() {
+            match tok.kind {
+                TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => depth += 1,
+                TokKind::CloseParen | TokKind::CloseBracket | TokKind::CloseBrace => {
+                    depth = depth.saturating_sub(1);
+                }
+                TokKind::Comma if depth == 0 => {
+                    if seen_cond && attr_meta_matches(&args[seg_start..idx], pred) {
+                        return true;
+                    }
+                    seen_cond = true;
+                    seg_start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if seen_cond && seg_start < args.len() && attr_meta_matches(&args[seg_start..], pred) {
             return true;
         }
-        rest = tail;
     }
     false
 }
 
+fn outer_attrs_match(snippet: &str, pred: fn(&[Token<'_>]) -> bool) -> bool {
+    let tokens = lex_source(SourceLang::Rust, snippet);
+    let mut i = 0usize;
+    while i + 1 < tokens.len() {
+        if tokens[i].text == "#" && tokens[i + 1].kind == TokKind::OpenBracket {
+            let close = skip_balanced(&tokens, i + 1, TokKind::OpenBracket, TokKind::CloseBracket);
+            let meta = inner_span(&tokens, i + 1, close, TokKind::CloseBracket);
+            if attr_meta_matches(meta, pred) {
+                return true;
+            }
+            i = close;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn meta_is_serde_try_from(meta: &[Token<'_>]) -> bool {
+    if !meta
+        .first()
+        .is_some_and(|t| t.kind == TokKind::Ident && t.text == "serde")
+        || !meta.get(1).is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return false;
+    }
+    let close = skip_balanced(meta, 1, TokKind::OpenParen, TokKind::CloseParen);
+    let args = inner_span(meta, 1, close, TokKind::CloseParen);
+    args.windows(2).any(|w| {
+        w[0].kind == TokKind::Ident
+            && w[0].text == "try_from"
+            && w[1].kind == TokKind::Op
+            && w[1].text == "="
+    })
+}
+
+fn meta_is_derive_deserialize(meta: &[Token<'_>]) -> bool {
+    if !meta
+        .first()
+        .is_some_and(|t| t.kind == TokKind::Ident && t.text == "derive")
+        || !meta.get(1).is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return false;
+    }
+    let close = skip_balanced(meta, 1, TokKind::OpenParen, TokKind::CloseParen);
+    let args = inner_span(meta, 1, close, TokKind::CloseParen);
+    args.split(|t| t.kind == TokKind::Comma).any(|part| {
+        part.last()
+            .is_some_and(|t| t.kind == TokKind::Ident && t.text == "Deserialize")
+    })
+}
+
 fn contains_serde_try_from_attr(snippet: &str) -> bool {
-    attr_blocks_match(snippet, "#[serde(", |inside| inside.contains("try_from="))
+    outer_attrs_match(snippet, meta_is_serde_try_from)
 }
 
 fn contains_derive_deserialize(snippet: &str) -> bool {
-    attr_blocks_match(snippet, "#[derive(", |inside| {
-        inside
-            .split(',')
-            .any(|part| part.rsplit("::").next() == Some("Deserialize"))
-    })
+    outer_attrs_match(snippet, meta_is_derive_deserialize)
 }
 
 fn struct_public_fields(
@@ -650,9 +845,9 @@ fn is_derived_deserialize_impl(
     root: &Path,
     de_span: Option<&JsonValue>,
     struct_file: &str,
-    struct_begin: u32,
+    attr_start_line: u32,
     struct_end: u32,
-    struct_window: &str,
+    attached_attrs: &str,
     lines_cache: &mut BTreeMap<String, Vec<String>>,
 ) -> bool {
     let Some(span) = de_span else {
@@ -666,8 +861,8 @@ fn is_derived_deserialize_impl(
     }
     de_file == struct_file
         && de_begin <= struct_end
-        && de_end >= struct_begin.saturating_sub(12).max(1)
-        && contains_derive_deserialize(struct_window)
+        && de_end >= attr_start_line
+        && contains_derive_deserialize(attached_attrs)
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -772,21 +967,20 @@ pub fn analyze_encapsulation_json(
             });
         }
         let lines = read_source_lines(root, &rel_file, &mut lines_cache);
-        let win_start = line_no.saturating_sub(12).max(1);
-        let window = snippet_lines(lines, win_start, end_line);
+        let (attr_start_line, attached_attrs) = collect_attached_struct_attrs(lines, line_no);
         for de_impl in de_impls {
             if !is_derived_deserialize_impl(
                 root,
                 de_impl.get("span"),
                 &rel_file,
-                line_no,
+                attr_start_line,
                 end_line,
-                &window,
+                &attached_attrs,
                 &mut lines_cache,
             ) {
                 continue;
             }
-            if contains_serde_try_from_attr(&window) {
+            if contains_serde_try_from_attr(&attached_attrs) {
                 continue;
             }
             violations.push(RustdocViolation {
@@ -1224,7 +1418,7 @@ fn collect_rust_call_graph_from_src(
             if j < tokens.len() && tokens[j].kind == TokKind::OpenBrace {
                 let close = skip_balanced(&tokens, j, TokKind::OpenBrace, TokKind::CloseBrace);
                 let mut body_refs = BTreeSet::new();
-                for tok in &tokens[j + 1..close.saturating_sub(1)] {
+                for tok in inner_span(&tokens, j, close, TokKind::CloseBrace) {
                     if tok.kind == TokKind::Ident && tok.text != fn_name {
                         body_refs.insert(tok.text.to_owned());
                     }
@@ -1507,10 +1701,11 @@ mod tests {
 
     use super::{
         CrateTargetInfo, ReachabilityOptions, RustEncapsulationOptions, analyze_encapsulation_json,
-        attr_blocks_match, evaluate_reachability, evaluate_rust_encapsulation,
-        extract_pub_fns_from_rustdoc_json, id_to_key, is_derived_deserialize_impl,
-        is_entry_or_facade_file, read_cached_violations, resolve_jobs, resolve_target_dir,
-        rustdoc_cache_dir, write_cached_violations,
+        collect_attached_struct_attrs, collect_rust_call_graph_from_src,
+        contains_derive_deserialize, contains_serde_try_from_attr, discover_cargo_targets,
+        evaluate_reachability, evaluate_rust_encapsulation, extract_pub_fns_from_rustdoc_json,
+        id_to_key, is_derived_deserialize_impl, is_entry_or_facade_file, read_cached_violations,
+        resolve_jobs, resolve_target_dir, rustdoc_cache_dir, write_cached_violations,
     };
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1645,8 +1840,37 @@ mod tests {
             "validated_string_newtype!(Code);",
             &mut std::collections::BTreeMap::new()
         ));
-        assert!(!attr_blocks_match("#[serde(unclosed", "#[serde(", |_| true));
-        assert!(!attr_blocks_match("#[derive(Debug)]", "#[derive(", |s| s == "Deserialize"));
+        assert!(!contains_serde_try_from_attr("#[serde(unclosed"));
+        assert!(!contains_derive_deserialize("#[derive(Debug)]"));
+        assert!(!contains_derive_deserialize(
+            "#[cfg_attr(feature = \"serde\")]"
+        ));
+        assert!(contains_derive_deserialize(
+            "#[cfg_attr(all(feature = \"serde\", not(test)), derive(Debug), derive(serde::Deserialize))]"
+        ));
+        assert!(contains_derive_deserialize(
+            "#[cfg_attr(feature = \"serde\", derive(Deserialize), serde(rename_all = \"camelCase\"))]"
+        ));
+        assert!(contains_serde_try_from_attr(
+            "#[cfg_attr(feature = \"serde\", serde(try_from = \"Raw\"))]"
+        ));
+        assert_eq!(collect_attached_struct_attrs(&[], 5), (5, String::new()));
+        let non_attr_lines: Vec<String> = ["foo![", "    1", "]", "pub struct AfterMacro;"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(
+            collect_attached_struct_attrs(&non_attr_lines, 4),
+            (4, String::from("pub struct AfterMacro;"))
+        );
+        let inner_attr_lines: Vec<String> = ["#![allow(dead_code)]", "pub struct AfterInner;"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(
+            collect_attached_struct_attrs(&inner_attr_lines, 2),
+            (2, String::from("pub struct AfterInner;"))
+        );
         assert_eq!(
             id_to_key(&JsonValue::Str(String::from("k"))),
             Some(String::from("k"))
@@ -2025,5 +2249,136 @@ mod tests {
         };
         assert!(super::collect_reach_from_doc_dir(&reach_ctx, &missing_misses).is_err());
         let _ = fs::remove_dir_all(&solo);
+    }
+
+    #[test]
+    fn regression_reachability_unclosed_brace_eof_does_not_panic() {
+        let mut root_refs = BTreeSet::new();
+        let mut fn_callees = std::collections::BTreeMap::new();
+        collect_rust_call_graph_from_src("fn foo() {", true, &mut root_refs, &mut fn_callees);
+        assert!(root_refs.contains("foo"));
+        collect_rust_call_graph_from_src(
+            "fn bar() { baz()",
+            false,
+            &mut root_refs,
+            &mut fn_callees,
+        );
+        assert!(fn_callees.get("bar").is_some_and(|s| s.contains("baz")));
+    }
+
+    #[test]
+    fn regression_encapsulation_attached_attrs_cfg_attr_and_multiline_derive() {
+        let dir = temp_dir("encap-regress");
+        let mut src = String::new();
+        src.push_str("#[derive(Deserialize)]\n");
+        src.push_str("#[serde(try_from = \"Raw\")]\n");
+        src.push_str("pub struct GoodStruct(i64);\n\n");
+        src.push_str("#[derive(Deserialize)]\n");
+        src.push_str("pub struct BadAfterGood(i64);\n\n");
+        src.push_str("#[cfg_attr(feature = \"serde\", derive(serde::Deserialize))]\n");
+        src.push_str("pub struct CfgAttrBad(i64);\n\n");
+        src.push_str("#[derive(\n");
+        src.push_str("    Debug,\n");
+        src.push_str("    Deserialize,\n");
+        src.push_str(")]\n");
+        src.push_str("/* block\n   comment */\n");
+        for n in 1..=15 {
+            let _ = std::fmt::Write::write_fmt(&mut src, format_args!("/// doc line {n}\n"));
+        }
+        src.push_str("pub struct LongDocBad(i64);\n");
+        write_rel(&dir, "src/lib.rs", &src);
+
+        let doc_json = r#"{
+  "root": 0,
+  "index": {
+    "0": {"id": 0, "crate_id": 0, "name": "demo", "visibility": "public", "span": {"filename": "src/lib.rs", "begin": [1, 1], "end": [1, 1]}, "inner": {"module": {"is_crate": true, "items": []}}},
+    "1": {"id": 1, "crate_id": 0, "name": "GoodStruct", "visibility": "public", "span": {"filename": "src/lib.rs", "begin": [3, 1], "end": [3, 28]}, "inner": {"struct": {"kind": {"tuple": [10]}, "impls": [11, 12]}}},
+    "2": {"id": 2, "crate_id": 0, "name": "BadAfterGood", "visibility": "public", "span": {"filename": "src/lib.rs", "begin": [6, 1], "end": [6, 30]}, "inner": {"struct": {"kind": {"tuple": [10]}, "impls": [11, 13]}}},
+    "3": {"id": 3, "crate_id": 0, "name": "CfgAttrBad", "visibility": "public", "span": {"filename": "src/lib.rs", "begin": [9, 1], "end": [9, 28]}, "inner": {"struct": {"kind": {"tuple": [10]}, "impls": [11, 14]}}},
+    "4": {"id": 4, "crate_id": 0, "name": "LongDocBad", "visibility": "public", "span": {"filename": "src/lib.rs", "begin": [32, 1], "end": [32, 28]}, "inner": {"struct": {"kind": {"tuple": [10]}, "impls": [11, 15]}}},
+    "10": {"id": 10, "crate_id": 0, "visibility": "default", "inner": {"struct_field": {}}},
+    "11": {"id": 11, "crate_id": 0, "inner": {"impl": {"trait": null, "items": [20]}}},
+    "20": {"id": 20, "crate_id": 0, "name": "try_new", "visibility": "public", "inner": {"function": {}}},
+    "12": {"id": 12, "crate_id": 0, "span": {"filename": "src/lib.rs", "begin": [1, 10], "end": [1, 21]}, "inner": {"impl": {"trait": {"path": "serde::Deserialize"}, "blanket_impl": null, "items": []}}},
+    "13": {"id": 13, "crate_id": 0, "span": {"filename": "src/lib.rs", "begin": [5, 10], "end": [5, 21]}, "inner": {"impl": {"trait": {"path": "serde::Deserialize"}, "blanket_impl": null, "items": []}}},
+    "14": {"id": 14, "crate_id": 0, "span": {"filename": "src/lib.rs", "begin": [8, 34], "end": [8, 52]}, "inner": {"impl": {"trait": {"path": "serde::Deserialize"}, "blanket_impl": null, "items": []}}},
+    "15": {"id": 15, "crate_id": 0, "span": {"filename": "src/lib.rs", "begin": [13, 5], "end": [13, 16]}, "inner": {"impl": {"trait": {"path": "serde::Deserialize"}, "blanket_impl": null, "items": []}}}
+  }
+}"#;
+        let viols = analyze_encapsulation_json(&dir, "demo", "", doc_json, &BTreeSet::new(), false)
+            .unwrap_or_default();
+        let flagged: Vec<&str> = viols.iter().map(|v| v.symbol.as_str()).collect();
+        assert_eq!(flagged, vec!["BadAfterGood", "CfgAttrBad", "LongDocBad"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_discover_cargo_targets_filters_nested_standalone_workspaces() {
+        let dir = temp_dir("nested-ws");
+        write_rel(
+            &dir,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/excluded\"]\n",
+        );
+        write_rel(
+            &dir,
+            "crates/dom/Cargo.toml",
+            "[package]\nname = \"dom\"\nversion = \"0.1.0\"\n",
+        );
+        write_rel(&dir, "crates/dom/src/lib.rs", "pub fn ok() {}\n");
+        write_rel(
+            &dir,
+            "crates/excluded/Cargo.toml",
+            "[package]\nname = \"excluded\"\nversion = \"0.1.0\"\n",
+        );
+        write_rel(&dir, "crates/excluded/src/lib.rs", "pub fn nope() {}\n");
+        write_rel(
+            &dir,
+            "wasm/calc/Cargo.toml",
+            "[workspace]\n[package]\nname = \"calc-wasm\"\nversion = \"0.1.0\"\n",
+        );
+        write_rel(&dir, "wasm/calc/src/lib.rs", "pub fn wasm_fn() {}\n");
+        write_rel(
+            &dir,
+            "extra/standalone/Cargo.toml",
+            "[package]\nname = \"extra-standalone\"\nversion = \"0.1.0\"\n",
+        );
+        write_rel(&dir, "extra/standalone/src/lib.rs", "pub fn extra() {}\n");
+
+        let files = crate::workspace::list_workspace_files(&dir);
+        let graph = crate::workspace::WorkspaceGraph::discover_from_files(&dir, &files);
+        let targets = discover_cargo_targets(&dir, &graph);
+        let names: Vec<&str> = targets.iter().map(|t| t.package.as_str()).collect();
+        assert_eq!(names, vec!["dom"]);
+
+        write_rel(
+            &dir,
+            "Cargo.toml",
+            "[workspace]\nexclude = [\"crates/excluded\"]\n",
+        );
+        let targets_no_members = discover_cargo_targets(&dir, &graph);
+        let names_no_members: Vec<&str> = targets_no_members
+            .iter()
+            .map(|t| t.package.as_str())
+            .collect();
+        assert_eq!(names_no_members, vec!["dom", "extra-standalone"]);
+
+        write_rel(
+            &dir,
+            "Cargo.toml",
+            "[package]\nname = \"root-only\"\nversion = \"0.1.0\"\n",
+        );
+        write_rel(&dir, "src/lib.rs", "pub fn root_fn() {}\n");
+        let files_root = crate::workspace::list_workspace_files(&dir);
+        let graph_root = crate::workspace::WorkspaceGraph::discover_from_files(&dir, &files_root);
+        let targets_root = discover_cargo_targets(&dir, &graph_root);
+        let names_root: Vec<&str> = targets_root.iter().map(|t| t.package.as_str()).collect();
+        assert_eq!(names_root, vec!["root-only"]);
+
+        let _ = fs::remove_file(dir.join("Cargo.toml"));
+        let targets_unrestricted = discover_cargo_targets(&dir, &graph);
+        assert_eq!(targets_unrestricted.len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

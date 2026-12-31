@@ -1687,7 +1687,7 @@ fn run_metrics_cmd(
 ) -> ExitCode {
     let mut cur = ArgCursor::new(args, "metrics");
     let (mut root_arg, mut include_tests, mut report_only, mut json) = (None, false, false, false);
-    let mut paths = Vec::new();
+    let mut raw_paths = Vec::new();
     let mut cli = MetricsCeilingsOverride::default();
     while let Some(arg) = cur.next() {
         let res: Result<(), String> = match arg {
@@ -1736,7 +1736,7 @@ fn run_metrics_cmd(
             }
             other if other.starts_with('-') => Err(cur.unexpected(other)),
             pos => {
-                paths.push(resolve_path(cwd, pos));
+                raw_paths.push(pos);
                 Ok(())
             }
         };
@@ -1744,6 +1744,11 @@ fn run_metrics_cmd(
             return usage_err(stderr, &msg);
         }
     }
+    let base_dir = resolve_root(cwd, root_arg);
+    let paths: Vec<PathBuf> = raw_paths
+        .into_iter()
+        .map(|p| resolve_path(&base_dir, p))
+        .collect();
     let root = infer_metrics_root(cwd, root_arg, &paths);
     let rep = evaluate_code_metrics(
         &root,
@@ -3989,6 +3994,15 @@ mod tests {
             ExitCode::Ok
         );
         let outside = temp_dir("r4-outside");
+        let (rel_code, rel_out, _) = invoke(
+            &outside,
+            &[
+                "quality", "metrics", "--root", &root_s, "--json", "src/a.rs",
+            ],
+            "",
+        );
+        assert_eq!(rel_code, ExitCode::Ok);
+        assert!(rel_out.contains("\"scanned_files\":1"));
         assert_eq!(invoke(&cwd, &["quality", "metrics"], "").0, ExitCode::Ok);
         assert_eq!(
             invoke(&outside, &["quality", "metrics", &root_s], "").0,
