@@ -301,7 +301,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn emits_safety_unbound_adopted_subagent_cache_and_ignored_modes() {
         let base = temp_dir("modes");
         assert_eq!(session_message(&base, None), None);

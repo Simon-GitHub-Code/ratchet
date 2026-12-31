@@ -692,7 +692,6 @@ fn accepts_tool_input(name: &str, val: &JsonValue) -> bool {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_pre_tool(
     payload: &JsonValue,
     fallback_cwd: &Path,
@@ -908,7 +907,6 @@ fn render_stop(reason: Option<String>, format: RuntimeFormat) -> String {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_hook(
     event: HookEvent,
     stdin_text: &str,
@@ -1158,7 +1156,6 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn end_to_end_hook_dispatch_across_events_and_formats() {
         let (base, repo) = adopted_repo("e2e");
         let cwd_str = repo.to_string_lossy();
@@ -1845,7 +1842,6 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn manage_task_notebook_keys_codex_patch_and_hashline_ticket_guards() {
         let (base, repo) = adopted_repo("r1-bypasses");
         let cwd_str = repo.to_string_lossy();
@@ -2046,7 +2042,6 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn blocks_file_uri_writes_and_multiedit_per_chunk_paths() {
         let base = temp_dir("lib-fix-fwd-1");
         let repo = base.join("repo");

@@ -183,7 +183,7 @@ fn tier_rank(tier: &str) -> u8 {
 }
 
 #[must_use]
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(clippy::cast_precision_loss)]
 pub fn run_gates(
     config: &RatchetConfig,
     root: &Path,
@@ -476,7 +476,7 @@ fn run_phase_units(
 }
 
 #[must_use]
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(clippy::cast_precision_loss)]
 pub fn run_parallel_recipes(root: &Path, opts: &ParallelRecipeOptions) -> ParallelRecipeOutcome {
     let wall_start = Instant::now();
     let cpu_before = read_children_cpu_seconds();
@@ -2925,11 +2925,7 @@ fn execute_single_bite(
 
 type IndexedBites<'a> = Vec<(usize, &'a BiteSpec, bool, bool)>;
 
-#[allow(
-    clippy::missing_errors_doc,
-    clippy::too_many_lines,
-    clippy::cast_precision_loss
-)]
+#[allow(clippy::missing_errors_doc, clippy::cast_precision_loss)]
 pub fn run_bites_with_options(
     config: &RatchetConfig,
     root: &Path,
@@ -3567,7 +3563,6 @@ pub fn evaluate_merge_ready(
     )
 }
 
-#[allow(clippy::too_many_lines)]
 fn check_review_attestation(
     config: &RatchetConfig,
     root: &Path,
@@ -4460,7 +4455,6 @@ fn mr_test_tamper_reasons(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn evaluate_merge_ready_real_git(
     config: &RatchetConfig,
     root: &Path,
@@ -6349,7 +6343,6 @@ write = { path = "src/x.txt", content = "x" }
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn run_bites_reports_fault_setup_and_diagnostic_errors() {
         let dir = temp_dir("bites-err");
         let _ = fs::create_dir_all(dir.join("src"));
@@ -6692,7 +6685,6 @@ write = { path = "src/crash.txt", content = "c" }
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn merge_ready_verifies_out_of_band_review_attestation_and_fails_closed() {
         use super::{MergeReadyOptions, evaluate_merge_ready_with_options};
         use crate::attest::{
@@ -7240,7 +7232,6 @@ write = { path = "src/crash.txt", content = "c" }
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn parallel_recipes_respects_first_serial_alone_wide_fail_fast_and_report() {
         let dir = temp_dir("parallel-recipes");
         let report_path = PathBuf::from(".ratchet/timing.jsonl");
@@ -7565,7 +7556,6 @@ write = { path = "src/crash.txt", content = "c" }
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn doctor_options_checks_pin_cache_repairs_pointer_and_prunes_safely() {
         assert_eq!(
             super::resolve_cache_dir(Some("/custom/bin"), Some("/home/u"), "bin"),
@@ -7866,7 +7856,6 @@ write = { path = "src/crash.txt", content = "c" }
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn bites_forward_args_export_env_skip_sockets_link_deps_and_preserve_git_diff() {
         let dir = temp_dir("bite-prod-fixes");
         let _ = fs::create_dir_all(dir.join("src"));
@@ -8024,7 +8013,6 @@ write = { path = "src/crash.txt", content = "c" }
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn bite_changed_filters_by_meta_gate_paths_reads_targets_args_and_branch_base() {
         let dir = temp_dir("bite-changed-filter");
         let _ = fs::create_dir_all(dir.join("quality"));
@@ -8177,7 +8165,6 @@ command = "true"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn bite_remove_globs_stage_commit_git_history_and_node_modules_isolation() {
         let dir = temp_dir("bite-v106-sandbox");
         let _ = fs::create_dir_all(dir.join("src"));
@@ -8336,7 +8323,6 @@ command = "true"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn bite_changed_excludes_tier2_and_runs_parallel_with_sequential_alone() {
         let dir = temp_dir("bite-v106-parallel");
         let marker_dir = temp_dir("bite-v106-markers");
@@ -8490,7 +8476,6 @@ paths = ["src/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn bite_sandbox_isolates_node_modules_venv_and_preserves_remove_root() {
         let dir = temp_dir("bite-v107-isolation");
         let _ = fs::create_dir_all(dir.join("quality"));
@@ -8764,7 +8749,6 @@ paths = ["src/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn merge_ready_real_git_enforces_verdict_guards_doors_stakes_size_disputes_and_tamper() {
         let dir = temp_dir("mr-real-git");
         let git_run = |args: &[&str]| {
@@ -9299,7 +9283,6 @@ paths = ["src/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn bite_isolates_cargo_target_dir_and_scrubs_mutated_artifacts() {
         let dir = temp_dir("bite-cargo-iso");
         let sb = dir.join("sb");
@@ -9818,7 +9801,6 @@ paths = ["src/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn persistent_bite_slots_and_manifest_diff_selection_work() {
         let dir = temp_dir("r3-slot-and-diff");
         let _ = fs::create_dir_all(dir.join("src"));
@@ -10011,7 +9993,6 @@ paths = ["src/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn stacked_non_default_base_blocks_auto_merge_ready() {
         let dir = temp_dir("r3-stacked-base");
         let _ = fs::create_dir_all(&dir);

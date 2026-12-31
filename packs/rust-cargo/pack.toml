@@ -1,12 +1,13 @@
 [pack]
 id = "rust-cargo"
-version = "1.0.0"
+version = "1.1.0"
 schema_version = 1
-description = "First-party Rust and Cargo signed stack pack with Tier 0-2 and high-assurance gates"
+description = "First-party Rust and Cargo signed stack pack with Tier 0-2, shared clippy, code metrics, and verification gates"
 detect_files = ["Cargo.toml"]
 detect_lockfiles = ["Cargo.lock"]
 cache_keys = ["Cargo.lock", "rust-toolchain.toml"]
 junit_flags = ["--profile", "ci", "--no-fail-fast"]
+assets = ["assets/cargo-config.toml"]
 
 [[gate]]
 name = "format"
@@ -21,7 +22,7 @@ tool = "rustfmt"
 name = "lint"
 question = "Does the code break any rule a linter can state?"
 tier = "0"
-command = "cargo clippy --workspace --all-targets -- -D warnings"
+command = "ratchet ci report clippy --reader lint --reuse-tree --input '**/*.rs' --input 'Cargo.toml' --input 'Cargo.lock' --produce 'cargo clippy --workspace --all-targets -- -D warnings'"
 timeout_seconds = 90
 paths = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
 tool = "clippy"
@@ -30,10 +31,28 @@ tool = "clippy"
 name = "types"
 question = "Is every type as strict as the language allows?"
 tier = "0"
-command = "cargo check --workspace --all-targets"
+command = "ratchet ci report clippy --reader types --reuse-tree --input '**/*.rs' --input 'Cargo.toml' --input 'Cargo.lock' --produce 'cargo clippy --workspace --all-targets -- -D warnings'"
 timeout_seconds = 90
 paths = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
-tool = "rustc"
+tool = "clippy"
+
+[[gate]]
+name = "metrics"
+question = "Are Cyclomatic, Cognitive, Halstead, LCOM4, and fan-out ceilings respected?"
+tier = "0"
+command = "ratchet quality metrics"
+timeout_seconds = 30
+paths = ["**/*.rs", "quality/thresholds.toml"]
+tool = "ratchet"
+
+[[gate]]
+name = "anti-tautology"
+question = "Do tests make non-vacuous assertions instead of silent skips or self-comparisons?"
+tier = "0"
+command = "ratchet quality anti-tautology check tests"
+timeout_seconds = 30
+paths = ["**/*.rs"]
+tool = "ratchet"
 
 [[gate]]
 name = "dependencies"
@@ -67,7 +86,7 @@ tool = "cargo-nextest"
 name = "coverage"
 question = "How much did the tests reach, and did the reach fall?"
 tier = "1"
-command = "cargo llvm-cov --workspace --fail-under-lines 100 --show-missing-lines"
+command = "cargo llvm-cov clean --profraw-only && cargo llvm-cov --workspace --fail-under-lines 100 --show-missing-lines"
 timeout_seconds = 300
 paths = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
 tool = "cargo-llvm-cov"
@@ -76,10 +95,10 @@ tool = "cargo-llvm-cov"
 name = "audit"
 question = "Does anything shipped carry a known advisory?"
 tier = "1"
-command = "cargo audit --deny warnings"
+command = "cargo deny check advisories"
 timeout_seconds = 60
-paths = ["Cargo.lock"]
-tool = "cargo-audit"
+paths = ["Cargo.lock", "deny.toml"]
+tool = "cargo-deny"
 
 [[gate]]
 name = "persistence"
@@ -121,7 +140,7 @@ tool = "cargo-mutants"
 name = "supply-chain"
 question = "Are supply-chain advisories, sources, and checksums verified?"
 tier = "2"
-command = "cargo deny check advisories bans licenses sources && cargo audit --deny warnings"
+command = "cargo deny check advisories bans licenses sources"
 timeout_seconds = 120
 paths = ["Cargo.toml", "Cargo.lock", "deny.toml"]
 tool = "cargo-deny"
@@ -130,25 +149,106 @@ tool = "cargo-deny"
 name = "formal"
 question = "Do critical state machines and invariants hold under bounded model checking?"
 tier = "2"
-command = "cargo kani --workspace"
+command = "ratchet formal check"
 timeout_seconds = 900
-paths = ["**/*.rs"]
-tool = "kani"
+paths = ["**/*.rs", "formal/**"]
+tool = "ratchet"
+
+[[gate]]
+name = "crate-disjoint"
+question = "Do safety-monitor crates share zero dependencies with monitored crates?"
+tier = "off-ci"
+command = "ratchet quality crate-disjoint"
+timeout_seconds = 30
+paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml"]
+tool = "ratchet"
+
+[[gate]]
+name = "rust-purity"
+question = "Do pure domain/kernel crates compile cleanly for wasm32-unknown-unknown?"
+tier = "off-ci"
+command = "ratchet quality rust-purity"
+timeout_seconds = 120
+paths = ["crates/**/*.rs", "Cargo.toml", "Cargo.lock"]
+tool = "ratchet"
+
+[[gate]]
+name = "kernel-anchors"
+question = "Does every declared kernel anchor exist across Kernel, Reference, and Test?"
+tier = "off-ci"
+command = "ratchet quality kernel-anchors"
+timeout_seconds = 30
+paths = ["quality/kernel-anchors.toml", "crates/**/*.rs", "specs/**", "tests/**"]
+tool = "ratchet"
+
+[[gate]]
+name = "clean-room-oracle"
+question = "Are stdlib-only reference oracles guard-protected and passing?"
+tier = "off-ci"
+command = "ratchet quality clean-room-oracle"
+timeout_seconds = 60
+paths = ["quality/oracles.toml", "specs/**", "guards/manifest.toml"]
+tool = "ratchet"
+
+[[gate]]
+name = "query-amplification"
+question = "Does Q(10N) SQL query count stay within constant bounds of Q(N)?"
+tier = "off-ci"
+command = "ratchet quality query-amplification"
+timeout_seconds = 180
+paths = ["crates/**/*.rs", "migrations/**"]
+tool = "ratchet"
+
+[[gate]]
+name = "reachability"
+question = "Does every pub fn in domain crates reach a non-test entrypoint or public facade?"
+tier = "off-ci"
+command = "ratchet quality reachability"
+timeout_seconds = 120
+paths = ["crates/**/*.rs", "Cargo.toml"]
+tool = "ratchet"
+
+[[gate]]
+name = "rust-encapsulation"
+question = "Do validated try_new/parse types forbid pub fields and unchecked Deserialize?"
+tier = "off-ci"
+command = "ratchet quality rust-encapsulation"
+timeout_seconds = 120
+paths = ["crates/**/*.rs", "Cargo.toml"]
+tool = "ratchet"
+
+[[gate]]
+name = "hazards"
+question = "Does every STPA UCA-* row link to a live AST symbol, boundary test, and concrete bite?"
+tier = "off-ci"
+command = "ratchet quality hazards"
+timeout_seconds = 30
+paths = ["docs/safety/stpa.md", "quality/bites*.toml", "crates/**/*.rs"]
+tool = "ratchet"
+
+[[gate]]
+name = "eval-falsify"
+question = "Do eval suites enforce noop == 0.0, oracle == 1.0, SHA-256 parity, and benchmark liveness?"
+tier = "off-ci"
+command = "ratchet quality eval-falsify"
+timeout_seconds = 300
+paths = ["evals/**", "scripts/**"]
+tool = "ratchet"
 
 [[trigger]]
 application_type = "service"
 globs = ["src/**/*.rs", "crates/**/*.rs", "migrations/**/*.sql"]
-gates = ["format", "lint", "types", "test", "coverage", "persistence", "wire-compat", "ssrf-envelope"]
+gates = ["format", "lint", "types", "metrics", "anti-tautology", "test", "coverage", "persistence", "wire-compat", "ssrf-envelope"]
 
 [[trigger]]
 application_type = "cli"
 globs = ["src/**/*.rs", "crates/**/*.rs", "Cargo.toml"]
-gates = ["format", "lint", "types", "test", "coverage", "wire-compat"]
+gates = ["format", "lint", "types", "metrics", "anti-tautology", "test", "coverage", "wire-compat"]
 
 [[trigger]]
 application_type = "library"
 globs = ["src/**/*.rs", "crates/**/*.rs", "Cargo.toml"]
-gates = ["format", "lint", "types", "test", "coverage", "wire-compat", "mutation", "formal"]
+gates = ["format", "lint", "types", "metrics", "anti-tautology", "test", "coverage", "wire-compat", "mutation", "formal"]
 
 [[bite]]
 gate = "format"
@@ -175,10 +275,26 @@ fault_kind = "append_line"
 target_glob = "src/**/*.rs"
 
 [[bite]]
+gate = "metrics"
+name = "metrics-bite"
+proof = "excess-complexity"
+expect = "exceeds ceiling"
+fault_kind = "append_line"
+target_glob = "src/**/*.rs"
+
+[[bite]]
+gate = "anti-tautology"
+name = "anti-tautology-bite"
+proof = "vacuous-test"
+expect = "anti-tautology"
+fault_kind = "append_line"
+target_glob = "tests/**/*.rs"
+
+[[bite]]
 gate = "test"
 name = "test-bite"
 proof = "invert-assertion"
-expect = "FAIL"
+expect = "test result: FAILED"
 fault_kind = "replace_first"
 target_glob = "src/**/*.rs"
 
@@ -194,7 +310,7 @@ target_glob = "src/**/*.rs"
 gate = "persistence"
 name = "persistence-bite"
 proof = "schema-integrity"
-expect = "FAILED"
+expect = "persistence_roundtrip"
 fault_kind = "replace_first"
 target_glob = "migrations/**/*.sql"
 
@@ -202,7 +318,7 @@ target_glob = "migrations/**/*.sql"
 gate = "wire-compat"
 name = "wire-compat-bite"
 proof = "breaking-wire-field"
-expect = "FAILED"
+expect = "wire_compat"
 fault_kind = "replace_first"
 target_glob = "schemas/**"
 
@@ -210,11 +326,13 @@ target_glob = "schemas/**"
 gate = "ssrf-envelope"
 name = "ssrf-envelope-bite"
 proof = "loopback-ssrf-allowed"
-expect = "FAILED"
+expect = "error_envelope_and_ssrf"
 fault_kind = "replace_first"
 target_glob = "src/**/*.rs"
 
 [helpers]
-formal = "cargo kani --workspace"
+formal = "ratchet formal check"
 browser = "none"
-anti_tautology = "cargo clippy --workspace --all-targets -- -D clippy::assertions_on_constants"
+anti_tautology = "ratchet quality anti-tautology"
+metrics = "ratchet quality metrics"
+cargo_profile = "assets/cargo-config.toml"

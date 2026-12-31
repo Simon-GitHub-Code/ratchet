@@ -486,7 +486,7 @@ fn has_ext(path: &str, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-#[allow(clippy::missing_errors_doc, clippy::too_many_lines)]
+#[allow(clippy::missing_errors_doc)]
 pub fn run_adr_renumber(
     root: &Path,
     source: u32,
@@ -795,7 +795,7 @@ fn drift_declined_scores(root: &Path) -> BTreeMap<String, usize> {
 }
 
 #[must_use]
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(clippy::cast_precision_loss)]
 pub fn measure_drift(root: &Path, window: usize) -> DriftReport {
     let max_n = format!("-n{}", window.saturating_mul(4).max(1));
     let raw_log = git_run(
@@ -1416,7 +1416,6 @@ fn prune_empty_parents(root: &Path, path: &Path) {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn documents_expire(root: &Path) -> (bool, Vec<String>) {
     let tracked: Vec<String> = git_run(root, &["ls-files", "-z"])
         .unwrap_or_default()
@@ -2016,7 +2015,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn records_edge_branches_covered() {
         let dir = temp_dir("rec_edges");
         // Quote helpers: heading without space, list without space, numbered item, short para, dir/non-utf8

@@ -129,7 +129,6 @@ fn run_keygen(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Write) -> 
     ExitCode::Ok
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_review_sign(
     args: &[&str],
     cwd: &Path,
@@ -389,7 +388,6 @@ fn run_review_sign(
     ExitCode::Ok
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_generate(
     args: &[&str],
     cwd: &Path,
@@ -630,7 +628,6 @@ fn run_generate(
     ExitCode::Ok
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_verify(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
     let mut artifact: Option<PathBuf> = None;
     let mut bundle_path: Option<PathBuf> = None;

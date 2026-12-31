@@ -5,7 +5,7 @@ export UV_LINK_MODE := "copy"
 default:
     @just --list --unsorted
 
-tier0_gates := "lint types leaks validate parse-workflow parse-adapters"
+tier0_gates := "lint types leaks metrics validate parse-workflow parse-adapters"
 tier1_gates := "test conformance-self-test lowered-smoke bite"
 
 test_shards := "4"
@@ -44,6 +44,9 @@ types:
 
 leaks:
     python3 evals/first-hour/first_hour/leaks.py --root .
+
+metrics: ratchet-bin
+    "{{ratchet_bin}}" quality metrics --root .
 
 validate:
     claude plugin validate .

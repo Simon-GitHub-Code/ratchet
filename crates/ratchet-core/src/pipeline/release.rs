@@ -676,7 +676,6 @@ pub fn run_publish_check(
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 fn run_publish_check_with_gh(
     start_path: &Path,
     root: &Path,
@@ -1029,7 +1028,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn release_and_publish_edge_branches_covered() {
         let dir = temp_dir("edges");
         // Missing manifest / changelog / non-dotted version / bump_commit None / git_with_index failure
@@ -1312,7 +1310,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn publish_check_ticket_quotes_and_forge_helpers() {
         let dir = temp_dir("pub-parity");
         let repo = dir.join("repo");

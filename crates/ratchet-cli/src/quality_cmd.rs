@@ -4,6 +4,20 @@ use std::path::{Path, PathBuf};
 
 use ratchet_core::ExitCode;
 use ratchet_core::json::JsonValue;
+use ratchet_core::quality_ops::amplification_eval::{
+    EvalFalsifyOptions, QueryAmplificationOptions, evaluate_eval_falsify,
+    evaluate_query_amplification,
+};
+use ratchet_core::quality_ops::boundary_checks::{
+    CleanRoomOracleOptions, CrateDisjointOptions, KernelAnchorsOptions, RustPurityOptions,
+    evaluate_clean_room_oracle, evaluate_crate_disjoint, evaluate_kernel_anchors,
+    evaluate_rust_purity,
+};
+use ratchet_core::quality_ops::hazards::{HazardsOptions, evaluate_hazards};
+use ratchet_core::quality_ops::rustdoc_checks::{
+    ReachabilityOptions, RustEncapsulationOptions, evaluate_reachability,
+    evaluate_rust_encapsulation,
+};
 use ratchet_core::quality_ops::{
     ChangedTestsOptions, CoverageOptions, DEFAULT_MAX_SIMILARITY, DEFAULT_SHINGLE_SIZE,
     DiffClonesOptions, DiffCoverageOptions, HoldoutLockOptions, HotspotOptions, JunitSliceOptions,
@@ -730,7 +744,6 @@ fn emit_high_assurance(
     emit_result(ok, &text, &json_s, json, true, stdout, stderr)
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_high_assurance_cmd(
     args: &[&str],
     cwd: &Path,
@@ -956,7 +969,6 @@ fn run_high_assurance_cmd(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_anti_tautology_cmd(
     args: &[&str],
     cwd: &Path,
@@ -1158,7 +1170,6 @@ fn run_test_tamper_cmd(
     )
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_holdout_cmd(
     args: &[&str],
     cwd: &Path,
@@ -1436,7 +1447,6 @@ fn resolve_until_stopped_arg(
     }))
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_load_smoke_cmd(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
     let mut cur = ArgCursor::new(args, "load-smoke");
     let (
@@ -1980,6 +1990,464 @@ fn run_mutate_hunks_cmd(
     )
 }
 
+fn split_cmd_string(raw: &str) -> Result<Vec<String>, String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_ascii_whitespace() => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            Some(_) | None => cur.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err(String::from("unclosed quote in command string"));
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    if parts.is_empty() {
+        return Err(String::from("command string must not be empty"));
+    }
+    Ok(parts)
+}
+
+fn run_reachability_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "reachability");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = ReachabilityOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--crate" => cur.val("--crate").map(|v| opts.crates.push(v.to_owned())),
+            "--entry-crate" => cur
+                .val("--entry-crate")
+                .map(|v| opts.entry_crates.push(v.to_owned())),
+            "--facade" => cur.val("--facade").map(|v| opts.facades.push(v.to_owned())),
+            "--allow" => cur.val("--allow").map(|v| opts.allow.push(v.to_owned())),
+            "--rustdoc-json" => cur
+                .val("--rustdoc-json")
+                .map(|v| opts.rustdoc_json_files.push(PathBuf::from(v))),
+            "--jobs" => cur.parse_pos_usize("--jobs").map(|j| opts.jobs = Some(j)),
+            "--no-cache" => {
+                opts.no_cache = true;
+                Ok(())
+            }
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_reachability(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_rust_encapsulation_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "rust-encapsulation");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = RustEncapsulationOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--crate" => cur.val("--crate").map(|v| opts.crates.push(v.to_owned())),
+            "--validated-struct" => cur
+                .val("--validated-struct")
+                .map(|v| opts.validated_structs.push(v.to_owned())),
+            "--check-facades" => {
+                opts.check_facades = true;
+                Ok(())
+            }
+            "--rustdoc-json" => cur
+                .val("--rustdoc-json")
+                .map(|v| opts.rustdoc_json_files.push(PathBuf::from(v))),
+            "--jobs" => cur.parse_pos_usize("--jobs").map(|j| opts.jobs = Some(j)),
+            "--no-cache" => {
+                opts.no_cache = true;
+                Ok(())
+            }
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_rust_encapsulation(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_hazards_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "hazards");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = HazardsOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--file" => cur.val("--file").map(|v| opts.stpa_file = PathBuf::from(v)),
+            "--min-expect-len" => cur
+                .parse_pos_usize("--min-expect-len")
+                .map(|n| opts.min_expect_len = n),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_hazards(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_rust_purity_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "rust-purity");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = RustPurityOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--crate" => cur.val("--crate").map(|v| opts.crates.push(v.to_owned())),
+            "--target" => cur.val("--target").map(|v| v.clone_into(&mut opts.target)),
+            "--cargo-bin" => cur
+                .val("--cargo-bin")
+                .map(|v| opts.cargo_bin = Some(v.to_owned())),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_rust_purity(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_crate_disjoint_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "crate-disjoint");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = CrateDisjointOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--monitor" => cur
+                .val("--monitor")
+                .map(|v| opts.monitor_crates.push(v.to_owned())),
+            "--monitored" => cur
+                .val("--monitored")
+                .map(|v| opts.monitored_crates.push(v.to_owned())),
+            "--allow-shared" => cur
+                .val("--allow-shared")
+                .map(|v| opts.allow_shared.push(v.to_owned())),
+            "--metadata" => cur
+                .val("--metadata")
+                .map(|v| opts.metadata_file = Some(PathBuf::from(v))),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_crate_disjoint(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_kernel_anchors_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "kernel-anchors");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = KernelAnchorsOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--manifest" => cur
+                .val("--manifest")
+                .map(|v| opts.manifest = Some(PathBuf::from(v))),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_kernel_anchors(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_clean_room_oracle_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let split = args.iter().position(|&a| a == "--").unwrap_or(args.len());
+    let mut cur = ArgCursor::new(&args[..split], "clean-room-oracle");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = CleanRoomOracleOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--script" => cur
+                .val("--script")
+                .map(|v| opts.scripts.push(PathBuf::from(v))),
+            "--guards" => cur
+                .val("--guards")
+                .map(|v| opts.guards_path = PathBuf::from(v)),
+            "--allow-import" => cur
+                .val("--allow-import")
+                .map(|v| opts.allow_imports.push(v.to_owned())),
+            "--static-only" => {
+                opts.static_only = true;
+                Ok(())
+            }
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    opts.command = args
+        .get(split + 1..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let rep = evaluate_clean_room_oracle(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_query_amplification_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let split = args.iter().position(|&a| a == "--").unwrap_or(args.len());
+    let mut cur = ArgCursor::new(&args[..split], "query-amplification");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = QueryAmplificationOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--trace" => cur
+                .val("--trace")
+                .map(|v| opts.trace_file = Some(PathBuf::from(v))),
+            "--max-delta" => cur
+                .parse_val::<usize>("--max-delta")
+                .map(|n| opts.max_delta = n),
+            "--max-ratio" => cur.parse_pos_f64("--max-ratio").map(|f| opts.max_ratio = f),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    opts.command = args
+        .get(split + 1..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let rep = evaluate_query_amplification(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_eval_falsify_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "eval-falsify");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = EvalFalsifyOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--suite" => cur
+                .val("--suite")
+                .map(|v| opts.suite = Some(PathBuf::from(v))),
+            "--noop-cmd" => cur
+                .val("--noop-cmd")
+                .and_then(split_cmd_string)
+                .map(|c| opts.noop_cmd = Some(c)),
+            "--oracle-cmd" => cur
+                .val("--oracle-cmd")
+                .and_then(split_cmd_string)
+                .map(|c| opts.oracle_cmd = Some(c)),
+            "--bench-cmd" => cur
+                .val("--bench-cmd")
+                .and_then(split_cmd_string)
+                .map(|c| opts.bench_cmd = Some(c)),
+            "--bench-small-cmd" => cur
+                .val("--bench-small-cmd")
+                .and_then(split_cmd_string)
+                .map(|c| opts.bench_small_cmd = Some(c)),
+            "--bench-large-cmd" => cur
+                .val("--bench-large-cmd")
+                .and_then(split_cmd_string)
+                .map(|c| opts.bench_large_cmd = Some(c)),
+            "--bench-n" => cur.parse_pos_usize("--bench-n").map(|n| opts.bench_n = n),
+            "--bench-runs" => cur
+                .parse_pos_usize("--bench-runs")
+                .map(|n| opts.bench_runs = n),
+            "--min-scale" => cur.parse_pos_f64("--min-scale").map(|f| opts.min_scale = f),
+            "--max-scale" => cur.parse_pos_f64("--max-scale").map(|f| opts.max_scale = f),
+            "--parity-runs" => cur
+                .parse_pos_usize("--parity-runs")
+                .map(|n| opts.parity_runs = n),
+            "--skip-parity" => {
+                opts.check_parity = false;
+                Ok(())
+            }
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = evaluate_eval_falsify(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
 pub fn run_quality_command(
     args: &[&str],
     cwd: &Path,
@@ -1997,6 +2465,17 @@ pub fn run_quality_command(
         ["diff-clones", rest @ ..] => run_diff_clones_cmd(rest, cwd, stdout, stderr),
         ["diff-coverage", rest @ ..] => run_diff_coverage_cmd(rest, cwd, stdout, stderr),
         ["mutate-hunks", rest @ ..] => run_mutate_hunks_cmd(rest, cwd, stdout, stderr),
+        ["reachability", rest @ ..] => run_reachability_cmd(rest, cwd, stdout, stderr),
+        ["rust-encapsulation", rest @ ..] => run_rust_encapsulation_cmd(rest, cwd, stdout, stderr),
+        ["hazards", rest @ ..] => run_hazards_cmd(rest, cwd, stdout, stderr),
+        ["rust-purity", rest @ ..] => run_rust_purity_cmd(rest, cwd, stdout, stderr),
+        ["crate-disjoint", rest @ ..] => run_crate_disjoint_cmd(rest, cwd, stdout, stderr),
+        ["kernel-anchors", rest @ ..] => run_kernel_anchors_cmd(rest, cwd, stdout, stderr),
+        ["clean-room-oracle", rest @ ..] => run_clean_room_oracle_cmd(rest, cwd, stdout, stderr),
+        ["query-amplification", rest @ ..] => {
+            run_query_amplification_cmd(rest, cwd, stdout, stderr)
+        }
+        ["eval-falsify", rest @ ..] => run_eval_falsify_cmd(rest, cwd, stdout, stderr),
         ["coverage-groups", rest @ ..] => run_coverage_groups_cmd(rest, cwd, stdout, stderr),
         ["mutation-plan", rest @ ..] => run_mutation_plan_cmd(rest, cwd, stdin, stdout, stderr),
         ["mutation-survivors", rest @ ..] => {
@@ -2097,7 +2576,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn cli_all_quality_subcommands_happy_and_error_paths() -> Result<(), Box<dyn std::error::Error>>
     {
         let cwd = temp_dir("all");
@@ -3796,6 +4274,364 @@ mod tests {
             .0,
             ExitCode::Usage
         );
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn cli_pr_r6_verification_subcommands_cover_flags_and_errors() {
+        let cwd = temp_dir("pr-r6-cli");
+        let root_s = cwd.to_string_lossy().into_owned();
+
+        write_rel(&cwd, "src/lib.rs", "pub fn live() {}\n");
+        write_rel(&cwd, "src/main.rs", "fn main() { live(); }\n");
+        write_rel(&cwd, "tests/b.rs", "fn b_test() {}\n");
+        write_rel(
+            &cwd,
+            "specs/oracle.py",
+            "import json\ndef live():\n    return 1\n",
+        );
+        write_rel(
+            &cwd,
+            "guards/manifest.toml",
+            "[[group]]\nname = \"oracles\"\npaths = [\"specs/**\"]\n",
+        );
+        write_rel(
+            &cwd,
+            "quality/bites.toml",
+            "[[bite]]\nname = \"b1\"\nexpect = \"concrete_err\"\n",
+        );
+        write_rel(
+            &cwd,
+            "docs/safety/stpa.md",
+            "| H-1 | Loss | High |\n| UCA-1 | A | B | H-1 | LIVE | gate | `src/lib.rs::live` | `tests/b.rs::b_test` | `b1` |\n",
+        );
+        write_rel(
+            &cwd,
+            "quality/kernel-anchors.toml",
+            "[[anchor]]\nname = \"live\"\nkernel = \"src/lib.rs::live\"\nreference = \"specs/oracle.py::live\"\ntest = \"tests/b.rs::b_test\"\n",
+        );
+        write_rel(
+            &cwd,
+            "doc.json",
+            r#"{"root":0,"index":{"0":{"id":0,"crate_id":0,"name":"d","inner":{"module":{"is_crate":true}}},"1":{"id":1,"crate_id":0,"name":"live","visibility":"public","span":{"filename":"src/lib.rs","begin":[1,1],"end":[1,10]},"inner":{"function":{}}}}}"#,
+        );
+        write_rel(
+            &cwd,
+            "meta.json",
+            r#"{"packages":[{"id":"m","name":"mon","manifest_path":"Cargo.toml"},{"id":"c","name":"com","manifest_path":"Cargo.toml"}],"resolve":{"nodes":[{"id":"m","deps":[]},{"id":"c","deps":[]}]}}"#,
+        );
+        write_rel(
+            &cwd,
+            "qamp.json",
+            r#"{"cases":[{"name":"op","small_n":5,"small_queries":2,"large_n":50,"large_queries":2}]}"#,
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "reachability",
+                    "--root",
+                    &root_s,
+                    "--crate",
+                    "d",
+                    "--entry-crate",
+                    "e",
+                    "--facade",
+                    "f",
+                    "--allow",
+                    "a",
+                    "--rustdoc-json",
+                    "doc.json",
+                    "--jobs",
+                    "2",
+                    "--no-cache",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "reachability", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "rust-encapsulation",
+                    "--root",
+                    &root_s,
+                    "--crate",
+                    "d",
+                    "--validated-struct",
+                    "S",
+                    "--check-facades",
+                    "--rustdoc-json",
+                    "doc.json",
+                    "--jobs",
+                    "2",
+                    "--no-cache",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "rust-encapsulation", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "hazards",
+                    "--root",
+                    &root_s,
+                    "--file",
+                    "docs/safety/stpa.md",
+                    "--min-expect-len",
+                    "6",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "hazards", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "rust-purity",
+                    "--root",
+                    &root_s,
+                    "--crate",
+                    "k",
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "--cargo-bin",
+                    "true",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "rust-purity", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "crate-disjoint",
+                    "--root",
+                    &root_s,
+                    "--monitor",
+                    "mon",
+                    "--monitored",
+                    "com",
+                    "--allow-shared",
+                    "kern",
+                    "--metadata",
+                    "meta.json",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "crate-disjoint", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "kernel-anchors",
+                    "--root",
+                    &root_s,
+                    "--manifest",
+                    "quality/kernel-anchors.toml",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "kernel-anchors", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "clean-room-oracle",
+                    "--root",
+                    &root_s,
+                    "--script",
+                    "specs/oracle.py",
+                    "--guards",
+                    "guards/manifest.toml",
+                    "--allow-import",
+                    "x",
+                    "--static-only",
+                    "--json",
+                    "--",
+                    "true"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "clean-room-oracle", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "query-amplification",
+                    "--root",
+                    &root_s,
+                    "--max-delta",
+                    "2",
+                    "--max-ratio",
+                    "1.5",
+                    "--",
+                    "sh",
+                    "-c",
+                    "echo 'QUERY_COUNT name=op n=5 queries=2'; echo 'QUERY_COUNT name=op n=50 queries=2'"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "query-amplification",
+                    "--root",
+                    &root_s,
+                    "--trace",
+                    "qamp.json",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "query-amplification", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "eval-falsify",
+                    "--root",
+                    &root_s,
+                    "--noop-cmd",
+                    "false",
+                    "--oracle-cmd",
+                    "echo 'ok'",
+                    "--bench-cmd",
+                    "sh -c 'echo ELAPSED_MS={n}'",
+                    "--bench-n",
+                    "10",
+                    "--bench-runs",
+                    "1",
+                    "--min-scale",
+                    "8.5",
+                    "--max-scale",
+                    "11.5",
+                    "--parity-runs",
+                    "2",
+                    "--json"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "eval-falsify",
+                    "--root",
+                    &root_s,
+                    "--suite",
+                    "missing.json",
+                    "--bench-small-cmd",
+                    "true",
+                    "--bench-large-cmd",
+                    "true",
+                    "--skip-parity"
+                ],
+                ""
+            )
+            .0,
+            ExitCode::Error
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &["quality", "eval-falsify", "--noop-cmd", "'unclosed"],
+                ""
+            )
+            .0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "eval-falsify", "--noop-cmd", "   "], "").0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "eval-falsify", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
         let _ = fs::remove_dir_all(&cwd);
     }
 }

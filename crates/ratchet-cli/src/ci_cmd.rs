@@ -103,7 +103,6 @@ fn split_dash_dash<'a, 'b>(args: &'a [&'b str]) -> (&'a [&'b str], Option<Vec<St
         })
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_jobs_cmd(
     args: &[&str],
     cwd: &Path,
@@ -1155,7 +1154,6 @@ fn run_changed_cmd(
     map_exit(outcome.exit_code)
 }
 
-#[allow(clippy::too_many_lines)]
 fn parse_with_service_opts(
     args: &[&str],
     cwd: &Path,
@@ -1477,7 +1475,6 @@ pub fn run_ci_command(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_lines)]
 mod tests {
     use std::io::Cursor;
     use std::process::Command;

@@ -1256,7 +1256,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn gate_cli_reports_usage_and_write_errors() {
         let dir = temp_repo("usage");
         let usage_cases: [&[&str]; 56] = [

@@ -435,7 +435,6 @@ fn exporter_env(port: u16) -> BTreeMap<String, String> {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_telemetry_sink(opts: &TelemetrySinkOptions) -> TelemetrySinkOutcome {
     let Some((prog, rest)) = opts.command.split_first() else {
         return TelemetrySinkOutcome {

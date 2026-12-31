@@ -293,7 +293,6 @@ fn check_targets(
     emit_write_verdicts(&hits, ctx, state, by, verdicts);
 }
 
-#[allow(clippy::too_many_lines)]
 fn extract_writer_targets(head: &str, args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut written = Vec::new();
     let mut removed = Vec::new();
@@ -2592,7 +2591,6 @@ fn apply_cd(args: &[String], state: &mut ShellState) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn check_words(
     words: &[String],
     pipeline: &[&SimpleCommand],
@@ -3128,7 +3126,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn checks_noop_env_git_gh_harness_writers_and_inline_scripts() {
         assert!(is_trivial_noop("echo hi"));
         assert!(!is_trivial_noop("echo hi > a"));
@@ -3669,7 +3666,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn python_str_replace_and_static_subprocess_false_positives() {
         let (base, repo) = setup_repo("py-fp");
         let manifest = "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\npaths = [\"quality/**\"]\n\n[[group]]\nname = \"scripts\"\nreason = \"Guarded scripts.\"\npaths = [\"scripts/**\"]\n";
@@ -3809,7 +3805,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn enforces_ci_sharded_local_guard_and_allows_heredoc_in_command_sub() {
         let base = temp_dir("ci-sharded-local");
         let repo = base.join("forge-repo");
@@ -3986,7 +3981,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn uri_targets_and_target_aware_python_probe_coverage() {
         let (base, repo) = setup_repo("uri-py");
         let ctx = RepoGuardContext::new(&repo, None);
@@ -4056,7 +4050,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn blocks_uri_shell_writes_and_python_analyzer_bypasses() {
         let (base, repo) = setup_repo("fix-fwd-1");
         let _ = fs::write(

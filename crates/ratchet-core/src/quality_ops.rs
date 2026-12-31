@@ -17,16 +17,24 @@ use crate::json::{JsonValue, escape_json_string, parse_json};
 use crate::toml::{TomlValue, parse_toml};
 use crate::workspace::{Ecosystem, WorkspaceGraph};
 
+#[path = "quality_ops/amplification_eval.rs"]
+pub mod amplification_eval;
 #[path = "quality_ops/antitautology_ext.rs"]
 pub mod antitautology_ext;
+#[path = "quality_ops/boundary_checks.rs"]
+pub mod boundary_checks;
 #[path = "quality_ops/diff_cov.rs"]
 pub mod diff_cov;
+#[path = "quality_ops/hazards.rs"]
+pub mod hazards;
 #[path = "quality_ops/lexer.rs"]
 pub mod lexer;
 #[path = "quality_ops/metrics.rs"]
 pub mod metrics;
 #[path = "quality_ops/mutants_ext.rs"]
 pub mod mutants_ext;
+#[path = "quality_ops/rustdoc_checks.rs"]
+pub mod rustdoc_checks;
 
 pub use antitautology_ext::{KIND_VACUOUS_CONDITION, KIND_WEAK_ASSERTION};
 pub use diff_cov::{
@@ -1366,7 +1374,6 @@ fn has_executable_code(path: &str, text: &str) -> bool {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_coverage_groups(root: &Path, options: &CoverageOptions) -> CoverageReport {
     if !options.only.is_empty() && options.write_back {
         return CoverageReport::fail(vec![String::from("--only cannot be used with --write")]);
@@ -2333,7 +2340,6 @@ pub fn changed_mutation_scope(root: &Path, base: Option<&str>, ranges: bool) -> 
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_mutation_survivors(
     root: &Path,
     options: &MutationSurvivorsOptions,
@@ -3185,7 +3191,6 @@ fn execute_suite_files(
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedTestsReport {
     let Some(base_ref) = resolve_base_commit(root, options.base.as_deref()) else {
         return ChangedTestsReport {
@@ -3824,7 +3829,6 @@ struct CurCase {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn evaluate_junit_slice(options: &JunitSliceOptions) -> JunitSliceResult {
     let Ok(raw) = fs::read_to_string(&options.report) else {
         return JunitSliceResult::err(format!("missing report {}", options.report.display()));
@@ -4438,7 +4442,6 @@ pub fn resolve_wire_lifecycle(explicit: Option<&str>, root: Option<&Path>) -> Op
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn check_wire_compat(
     base_schema_path: &Path,
     head_schema_path: &Path,
@@ -5115,7 +5118,6 @@ fn split_top_level_args(inner: &str) -> Vec<String> {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn check_python_tautologies(
     label: &str,
     text: &str,
@@ -5502,7 +5504,6 @@ pub fn check_oracle_independence(
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn verify_oracle(oracle_path: &Path, cmd: &[String], root: &Path) -> VerifyOracleResult {
     let make = |passed: bool, mutation: Option<&str>, detail: String| VerifyOracleResult {
         oracle: path_to_posix(oracle_path),
@@ -5808,7 +5809,6 @@ fn check_holdout_digests(
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn holdout_lock(root: &Path, options: &HoldoutLockOptions) -> HoldoutResult {
     let slug = options.slug.trim();
     if slug.is_empty() {
@@ -6083,7 +6083,6 @@ pub fn holdout_unlock(root: &Path, slug: &str, dispute: Option<&str>) -> Holdout
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn holdout_context(
     root: &Path,
     ticket: &str,
@@ -6361,7 +6360,6 @@ fn parse_universe_table(
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn audit_universe(root: &Path) -> UniverseReport {
     let Some(tracked) = git_tracked_files(root) else {
         return UniverseReport {
@@ -6846,11 +6844,7 @@ fn compute_telemetry_metric(
     vals.last().copied()
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::too_many_lines
-)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn eval_tripwire_entry(
     adr_path: &str,
     raw: &YamlVal,
@@ -7957,7 +7951,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn coverage_groups_full_branch_matrix() {
         let root = temp_dir("cov-all");
         let bad_combo = evaluate_coverage_groups(
@@ -8143,7 +8136,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn mutation_plan_and_survivors_full_matrix() {
         let root = temp_dir("mut-all");
         init_git(&root);
@@ -8743,7 +8735,6 @@ not-json
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn high_assurance_anti_tautology_holdout_universe_tripwires_smoke_fuzz()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = temp_dir("ha-at-hu-tsf");
@@ -9382,7 +9373,6 @@ fn test_panic() {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn remaining_edge_cases_for_full_coverage() -> Result<(), Box<dyn std::error::Error>> {
         let root = temp_dir("rem-cov");
         assert_eq!(decode_xml_entities("&unknown;&amp;"), "&unknown;&");

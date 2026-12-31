@@ -203,7 +203,6 @@ impl TelemetryEvent {
     }
 
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn to_json(&self) -> String {
         let mut fields = vec![
             (
@@ -399,7 +398,6 @@ fn gate_efficiency_to_json(g: &GateEfficiency) -> JsonValue {
 
 impl StatsSummary {
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn to_json(&self) -> String {
         let friction = self
             .top_guard_friction
@@ -1784,7 +1782,6 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn sample_metrics_events(now: u64) -> Vec<TelemetryEvent> {
         let mut events = vec![
             make_gate(now - 100, "lint", 2.0, Some(true), true),

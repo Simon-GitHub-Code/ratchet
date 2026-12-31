@@ -1095,7 +1095,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn fault_proxy_parses_config_and_proxies_with_modes() {
         assert_eq!(
             parse_host_port("127.0.0.1:8080"),

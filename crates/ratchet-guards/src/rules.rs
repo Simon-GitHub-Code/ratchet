@@ -19,7 +19,6 @@ struct RuleSpec {
     owner_ask: bool,
 }
 
-#[allow(clippy::too_many_lines)]
 fn rule_spec(rule: &str) -> RuleSpec {
     match rule {
         "attestation-lock" => RuleSpec {

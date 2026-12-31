@@ -915,7 +915,7 @@ fn check_git_apply<F>(
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn check_git_command<F>(
     words: &[String],
     io: GitIoContext<'_>,
@@ -1500,7 +1500,6 @@ fn gh_api_has_other_branch(text: &str) -> bool {
     false
 }
 
-#[allow(clippy::too_many_lines)]
 fn check_gh_api(args: &[String], cwd: &Path, ctx: &RepoGuardContext, verdicts: &mut Vec<Verdict>) {
     let mut method: Option<String> = None;
     let mut has_body_flag = false;
@@ -1648,7 +1647,6 @@ fn check_gh_api(args: &[String], cwd: &Path, ctx: &RepoGuardContext, verdicts: &
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub fn check_gh_command(
     words: &[String],
     cwd: &Path,
@@ -1823,7 +1821,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn covers_git_ref_moves_merges_lease_push_queue_final_and_gh_api() {
         let defaults = vec![String::from("main"), String::from("master")];
         assert!(protects_ref("refs/heads/main", &defaults));
@@ -2297,7 +2294,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn git_apply_patch_parsing_and_dirty_only_checkout_restore() {
         let base = temp_dir("apply-discard");
         let repo = base.join("repo");
@@ -2495,7 +2491,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn blocks_git_apply_and_checkout_restore_bypasses() {
         let base = temp_dir("apply-checkout-hardening");
         let repo = base.join("repo");

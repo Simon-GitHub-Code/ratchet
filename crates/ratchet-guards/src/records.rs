@@ -914,7 +914,6 @@ fn heading_level(line: &str) -> Option<usize> {
         .then_some(hashes)
 }
 
-#[allow(clippy::too_many_lines)]
 fn parse_glossary(text: &str) -> Result<GlossaryDoc, String> {
     let mut outline: Vec<GlossaryItem> = Vec::new();
     let mut entries: HashMap<String, GlossaryEntry> = HashMap::new();
@@ -1619,7 +1618,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn glossary_adr_record_contract_and_ticket_checks() {
         let base_glossary =
             "# Glossary\n\nIntro\n\n## Core\n\n**Client**:\nA buyer.\n_Avoid_: customer\n";
@@ -1807,7 +1805,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn unified_diff_codex_move_parallel_multiedit_and_hashline_edit() {
         let codex_move = "*** Begin Patch\n*** Update File: old.md\n*** Move to: new.md\n@@ -1 +1 @@\n-Status: draft\n+Status: ready-for-agent\n*** End Patch\n";
         let move_secs = parse_patch_sections(codex_move);

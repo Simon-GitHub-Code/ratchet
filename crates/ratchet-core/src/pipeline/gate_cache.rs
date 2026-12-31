@@ -734,7 +734,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn gate_cache_helpers_and_hit_miss_bypass_work() {
         assert_eq!(parse_input_spec("src"), ("src", Vec::<String>::new()));
         assert_eq!(

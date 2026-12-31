@@ -4526,7 +4526,6 @@ reason = \"short\"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn covers_full_binding_workflow_manifest_and_register_edge_cases() {
         let sha1 = "1111111111111111111111111111111111111111";
         let sha2 = "2222222222222222222222222222222222222222";
@@ -4966,7 +4965,6 @@ jobs:
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn restored_conformance_checks_catch_all_violations() {
         let dir = temp_dir("restored-checks");
         build_pristine_repo(&dir);

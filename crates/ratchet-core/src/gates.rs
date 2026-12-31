@@ -60,8 +60,8 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
     },
     BuiltinGateInfo {
         name: "markers",
-        usage: "markers [--root <dir>] [--base <ref>] [--staged] [--json]",
-        summary: "Fail if TODO/FIXME/HACK/XXX count rose against merge base",
+        usage: "markers [--root <dir>] [--base <ref>] [--staged] [--today YYYY-MM-DD] [--json]",
+        summary: "Fail if TODO/FIXME/HACK/XXX count rose or an expires: marker is past due",
     },
     BuiltinGateInfo {
         name: "suppressions",
@@ -85,8 +85,8 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
     },
     BuiltinGateInfo {
         name: "change-size",
-        usage: "change-size [--root <dir>] [--base <ref>] [--set ...] [--enforce-pre-deployed] [--strict] [--json]",
-        summary: "Measure changed product/test files, lines, decision points, and parts against ceilings",
+        usage: "change-size [--root <dir>] [--base <ref>] [--set [--decision-points <n>] [--cognitive-delta <n>] [--halstead-bugs-delta <f>] [--architecture-parts <n>]] [--enforce-pre-deployed] [--strict] [--json]",
+        summary: "Measure changed complexity deltas (decision points, cognitive, Halstead bugs) and architectural parts against ceilings",
     },
     BuiltinGateInfo {
         name: "snapshots",

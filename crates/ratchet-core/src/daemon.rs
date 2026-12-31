@@ -1767,7 +1767,7 @@ fn run_uncached_daemon_gates(
     out_lock.into_inner().unwrap_or_default()
 }
 
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(clippy::cast_precision_loss)]
 fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream: &mut UnixStream) {
     let tiers_raw = extract_string_array(req.get("tiers"));
     let tiers = if tiers_raw.is_empty() {
@@ -2628,7 +2628,6 @@ paths = ["crates/c/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn daemon_warm_check_streaming_selective_invalidation_and_clean_shutdown()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_repo("e2e");
@@ -2760,7 +2759,6 @@ paths = ["crates/c/**"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn watcher_prewarms_on_edit_and_handles_errors_ceilings_and_foreground()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_repo("watch");
@@ -3451,7 +3449,6 @@ command = "echo ran > '{}'"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn dirty_file_rustfmt_biome_and_hardlinked_gitleaks_staging_work()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_repo("dirty-batching");
@@ -3734,7 +3731,6 @@ command = "echo ran > '{}'"
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn dirty_batching_hardens_flag_injection_symlinks_and_virtual_edition_2024()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_repo("dirty-hardening");

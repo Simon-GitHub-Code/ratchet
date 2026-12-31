@@ -1393,7 +1393,7 @@ fn git_rev_parse(repo_root: &Path, rev: &str) -> Option<String> {
     }
 }
 
-#[allow(clippy::missing_errors_doc, clippy::too_many_lines)]
+#[allow(clippy::missing_errors_doc)]
 pub fn generate_assurance_bundle(
     opts: &GenerateBundleOptions,
 ) -> Result<AssuranceBundle, AttestError> {
@@ -1988,7 +1988,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn review_attestation_sign_verify_and_fail_closed_cases() -> Result<(), AttestError> {
         let seed = [7u8; 32];
         let pk = ed25519_public_key(&seed);
@@ -2196,7 +2195,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn assurance_bundle_generate_verify_tamper_and_report() -> Result<(), AttestError> {
         let dir = temp_dir("bundle");
         let repo = dir.join("repo");

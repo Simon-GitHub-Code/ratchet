@@ -326,7 +326,6 @@ pub fn resolve_companion_config(
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_companions(opts: &CompanionsOptions) -> (i32, String) {
     let home = opts.home.clone().unwrap_or_else(|| {
         std::env::var_os("HOME")
@@ -778,7 +777,6 @@ fn branch_names_number(branch: &str, number: u64) -> bool {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_feature_preflight(
     root: &Path,
     ticket_ref: &str,
@@ -1079,7 +1077,7 @@ fn wf_io_err(e: std::io::Error) -> String {
     e.to_string()
 }
 
-#[allow(clippy::missing_errors_doc, clippy::too_many_lines)]
+#[allow(clippy::missing_errors_doc)]
 pub fn run_split(
     root: &Path,
     action: &str,
@@ -1375,7 +1373,6 @@ fn route_state_header(root: &Path, offline: bool) -> RouteStateHeader {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_route(root: &Path, opts: &RouteOptions) -> (i32, String) {
     if let Some(ref event) = opts.decline {
         if event == "drift" {
@@ -1718,7 +1715,6 @@ fn is_allowed_record_path(path: &str) -> bool {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_local_merge(
     root: &Path,
     branch: Option<&str>,
@@ -2194,7 +2190,6 @@ fn write_quarantine(root: &Path, map: &BTreeMap<String, String>) {
 }
 
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn run_drain(root: &Path, opts: &DrainOptions) -> (i32, String) {
     let Some(top_str) = git_trimmed(root, &["rev-parse", "--show-toplevel"]) else {
         return (
@@ -2627,7 +2622,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn preflight_split_route_merge_and_drain_end_to_end() {
         let dir = temp_dir("e2e");
         assert_eq!(decide_route_step(&dir).stage, "init");
@@ -2905,7 +2899,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn workflow_edge_branches_covered() {
         let dir = temp_dir("wf_edges");
         // 1. Companions: cache version dir discovery, direct dir discovery, unreadable UTF-8, invalid TOML, missing preamble warning, absolute preamble, user roles override, default empty check/preamble
@@ -3616,7 +3609,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn parity_merge_deep_records_drain_preflight_and_companions_edges() {
         let dir = temp_dir("wf-parity");
         let home = dir.join("home");
