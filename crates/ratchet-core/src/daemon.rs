@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -16,15 +16,20 @@ use crate::json::{JsonValue, parse_json};
 use crate::runner::CommandOutput;
 use crate::telemetry::emit_gate_run_telemetry;
 use crate::workspace::{
-    FileFingerprintCache, WorkspaceGraph, effective_command_hash, list_workspace_files,
-    list_workspace_files_with_meta,
+    FileFingerprintCache, WorkspaceGraph, effective_command_hash, git_state_fingerprint,
+    is_git_state_gate, list_workspace_files, list_workspace_files_with_meta,
+    resolve_git_common_dir, resolve_local_or_path_tool, resolve_node_tool_binary,
 };
 
 pub const DAEMON_SOCK_ENV: &str = "RATCHET_DAEMON_SOCK";
 pub const DAEMON_AUTO_ENV: &str = "RATCHET_DAEMON";
 pub const DEFAULT_SOCKET_REL: &str = ".ratchet/ratchetd.sock";
-pub const DEFAULT_CACHE_REL: &str = ".ratchet/daemon-cache.json";
+pub const DEFAULT_CACHE_REL: &str = ".ratchet/ratchet-daemon-cache.json";
+pub const COMMON_CACHE_FILENAME: &str = "ratchet-daemon-cache.json";
 pub const DEFAULT_POLL_MS: u64 = 500;
+const MAX_HISTORY_ENTRIES: usize = 256;
+static CACHE_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static CACHE_LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonError {
@@ -82,7 +87,10 @@ pub fn pid_path_for_socket(socket_path: &Path) -> PathBuf {
 
 #[must_use]
 pub fn cache_path_for_repo(repo_root: &Path) -> PathBuf {
-    repo_root.join(DEFAULT_CACHE_REL)
+    resolve_git_common_dir(repo_root).map_or_else(
+        || repo_root.join(DEFAULT_CACHE_REL),
+        |common| common.join(COMMON_CACHE_FILENAME),
+    )
 }
 
 #[must_use]
@@ -164,12 +172,17 @@ impl CachedGateEntry {
     }
 }
 
+fn history_key(gate_name: &str, input_fp: &str, cmd_hash: &str) -> String {
+    format!("{gate_name}\0{input_fp}\0{cmd_hash}")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaemonCacheDisk {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub prewarmed: u64,
     pub entries: BTreeMap<String, CachedGateEntry>,
+    history: BTreeMap<String, CachedGateEntry>,
 }
 
 impl DaemonCacheDisk {
@@ -182,6 +195,7 @@ impl DaemonCacheDisk {
             return Self::default();
         };
         let mut entries = BTreeMap::new();
+        let mut history = BTreeMap::new();
         for item in val
             .get("entries")
             .and_then(JsonValue::as_array)
@@ -189,8 +203,28 @@ impl DaemonCacheDisk {
             .flatten()
         {
             if let Some(entry) = CachedGateEntry::from_json_value(item) {
+                let hkey = history_key(
+                    &entry.gate_name,
+                    &entry.input_fingerprint,
+                    &entry.command_hash,
+                );
+                history.insert(hkey, entry.clone());
                 entries.insert(entry.gate_name.clone(), entry);
             }
+        }
+        for entry in val
+            .get("history")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(CachedGateEntry::from_json_value)
+        {
+            let hkey = history_key(
+                &entry.gate_name,
+                &entry.input_fingerprint,
+                &entry.command_hash,
+            );
+            history.insert(hkey, entry);
         }
         Self {
             cache_hits: val
@@ -206,6 +240,68 @@ impl DaemonCacheDisk {
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
             entries,
+            history,
+        }
+    }
+
+    pub fn record_entry(&mut self, entry: CachedGateEntry) {
+        let hkey = history_key(
+            &entry.gate_name,
+            &entry.input_fingerprint,
+            &entry.command_hash,
+        );
+        if self.history.len() >= MAX_HISTORY_ENTRIES
+            && !self.history.contains_key(&hkey)
+            && let Some(first_key) = self.history.keys().next().cloned()
+        {
+            self.history.remove(&first_key);
+        }
+        self.history.insert(hkey, entry.clone());
+        self.entries.insert(entry.gate_name.clone(), entry);
+    }
+
+    #[must_use]
+    pub fn lookup(
+        &self,
+        gate_name: &str,
+        input_fp: &str,
+        cmd_hash: &str,
+    ) -> Option<CachedGateEntry> {
+        if let Some(entry) = self.entries.get(gate_name)
+            && entry.input_fingerprint == input_fp
+            && entry.command_hash == cmd_hash
+        {
+            return Some(entry.clone());
+        }
+        self.history
+            .get(&history_key(gate_name, input_fp, cmd_hash))
+            .cloned()
+    }
+
+    pub fn remove_gate(&mut self, gate_name: &str) -> bool {
+        let removed_top = self.entries.remove(gate_name).is_some();
+        let prefix = format!("{gate_name}\0");
+        let before = self.history.len();
+        self.history.retain(|k, _| !k.starts_with(&prefix));
+        removed_top || self.history.len() != before
+    }
+
+    pub fn clear_all(&mut self) -> Vec<String> {
+        let mut names: BTreeSet<String> = self.entries.keys().cloned().collect();
+        for entry in self.history.values() {
+            names.insert(entry.gate_name.clone());
+        }
+        self.entries.clear();
+        self.history.clear();
+        names.into_iter().collect()
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        for (k, v) in other.history {
+            self.history.entry(k).or_insert(v);
+        }
+        for (k, v) in other.entries {
+            self.entries.entry(k).or_insert(v);
         }
     }
 
@@ -216,6 +312,12 @@ impl DaemonCacheDisk {
             .values()
             .map(CachedGateEntry::to_json_value)
             .collect();
+        let hist_items: Vec<JsonValue> = self
+            .history
+            .values()
+            .take(MAX_HISTORY_ENTRIES)
+            .map(CachedGateEntry::to_json_value)
+            .collect();
         let json = JsonValue::Object(vec![
             (String::from("cache_hits"), JsonValue::U64(self.cache_hits)),
             (
@@ -224,9 +326,11 @@ impl DaemonCacheDisk {
             ),
             (String::from("prewarmed"), JsonValue::U64(self.prewarmed)),
             (String::from("entries"), JsonValue::Array(items)),
+            (String::from("history"), JsonValue::Array(hist_items)),
         ])
         .to_json();
-        let tmp = path.with_extension("json.tmp");
+        let seq = CACHE_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
         let _ = fs::write(&tmp, format!("{json}\n")).and_then(|()| fs::rename(&tmp, path));
     }
 
@@ -593,11 +697,13 @@ struct DaemonState {
     graph: WorkspaceGraph,
     file_cache: FileFingerprintCache,
     disk_cache: DaemonCacheDisk,
+    last_cache_sig: Option<FileSig>,
 }
 
 impl DaemonState {
     fn new(repo_root: PathBuf, socket_path: PathBuf) -> Self {
         let cache_path = cache_path_for_repo(&repo_root);
+        let last_cache_sig = file_mtime_size(&cache_path);
         let disk_cache = DaemonCacheDisk::load(&cache_path);
         let graph = WorkspaceGraph::discover(&repo_root);
         Self {
@@ -608,7 +714,31 @@ impl DaemonState {
             graph,
             file_cache: FileFingerprintCache::new(),
             disk_cache,
+            last_cache_sig,
         }
+    }
+
+    fn sync_disk_cache(&mut self) {
+        let curr_sig = file_mtime_size(&self.cache_path);
+        if curr_sig.is_some() && curr_sig != self.last_cache_sig {
+            let on_disk = DaemonCacheDisk::load(&self.cache_path);
+            self.disk_cache.merge_from(on_disk);
+            self.last_cache_sig = curr_sig;
+        }
+    }
+
+    fn persist_disk_cache_inner(&mut self, merge_on_disk: bool) {
+        let _lock = CacheDiskLock::acquire(&self.cache_path);
+        if merge_on_disk {
+            let on_disk = DaemonCacheDisk::load(&self.cache_path);
+            self.disk_cache.merge_from(on_disk);
+        }
+        self.disk_cache.save(&self.cache_path);
+        self.last_cache_sig = file_mtime_size(&self.cache_path);
+    }
+
+    fn persist_disk_cache(&mut self) {
+        self.persist_disk_cache_inner(true);
     }
 
     fn refresh_workspace(&mut self) -> (Vec<String>, String, BTreeMap<String, String>) {
@@ -792,12 +922,691 @@ pub fn execute_program_streaming(
     }
 }
 
+struct CacheDiskLock {
+    lock_path: PathBuf,
+    owner: String,
+}
+
+fn is_stale_cache_lock(lock_path: &Path) -> bool {
+    if crate::fleet::pid_file_is_alive(lock_path) {
+        return false;
+    }
+    if let Ok(meta) = fs::metadata(lock_path)
+        && meta.len() == 0
+        && meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(5))
+    {
+        return false;
+    }
+    true
+}
+
+impl CacheDiskLock {
+    fn acquire(cache_path: &Path) -> Option<Self> {
+        Self::acquire_with_attempts(cache_path, 40)
+    }
+
+    fn acquire_with_attempts(cache_path: &Path, max_attempts: usize) -> Option<Self> {
+        let _ = cache_path.parent().map(fs::create_dir_all);
+        let lock_path = cache_path.with_extension("lock");
+        let seq = CACHE_LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let owner = format!("{} {seq}\n", std::process::id());
+        let tmp = cache_path.with_extension(format!("lock.tmp.{}.{seq}", std::process::id()));
+        if fs::write(&tmp, &owner).is_err() {
+            return None;
+        }
+        let mut acquired = false;
+        for attempt in 0..max_attempts {
+            if fs::hard_link(&tmp, &lock_path).is_ok() {
+                acquired = true;
+                break;
+            }
+            if is_stale_cache_lock(&lock_path) {
+                let _ = fs::remove_file(&lock_path);
+                continue;
+            }
+            if attempt + 1 < max_attempts {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        acquired.then_some(Self { lock_path, owner })
+    }
+}
+
+impl Drop for CacheDiskLock {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.lock_path).ok().as_deref() == Some(self.owner.as_str()) {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirtyCommandPlan {
+    Full,
+    Direct {
+        bin: PathBuf,
+        args: Vec<String>,
+        narrowed: bool,
+    },
+    StagedGitleaks {
+        bin: PathBuf,
+        prefix_args: Vec<String>,
+        use_source_flag: bool,
+        files: Vec<String>,
+    },
+}
+
+impl DirtyCommandPlan {
+    const fn is_narrowed(&self) -> bool {
+        match self {
+            Self::Full => false,
+            Self::Direct { narrowed, .. } => *narrowed,
+            Self::StagedGitleaks { .. } => true,
+        }
+    }
+}
+
+struct StagedDirtyDir {
+    path: PathBuf,
+}
+
+impl Drop for StagedDirtyDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn has_shell_metachars(command: &str) -> bool {
+    command.bytes().any(|b| {
+        matches!(
+            b,
+            b';' | b'&' | b'|' | b'>' | b'<' | b'$' | b'`' | b'\n' | b'\'' | b'"'
+        )
+    })
+}
+
+fn safe_existing_rel_files(cwd: &Path, changed: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in changed {
+        let norm = raw.trim().trim_start_matches("./").replace('\\', "/");
+        if norm.is_empty() || norm.starts_with('/') || norm.split('/').any(|seg| seg == "..") {
+            continue;
+        }
+        if cwd.join(&norm).is_file() {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn safe_cli_rel_path(rel: &str) -> String {
+    if rel.starts_with('-') {
+        format!("./{rel}")
+    } else {
+        rel.to_owned()
+    }
+}
+
+fn normalize_rust_edition(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "2024" => Some("2024"),
+        "2021" => Some("2021"),
+        "2018" => Some("2018"),
+        "2015" => Some("2015"),
+        _ => None,
+    }
+}
+
+fn cargo_toml_workspace_edition(path: &Path) -> Option<&'static str> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed = crate::toml::parse_toml(&raw).ok()?;
+    let ed = parsed
+        .get("workspace")
+        .and_then(crate::toml::TomlValue::as_table)
+        .and_then(|w| w.get("package"))
+        .and_then(crate::toml::TomlValue::as_table)
+        .and_then(|p| p.get("edition"))
+        .and_then(crate::toml::TomlValue::as_str)?;
+    normalize_rust_edition(ed)
+}
+
+fn cargo_toml_manifest_edition(cwd: &Path, manifest: &Path) -> Option<&'static str> {
+    let raw = fs::read_to_string(manifest).ok()?;
+    let parsed = crate::toml::parse_toml(&raw).ok()?;
+    if let Some(ed_val) = parsed
+        .get("package")
+        .and_then(crate::toml::TomlValue::as_table)
+        .and_then(|pkg| pkg.get("edition"))
+    {
+        return ed_val
+            .as_str()
+            .and_then(normalize_rust_edition)
+            .or_else(|| {
+                (ed_val
+                    .as_table()
+                    .and_then(|t| t.get("workspace"))
+                    .and_then(crate::toml::TomlValue::as_bool)
+                    == Some(true))
+                .then(|| cargo_toml_workspace_edition(&cwd.join("Cargo.toml")).unwrap_or("2021"))
+            });
+    }
+    cargo_toml_workspace_edition(manifest)
+}
+
+fn detect_rust_edition_for_file(cwd: &Path, rel_file: &str) -> &'static str {
+    let mut cur = cwd.join(rel_file).parent().map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file()
+            && let Some(ed) = cargo_toml_manifest_edition(cwd, &manifest)
+        {
+            return ed;
+        }
+        if dir == cwd {
+            break;
+        }
+        cur = dir
+            .parent()
+            .filter(|p| p.starts_with(cwd))
+            .map(Path::to_path_buf);
+    }
+    cargo_toml_workspace_edition(&cwd.join("Cargo.toml")).unwrap_or("2021")
+}
+
+fn detect_uniform_rust_edition(cwd: &Path, rs_files: &[String]) -> Option<&'static str> {
+    let first = rs_files.first()?;
+    let edition = detect_rust_edition_for_file(cwd, first);
+    if rs_files
+        .iter()
+        .skip(1)
+        .all(|f| detect_rust_edition_for_file(cwd, f) == edition)
+    {
+        Some(edition)
+    } else {
+        None
+    }
+}
+
+fn link_or_copy(src: &Path, dst: &Path) {
+    let is_symlink = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink());
+    if is_symlink || fs::hard_link(src, dst).is_err() {
+        let _ = fs::copy(src, dst);
+    }
+}
+
+fn stage_hardlinked_files(cwd: &Path, files: &[String]) -> StagedDirtyDir {
+    let seq = CACHE_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage = std::env::temp_dir().join(format!(
+        "ratchet-gitleaks-stage-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&stage);
+    for cfg_name in [".gitleaks.toml", ".gitleaksignore"] {
+        let src = cwd.join(cfg_name);
+        if src.is_file() {
+            let _ = fs::copy(&src, stage.join(cfg_name));
+        }
+    }
+    for rel in files {
+        let src = cwd.join(rel);
+        let dst = stage.join(rel);
+        let _ = dst.parent().map(fs::create_dir_all);
+        link_or_copy(&src, &dst);
+    }
+    StagedDirtyDir { path: stage }
+}
+
+fn is_biome_batchable_ext(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "css" | "json" | "jsonc"
+            )
+        })
+}
+
+fn path_matches_target_scope(rel: &str, targets: &[String]) -> bool {
+    if targets.is_empty() {
+        return true;
+    }
+    targets.iter().any(|target| {
+        let norm = target.trim().trim_start_matches("./").trim_end_matches('/');
+        norm.is_empty() || norm == "." || rel == norm || rel.starts_with(&format!("{norm}/"))
+    })
+}
+
+fn norm_watched_rel(raw: &str) -> String {
+    raw.trim().trim_start_matches("./").replace('\\', "/")
+}
+
+fn parse_biome_check_rest(rest: &[&str]) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    let mut flags = Vec::new();
+    let mut targets = Vec::new();
+    let mut watched_cfg = Vec::new();
+    let mut i = 0;
+    let mut after_sep = false;
+    while let Some(&tok) = rest.get(i) {
+        if after_sep {
+            targets.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !tok.starts_with('-') {
+            targets.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if let Some((key, val)) = tok.split_once('=') {
+            if matches!(
+                key,
+                "--stdin-file-path" | "--since" | "--staged" | "--changed"
+            ) {
+                return None;
+            }
+            if key == "--config-path" {
+                watched_cfg.push(norm_watched_rel(val));
+            }
+            flags.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--config-path"
+                | "--diagnostic-level"
+                | "--max-diagnostics"
+                | "--reporter"
+                | "--colors"
+                | "--indent-style"
+                | "--indent-width"
+                | "--line-ending"
+                | "--line-width"
+                | "--log-level"
+                | "--log-kind"
+        ) {
+            let val = *rest.get(i + 1)?;
+            if tok == "--config-path" {
+                watched_cfg.push(norm_watched_rel(val));
+            }
+            flags.push(tok.to_owned());
+            flags.push(val.to_owned());
+            i += 2;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--write"
+                | "--unsafe"
+                | "--no-errors-on-unmatched"
+                | "--error-on-warnings"
+                | "--formatter-enabled"
+                | "--linter-enabled"
+                | "--assist-enabled"
+                | "--files-ignore-unknown"
+                | "--verbose"
+        ) {
+            flags.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    Some((flags, targets, watched_cfg))
+}
+
+fn parse_gitleaks_rest(rest: &[&str]) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    let mut flags = Vec::new();
+    let mut targets = Vec::new();
+    let mut watched_cfg = Vec::new();
+    let mut i = 0;
+    while let Some(&tok) = rest.get(i) {
+        if !tok.starts_with('-') {
+            targets.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if matches!(tok, "-s" | "--source") {
+            let val = *rest.get(i + 1)?;
+            targets.push(val.to_owned());
+            i += 2;
+            continue;
+        }
+        if let Some((key, val)) = tok.split_once('=') {
+            if matches!(key, "-s" | "--source") {
+                targets.push(val.to_owned());
+                i += 1;
+                continue;
+            }
+            if matches!(
+                key,
+                "-c" | "--config"
+                    | "-b"
+                    | "--baseline-path"
+                    | "--gitleaks-ignore-path"
+                    | "-f"
+                    | "--report-format"
+                    | "-r"
+                    | "--report-path"
+                    | "--exit-code"
+                    | "--log-level"
+                    | "--max-target-megabytes"
+                    | "--redact"
+            ) {
+                if matches!(
+                    key,
+                    "-c" | "--config" | "-b" | "--baseline-path" | "--gitleaks-ignore-path"
+                ) {
+                    watched_cfg.push(norm_watched_rel(val));
+                }
+                flags.push(tok.to_owned());
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        if matches!(
+            tok,
+            "-c" | "--config"
+                | "-b"
+                | "--baseline-path"
+                | "--gitleaks-ignore-path"
+                | "-f"
+                | "--report-format"
+                | "-r"
+                | "--report-path"
+                | "--exit-code"
+                | "--log-level"
+                | "--max-target-megabytes"
+        ) {
+            let val = *rest.get(i + 1)?;
+            if matches!(
+                tok,
+                "-c" | "--config" | "-b" | "--baseline-path" | "--gitleaks-ignore-path"
+            ) {
+                watched_cfg.push(norm_watched_rel(val));
+            }
+            flags.push(tok.to_owned());
+            flags.push(val.to_owned());
+            i += 2;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--no-git"
+                | "-v"
+                | "--verbose"
+                | "--redact"
+                | "--no-banner"
+                | "--no-color"
+                | "--follow-symlinks"
+                | "--ignore-gitleaks-allow"
+        ) {
+            flags.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    Some((flags, targets, watched_cfg))
+}
+
+fn try_direct_pnpm_exec(command: &str, cwd: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    let (tool, rest) = match parts.as_slice() {
+        ["pnpm", "exec", tool, rest @ ..] if !tool.starts_with('-') => (*tool, rest),
+        ["pnpm", "-s" | "--silent", "exec", tool, rest @ ..] if !tool.starts_with('-') => {
+            (*tool, rest)
+        }
+        _ => return None,
+    };
+    let bin = resolve_node_tool_binary(cwd, tool)?;
+    Some((bin, rest.iter().map(|s| (*s).to_owned()).collect()))
+}
+
+fn any_watched_changed(changed: &[String], exact_names: &[&str], extra_rel: &[String]) -> bool {
+    changed.iter().any(|raw| {
+        let norm = norm_watched_rel(raw);
+        Path::new(&norm)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| exact_names.contains(&name))
+            || extra_rel.iter().any(|cfg| cfg == &norm)
+    })
+}
+
+fn try_plan_dirty_rustfmt(
+    parts: &[&str],
+    cwd: &Path,
+    changed: &[String],
+    existing: &[String],
+) -> Option<DirtyCommandPlan> {
+    let ["cargo", "fmt", rest @ ..] = parts else {
+        return None;
+    };
+    if !rest.contains(&"--check")
+        || !rest
+            .iter()
+            .all(|tok| matches!(*tok, "--all" | "--check" | "--"))
+        || any_watched_changed(
+            changed,
+            &["Cargo.toml", "rustfmt.toml", ".rustfmt.toml"],
+            &[],
+        )
+    {
+        return None;
+    }
+    let rs_files: Vec<String> = existing
+        .iter()
+        .filter(|p| Path::new(p).extension().is_some_and(|e| e == "rs"))
+        .cloned()
+        .collect();
+    let edition = detect_uniform_rust_edition(cwd, &rs_files)?;
+    let bin = resolve_local_or_path_tool(cwd, "rustfmt")?;
+    let mut args = vec![
+        String::from("--edition"),
+        String::from(edition),
+        String::from("--check"),
+        String::from("--"),
+    ];
+    args.extend(rs_files.iter().map(|f| safe_cli_rel_path(f)));
+    Some(DirtyCommandPlan::Direct {
+        bin,
+        args,
+        narrowed: true,
+    })
+}
+
+fn try_plan_dirty_biome(
+    parts: &[&str],
+    cwd: &Path,
+    changed: &[String],
+    existing: &[String],
+) -> Option<DirtyCommandPlan> {
+    let (["biome", "check", rest @ ..]
+    | ["pnpm", "exec", "biome", "check", rest @ ..]
+    | [
+        "pnpm",
+        "-s" | "--silent",
+        "exec",
+        "biome",
+        "check",
+        rest @ ..,
+    ]) = parts
+    else {
+        return None;
+    };
+    let (extra_flags, targets, watched_cfg) = parse_biome_check_rest(rest)?;
+    if any_watched_changed(
+        changed,
+        &["biome.json", "biome.jsonc", "package.json"],
+        &watched_cfg,
+    ) {
+        return None;
+    }
+    let web_files: Vec<String> = existing
+        .iter()
+        .filter(|p| is_biome_batchable_ext(p) && path_matches_target_scope(p, &targets))
+        .cloned()
+        .collect();
+    if web_files.is_empty() {
+        return None;
+    }
+    let bin = resolve_local_or_path_tool(cwd, "biome")?;
+    let mut args = vec![String::from("check")];
+    args.extend(extra_flags);
+    args.push(String::from("--"));
+    args.extend(web_files.iter().map(|f| safe_cli_rel_path(f)));
+    Some(DirtyCommandPlan::Direct {
+        bin,
+        args,
+        narrowed: true,
+    })
+}
+
+fn try_plan_dirty_gitleaks(
+    parts: &[&str],
+    cwd: &Path,
+    changed: &[String],
+    existing: &[String],
+) -> Option<DirtyCommandPlan> {
+    let (use_source_flag, rest) = match parts {
+        ["gitleaks", "dir", rest @ ..] => (false, rest),
+        ["gitleaks", "detect", rest @ ..] if rest.contains(&"--no-git") => (true, rest),
+        _ => return None,
+    };
+    let (extra_flags, targets, watched_cfg) = parse_gitleaks_rest(rest)?;
+    if any_watched_changed(
+        changed,
+        &[".gitleaks.toml", ".gitleaksignore"],
+        &watched_cfg,
+    ) {
+        return None;
+    }
+    let scoped_files: Vec<String> = existing
+        .iter()
+        .filter(|p| path_matches_target_scope(p, &targets))
+        .cloned()
+        .collect();
+    if scoped_files.is_empty() {
+        return None;
+    }
+    let bin = resolve_local_or_path_tool(cwd, "gitleaks")?;
+    let mut prefix_args = vec![String::from(if use_source_flag { "detect" } else { "dir" })];
+    prefix_args.extend(extra_flags);
+    Some(DirtyCommandPlan::StagedGitleaks {
+        bin,
+        prefix_args,
+        use_source_flag,
+        files: scoped_files,
+    })
+}
+
+fn plan_dirty_command(command: &str, cwd: &Path, changed: &[String]) -> DirtyCommandPlan {
+    if has_shell_metachars(command) {
+        return DirtyCommandPlan::Full;
+    }
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    let existing = safe_existing_rel_files(cwd, changed);
+    if !existing.is_empty()
+        && let Some(plan) = try_plan_dirty_rustfmt(&parts, cwd, changed, &existing)
+            .or_else(|| try_plan_dirty_biome(&parts, cwd, changed, &existing))
+            .or_else(|| try_plan_dirty_gitleaks(&parts, cwd, changed, &existing))
+    {
+        return plan;
+    }
+    if let Some((bin, args)) = try_direct_pnpm_exec(command, cwd) {
+        return DirtyCommandPlan::Direct {
+            bin,
+            args,
+            narrowed: false,
+        };
+    }
+    DirtyCommandPlan::Full
+}
+
+fn execute_planned_gate_streaming(
+    plan: DirtyCommandPlan,
+    command: &str,
+    cwd: &Path,
+    on_chunk: &mut dyn FnMut(&str, &str),
+) -> CommandOutput {
+    match plan {
+        DirtyCommandPlan::Direct { bin, args, .. } => {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let prog = bin.to_string_lossy();
+            execute_program_streaming(&prog, &arg_refs, cwd, on_chunk)
+        }
+        DirtyCommandPlan::StagedGitleaks {
+            bin,
+            mut prefix_args,
+            use_source_flag,
+            files,
+        } => {
+            let staged = stage_hardlinked_files(cwd, &files);
+            let staged_str = staged.path.to_string_lossy().into_owned();
+            if use_source_flag {
+                prefix_args.push(String::from("--source"));
+            }
+            prefix_args.push(staged_str);
+            let arg_refs: Vec<&str> = prefix_args.iter().map(String::as_str).collect();
+            let prog = bin.to_string_lossy();
+            execute_program_streaming(&prog, &arg_refs, cwd, on_chunk)
+        }
+        DirtyCommandPlan::Full => {
+            execute_program_streaming("bash", &["-euo", "pipefail", "-c", command], cwd, on_chunk)
+        }
+    }
+}
+
+pub fn execute_gate_streaming_with_changed(
+    command: &str,
+    cwd: &Path,
+    changed: &[String],
+    on_chunk: &mut dyn FnMut(&str, &str),
+) -> CommandOutput {
+    let plan = plan_dirty_command(command, cwd, changed);
+    execute_planned_gate_streaming(plan, command, cwd, on_chunk)
+}
+
 pub fn execute_gate_streaming(
     command: &str,
     cwd: &Path,
     on_chunk: &mut dyn FnMut(&str, &str),
 ) -> CommandOutput {
-    execute_program_streaming("bash", &["-euo", "pipefail", "-c", command], cwd, on_chunk)
+    execute_gate_streaming_with_changed(command, cwd, &[], on_chunk)
+}
+
+fn resolve_daemon_worker_count(ratchet_jobs: Option<&str>, cargo_jobs: Option<&str>) -> usize {
+    for candidate in [ratchet_jobs, cargo_jobs].into_iter().flatten() {
+        if let Ok(n) = candidate.trim().parse::<usize>()
+            && n >= 1
+        {
+            return n;
+        }
+    }
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get().min(4))
+        .max(1)
+}
+
+fn daemon_worker_count() -> usize {
+    resolve_daemon_worker_count(
+        std::env::var("RATCHET_JOBS").ok().as_deref(),
+        std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
+    )
 }
 
 fn write_json_line(stream: &mut UnixStream, line: &str) {
@@ -848,6 +1657,116 @@ fn compute_ceiling_warning(
     (over, warn)
 }
 
+struct PlannedDaemonSlot {
+    idx: usize,
+    gate: GateConfig,
+    input_fp: String,
+    cmd_hash: String,
+    cached: Option<CachedGateEntry>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_uncached_daemon_gates(
+    misses: &[PlannedDaemonSlot],
+    repo_root: &Path,
+    cfg: &RatchetConfig,
+    changed: &[String],
+    fail_fast: bool,
+    stream_events: bool,
+    stream: &mut UnixStream,
+    state_arc: &Arc<Mutex<DaemonState>>,
+) -> Vec<(usize, DaemonGateResult, Option<String>)> {
+    if misses.is_empty() {
+        return Vec::new();
+    }
+    let workers = daemon_worker_count().min(misses.len()).max(1);
+    let next_pos = AtomicUsize::new(0);
+    let stop_flag = AtomicBool::new(false);
+    let stream_lock = Mutex::new(stream);
+    let out_lock: Mutex<Vec<(usize, DaemonGateResult, Option<String>)>> =
+        Mutex::new(Vec::with_capacity(misses.len()));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next_ref = &next_pos;
+            let stop_ref = &stop_flag;
+            let misses_ref = misses;
+            let stream_ref = &stream_lock;
+            let out_ref = &out_lock;
+            scope.spawn(move || {
+                loop {
+                    if fail_fast && stop_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = misses_ref.get(pos) else {
+                        break;
+                    };
+                    let gate_name = item.gate.name.clone();
+                    let plan = plan_dirty_command(&item.gate.command, repo_root, changed);
+                    let narrowed = plan.is_narrowed();
+                    let out = execute_planned_gate_streaming(
+                        plan,
+                        &item.gate.command,
+                        repo_root,
+                        &mut |kind, line| {
+                            if stream_events && let Ok(mut guard) = stream_ref.lock() {
+                                let chunk = JsonValue::Object(vec![
+                                    (String::from("event"), JsonValue::Str(String::from("chunk"))),
+                                    (String::from("gate"), JsonValue::Str(gate_name.clone())),
+                                    (String::from("stream"), JsonValue::Str(kind.to_owned())),
+                                    (String::from("line"), JsonValue::Str(line.to_owned())),
+                                ])
+                                .to_json();
+                                write_json_line(*guard, &chunk);
+                            }
+                        },
+                    );
+                    let passed = out.exit_code == 0;
+                    if !passed && fail_fast {
+                        stop_ref.store(true, Ordering::Relaxed);
+                    }
+                    let (over_ceiling, warn) =
+                        compute_ceiling_warning(cfg, &item.gate, out.duration_ms);
+                    if !narrowed {
+                        let entry = CachedGateEntry {
+                            gate_name: item.gate.name.clone(),
+                            tier: item.gate.tier.clone(),
+                            command: item.gate.command.clone(),
+                            command_hash: item.cmd_hash.clone(),
+                            input_fingerprint: item.input_fp.clone(),
+                            passed,
+                            exit_code: out.exit_code,
+                            duration_ms: out.duration_ms,
+                            stdout: out.stdout.clone(),
+                            stderr: out.stderr.clone(),
+                        };
+                        let mut s = lock_state(state_arc);
+                        s.disk_cache.record_entry(entry);
+                        s.persist_disk_cache();
+                    }
+                    let res = DaemonGateResult {
+                        name: item.gate.name.clone(),
+                        tier: item.gate.tier.clone(),
+                        command: item.gate.command.clone(),
+                        passed,
+                        exit_code: out.exit_code,
+                        duration_ms: out.duration_ms,
+                        over_ceiling,
+                        cache_hit: false,
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                    };
+                    let _ = out_ref
+                        .lock()
+                        .map(|mut vec_guard| vec_guard.push((item.idx, res, warn)));
+                }
+            });
+        }
+    });
+    out_lock.into_inner().unwrap_or_default()
+}
+
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream: &mut UnixStream) {
     let tiers_raw = extract_string_array(req.get("tiers"));
@@ -861,6 +1780,7 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         .and_then(JsonValue::as_str)
         .map(str::to_owned);
     let selected_names = extract_string_array(req.get("gates"));
+    let changed = extract_string_array(req.get("changed"));
     let fail_fast = req
         .get("fail_fast")
         .and_then(JsonValue::as_bool)
@@ -870,8 +1790,9 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
 
-    let (repo_root, cfg, planned): (PathBuf, RatchetConfig, Vec<(GateConfig, String, String)>) = {
+    let (repo_root, cfg, slots): (PathBuf, RatchetConfig, Vec<PlannedDaemonSlot>) = {
         let mut state = lock_state(state_arc);
+        state.sync_disk_cache();
         let repo_root = state.repo_root.clone();
         let cfg = match RatchetConfig::load(&repo_root.join(CONFIG_FILENAME)) {
             Ok(c) => c,
@@ -897,7 +1818,7 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         selected.sort_by_key(|g| tier_rank(&g.tier));
         let mut plan = Vec::with_capacity(selected.len());
         let graph = state.graph.clone();
-        for gate in selected {
+        for (idx, gate) in selected.into_iter().enumerate() {
             let input_fp = graph.gate_fingerprint(
                 &repo_root,
                 &files,
@@ -907,43 +1828,38 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
                 &mut state.file_cache,
             );
             let cmd_hash = effective_command_hash(&repo_root, &gate.command, &mut state.file_cache);
-            plan.push((gate, input_fp, cmd_hash));
+            let cached = state.disk_cache.lookup(&gate.name, &input_fp, &cmd_hash);
+            plan.push(PlannedDaemonSlot {
+                idx,
+                gate,
+                input_fp,
+                cmd_hash,
+                cached,
+            });
         }
         (repo_root, cfg, plan)
     };
 
     let check_start = Instant::now();
-    let mut results = Vec::with_capacity(planned.len());
-    let mut ceiling_warnings = Vec::new();
-    let mut tier_totals: BTreeMap<String, u64> = BTreeMap::new();
-    let mut hits = 0u64;
-    let mut misses = 0u64;
-    let mut all_passed = true;
+    let cutoff = if fail_fast {
+        slots
+            .iter()
+            .position(|s| s.cached.as_ref().is_some_and(|c| !c.passed))
+            .map_or(slots.len(), |p| p + 1)
+    } else {
+        slots.len()
+    };
 
-    for (gate, input_fp, cmd_hash) in planned {
-        let cached_opt = state_arc.lock().ok().and_then(|mut s| {
-            let hit = s.disk_cache.entries.get(&gate.name).and_then(|entry| {
-                (entry.input_fingerprint == input_fp && entry.command_hash == cmd_hash)
-                    .then(|| entry.clone())
-            });
-            if hit.is_some() {
-                s.disk_cache.cache_hits = s.disk_cache.cache_hits.saturating_add(1);
-            } else {
-                s.disk_cache.cache_misses = s.disk_cache.cache_misses.saturating_add(1);
-            }
-            hit
-        });
-
-        let gate_res = if let Some(cached) = cached_opt {
-            hits = hits.saturating_add(1);
-            let (over_ceiling, warn) = compute_ceiling_warning(&cfg, &gate, cached.duration_ms);
-            if let Some(w) = warn {
-                ceiling_warnings.push(w);
-            }
-            DaemonGateResult {
-                name: gate.name.clone(),
-                tier: gate.tier.clone(),
-                command: gate.command.clone(),
+    let mut ordered_results: BTreeMap<usize, (DaemonGateResult, Option<String>)> = BTreeMap::new();
+    let mut misses = Vec::new();
+    for slot in slots.into_iter().take(cutoff) {
+        if let Some(cached) = slot.cached {
+            let (over_ceiling, warn) =
+                compute_ceiling_warning(&cfg, &slot.gate, cached.duration_ms);
+            let res = DaemonGateResult {
+                name: slot.gate.name,
+                tier: slot.gate.tier,
+                command: slot.gate.command,
                 passed: cached.passed,
                 exit_code: cached.exit_code,
                 duration_ms: 0,
@@ -951,61 +1867,42 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
                 cache_hit: true,
                 stdout: cached.stdout,
                 stderr: cached.stderr,
-            }
-        } else {
-            misses = misses.saturating_add(1);
-            let gate_name_clone = gate.name.clone();
-            let out = execute_gate_streaming(&gate.command, &repo_root, &mut |kind, line| {
-                if stream_events {
-                    let chunk = JsonValue::Object(vec![
-                        (String::from("event"), JsonValue::Str(String::from("chunk"))),
-                        (
-                            String::from("gate"),
-                            JsonValue::Str(gate_name_clone.clone()),
-                        ),
-                        (String::from("stream"), JsonValue::Str(kind.to_owned())),
-                        (String::from("line"), JsonValue::Str(line.to_owned())),
-                    ])
-                    .to_json();
-                    write_json_line(stream, &chunk);
-                }
-            });
-            let passed = out.exit_code == 0;
-            let (over_ceiling, warn) = compute_ceiling_warning(&cfg, &gate, out.duration_ms);
-            if let Some(w) = warn {
-                ceiling_warnings.push(w);
-            }
-            let entry = CachedGateEntry {
-                gate_name: gate.name.clone(),
-                tier: gate.tier.clone(),
-                command: gate.command.clone(),
-                command_hash: cmd_hash,
-                input_fingerprint: input_fp,
-                passed,
-                exit_code: out.exit_code,
-                duration_ms: out.duration_ms,
-                stdout: out.stdout.clone(),
-                stderr: out.stderr.clone(),
             };
-            {
-                let mut s = lock_state(state_arc);
-                s.disk_cache.entries.insert(gate.name.clone(), entry);
-                s.disk_cache.save(&s.cache_path);
-            }
-            DaemonGateResult {
-                name: gate.name.clone(),
-                tier: gate.tier.clone(),
-                command: gate.command.clone(),
-                passed,
-                exit_code: out.exit_code,
-                duration_ms: out.duration_ms,
-                over_ceiling,
-                cache_hit: false,
-                stdout: out.stdout,
-                stderr: out.stderr,
-            }
-        };
+            ordered_results.insert(slot.idx, (res, warn));
+        } else {
+            misses.push(slot);
+        }
+    }
 
+    for (idx, res, warn) in run_uncached_daemon_gates(
+        &misses,
+        &repo_root,
+        &cfg,
+        &changed,
+        fail_fast,
+        stream_events,
+        stream,
+        state_arc,
+    ) {
+        ordered_results.insert(idx, (res, warn));
+    }
+
+    let mut results = Vec::with_capacity(ordered_results.len());
+    let mut ceiling_warnings = Vec::new();
+    let mut tier_totals: BTreeMap<String, u64> = BTreeMap::new();
+    let mut hits = 0u64;
+    let mut misses_count = 0u64;
+    let mut all_passed = true;
+
+    for (_idx, (gate_res, warn)) in ordered_results {
+        if gate_res.cache_hit {
+            hits = hits.saturating_add(1);
+        } else {
+            misses_count = misses_count.saturating_add(1);
+        }
+        if let Some(w) = warn {
+            ceiling_warnings.push(w);
+        }
         if !gate_res.passed {
             all_passed = false;
         }
@@ -1060,15 +1957,17 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
     }
 
     {
-        let s = lock_state(state_arc);
-        s.disk_cache.save(&s.cache_path);
+        let mut s = lock_state(state_arc);
+        s.disk_cache.cache_hits = s.disk_cache.cache_hits.saturating_add(hits);
+        s.disk_cache.cache_misses = s.disk_cache.cache_misses.saturating_add(misses_count);
+        s.persist_disk_cache();
     }
 
     let report = DaemonCheckReport {
         passed: all_passed,
         total_ms: u64::try_from(check_start.elapsed().as_millis()).unwrap_or(u64::MAX),
         cache_hits: hits,
-        cache_misses: misses,
+        cache_misses: misses_count,
         results,
         ceiling_warnings,
     };
@@ -1083,22 +1982,22 @@ fn handle_invalidate_cmd(
     let all = req.get("all").and_then(JsonValue::as_bool).unwrap_or(false);
     let paths = extract_string_array(req.get("paths"));
     let mut state = lock_state(state_arc);
+    state.sync_disk_cache();
     let mut removed = Vec::new();
     if all || paths.is_empty() {
-        removed.extend(state.disk_cache.entries.keys().cloned());
-        state.disk_cache.entries.clear();
+        removed = state.disk_cache.clear_all();
     } else {
         let _ = state.refresh_workspace();
         let affected = RatchetConfig::load(&state.repo_root.join(CONFIG_FILENAME))
             .map(|cfg| state.graph.affected_gates(&cfg, &paths))
             .unwrap_or_default();
         for gate_name in affected {
-            if state.disk_cache.entries.remove(&gate_name).is_some() {
+            if state.disk_cache.remove_gate(&gate_name) {
                 removed.push(gate_name);
             }
         }
     }
-    state.disk_cache.save(&state.cache_path);
+    state.persist_disk_cache_inner(false);
     let remaining = u64::try_from(state.disk_cache.entries.len()).unwrap_or(u64::MAX);
     let resp = JsonValue::Object(vec![
         (String::from("ok"), JsonValue::Bool(true)),
@@ -1218,7 +2117,7 @@ fn handle_client(
 }
 
 type FileSig = (u128, u64);
-type TreeSnapshot = (BTreeMap<String, FileSig>, Option<FileSig>);
+type TreeSnapshot = (BTreeMap<String, FileSig>, Option<String>);
 
 fn file_mtime_size(path: &Path) -> Option<FileSig> {
     let meta = fs::metadata(path).ok()?;
@@ -1232,13 +2131,7 @@ fn file_mtime_size(path: &Path) -> Option<FileSig> {
 
 fn snapshot_tree(root: &Path) -> TreeSnapshot {
     let map = list_workspace_files_with_meta(root);
-    let git_head = file_mtime_size(&root.join(".git/HEAD"));
-    let git_index = file_mtime_size(&root.join(".git/index"));
-    let git_sig = match (git_head, git_index) {
-        (Some((m1, s1)), Some((m2, s2))) => Some((m1.wrapping_add(m2), s1.wrapping_add(s2))),
-        (Some(v), None) | (None, Some(v)) => Some(v),
-        (None, None) => None,
-    };
+    let git_sig = git_state_fingerprint(root);
     (map, git_sig)
 }
 
@@ -1264,6 +2157,7 @@ fn diff_snapshots(
 fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[String]) {
     let (project_name, plan): (String, Vec<(PathBuf, GateConfig, String, String)>) = {
         let mut state = lock_state(state_arc);
+        state.sync_disk_cache();
         let repo_root = state.repo_root.clone();
         let Ok(cfg) = RatchetConfig::load(&repo_root.join(CONFIG_FILENAME)) else {
             return;
@@ -1278,8 +2172,10 @@ fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[
         let mut to_run = Vec::new();
         for gate in &cfg.gates {
             if gate.tier != "0" {
-                if affected.contains(&gate.name) {
-                    state.disk_cache.entries.remove(&gate.name);
+                if affected.contains(&gate.name)
+                    || (changed_paths.is_empty() && is_git_state_gate(gate))
+                {
+                    state.disk_cache.remove_gate(&gate.name);
                 }
                 continue;
             }
@@ -1294,9 +2190,8 @@ fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[
             let cmd_hash = effective_command_hash(&repo_root, &gate.command, &mut state.file_cache);
             let already_valid = state
                 .disk_cache
-                .entries
-                .get(&gate.name)
-                .is_some_and(|e| e.input_fingerprint == input_fp && e.command_hash == cmd_hash);
+                .lookup(&gate.name, &input_fp, &cmd_hash)
+                .is_some();
             if !already_valid {
                 to_run.push((repo_root.clone(), gate.clone(), input_fp, cmd_hash));
             }
@@ -1304,35 +2199,53 @@ fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[
         (cfg.project.name, to_run)
     };
 
-    for (repo_root, gate, input_fp, cmd_hash) in plan {
-        let out = execute_gate_streaming(&gate.command, &repo_root, &mut noop_stream);
-        let passed = out.exit_code == 0;
-        emit_gate_run_telemetry(
-            &repo_root,
-            &project_name,
-            &gate.name,
-            &gate.tier,
-            passed,
-            out.duration_ms,
-            false,
-        );
-        let entry = CachedGateEntry {
-            gate_name: gate.name.clone(),
-            tier: gate.tier.clone(),
-            command: gate.command.clone(),
-            command_hash: cmd_hash,
-            input_fingerprint: input_fp,
-            passed,
-            exit_code: out.exit_code,
-            duration_ms: out.duration_ms,
-            stdout: out.stdout,
-            stderr: out.stderr,
-        };
-        let mut s = lock_state(state_arc);
-        s.disk_cache.entries.insert(gate.name.clone(), entry);
-        s.disk_cache.prewarmed = s.disk_cache.prewarmed.saturating_add(1);
-        s.disk_cache.save(&s.cache_path);
+    if plan.is_empty() {
+        return;
     }
+    let workers = daemon_worker_count().min(plan.len()).max(1);
+    let next_idx = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next_ref = &next_idx;
+            let plan_ref = &plan;
+            let proj_ref = &project_name;
+            scope.spawn(move || {
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some((repo_root, gate, input_fp, cmd_hash)) = plan_ref.get(idx) else {
+                        break;
+                    };
+                    let out = execute_gate_streaming(&gate.command, repo_root, &mut noop_stream);
+                    let passed = out.exit_code == 0;
+                    emit_gate_run_telemetry(
+                        repo_root,
+                        proj_ref,
+                        &gate.name,
+                        &gate.tier,
+                        passed,
+                        out.duration_ms,
+                        false,
+                    );
+                    let entry = CachedGateEntry {
+                        gate_name: gate.name.clone(),
+                        tier: gate.tier.clone(),
+                        command: gate.command.clone(),
+                        command_hash: cmd_hash.clone(),
+                        input_fingerprint: input_fp.clone(),
+                        passed,
+                        exit_code: out.exit_code,
+                        duration_ms: out.duration_ms,
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                    };
+                    let mut s = lock_state(state_arc);
+                    s.disk_cache.record_entry(entry);
+                    s.disk_cache.prewarmed = s.disk_cache.prewarmed.saturating_add(1);
+                    s.persist_disk_cache();
+                }
+            });
+        }
+    });
 }
 
 fn next_idle_wait_ms(current_wait_ms: u64, base_poll_ms: u64) -> u64 {
@@ -1420,8 +2333,8 @@ fn run_accept_loop(
     if let Some(handle) = watcher {
         let _ = handle.join();
     }
-    let state = lock_state(state_arc);
-    state.disk_cache.save(&state.cache_path);
+    let mut state = lock_state(state_arc);
+    state.persist_disk_cache();
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -1653,13 +2566,14 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::{
-        DaemonCacheDisk, DaemonCheckRequest, DaemonConfig, DaemonError, DaemonState, DaemonStatus,
-        cache_path_for_repo, check_via_daemon, default_socket_path, diff_snapshots,
-        execute_gate_streaming, execute_program_streaming, pid_path_for_socket, ping,
-        prewarm_affected_gates, query_status, query_workspace, resolve_socket_path,
-        run_daemon_foreground, send_invalidate, send_shutdown, send_single_request, snapshot_tree,
-        start_daemon_background, tier_rank,
+        CachedGateEntry, DaemonCacheDisk, DaemonCheckRequest, DaemonConfig, DaemonError,
+        DaemonState, DaemonStatus, cache_path_for_repo, check_via_daemon, command_hash,
+        default_socket_path, diff_snapshots, execute_gate_streaming, execute_program_streaming,
+        pid_path_for_socket, ping, prewarm_affected_gates, query_status, query_workspace,
+        resolve_socket_path, run_daemon_foreground, send_invalidate, send_shutdown,
+        send_single_request, snapshot_tree, start_daemon_background, tier_rank,
     };
+    use crate::config::CONFIG_FILENAME;
 
     fn noop_chunk(_gate: &str, _stream: &str, _line: &str) {}
 
@@ -2367,6 +3281,725 @@ command = "echo ran > '{}'"
         assert_eq!(super::next_idle_wait_ms(4_000, 500), 4_000);
         assert_eq!(super::next_idle_wait_ms(5_000, 1_000), 8_000);
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_common_dir_cache_syncs_across_linked_worktrees_and_direct_pnpm_exec()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("linked-worktrees");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status();
+            assert!(status.is_ok_and(|s| s.success()));
+        };
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        write_file(&dir, "src/lib.rs", "pub fn v() -> i32 { 1 }\n");
+        let counter = dir.join("runs.count");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            &format!(
+                "[project]\nname = \"shared\"\nschema_version = 1\n\
+                 [[gate]]\nname = \"g-fast\"\ntier = \"0\"\ncommand = \"echo 1 >> '{}'\"\npaths = [\"src/**\"]\n\
+                 [[gate]]\nname = \"commits\"\ntier = \"0\"\ncommand = \"git log -1 --format=%s HEAD | grep -q '^feat'\"\npaths = [\"src/**\"]\n",
+                counter.display()
+            ),
+        );
+        write_file(&dir, ".gitignore", "runs.count\n");
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-q", "-m", "feat: seed"]);
+
+        let wt = temp_repo("linked-wt-b");
+        let _ = fs::remove_dir_all(&wt);
+        run_git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/wt-b",
+                &wt.to_string_lossy(),
+            ],
+        );
+        assert_eq!(cache_path_for_repo(&dir), cache_path_for_repo(&wt));
+
+        let sock_a = dir.join(".ratchet/a.sock");
+        let sock_b = wt.join(".ratchet/b.sock");
+        let handle_a = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock_a.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        let handle_b = start_daemon_background(DaemonConfig {
+            repo_root: wt.clone(),
+            socket_path: sock_b.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+
+        let req = DaemonCheckRequest {
+            tiers: vec![String::from("0")],
+            ..DaemonCheckRequest::default()
+        };
+        let rep_a = check_via_daemon(&sock_a, &req, &mut noop_chunk)?;
+        assert!(rep_a.passed);
+        assert_eq!(rep_a.cache_misses, 2);
+
+        let rep_b = check_via_daemon(&sock_b, &req, &mut noop_chunk)?;
+        assert!(rep_b.passed);
+        assert_eq!(rep_b.cache_hits, 2);
+        assert_eq!(rep_b.cache_misses, 0);
+
+        run_git(
+            &wt,
+            &["commit", "--allow-empty", "-q", "-m", "bad commit msg"],
+        );
+        let rep_bad_commit = check_via_daemon(&sock_b, &req, &mut noop_chunk)?;
+        assert!(!rep_bad_commit.passed);
+        assert_eq!(rep_bad_commit.cache_hits, 1);
+        assert_eq!(rep_bad_commit.cache_misses, 1);
+
+        let local_bin = dir.join("node_modules/.bin/demo-tool");
+        write_file(
+            &dir,
+            "node_modules/.bin/demo-tool",
+            "#!/bin/sh\necho direct-ok:$1\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&local_bin, fs::Permissions::from_mode(0o755))?;
+        }
+        let direct_out = execute_gate_streaming("pnpm exec demo-tool arg1", &dir, &mut noop_out);
+        assert_eq!(direct_out.exit_code, 0);
+        assert!(direct_out.stdout.contains("direct-ok:arg1"));
+        let direct_silent =
+            execute_gate_streaming("pnpm --silent exec demo-tool arg2", &dir, &mut noop_out);
+        assert_eq!(direct_silent.exit_code, 0);
+        assert!(direct_silent.stdout.contains("direct-ok:arg2"));
+
+        let mut big_disk = DaemonCacheDisk::default();
+        for idx in 0..(super::MAX_HISTORY_ENTRIES + 4) {
+            big_disk.record_entry(super::CachedGateEntry {
+                gate_name: String::from("g"),
+                tier: String::from("0"),
+                command: String::from("true"),
+                command_hash: format!("c{idx}"),
+                input_fingerprint: format!("f{idx}"),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        assert_eq!(big_disk.history.len(), super::MAX_HISTORY_ENTRIES);
+
+        handle_a.stop();
+        handle_b.stop();
+        let _ = fs::remove_dir_all(&wt);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_worker_count_and_fail_fast_stop_across_uncached_gates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(super::resolve_daemon_worker_count(Some("3"), None), 3);
+        assert_eq!(super::resolve_daemon_worker_count(Some("0"), Some("2")), 2);
+        assert!(super::resolve_daemon_worker_count(None, None) >= 1);
+
+        let dir = temp_repo("daemon-fail-fast");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            "[project]\nname = \"ff\"\nschema_version = 1\n\
+             [[gate]]\nname = \"f1\"\ntier = \"0\"\ncommand = \"false\"\n\
+             [[gate]]\nname = \"f2\"\ntier = \"0\"\ncommand = \"sleep 0.05 && false\"\n\
+             [[gate]]\nname = \"f3\"\ntier = \"0\"\ncommand = \"false\"\n\
+             [[gate]]\nname = \"f4\"\ntier = \"0\"\ncommand = \"false\"\n\
+             [[gate]]\nname = \"f5\"\ntier = \"0\"\ncommand = \"false\"\n",
+        );
+        let sock = dir.join(".ratchet/ff.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        let ff_req = DaemonCheckRequest {
+            tiers: vec![String::from("0")],
+            fail_fast: true,
+            ..DaemonCheckRequest::default()
+        };
+        let rep = check_via_daemon(&sock, &ff_req, &mut noop_chunk)?;
+        assert!(!rep.passed);
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dirty_file_rustfmt_biome_and_hardlinked_gitleaks_staging_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("dirty-batching");
+        write_file(
+            &dir,
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(&dir, "src/lib.rs", "pub fn ok() -> i32 {\n    1\n}\n");
+        write_file(&dir, "web/app.ts", "export const x = 1;\n");
+        write_file(&dir, ".gitleaks.toml", "[allowlist]\n");
+
+        assert_eq!(
+            super::detect_rust_edition_for_file(&dir, "src/lib.rs"),
+            "2024"
+        );
+        let no_cargo = temp_repo("dirty-no-cargo");
+        assert_eq!(
+            super::detect_rust_edition_for_file(&no_cargo, "src/lib.rs"),
+            "2021"
+        );
+        let _ = fs::remove_dir_all(&no_cargo);
+
+        for (tool, body) in [
+            ("rustfmt", "#!/bin/sh\necho FMT:$*\n"),
+            ("biome", "#!/bin/sh\necho BIOME:$*\n"),
+            (
+                "gitleaks",
+                "#!/bin/sh\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\necho LEAKS:$*:HAS_TS=$(test -f \"$last/web/app.ts\" && echo yes || echo no)\n",
+            ),
+        ] {
+            let p = dir.join("node_modules/.bin").join(tool);
+            write_file(&dir, &format!("node_modules/.bin/{tool}"), body);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+
+        let fmt_out = super::execute_gate_streaming_with_changed(
+            "cargo fmt --all -- --check",
+            &dir,
+            &[
+                String::from("src/lib.rs"),
+                String::from("../escape.rs"),
+                String::from("src/missing.rs"),
+            ],
+            &mut noop_out,
+        );
+        assert_eq!(fmt_out.exit_code, 0);
+        assert!(
+            fmt_out
+                .stdout
+                .contains("FMT:--edition 2024 --check -- src/lib.rs")
+        );
+
+        let biome_out = super::execute_gate_streaming_with_changed(
+            "pnpm exec biome check --config-path biome.json --diagnostic-level=error --write .",
+            &dir,
+            &[String::from("web/app.ts")],
+            &mut noop_out,
+        );
+        assert_eq!(biome_out.exit_code, 0);
+        assert!(biome_out.stdout.contains(
+            "BIOME:check --config-path biome.json --diagnostic-level=error --write -- web/app.ts"
+        ));
+
+        let leaks_dir = super::execute_gate_streaming_with_changed(
+            "gitleaks dir --config .gitleaks.toml --log-level warn --redact=80 --redact .",
+            &dir,
+            &[String::from("web/app.ts")],
+            &mut noop_out,
+        );
+        assert_eq!(leaks_dir.exit_code, 0);
+        assert!(
+            leaks_dir.stdout.contains(
+                "LEAKS:dir --config .gitleaks.toml --log-level warn --redact=80 --redact "
+            )
+        );
+        assert!(leaks_dir.stdout.contains("HAS_TS=yes"));
+
+        let leaks_detect = super::execute_gate_streaming_with_changed(
+            "gitleaks detect --no-git --baseline-path=base.json --source .",
+            &dir,
+            &[String::from("web/app.ts")],
+            &mut noop_out,
+        );
+        assert_eq!(leaks_detect.exit_code, 0);
+        assert!(leaks_detect.stdout.contains("--baseline-path=base.json"));
+        assert!(leaks_detect.stdout.contains("--source"));
+        assert!(leaks_detect.stdout.contains("HAS_TS=yes"));
+
+        let staged = super::stage_hardlinked_files(&dir, &[String::from("web/app.ts")]);
+        let staged_path = staged.path.clone();
+        assert!(staged_path.join(".gitleaks.toml").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_ino = fs::metadata(dir.join("web/app.ts"))?.ino();
+            let dst_ino = fs::metadata(staged_path.join("web/app.ts"))?.ino();
+            assert_eq!(src_ino, dst_ino);
+        }
+        let copy_target = dir.join("copy-fallback.ts");
+        fs::write(&copy_target, "old\n")?;
+        super::link_or_copy(&dir.join("web/app.ts"), &copy_target);
+        assert_eq!(fs::read_to_string(&copy_target)?, "export const x = 1;\n");
+        drop(staged);
+        assert!(!staged_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_dirty_command_fallbacks_work() {
+        let dir = temp_repo("dirty-fallbacks");
+        write_file(&dir, "Cargo.toml", "[package]\nname = \"d\"\n");
+        write_file(&dir, "src/lib.rs", "pub fn x() {}\n");
+        write_file(&dir, "web/app.ts", "export const x = 1;\n");
+        write_file(&dir, ".gitleaks.toml", "[allowlist]\n");
+        write_file(&dir, "biome.json", "{}\n");
+        assert_eq!(
+            super::plan_dirty_command(
+                "cargo fmt --all -- --check",
+                &dir,
+                &[String::from("Cargo.toml"), String::from("src/lib.rs")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command("echo a && echo b", &dir, &[String::from("src/lib.rs")]),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command(
+                "cargo fmt --all -- --check",
+                &dir,
+                &[String::from("web/app.ts")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command("biome check .", &dir, &[String::from("src/lib.rs")]),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command("biome check .", &dir, &[String::from("biome.json")]),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command("gitleaks dir .", &dir, &[String::from(".gitleaks.toml")]),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command(
+                "biome check --unknown-flag .",
+                &dir,
+                &[String::from("web/app.ts")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command(
+                "biome check --stdin-file-path=a.ts .",
+                &dir,
+                &[String::from("web/app.ts")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command(
+                "gitleaks dir --unknown-flag .",
+                &dir,
+                &[String::from("web/app.ts")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command(
+                "gitleaks dir --unknown-eq=1 .",
+                &dir,
+                &[String::from("web/app.ts")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command(
+                "biome check --config-path=custom.json -- web/app.ts",
+                &dir,
+                &[String::from("custom.json"), String::from("web/app.ts")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command(
+                "gitleaks detect --no-git --source=. --config custom.toml",
+                &dir,
+                &[String::from("custom.toml"), String::from("web/app.ts")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        assert_eq!(
+            super::plan_dirty_command(
+                "gitleaks dir -c custom.toml web",
+                &dir,
+                &[String::from("src/lib.rs")],
+            ),
+            super::DirtyCommandPlan::Full
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_narrowed_daemon_pass_never_poisons_subsequent_full_check() {
+        let dir = temp_repo("dirty-no-poison");
+        write_file(
+            &dir,
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(&dir, "src/good.rs", "pub fn good() -> i32 { 1 }\n");
+        write_file(&dir, "src/bad.rs", "BAD_UNTIDY\n");
+        write_file(
+            &dir,
+            "node_modules/.bin/rustfmt",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    *bad.rs) echo BAD_FOUND; exit 1 ;;\n  esac\ndone\necho FMT_OK:$*\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                dir.join("node_modules/.bin/rustfmt"),
+                fs::Permissions::from_mode(0o755),
+            );
+        }
+        write_file(
+            &dir,
+            CONFIG_FILENAME,
+            concat!(
+                "[project]\nname = \"demo\"\nschema_version = 1\n",
+                "[[gate]]\nname = \"fmt\"\ntier = \"0\"\ncommand = \"cargo fmt --all -- --check\"\n",
+            ),
+        );
+        let sock = dir.join(".ratchet/test.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 5_000,
+            watch: false,
+        });
+        assert!(handle.is_ok());
+
+        let dirty_rep = check_via_daemon(
+            &sock,
+            &DaemonCheckRequest {
+                tiers: vec![String::from("0")],
+                changed: vec![String::from("src/good.rs")],
+                stream: false,
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(dirty_rep.is_ok_and(|r| r.passed && r.cache_hits == 0));
+
+        let full_rep = check_via_daemon(
+            &sock,
+            &DaemonCheckRequest {
+                tiers: vec![String::from("0")],
+                changed: Vec::new(),
+                stream: false,
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(full_rep.is_ok_and(|r| !r.passed && r.cache_hits == 0));
+
+        let _ = handle.map(super::DaemonHandle::stop);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dirty_batching_hardens_flag_injection_symlinks_and_virtual_edition_2024()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("dirty-hardening");
+        write_file(
+            &dir,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/c\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+        );
+        write_file(
+            &dir,
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+        );
+        write_file(&dir, "crates/a/src/lib.rs", "pub fn a() {}\n");
+        write_file(
+            &dir,
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        );
+        write_file(&dir, "crates/b/src/lib.rs", "pub fn b() {}\n");
+        write_file(
+            &dir,
+            "crates/c/Cargo.toml",
+            "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2015\"\n",
+        );
+        write_file(&dir, "crates/c/src/lib.rs", "pub fn c() {}\n");
+        write_file(&dir, "-dash.rs", "pub fn dash() {}\n");
+        write_file(&dir, "-dash.ts", "export const d = 1;\n");
+        write_file(&dir, "secret_target.txt", "SECRET_VALUE=123\n");
+        let _ = fs::create_dir_all(dir.join("sub"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../secret_target.txt", dir.join("sub/link.txt"))?;
+
+        assert_eq!(
+            super::detect_rust_edition_for_file(&dir, "crates/a/src/lib.rs"),
+            "2024"
+        );
+        assert_eq!(
+            super::detect_rust_edition_for_file(&dir, "crates/b/src/lib.rs"),
+            "2018"
+        );
+        assert_eq!(
+            super::detect_rust_edition_for_file(&dir, "crates/c/src/lib.rs"),
+            "2015"
+        );
+        assert_eq!(
+            super::detect_rust_edition_for_file(&dir, "-dash.rs"),
+            "2024"
+        );
+        assert_eq!(super::normalize_rust_edition("2021"), Some("2021"));
+        assert_eq!(super::normalize_rust_edition("unknown"), None);
+        assert_eq!(
+            super::detect_uniform_rust_edition(
+                &dir,
+                &[
+                    String::from("crates/a/src/lib.rs"),
+                    String::from("crates/b/src/lib.rs"),
+                ]
+            ),
+            None
+        );
+
+        let virt_only = temp_repo("dirty-virtual-member-2024");
+        write_file(
+            &virt_only,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/x\"]\n",
+        );
+        write_file(
+            &virt_only,
+            "crates/x/Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(&virt_only, "crates/x/src/lib.rs", "pub fn x() {}\n");
+        assert_eq!(
+            super::detect_rust_edition_for_file(&virt_only, "crates/x/src/lib.rs"),
+            "2024"
+        );
+        let _ = fs::remove_dir_all(&virt_only);
+
+        for tool in ["rustfmt", "biome", "gitleaks"] {
+            let p = dir.join("node_modules/.bin").join(tool);
+            write_file(&dir, &format!("node_modules/.bin/{tool}"), "#!/bin/sh\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        let fmt_plan = super::plan_dirty_command(
+            "cargo fmt --all -- --check",
+            &dir,
+            &[String::from("-dash.rs")],
+        );
+        assert!(fmt_plan.is_narrowed());
+        assert!(matches!(
+            fmt_plan,
+            super::DirtyCommandPlan::Direct { ref args, .. }
+                if args.windows(2).any(|w| w == ["--", "./-dash.rs"])
+        ));
+        let biome_plan = super::plan_dirty_command(
+            "pnpm -s exec biome check --diagnostic-level error",
+            &dir,
+            &[String::from("-dash.ts")],
+        );
+        assert!(biome_plan.is_narrowed());
+        assert!(matches!(
+            biome_plan,
+            super::DirtyCommandPlan::Direct { ref args, .. }
+                if args.windows(2).any(|w| w == ["--", "./-dash.ts"])
+        ));
+        let leaks_plan =
+            super::plan_dirty_command("gitleaks dir .", &dir, &[String::from("sub/link.txt")]);
+        assert!(leaks_plan.is_narrowed());
+
+        #[cfg(unix)]
+        {
+            let staged = super::stage_hardlinked_files(&dir, &[String::from("sub/link.txt")]);
+            let staged_link = staged.path.join("sub/link.txt");
+            assert!(!fs::symlink_metadata(&staged_link)?.file_type().is_symlink());
+            assert_eq!(fs::read_to_string(&staged_link)?, "SECRET_VALUE=123\n");
+        }
+        assert!(!super::DirtyCommandPlan::Full.is_narrowed());
+        let direct_pnpm = super::plan_dirty_command("pnpm exec biome --version", &dir, &[]);
+        assert!(!direct_pnpm.is_narrowed());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_daemon_cache_lock_serializes_concurrent_persist_without_lost_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("cache-lock-merge");
+        let cache_path = dir.join("shared/ratchet-daemon-cache.json");
+        let lock_path = cache_path.with_extension("lock");
+        let _ = fs::create_dir_all(dir.join("shared"));
+
+        fs::write(&lock_path, "999999999 0\n")?;
+        assert!(super::is_stale_cache_lock(&lock_path));
+        let reaped = super::CacheDiskLock::acquire(&cache_path);
+        assert!(reaped.is_some());
+        assert!(super::CacheDiskLock::acquire_with_attempts(&cache_path, 2).is_none());
+        drop(reaped);
+        assert!(!lock_path.exists());
+
+        fs::write(&lock_path, "")?;
+        assert!(!super::is_stale_cache_lock(&lock_path));
+        let _ = fs::remove_file(&lock_path);
+
+        assert!(
+            super::CacheDiskLock::acquire_with_attempts(
+                &dir.join("shared/ratchet-daemon-cache.json"),
+                0,
+            )
+            .is_none()
+        );
+        let unwritable = dir.join("not-a-dir");
+        fs::write(&unwritable, "file")?;
+        assert!(
+            super::CacheDiskLock::acquire_with_attempts(&unwritable.join("cache.json"), 1)
+                .is_none()
+        );
+
+        let entry_for = |name: &str, fp: &str| CachedGateEntry {
+            gate_name: name.to_owned(),
+            tier: String::from("0"),
+            command: format!("echo {name}"),
+            command_hash: command_hash(&format!("echo {name}")),
+            input_fingerprint: fp.to_owned(),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 5,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+
+        let mut st_a = DaemonState::new(dir.clone(), dir.join("a.sock"));
+        st_a.cache_path = cache_path.clone();
+        let mut st_b = DaemonState::new(dir.clone(), dir.join("b.sock"));
+        st_b.cache_path = cache_path.clone();
+        let t_a = thread::spawn(move || {
+            for i in 0..8 {
+                let name = format!("gate-a-{i}");
+                st_a.disk_cache.record_entry(entry_for(&name, "fp-a"));
+                st_a.persist_disk_cache();
+            }
+        });
+        let t_b = thread::spawn(move || {
+            for i in 0..8 {
+                let name = format!("gate-b-{i}");
+                st_b.disk_cache.record_entry(entry_for(&name, "fp-b"));
+                st_b.persist_disk_cache();
+            }
+        });
+        let _ = t_a.join();
+        let _ = t_b.join();
+
+        let loaded = DaemonCacheDisk::load(&cache_path);
+        for i in 0..8 {
+            let na = format!("gate-a-{i}");
+            let nb = format!("gate-b-{i}");
+            assert!(
+                loaded
+                    .lookup(&na, "fp-a", &command_hash(&format!("echo {na}")))
+                    .is_some(),
+                "lost {na}"
+            );
+            assert!(
+                loaded
+                    .lookup(&nb, "fp-b", &command_hash(&format!("echo {nb}")))
+                    .is_some(),
+                "lost {nb}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_shutdown_preserves_peer_cache_entries_written_after_startup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("shutdown-preserves-peer-cache");
+        let init_status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q"])
+            .status()?;
+        assert!(init_status.success());
+        let cache_path = cache_path_for_repo(&dir);
+        assert!(cache_path.ends_with(".git/ratchet-daemon-cache.json"));
+
+        let sock = dir.join(".ratchet/shutdown.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        assert!(ping(&sock).is_ok());
+
+        let mut peer_state = DaemonState::new(dir.clone(), dir.join(".ratchet/peer.sock"));
+        peer_state.disk_cache.record_entry(CachedGateEntry {
+            gate_name: String::from("peer-gate"),
+            tier: String::from("0"),
+            command: String::from("echo peer-ok"),
+            command_hash: command_hash("echo peer-ok"),
+            input_fingerprint: String::from("peer-fp"),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 3,
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+        peer_state.persist_disk_cache();
+
+        handle.stop();
+
+        let loaded = DaemonCacheDisk::load(&cache_path);
+        assert!(
+            loaded
+                .lookup("peer-gate", "peer-fp", &command_hash("echo peer-ok"))
+                .is_some(),
+            "daemon shutdown clobbered peer cache entry"
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -601,6 +601,39 @@ pub fn now_epoch_secs() -> u64 {
 }
 
 #[must_use]
+pub fn parse_proc_children_cpu_ticks(stat_line: &str) -> Option<u64> {
+    let close = stat_line.rfind(')')?;
+    let after = stat_line.get(close + 1..)?.trim_start();
+    let mut fields = after.split_whitespace();
+    let child_user: i64 = fields.nth(13)?.parse().ok()?;
+    let child_sys: i64 = fields.next()?.parse().ok()?;
+    let user_ticks = u64::try_from(child_user.max(0)).unwrap_or(0);
+    let sys_ticks = u64::try_from(child_sys.max(0)).unwrap_or(0);
+    Some(user_ticks.saturating_add(sys_ticks))
+}
+
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn read_children_cpu_seconds_at(stat_path: &Path) -> f64 {
+    fs::read_to_string(stat_path)
+        .ok()
+        .and_then(|s| parse_proc_children_cpu_ticks(&s))
+        .map_or(0.0, |ticks| (ticks as f64) / 100.0)
+}
+
+#[must_use]
+pub fn read_children_cpu_seconds() -> f64 {
+    read_children_cpu_seconds_at(Path::new("/proc/self/stat"))
+}
+
+pub fn measure_child_cpu<T, F: FnOnce() -> T>(run: F) -> (T, f64) {
+    let before = read_children_cpu_seconds();
+    let out = run();
+    let after = read_children_cpu_seconds();
+    (out, (after - before).max(0.0))
+}
+
+#[must_use]
 pub fn resolve_telemetry_dir(env_override: Option<&str>, home: Option<&str>) -> PathBuf {
     if let Some(dir) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(dir);
@@ -1444,8 +1477,11 @@ pub fn compute_stats(
         wait_verdicts: acc.wait_verdicts,
         owner_interrupts_total,
         flake_events: acc.flake_events,
-        autonomy_rate: (acc.merge_verdicts_total > 0)
-            .then(|| (acc.agent_merges as f64) / (acc.merge_verdicts_total as f64)),
+        autonomy_rate: if acc.merge_verdicts_total > 0 {
+            Some((acc.agent_merges as f64) / (acc.merge_verdicts_total as f64))
+        } else {
+            None
+        },
         owner_interrupts_per_week: (owner_interrupts_total as f64) / weeks,
         mean_time_to_green_s: if acc.green_cycle_count > 0 {
             Some(acc.green_cycle_sum / (acc.green_cycle_count as f64))
@@ -1457,10 +1493,16 @@ pub fn compute_stats(
             None
         },
         top_guard_friction,
-        cache_hit_ratio: (acc.cache_measured > 0)
-            .then(|| (acc.cache_hits as f64) / (acc.cache_measured as f64)),
-        flake_rate: (acc.gate_runs_total > 0)
-            .then(|| (acc.flake_events as f64) / (acc.gate_runs_total as f64)),
+        cache_hit_ratio: if acc.cache_measured > 0 {
+            Some((acc.cache_hits as f64) / (acc.cache_measured as f64))
+        } else {
+            None
+        },
+        flake_rate: if acc.gate_runs_total > 0 {
+            Some((acc.flake_events as f64) / (acc.gate_runs_total as f64))
+        } else {
+            None
+        },
         per_gate_efficiency: build_gate_efficiency(acc.gate_agg),
         formal_models_total: acc.formal_models.len() as u64,
         formal_models_passing: acc.formal_models.values().filter(|&&p| p).count() as u64,
@@ -2076,6 +2118,44 @@ mod tests {
                 .any(|g| g.gate == "test" && g.bite_catches == 1)
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_proc_children_cpu_ticks_and_measures_child_cpu() {
+        let sample = "1234 (my (cmd) x) S 1 1234 1234 0 -1 4194304 10 20 0 0 5 3 150 75 20 0 1 0";
+        assert_eq!(super::parse_proc_children_cpu_ticks(sample), Some(225));
+        assert_eq!(super::parse_proc_children_cpu_ticks("no_paren"), None);
+        assert_eq!(super::parse_proc_children_cpu_ticks("1 (a) S 1 2"), None);
+        assert_eq!(
+            super::parse_proc_children_cpu_ticks("1 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 bad 5 20"),
+            None
+        );
+        assert_eq!(
+            super::parse_proc_children_cpu_ticks("1 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 10 bad 20"),
+            None
+        );
+
+        let dir = temp_dir("cpu-stat");
+        assert!(
+            (super::read_children_cpu_seconds_at(&dir.join("missing")) - 0.0).abs() < f64::EPSILON
+        );
+        let mock_stat = dir.join("stat");
+        let _ = fs::write(&mock_stat, sample);
+        assert!((super::read_children_cpu_seconds_at(&mock_stat) - 2.25).abs() < 1e-6);
+
+        let (code, cpu_s) = super::measure_child_cpu(|| {
+            std::process::Command::new("sh")
+                .args(["-c", "i=0; while [ $i -lt 25000 ]; do i=$((i+1)); done"])
+                .status()
+                .ok()
+                .and_then(|s| s.code())
+                .unwrap_or(1)
+        });
+        assert_eq!(code, 0);
+        assert!(cpu_s >= 0.0);
+        #[cfg(target_os = "linux")]
+        assert!(cpu_s > 0.0, "expected non-zero child CPU seconds on Linux");
         let _ = fs::remove_dir_all(&dir);
     }
 }
