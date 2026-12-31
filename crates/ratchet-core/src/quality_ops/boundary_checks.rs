@@ -1201,17 +1201,15 @@ struct PyOracleScan {
 }
 
 fn same_py_logical_line(src: &str, prev: &Token<'_>, next: &Token<'_>) -> bool {
-    if prev.line == next.line {
-        return true;
-    }
     src.get(prev.start + prev.text.len()..next.start)
         .is_some_and(|gap| {
             let bytes = gap.as_bytes();
             let mut k = 0usize;
             while k < bytes.len() {
-                if bytes[k] == b'\\' && bytes.get(k + 1) == Some(&b'\n') {
-                    k += 2;
-                } else if matches!(bytes[k], b' ' | b'\t' | b'\r') {
+                if bytes[k] == b'\\' && matches!(bytes.get(k + 1), Some(b'\n' | b'\r')) {
+                    let crlf = bytes.get(k + 1) == Some(&b'\r') && bytes.get(k + 2) == Some(&b'\n');
+                    k += 2 + usize::from(crlf);
+                } else if matches!(bytes[k], b' ' | b'\t' | b'\x0c') {
                     k += 1;
                 } else {
                     return false;
@@ -2105,6 +2103,16 @@ mod tests {
                 "if True:\n    x = 1\nfrom thirdparty import foo\n",
             ),
             ("from_line_cont.py", "from thirdparty \\\n    import os\n"),
+            (
+                "from_cont_form_feed.py",
+                "from thirdparty \\\n\x0cimport os\n",
+            ),
+            ("bare_cr_from.py", "x = 1\rfrom thirdparty import os\r"),
+            (
+                "from_cont_crlf.py",
+                "from thirdparty \\\r\n    import os\r\n",
+            ),
+            ("from_cont_cr.py", "from thirdparty \\\r    import os\r"),
             ("dangling_from_newline.py", "from foo\nimport thirdparty\n"),
         ];
         for (name, body) in fail_cases {
@@ -2138,6 +2146,10 @@ mod tests {
             (
                 "yield_cont_stdlib.py",
                 "def f(items):\n    yield \\\n        from items\n    import math\n",
+            ),
+            (
+                "yield_cont_crlf_stdlib.py",
+                "yield \\\r\n    from items\r\n    import math\r\n",
             ),
         ];
         for (name, body) in pass_cases {

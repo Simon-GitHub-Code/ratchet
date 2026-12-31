@@ -699,9 +699,13 @@ pub fn lex_source(lang: SourceLang, src: &str) -> Vec<Token<'_>> {
             i += 1;
             continue;
         }
-        if lang == SourceLang::Python && b == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+        if lang == SourceLang::Python
+            && b == b'\\'
+            && matches!(bytes.get(i + 1), Some(b'\n' | b'\r'))
+        {
+            let crlf = bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n');
+            i += 2 + usize::from(crlf);
             line += 1;
-            i += 2;
             continue;
         }
         if let Some((opt_tok, next_i)) = try_lex_string_or_comment(lang, src, i, &mut line) {
@@ -1134,6 +1138,16 @@ def calc(x):
         let py_toks = lex_source(SourceLang::Python, py);
         assert!(py_toks.iter().any(|t| t.kind == TokKind::OpenBrace));
         assert!(py_toks.iter().any(|t| t.kind == TokKind::CloseBrace));
+        for cont in [
+            "from thirdparty \\\r\n    import os\r\n",
+            "from thirdparty \\\r    import os\r",
+        ] {
+            let texts: Vec<&str> = lex_source(SourceLang::Python, cont)
+                .into_iter()
+                .map(|t| t.text)
+                .collect();
+            assert_eq!(texts, vec!["from", "thirdparty", "import", "os"]);
+        }
 
         let ts = "// c1\n/* c2 */\nconst $f = (x) => `tpl ${x}`; const ok = x === 1;\n";
         let ts_clean = strip_comments_preserving_lines(SourceLang::TsJs, ts);
