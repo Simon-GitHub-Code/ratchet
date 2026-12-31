@@ -59,10 +59,12 @@ coverage = 97.1
 
 ### The owed ledger
 
-`quality/owed.toml` holds what the project owes since an upgrade: the findings a new plugin version raised that the upgrade could not settle itself. The upgrade writes the file, and nobody edits it by hand (plugin ADR 0037).
+`quality/owed.toml` holds legacy upgrade findings that were explicitly deferred, and nobody edits it by hand (plugin ADR 0037).
 
-- An entry excuses one finding: the check, the file and the problem it names. No entry excuses a finding another gate judges, such as the permission rules or the thresholds.
-- Between upgrades the list only falls. An entry goes once its finding is fixed (`upgrade.py --apply` drops it), and a change that only drops entries needs no owner at the merge.
+- `ratchet upgrade --apply` fails closed by default and never auto-grandfathers new findings into `quality/owed.toml`. Pass `--record-owed` only when you intentionally defer non-verification debt during a version upgrade.
+- Even with `--record-owed`, fail-closed verification findings stay red and are never recorded in `quality/owed.toml`: unbound `code:outbound-call` triggers, formal verification drift, vacuous or assertion-free tests, unguarded allowlist files, and generic bite expectations.
+- An entry excuses one finding: the check, the file, and the problem it names. No entry excuses permission rules or lowered thresholds.
+- Between upgrades the list only falls. `ratchet upgrade --apply` prunes resolved entries, and a change that only drops entries needs no owner at the merge.
 - `ratchet-lowered` fails a change that adds or alters an entry, unless the same change moves the plugin pin to a newer version and the merge base was already red on that finding.
 
 ## 2. Absolute paths

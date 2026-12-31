@@ -7,7 +7,7 @@ When coding agents write most of your code, approving every pull request is eith
 
 Changes the checks can verify merge without you. Your attention stays on what the product should do and the handful of changes that genuinely need a human call.
 
-Ratchet `1.0.0` ships as a **compiled, zero-dependency Rust CLI** (`ratchet`), an **incremental gate daemon** (`ratchetd`), a **5-panel terminal UI** (`ratchet tui`), and a **coding-agent plugin** wired for Claude Code, Antigravity, Grok, Codex, pi, and OpenCode. Prebuilt static binaries attach to every `vX.Y.Z` GitHub Release with `SHA256SUMS` verification, and `hooks/ratchet-hook.sh` resolves and verifies the matching binary automatically.
+Ratchet `1.1.0` ships as a **compiled, zero-dependency Rust CLI** (`ratchet`), an **incremental gate daemon** (`ratchetd`), a **5-panel terminal UI** (`ratchet tui`), and a **coding-agent plugin** wired for Claude Code, Antigravity, Grok, Codex, pi, and OpenCode. Prebuilt static binaries attach to every `vX.Y.Z` GitHub Release with `SHA256SUMS` verification, and `hooks/ratchet-hook.sh` resolves and verifies the matching binary automatically.
 
 ## Contents
 
@@ -86,7 +86,7 @@ Or run interactively inside your coding agent:
 | `/ratchet:adopt` | Sets up the floor gates, proves each gate fails on a planted fault (`quality/bites.toml`), wires guards and reusable 17-line CI workflows, and opens the adoption PR. |
 | `/ratchet:next` | Prints the single next command to run, why, and what comes after it. |
 
-Signed first-party stack packs (`packs/rust-cargo`, `packs/python-uv`, `packs/ts-pnpm`, `packs/go`) are Ed25519-signed and verified against `packs/registry.pub` before use, keeping core Ratchet stack-neutral. You can also adopt any stack with no pack at all.
+Signed first-party stack packs (`packs/rust-cargo`, `packs/python-uv`, `packs/ts-pnpm`, `packs/go`, version `1.1.0`) are Ed25519-signed under key `ratchet-first-party-v2` and verified against `packs/registry.pub` before use. You can also adopt any stack with no pack at all.
 
 #### Existing repository — Brownfield Shadow Mode
 
@@ -118,38 +118,49 @@ Ratchet organizes checks into three deterministic tiers declared in `ratchet.tom
 - **Tier 1 (PR / minutes):** unit and integration suites (zero skipped or assertion-free tests), changed-code mutation testing, anti-tautology checks, diagnostic-matched bites, contract/adapter parity, and complexity-weighted change escalation.
 - **Tier 2 (main & nightly):** full mutation sweeps, property/fuzz runs, formal model checks, deterministic simulation tests, and long-running stability suites.
 
-### Complexity-first structural limits (no raw line/file cliffs)
+### Complexity-first structural limits (no raw line, statement, or file cliffs)
 
-Arbitrary line and file limits push agents into artificial fragmentation. Ratchet enforces structural metrics that catch real complexity and bloat instead:
+Arbitrary line, statement, and file-count limits push agents into artificial fragmentation. Ratchet enforces zero raw line, statement, or file cliffs and runs a native, zero-dependency multi-language analyzer (`ratchet quality metrics` for Rust, TypeScript, JavaScript, Python, and Go):
 
-- Hard Tier 0 limits on cyclomatic complexity, nesting depth, function parameters, module cohesion (LCOM4), efferent coupling, diff-scoped zero new clones, and single-caller pass-through wrappers.
-- Tier 1 ratchet ensuring hotspot complexity does not rise.
-- Soft `merge: owner` escalation keyed to added `decision_points` and `architecture_parts`, automatically exempting net-negative refactors and pre-deployment greenfield builds.
+- **Function and module metrics:** Cyclomatic complexity, Cognitive complexity, Halstead Volume, Difficulty, Effort, and Delivered Bug Estimate (`V / 3000`), module cohesion (`LCOM4`), Efferent coupling (`Ce` fan-out), nesting depth, and parameter count.
+- **Automatic test exemption:** strips Rust `#[cfg(test)]` blocks and exempts declared `## Test paths` from product ceilings so self-contained tests never trigger line golfing.
+- **Hotspot and clone ratchets:** `ratchet quality hotspot-complexity` prevents complexity from rising in high-churn hotspots, and `ratchet quality diff-clones` blocks new product clones.
+- **Complexity-weighted change escalation:** `[ceilings.change]` escalates deployed net-positive changes on `decision_points`, `cognitive_delta`, `halstead_bugs_delta`, and `architecture_parts`. Net-negative refactors and pre-deployment builds are exempt.
 
-### High-assurance verification catalogue
+### Six generalized verification classes
 
-Ratchet's safeguard triggers (`code:<kind>` and `life:<event>`) materialize concrete deterministic gates as the codebase grows:
+Ratchet ships six deterministic verification classes in `ratchet quality` and `ratchet formal` alongside its `code:<kind>` and `life:<event>` safeguard triggers:
 
-- **API & wire safety:** deterministic error-envelope contracts, wire-compatibility checks, outbound timeout/retry bounds, SSRF protection, and bundle-size budgets.
-- **Data & runtime hygiene:** bounded query/call amplification (`n-plus-one-query`), test-double parity against real adapters, zero skipped or assertion-free tests (`ratchet quality junit-slice --no-skipped`), and config/flag documentation parity.
-- **Reusable GitHub Actions:** `reusable-ci.yml`, `reusable-deep.yml`, and `reusable-merge.yml` shrink per-repository workflow files to 17–20 lines while keeping every CI check pinned to your Ratchet release tag.
+1. **Code metrics, hotspots, and diff-scoped clones:** `ratchet quality metrics`, `hotspot-complexity`, and `diff-clones`.
+2. **API reachability and encapsulation:** `ratchet quality reachability` and `ratchet quality rust-encapsulation` over parallel cone-cached `rustdoc` JSON. They verify every `pub fn` reaches a non-test entry point or declared facade and forbid `pub` fields or raw `#[derive(Deserialize)]` on `try_new` or `parse` types.
+3. **STPA hazard traceability:** `ratchet quality hazards` verifies `UCA-*` rows against live AST symbols, boundary tests, and concrete `quality/bites*.toml` entries.
+4. **Purity, isolation, oracles, and query amplification:** `ratchet quality rust-purity` (`wasm32-unknown-unknown` builds), `crate-disjoint`, `kernel-anchors`, `clean-room-oracle` (guard-locked stdlib-only reference oracles), and `query-amplification` (`Q(10N)` bounded against `Q(N)` without N+1 growth).
+5. **Eval falsification and benchmark liveness:** `ratchet quality eval-falsify` verifies `noop == 0.0`, `oracle == 1.0`, output SHA-256 parity, and `T(10N)/T(N)` scaling.
+6. **Four-prover formal verification and target-repo DST:** `ratchet formal audit`, `ratchet formal check`, and `ratchet formal dst`, detailed below.
+
+Safeguard triggers also wire high-assurance checks (`check-error-envelope`, draft-aware `check-wire-compat`, `check-ssrf-target`, `check-bundle-budget`), Cargo reverse-dependency cone `changed-tests`, hunk-scoped `diff-coverage` and `mutate-hunks`, paired-hunk `test-tamper`, deep `anti-tautology`, and `reusable-ci.yml`, `reusable-deep.yml`, and `reusable-merge.yml` workflows.
+
+### Stacked pull-request rules
+
+When you stack a pull request on a parent branch, `ratchet ci changed --base <parent>` (or `GITHUB_BASE_REF` in CI) diffs against the parent branch so incremental gates judge only that slice. Before landing on the default branch, `ratchet merge-ready` still requires a green CI run tested against the default branch (`main`).
 
 ## Formal verification and deterministic simulation
 
-`ratchet formal` turns formal methods and simulation testing into everyday CLI gates with content-addressed caching, visual Mermaid counterexamples, and runnable failing regression stubs:
+`ratchet formal` runs four provers (`tla-rs`, `lean`, `charon` plus `aeneas`, and `cargo kani`) with optional SHA-256-verified tool resolution, `--git-common-dir` caching, and a five-valued `Proof` verdict lattice (`Proved`, `Bounded`, `Sampled`, `Violated`, `Unknown`) that fails closed on `NoTrials`, `AllRejected`, `EmptyProperties`, and `MaxStates` when `Proved` is required:
 
 ```bash
 ratchet formal init                               # scaffold formal/manifest.toml
-ratchet formal check                              # run BFS, TLC, Quint, Lean (with sorry/axiom guard), or bounded checks
-ratchet formal trace --from counterexample.json   # render Mermaid stateDiagram-v2 + failing regression stub
-ratchet formal dst --seeds 256                    # run Deterministic Simulation Testing with VirtualClock & FaultScheduler
-ratchet formal trace-check                        # validate runtime / OpenTelemetry / DST traces against the state machine
-ratchet formal policy --compare old.toml new.toml # prove RBAC/ABAC invariants universally + export SMT-LIB2
+ratchet formal audit                              # Tier 0 sync, manifest parity, sorry/axiom/native_decide, and witness checks
+ratchet formal check                              # run tla-rs, lean, charon/aeneas, or cargo kani with model-bites and caching
+ratchet formal trace --from counterexample.json   # render Mermaid stateDiagram-v2 and a failing regression stub
+ratchet formal dst --cmd "<sim>" --seeds 256      # run target-repo DST with ReachTracker, 64-bit SwarmMask, and rt1_ replay
+ratchet formal trace-check                        # validate runtime, OpenTelemetry, or DST traces against the state machine
+ratchet formal policy --compare old.toml new.toml # prove RBAC/ABAC invariants universally and export SMT-LIB2
 ratchet formal refine                             # lockstep model-vs-implementation check with delta-debug minimal shrinking
-ratchet formal conservation                       # verify exact integer/rational double-entry ledger conservation
+ratchet formal conservation                       # verify exact integer or rational double-entry ledger conservation
 ```
 
-Every failing `dst`, `check`, or `refine` run prints a deterministic `SEED=<u64>` or minimal trace so any agent or engineer can replay the exact failure locally.
+Every failing `dst`, `check`, or `refine` run prints a deterministic `rt1_` replay token, `SEED=<u64>`, or minimal trace so you can replay the exact failure locally.
 
 ## Tamper resistance and assurance certificates
 
@@ -187,16 +198,16 @@ A test suite written by the same agent that wrote the implementation can easily 
 | `ratchet check [--tier 0\|1\|2] [--daemon]` | Run tiered gates (automatically uses `ratchetd` warm cache when running) |
 | `ratchet check-push` / `ratchet check-deep` | Run pre-push (Tier 0 + 1) or deep (Tier 2) gates |
 | `ratchet gate <name> [args...]` | Run any built-in zero-dependency gate (`commits`, `pins`, `markers`, `suppressions`, `prose`, `ratchet-lowered`, `guard-diff`, `change-size`, `snapshots`, `settings`, `comments`, `flags`, `hooks-installed`, `hooks-install`) |
-| `ratchet daemon <start\|stop\|status\|workspace\|invalidate>` | Manage the local `ratchetd` incremental gate daemon |
+| `ratchet daemon <start\|stop\|status\|workspace\|invalidate\|install-service>` | Manage the shared `--git-common-dir` `ratchetd` incremental gate daemon and systemd user service |
 | `ratchet tui [--once]` | 5-panel live terminal UI (gates, ceilings, daemon cache, owed debt, guards) |
 | `ratchet adopt [--shadow] [--pack <id>] [--apply]` | 5-minute Instant Floor adoption or Brownfield Shadow Mode |
 | `ratchet shadow-report` / `ratchet enforce` | Aggregate local shadow findings and flip a repo to enforced mode |
 | `ratchet safeguard [--trigger <t>] [--apply]` | Materialize owed safeguards on demand |
-| `ratchet formal <init\|check\|trace\|dst\|trace-check\|policy\|refine\|conservation>` | Run executable formal verification and Deterministic Simulation Testing |
-| `ratchet quality <subcommand>` | Run coverage groups, mutation planning/survivors, anti-tautology, test-tamper, blind holdouts, universe accounting, JUnit slice, and load-smoke checks |
+| `ratchet formal <init\|audit\|check\|trace\|dst\|trace-check\|policy\|refine\|conservation>` | Run Tier 0 formal audits, four-prover formal checks, and target-repo DST |
+| `ratchet quality <subcommand>` | Run `metrics`, `hotspot-complexity`, `diff-clones`, `reachability`, `rust-encapsulation`, `hazards`, `rust-purity`, `crate-disjoint`, `kernel-anchors`, `clean-room-oracle`, `query-amplification`, `eval-falsify`, `changed-tests`, `diff-coverage`, `mutate-hunks`, `anti-tautology`, `test-tamper`, and high-assurance checks |
 | `ratchet attest <keygen\|review-sign\|generate\|verify\|report>` | Manage out-of-band review attestations and Software Assurance Certificates |
-| `ratchet bite` / `ratchet merge-ready` / `ratchet watch-ci` | Run bite proofs, evaluate merge policy, and watch GitHub Actions runs |
-| `ratchet ci <jobs\|budget\|forge-runs\|already-proven\|...>` | Run CI job shaping, ceiling budgets, proof skipping, and report helpers |
+| `ratchet bite` / `ratchet merge-ready` / `ratchet watch-ci` | Run persistent-slot bite proofs (`quality/bites.toml` and `quality/bites.d/*.toml`), evaluate merge policy, and watch GitHub Actions runs |
+| `ratchet ci <jobs\|budget\|changed\|forge-runs\|already-proven\|...>` | Run CI job shaping, stacked-PR `--base` diffing, ceiling budgets, proof skipping, and report helpers |
 | `ratchet pack <list\|verify\|detect\|sign>` | Inspect and verify Ed25519 Signed Stack Packs |
 | `ratchet stats` / `ratchet fleet` | Local telemetry, empirical gate catch-rate pruning, and local/SSH fleet scans |
 | `ratchet hook <event>` | Zero-dependency PreToolUse / PostToolUse / Stop / SessionStart / SubagentStart guard engine (~3 ms) |
@@ -225,7 +236,7 @@ A test suite written by the same agent that wrote the implementation can easily 
 
 ## Observability, daemon, and TUI
 
-- **Incremental daemon (`ratchetd`):** Watches the workspace dependency graph (`Cargo.toml`, `pyproject.toml`, `package.json`, `go.mod`), pre-warms unchanged package gates in the background, and serves warm `ratchet check` calls in ~11 ms.
+- **Incremental daemon (`ratchetd`):** Shares caches across linked git worktrees under `--git-common-dir`, scopes root `package.json` ownership to JS and web paths, runs independent gates concurrently with dirty-file batching, installs as a systemd user service via `ratchet daemon install-service`, and pairs with persistent `<git-common-dir>/ratchet-bite-slots/slot-{N}` bite worktrees.
 - **5-panel TUI (`ratchet tui`):** Shows live gate status, tier ceiling headroom, daemon cache hit rate, `quality/owed.toml` debt, and active guard rules.
 - **Local-first telemetry (`~/.ratchet/telemetry/`):** Records gate timings, catches, guard denials, and run outcomes locally with zero cloud telemetry. `ratchet stats` surfaces slow gates and empirical catch rates so dead gates can be pruned instead of accumulating noise. `ratchet fleet` scans local checkouts and configured SSH hosts to track versions, pins, and health across all your repositories.
 
@@ -282,7 +293,7 @@ Adopted repositories pin their Ratchet release in `ratchet.toml` (or `docs/proce
 ratchet upgrade --apply
 ```
 
-Upgrades never loosen gates. Any new check that requires human judgement is recorded in `quality/owed.toml` (counted, non-blocking, and monotonically decreasing between upgrades).
+Upgrades never loosen gates and fail closed by default. `ratchet upgrade --apply` updates pins and workflows, prunes resolved items from `quality/owed.toml`, and exits non-zero on new findings instead of auto-grandfathering them. Pass `--record-owed` only to record non-verification debt; fail-closed verification findings (unbound `code:outbound-call`, formal drift, vacuous or assertion-free tests, unguarded allowlists, and generic bite expectations) stay red even with `--record-owed`.
 
 ## Limits
 
