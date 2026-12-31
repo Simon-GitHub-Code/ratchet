@@ -871,22 +871,79 @@ pub fn strip_rust_cfg_test_tokens<'a>(tokens: &[Token<'a>]) -> Vec<Token<'a>> {
     out
 }
 
+fn find_rust_attr_close_bracket(bytes: &[u8], open_bracket: usize) -> Option<usize> {
+    let mut j = open_bracket;
+    let mut depth = 0usize;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            j = consume_quoted_string(bytes, j + 1, b'"', true);
+            continue;
+        }
+        if bytes[j] == b'[' {
+            depth += 1;
+        } else if bytes[j] == b']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
 #[must_use]
 pub fn rust_has_cfg_test(src: &str) -> bool {
-    if !src.contains("cfg") || !src.contains("test") {
+    if !src.contains('#') || !src.contains('[') || !src.contains("cfg") || !src.contains("test") {
         return false;
     }
-    let toks = lex_source(SourceLang::Rust, src);
+    let bytes = src.as_bytes();
     let mut i = 0usize;
-    while i < toks.len() {
-        if let Some((end, is_test)) = parse_rust_attr_end(&toks, i) {
-            if is_test {
-                return true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
             }
-            i = end;
-        } else {
-            i += 1;
+            continue;
         }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = consume_block_comment(bytes, i, true);
+            continue;
+        }
+        if let Some((body_start, hashes)) = classify_rust_raw_string(bytes, i) {
+            i = consume_rust_raw_string(bytes, body_start, hashes);
+            continue;
+        }
+        if b == b'"' {
+            i = consume_quoted_string(bytes, i + 1, b'"', true);
+            continue;
+        }
+        if let Some(end) = consume_rust_char_literal(src, i) {
+            i = end;
+            continue;
+        }
+        if b == b'#' {
+            let attr_start = i;
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'[')
+                && let Some(close) = find_rust_attr_close_bracket(bytes, j)
+            {
+                let slice = &src[attr_start..=close];
+                if slice.contains("cfg") && slice.contains("test") {
+                    let toks = lex_source(SourceLang::Rust, slice);
+                    if parse_rust_attr_end(&toks, 0).is_some_and(|(_, is_test)| is_test) {
+                        return true;
+                    }
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
     false
 }
@@ -985,6 +1042,14 @@ pub fn kept_feature_fn() -> i32 {
 }
 "##;
         assert!(rust_has_cfg_test(src));
+        assert!(rust_has_cfg_test("# [cfg(test)]\nmod t {}\n"));
+        assert!(!rust_has_cfg_test(
+            "// #[cfg(test)]\npub fn line_comment() {}"
+        ));
+        assert!(!rust_has_cfg_test(
+            "#[attr([x])]\n#[cfg(feature = \"test\")]\npub fn nested_attr() {}"
+        ));
+        assert!(!rust_has_cfg_test("#[cfg(test"));
         assert!(!rust_has_cfg_test("pub fn plain() {}"));
         assert!(!rust_has_cfg_test(
             "#[cfg(feature = \"test_helper\")] pub fn f() {}"

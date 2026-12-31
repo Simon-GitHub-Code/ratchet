@@ -480,56 +480,117 @@ fn git_tracked_files(root: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
+fn parse_git_ls_files_tagged(root: &Path, raw: Option<String>) -> (Vec<String>, Vec<String>) {
+    let Some(raw) = raw else {
+        let mut disk = Vec::new();
+        walk_files_recursive(root, &mut disk);
+        let mut files: Vec<String> = disk
+            .into_iter()
+            .filter_map(|p| p.strip_prefix(root).ok().map(path_to_posix))
+            .collect();
+        files.sort();
+        files.dedup();
+        return (files, Vec::new());
+    };
+    let mut deleted = BTreeSet::new();
+    let mut untracked = Vec::new();
+    let mut entries = Vec::new();
+    for rec in raw.split('\0').filter(|s| s.len() > 2) {
+        let tag = rec.as_bytes()[0];
+        let path = &rec[2..];
+        if tag == b'R' {
+            deleted.insert(path);
+        } else {
+            if tag == b'?' {
+                untracked.push(path.to_owned());
+            }
+            entries.push(path);
+        }
+    }
+    let mut files: Vec<String> = entries
+        .into_iter()
+        .filter(|p| !deleted.contains(p))
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    files.dedup();
+    (files, untracked)
+}
+
 fn git_seen_files(root: &Path) -> Vec<String> {
-    let mut files: Vec<String> = git_raw_output(
+    let raw = git_raw_output(
         root,
         &[
             "ls-files",
             "-z",
+            "-t",
             "--cached",
+            "--deleted",
             "--others",
             "--exclude-standard",
         ],
-    )
-    .map_or_else(
-        || {
-            let mut disk = Vec::new();
-            walk_files_recursive(root, &mut disk);
-            disk.into_iter()
-                .filter_map(|p| p.strip_prefix(root).ok().map(path_to_posix))
-                .collect()
-        },
-        |raw| {
-            raw.split('\0')
-                .filter(|s| !s.is_empty() && root.join(s).is_file())
-                .map(str::to_owned)
-                .collect()
-        },
     );
-    files.sort();
-    files.dedup();
-    files
+    parse_git_ls_files_tagged(root, raw).0
 }
 
-fn git_changed_files(root: &Path, base: &str) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for raw in [
-        git_raw_output(
+fn parse_git_status_porcelain_z(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut it = raw.split('\0');
+    while let Some(rec) = it.next() {
+        if rec.len() > 3 {
+            let x = rec.as_bytes()[0];
+            out.push(&rec[3..]);
+            if matches!(x, b'R' | b'C') {
+                let _ = it.next();
+            }
+        }
+    }
+    out
+}
+
+fn git_changed_and_seen_files(root: &Path, base: &str) -> (Vec<String>, Vec<String>) {
+    let (committed, dirty, ls_raw) = std::thread::scope(|s| {
+        let h_committed = (base != "HEAD").then(|| {
+            s.spawn(|| {
+                git_raw_output(
+                    root,
+                    &[
+                        "diff",
+                        "--name-only",
+                        "-z",
+                        "--no-renames",
+                        "--diff-filter=d",
+                        base,
+                        "HEAD",
+                    ],
+                )
+            })
+        });
+        let h_dirty = s.spawn(|| {
+            git_raw_output(
+                root,
+                &["status", "--porcelain=v1", "-z", "-uno", "--no-renames"],
+            )
+        });
+        let ls_raw = git_raw_output(
             root,
             &[
-                "diff",
-                "--name-only",
+                "ls-files",
                 "-z",
-                "--no-renames",
-                "--diff-filter=d",
-                base,
+                "-t",
+                "--cached",
+                "--deleted",
+                "--others",
+                "--exclude-standard",
             ],
-        ),
-        git_raw_output(root, &["ls-files", "-z", "--others", "--exclude-standard"]),
-    ]
-    .into_iter()
-    .flatten()
-    {
+        );
+        let committed = h_committed.and_then(|h| h.join().ok().flatten());
+        let dirty = h_dirty.join().ok().flatten();
+        (committed, dirty, ls_raw)
+    });
+    let (all_files, untracked) = parse_git_ls_files_tagged(root, ls_raw);
+    let mut set = BTreeSet::new();
+    if let Some(raw) = committed {
         for item in raw
             .split('\0')
             .filter(|s| !s.is_empty() && root.join(s).is_file())
@@ -537,7 +598,20 @@ fn git_changed_files(root: &Path, base: &str) -> Vec<String> {
             set.insert(item.to_owned());
         }
     }
-    set.into_iter().collect()
+    if let Some(raw) = dirty {
+        for item in parse_git_status_porcelain_z(&raw)
+            .into_iter()
+            .filter(|s| root.join(s).is_file())
+        {
+            set.insert(item.to_owned());
+        }
+    }
+    set.extend(untracked);
+    (set.into_iter().collect(), all_files)
+}
+
+fn git_changed_files(root: &Path, base: &str) -> Vec<String> {
+    git_changed_and_seen_files(root, base).0
 }
 
 fn shlex_split(input: &str) -> Vec<String> {
@@ -1215,10 +1289,12 @@ fn strip_c_comments(text: &str) -> String {
     let mut quote = None;
     while i < bytes.len() {
         if let Some(q) = quote {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i] as char);
-                out.push(bytes[i + 1] as char);
-                i += 2;
+            if bytes[i] == b'\\'
+                && let Some(escaped) = text[i + 1..].chars().next()
+            {
+                out.push('\\');
+                out.push(escaped);
+                i += 1 + escaped.len_utf8();
                 continue;
             }
             if bytes[i] == q {
@@ -2732,40 +2808,68 @@ fn expand_cargo_reverse_cone(
         .iter()
         .filter(|p| p.ecosystem == Ecosystem::Cargo)
     {
-        if affected_names.contains(&pkg.name) {
-            let tpref = pkg_tests_prefix(&pkg.root);
-            for &cand in all_set {
-                if is_rust_integration_entrypoint(cand, &tpref) {
-                    impacted.insert(cand.to_owned());
-                }
+        if !affected_names.contains(&pkg.name) {
+            continue;
+        }
+        let tpref = pkg_tests_prefix(&pkg.root);
+        let mut has_integ = false;
+        for &cand in all_set.range(tpref.as_str()..) {
+            if !cand.starts_with(&tpref) {
+                break;
             }
-            let src_pref = format!("{}/", pkg_src_prefix(&pkg.root));
-            let mut first_unit_test: Option<&str> = None;
-            for &cand in all_set {
-                if cand.starts_with(&src_pref)
-                    && has_ext_ci(cand, "rs")
-                    && (is_test_file_heuristic(cand)
-                        || fs::read_to_string(root.join(cand)).is_ok_and(|c| rust_has_cfg_test(&c)))
-                {
+            if is_rust_integration_entrypoint(cand, &tpref) {
+                impacted.insert(cand.to_owned());
+                has_integ = true;
+            }
+        }
+        if has_integ {
+            continue;
+        }
+        let src_pref = format!("{}/", pkg_src_prefix(&pkg.root));
+        let lib_rs = format!("{src_pref}lib.rs");
+        let main_rs = format!("{src_pref}main.rs");
+        let mut src_files = Vec::new();
+        let mut first_unit_test: Option<&str> = None;
+        for &cand in all_set.range(src_pref.as_str()..) {
+            if !cand.starts_with(&src_pref) {
+                break;
+            }
+            if has_ext_ci(cand, "rs") {
+                if is_test_file_heuristic(cand) {
                     first_unit_test = Some(cand);
                     break;
                 }
+                src_files.push(cand);
             }
-            if let Some(found) = first_unit_test {
-                let lib_rs = format!("{src_pref}lib.rs");
-                let main_rs = format!("{src_pref}main.rs");
-                let mut added_entry = false;
-                if all_set.contains(lib_rs.as_str()) {
-                    impacted.insert(lib_rs);
-                    added_entry = true;
+        }
+        if first_unit_test.is_none() {
+            let mut probe = Vec::with_capacity(src_files.len());
+            for entry in [lib_rs.as_str(), main_rs.as_str()] {
+                if let Some(&cand) = all_set.get(entry) {
+                    probe.push(cand);
                 }
-                if all_set.contains(main_rs.as_str()) {
-                    impacted.insert(main_rs);
-                    added_entry = true;
+            }
+            for cand in src_files {
+                if cand != lib_rs && cand != main_rs {
+                    probe.push(cand);
                 }
-                if !added_entry {
-                    impacted.insert(found.to_owned());
-                }
+            }
+            first_unit_test = probe.into_iter().find(|&cand| {
+                fs::read_to_string(root.join(cand)).is_ok_and(|c| rust_has_cfg_test(&c))
+            });
+        }
+        if let Some(found) = first_unit_test {
+            let mut added_entry = false;
+            if all_set.contains(lib_rs.as_str()) {
+                impacted.insert(lib_rs);
+                added_entry = true;
+            }
+            if all_set.contains(main_rs.as_str()) {
+                impacted.insert(main_rs);
+                added_entry = true;
+            }
+            if !added_entry {
+                impacted.insert(found.to_owned());
             }
         }
     }
@@ -3096,8 +3200,7 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
             )],
         };
     };
-    let changed = git_changed_files(root, &base_ref);
-    let all_files = git_seen_files(root);
+    let (changed, all_files) = git_changed_and_seen_files(root, &base_ref);
     let mut impacted: BTreeSet<String> = map_changed_files_to_tests(root, &changed, &all_files)
         .into_iter()
         .collect();
@@ -4957,9 +5060,7 @@ fn is_allowed_skip_reason(reason: &str, allow_reasons: &[String]) -> bool {
     let bytes = reason.as_bytes();
     let has_ticket = (0..bytes.len()).any(|i| {
         (bytes[i] == b'#' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
-            || reason[i..]
-                .strip_prefix("owner:")
-                .is_some_and(|r| !r.trim_start().is_empty())
+            || (bytes[i..].starts_with(b"owner:") && !reason[i + 6..].trim_start().is_empty())
             || (bytes[i].is_ascii_uppercase() && {
                 let mut j = i + 1;
                 while j < bytes.len()
@@ -10394,6 +10495,8 @@ def test_self_var():
         );
         assert_eq!(parse_lcov("\nTN\n", &root, &mut t3), Ok(0));
         assert_eq!(strip_c_comments("/* open"), "       ");
+        assert_eq!(strip_c_comments("\"\\é\" // c"), "\"\\é\"     ");
+        assert!(is_allowed_skip_reason("café owner:alice", &[]));
         write_rel(
             &root,
             "mixed_w.jsonl",
@@ -11174,6 +11277,93 @@ def test_self_var():
             ])
         );
         assert_eq!(pkg_src_prefix("."), "src");
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_changed_tests_sidecar_submod_and_deleted_ls_files() {
+        let ws_dir = temp_dir("r4-cone-sidecar");
+        init_git(&ws_dir);
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/core\", \"crates/sidecar\", \"crates/submod\", \"crates/tool\"]\n",
+            ),
+            (
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "crates/sidecar/Cargo.toml",
+                "[package]\nname = \"demo-sidecar\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            (
+                "crates/submod/Cargo.toml",
+                "[package]\nname = \"demo-submod\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            (
+                "crates/tool/Cargo.toml",
+                "[package]\nname = \"demo-tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            ("crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n"),
+            (
+                "crates/sidecar/src/lib.rs",
+                "pub fn s() -> i32 { demo_core::val() }\n",
+            ),
+            (
+                "crates/sidecar/src/extra_tests.rs",
+                "#[test]\nfn ok_sidecar() { assert_eq!(1, 1); }\n",
+            ),
+            (
+                "crates/submod/src/lib.rs",
+                "mod inner;\npub fn m() -> i32 { demo_core::val() }\n",
+            ),
+            ("crates/submod/src/notes.txt", "doc\n"),
+            (
+                "crates/submod/src/inner.rs",
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_sub() { assert_eq!(1, 1); }\n}\n",
+            ),
+            (
+                "crates/tool/src/bin/run.rs",
+                "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_bin() { assert_eq!(1, 1); }\n}\n",
+            ),
+        ] {
+            write_rel(&ws_dir, rel, body);
+        }
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "init"]);
+
+        write_rel(
+            &ws_dir,
+            "crates/core/src/lib.rs",
+            "pub fn val() -> i32 { 2 }\n",
+        );
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "bump"]);
+
+        let (committed_changed, all_files) = git_changed_and_seen_files(&ws_dir, "HEAD~1");
+        assert!(committed_changed.contains(&String::from("crates/core/src/lib.rs")));
+        let mapped = map_changed_files_to_tests(
+            &ws_dir,
+            &[String::from("crates/core/src/lib.rs")],
+            &all_files,
+        );
+        assert!(mapped.contains(&String::from("crates/sidecar/src/lib.rs")));
+        assert!(mapped.contains(&String::from("crates/submod/src/lib.rs")));
+        assert!(mapped.contains(&String::from("crates/tool/src/bin/run.rs")));
+
+        write_rel(&ws_dir, "untracked.txt", "u\n");
+        let _ = fs::remove_file(ws_dir.join("crates/sidecar/src/extra_tests.rs"));
+        let after_del = git_seen_files(&ws_dir);
+        assert!(after_del.contains(&String::from("untracked.txt")));
+        assert!(!after_del.contains(&String::from("crates/sidecar/src/extra_tests.rs")));
+        assert_eq!(
+            parse_git_status_porcelain_z("M  a.rs\0R  b.rs\0old.rs\0"),
+            vec!["a.rs", "b.rs"]
+        );
+        let no_git = temp_dir("r4-no-git-changed");
+        assert_eq!(git_changed_files(&no_git, "HEAD"), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&no_git);
         let _ = fs::remove_dir_all(&ws_dir);
     }
 

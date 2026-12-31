@@ -101,7 +101,11 @@ fn collect_balanced_calls<'a>(body: &'a str, prefixes: &[&str]) -> Vec<(usize, &
             continue;
         }
         let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if boundary && let Some(pref) = prefixes.iter().find(|&&p| body[i..].starts_with(p)) {
+        if boundary
+            && let Some(pref) = prefixes
+                .iter()
+                .find(|&&p| bytes[i..].starts_with(p.as_bytes()))
+        {
             let open_paren = i + pref.len() - 1;
             if let Some(close_paren) = find_matching_paren(body, open_paren) {
                 out.push((line_off, &body[open_paren + 1..close_paren]));
@@ -582,11 +586,11 @@ fn try_discover_test_on_line(
                 .chars()
                 .next()
                 .filter(|c| matches!(c, '\'' | '"' | '`'))
-            && let Some(end_q) = rest[1..].find(q)
+            && let Some((name, _)) = rest[1..].split_once(q)
             && let Some(rel_b) = clean[offset..].find('{')
         {
             return Some(DiscoveredTest {
-                name: rest[1..=end_q].to_owned(),
+                name: name.to_owned(),
                 attrs,
                 sig: String::new(),
                 modifier,
@@ -1527,5 +1531,45 @@ fn t6() {
         assert!(!is_tautological_added_assert("assert!(a == 1)"));
         assert!(!is_tautological_added_assert("assert_eq!(a, 1)"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_and_empty_js_test_name_never_panic() {
+        let dir = temp_repo("tamper-utf8");
+        let _ = fs::create_dir_all(dir.join("tests"));
+        let _ = fs::write(
+            dir.join("tests/test_utf8.rs"),
+            "#[test]\nfn t() {\n    assert_eq!(x, 0);\n}\n",
+        );
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "base"]);
+        let _ = fs::write(
+            dir.join("tests/test_utf8.rs"),
+            "#[test]\nfn t() {\n    assert_eq!(x, 1); // check -> café\n}\n",
+        );
+        let rep = detect_test_tamper_upgraded(&dir, Some("HEAD"), None);
+        assert!(rep.findings.is_empty(), "{:?}", rep.findings);
+        let _ = fs::remove_dir_all(&dir);
+
+        let js_utf8 = "test('ok', () => { const s = 'café'; expect(s).toBe('café'); });\n";
+        let js_findings = check_brace_tautologies_upgraded("tests/a.test.ts", js_utf8, &[]);
+        assert!(js_findings.is_empty(), "{js_findings:?}");
+
+        let rust_unicode_ident = "#[test]\nfn u() {\n    let α = 1;\n    assert_eq!(α, 1);\n}\n";
+        let rs_findings = check_brace_tautologies_upgraded("tests/u.rs", rust_unicode_ident, &[]);
+        assert!(rs_findings.is_empty(), "{rs_findings:?}");
+
+        let js_empty_name = "test('', () => { expect(1).toBe(1); });\n";
+        let _ = check_brace_tautologies_upgraded("tests/empty.test.ts", js_empty_name, &[]);
+
+        let js_empty_zero = "test('', () => {});\n";
+        let empty_findings =
+            check_brace_tautologies_upgraded("tests/empty.test.ts", js_empty_zero, &[]);
+        assert!(
+            empty_findings
+                .iter()
+                .any(|f| f.kind == KIND_ZERO_ASSERTION && f.test_name.is_empty()),
+            "{empty_findings:?}"
+        );
     }
 }
