@@ -412,9 +412,7 @@ fn parse_porcelain_z_paths(output: &str) -> Vec<String> {
         }
         let xy = &entry[..2];
         let path = &entry[3..];
-        if !path.is_empty() {
-            out.push(String::from(path));
-        }
+        out.push(String::from(path));
         if (xy.contains('R') || xy.contains('C'))
             && let Some(orig) = iter.next()
             && !orig.is_empty()
@@ -2485,6 +2483,8 @@ mod tests {
                 .iter()
                 .any(|v| v.rule == "agent-ready-label")
         );
+        let heredoc_safe_ticket = "git apply <<'EOF'\n--- a/.scratch/feat-a/issues/001.md\n+++ b/.scratch/feat-a/issues/001.md\n@@ -1,3 +1,3 @@\n-# T1\n+# T1 updated\n \n Status: draft\nEOF";
+        assert_eq!(check_bash(heredoc_safe_ticket, &repo, &ctx).len(), 0);
 
         assert_eq!(
             super::parse_porcelain_z_paths("?\0?? u.txt\0!! i.txt\0M  a.rs\0R  new.rs\0old.rs\0"),
@@ -2578,6 +2578,8 @@ mod tests {
             ),
             format!("git apply {}", hunk_shadow.to_string_lossy()),
             format!("git apply {}", header_mismatch.to_string_lossy()),
+            String::from("git apply -p"),
+            String::from("git apply --directory"),
         ] {
             let verdicts = check_bash(&denied_apply, &repo, &ctx);
             assert!(
@@ -2621,6 +2623,11 @@ mod tests {
             0
         );
         assert_eq!(check_bash("git checkout main", &repo, &ctx).len(), 0);
+        assert_eq!(check_bash("git checkout -q main", &repo, &ctx).len(), 0);
+        assert_eq!(
+            check_bash("git checkout -q HEAD~1 -- src/lib.rs", &repo, &ctx).len(),
+            0
+        );
         assert_eq!(check_bash("git restore -s HEAD -- .", &repo, &ctx).len(), 0);
 
         let _ = fs::create_dir_all(repo.join(".github/workflows"));

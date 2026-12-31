@@ -4153,6 +4153,8 @@ mod tests {
             "python3 -c 'from os.path import join; open(join(\"guards\", \"manifest.toml\"), \"w\")'",
             "python3 -c 'open(\"guards/manifest.toml\", \"\\x77\")'",
             "python3 -c 'open(\"guards/\\x6danifest.toml\", \"w\")'",
+            "python3 -c 'open(\"guards/\\x6Danifest.toml\", \"w\")'",
+            "python3 -c 'from pathlib import Path; Path(\"guards/manifest.toml\").rename()'",
             "python3 -c 'open(\"guards/\\u006danifest.toml\", \"\\u0077\")'",
             "python3 -c 'open(\"guards/\\U0000006danifest.toml\", \"\\167\")'",
             "python3 -c 'open(\"justfile\", \"\\N{LATIN SMALL LETTER W}\")'",
@@ -4217,6 +4219,9 @@ mod tests {
             "python3 -c 'import subprocess; subprocess.run(dyn); x = []'",
             "python3 -c 'import subprocess; subprocess.run(dyn); x = ['",
             "python3 -c 'x = _r\"ok\"'",
+            "OUT=/dev/null; echo hi > $OUT",
+            "node -e 'fs.writeFileSync(\"/tmp/out\", \"\")'",
+            "python3 -c 'as'",
         ] {
             let verdicts = check_bash(allowed, &repo, &ctx);
             assert_eq!(

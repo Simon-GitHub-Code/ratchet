@@ -510,10 +510,7 @@ fn resolved_target_paths(target_str: &str, cwd: &Path) -> Vec<PathBuf> {
         .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
         && let Some(uri_path) = resolve_filesystem_target(target_str)
     {
-        let joined = cwd.join(uri_path);
-        if joined != paths[0] {
-            paths.push(joined);
-        }
+        paths.push(cwd.join(uri_path));
     }
     paths
 }
@@ -571,9 +568,7 @@ fn push_multiedit_group(
     chunk: Option<&JsonValue>,
 ) {
     if let Some((_, list)) = groups.iter_mut().find(|(p, _)| *p == canon) {
-        if let Some(c) = chunk {
-            list.push(c.clone());
-        }
+        list.extend(chunk.cloned());
     } else {
         let list = chunk.map_or_else(Vec::new, |c| vec![c.clone()]);
         groups.push((canon, list));
@@ -2351,6 +2346,19 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
         assert!(
             apply_null_new_out.contains("[ratchet:agent-ready-label]"),
             "expected /dev/null trailing-timestamp apply_patch creating ready ticket to be denied, got `{apply_null_new_out}`"
+        );
+
+        let apply_safe_ticket = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"input\":\"--- a/.scratch/feat-a/issues/001.md\\n+++ b/.scratch/feat-a/issues/001.md\\n@@ -1,3 +1,3 @@\\n-# T1\\n+# T1 updated\\n \\n Status: draft\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &apply_safe_ticket,
+                RuntimeFormat::Claude,
+                &repo,
+            ),
+            ""
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -1170,6 +1170,10 @@ mod tests {
             Some("/tmp/a/b%ZZ")
         );
         assert_eq!(
+            super::resolve_filesystem_target("file:///tmp/a%2Fb?mode=ro").as_deref(),
+            Some("/tmp/a/b")
+        );
+        assert_eq!(
             super::resolve_filesystem_target("postgres://localhost/db"),
             None
         );

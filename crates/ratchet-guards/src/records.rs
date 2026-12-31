@@ -1914,6 +1914,14 @@ mod tests {
         let poly_secs = parse_patch_sections(polyglot);
         assert!(poly_secs.iter().any(|s| s.path == "src/safe.rs"));
         assert!(poly_secs.iter().any(|s| s.path == "justfile"));
+        let poly_dup = concat!(
+            "*** Update File: src/safe.rs\n",
+            "@@\n-a\n+b\n",
+            "--- a/src/safe.rs\n",
+            "+++ b/src/safe.rs\n",
+            "@@ -1 +1 @@\n-a\n+b\n",
+        );
+        assert_eq!(parse_patch_sections(poly_dup).len(), 1);
         let shadowed = concat!(
             "diff --git a/justfile b/justfile\n",
             "--- a/justfile\n",
