@@ -1200,36 +1200,79 @@ struct PyOracleScan {
     escapes: Vec<(u32, String)>,
 }
 
+fn same_py_logical_line(src: &str, prev: &Token<'_>, next: &Token<'_>) -> bool {
+    if prev.line == next.line {
+        return true;
+    }
+    src.get(prev.start + prev.text.len()..next.start)
+        .is_some_and(|gap| {
+            let bytes = gap.as_bytes();
+            let mut k = 0usize;
+            while k < bytes.len() {
+                if bytes[k] == b'\\' && bytes.get(k + 1) == Some(&b'\n') {
+                    k += 2;
+                } else if matches!(bytes[k], b' ' | b'\t' | b'\r') {
+                    k += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        })
+}
+
+fn starts_py_stmt(src: &str, tokens: &[Token<'_>], i: usize) -> bool {
+    i == 0
+        || matches!(
+            tokens[i - 1].kind,
+            TokKind::Semi | TokKind::Colon | TokKind::OpenBrace | TokKind::CloseBrace
+        )
+        || !same_py_logical_line(src, &tokens[i - 1], &tokens[i])
+}
+
 fn scan_python_oracle_source(src: &str) -> PyOracleScan {
     let tokens = lex_source(SourceLang::Python, src);
     let mut imports = Vec::new();
     let mut escapes = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
-        if tokens[i].kind == TokKind::Ident && tokens[i].text == "from" {
+        if tokens[i].kind == TokKind::Ident
+            && tokens[i].text == "from"
+            && starts_py_stmt(src, &tokens, i)
+        {
             let line = tokens[i].line;
             let mut j = i + 1;
             let mut dots = String::new();
-            while j < tokens.len() && is_py_dot(&tokens[j]) {
+            while j < tokens.len()
+                && same_py_logical_line(src, &tokens[j - 1], &tokens[j])
+                && is_py_dot(&tokens[j])
+            {
                 dots.push_str(tokens[j].text);
                 j += 1;
             }
             let mut first_mod = None;
-            if j < tokens.len() && tokens[j].kind == TokKind::Ident && tokens[j].text != "import" {
+            if j < tokens.len()
+                && same_py_logical_line(src, &tokens[j - 1], &tokens[j])
+                && tokens[j].kind == TokKind::Ident
+                && tokens[j].text != "import"
+            {
                 first_mod = Some(tokens[j].text);
                 j += 1;
                 while j + 1 < tokens.len()
+                    && same_py_logical_line(src, &tokens[j - 1], &tokens[j])
                     && tokens[j].kind == TokKind::Op
                     && tokens[j].text == "."
+                    && same_py_logical_line(src, &tokens[j], &tokens[j + 1])
                     && tokens[j + 1].kind == TokKind::Ident
                 {
                     j += 2;
                 }
             }
-            if tokens
-                .get(j)
-                .is_some_and(|t| t.kind == TokKind::Ident && t.text == "import")
-            {
+            if tokens.get(j).is_some_and(|t| {
+                same_py_logical_line(src, &tokens[j - 1], t)
+                    && t.kind == TokKind::Ident
+                    && t.text == "import"
+            }) {
                 imports.extend(
                     (!dots.is_empty())
                         .then(|| (line, format!("{dots}{}", first_mod.unwrap_or(""))))
@@ -2026,6 +2069,93 @@ mod tests {
             },
         );
         assert!(legit.ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_clean_room_oracle_yield_and_raise_from_do_not_swallow_next_line_import() {
+        let dir = temp_dir("oracle-from-stmt");
+        write_rel(
+            &dir,
+            "guards/manifest.toml",
+            "[[group]]\nname = \"oracles\"\npaths = [\"specs/**\"]\n",
+        );
+
+        let fail_cases: &[(&str, &str)] = &[
+            (
+                "yield_from_bypass.py",
+                "def f(os):\n    yield from os\n    import thirdparty\n",
+            ),
+            (
+                "raise_from_bypass.py",
+                "def f(os):\n    if False:\n        raise ValueError() from os\n        import thirdparty\n",
+            ),
+            (
+                "yield_cont_bypass.py",
+                "def f(os):\n    yield \\\n        from os\n    import thirdparty\n",
+            ),
+            ("semi_from.py", "x = 1; from thirdparty import foo\n"),
+            ("colon_from.py", "if True: from thirdparty import foo\n"),
+            (
+                "indented_from.py",
+                "def f():\n    from thirdparty import foo\n",
+            ),
+            (
+                "dedented_from.py",
+                "if True:\n    x = 1\nfrom thirdparty import foo\n",
+            ),
+            ("from_line_cont.py", "from thirdparty \\\n    import os\n"),
+            ("dangling_from_newline.py", "from foo\nimport thirdparty\n"),
+        ];
+        for (name, body) in fail_cases {
+            let rel = format!("specs/{name}");
+            write_rel(&dir, &rel, body);
+            let rep = evaluate_clean_room_oracle(
+                &dir,
+                &CleanRoomOracleOptions {
+                    scripts: vec![PathBuf::from(&rel)],
+                    command: Vec::new(),
+                    guards_path: PathBuf::from("guards/manifest.toml"),
+                    allow_imports: Vec::new(),
+                    static_only: true,
+                },
+            );
+            assert!(!rep.ok);
+            assert_eq!(rep.findings.len(), 1);
+            assert_eq!(rep.findings[0].rule, "stdlib-only");
+            assert!(
+                rep.findings[0]
+                    .detail
+                    .contains("non-stdlib import 'thirdparty'")
+            );
+        }
+
+        let pass_cases: &[(&str, &str)] = &[
+            (
+                "yield_from_stdlib.py",
+                "def f(items):\n    yield from items\n    import math\n",
+            ),
+            (
+                "yield_cont_stdlib.py",
+                "def f(items):\n    yield \\\n        from items\n    import math\n",
+            ),
+        ];
+        for (name, body) in pass_cases {
+            let rel = format!("specs/{name}");
+            write_rel(&dir, &rel, body);
+            let rep = evaluate_clean_room_oracle(
+                &dir,
+                &CleanRoomOracleOptions {
+                    scripts: vec![PathBuf::from(&rel)],
+                    command: Vec::new(),
+                    guards_path: PathBuf::from("guards/manifest.toml"),
+                    allow_imports: Vec::new(),
+                    static_only: true,
+                },
+            );
+            assert!(rep.ok && rep.findings.is_empty());
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
