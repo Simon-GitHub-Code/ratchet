@@ -2,6 +2,7 @@
 pub struct SimpleCommand {
     pub words: Vec<String>,
     pub redirects: Vec<String>,
+    pub in_redirects: Vec<String>,
     pub heredocs: Vec<usize>,
     pub herestrings: Vec<String>,
     pub piped: bool,
@@ -157,6 +158,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
 
     let mut words: Vec<String> = Vec::new();
     let mut redirects: Vec<String> = Vec::new();
+    let mut in_redirects: Vec<String> = Vec::new();
     let mut cmd_heredocs: Vec<usize> = Vec::new();
     let mut cmd_herestrings: Vec<String> = Vec::new();
     let mut expect_redir = false;
@@ -167,6 +169,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
 
     let flush_cmd = |words_vec: &mut Vec<String>,
                      redirs_vec: &mut Vec<String>,
+                     in_redirs_vec: &mut Vec<String>,
                      hd_vec: &mut Vec<usize>,
                      hs_vec: &mut Vec<String>,
                      opens_ref: &mut usize,
@@ -175,12 +178,14 @@ pub fn parse_shell(input: &str) -> ParsedScript {
                      out: &mut Vec<SimpleCommand>| {
         if !words_vec.is_empty()
             || !redirs_vec.is_empty()
+            || !in_redirs_vec.is_empty()
             || !hd_vec.is_empty()
             || !hs_vec.is_empty()
         {
             out.push(SimpleCommand {
                 words: std::mem::take(words_vec),
                 redirects: std::mem::take(redirs_vec),
+                in_redirects: std::mem::take(in_redirs_vec),
                 heredocs: std::mem::take(hd_vec),
                 herestrings: std::mem::take(hs_vec),
                 piped,
@@ -207,6 +212,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             flush_cmd(
                 &mut words,
                 &mut redirects,
+                &mut in_redirects,
                 &mut cmd_heredocs,
                 &mut cmd_herestrings,
                 &mut pending_opens,
@@ -233,6 +239,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             flush_cmd(
                 &mut words,
                 &mut redirects,
+                &mut in_redirects,
                 &mut cmd_heredocs,
                 &mut cmd_herestrings,
                 &mut pending_opens,
@@ -255,6 +262,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             flush_cmd(
                 &mut words,
                 &mut redirects,
+                &mut in_redirects,
                 &mut cmd_heredocs,
                 &mut cmd_herestrings,
                 &mut pending_opens,
@@ -286,6 +294,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             flush_cmd(
                 &mut words,
                 &mut redirects,
+                &mut in_redirects,
                 &mut cmd_heredocs,
                 &mut cmd_herestrings,
                 &mut pending_opens,
@@ -352,6 +361,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             flush_cmd(
                 &mut words,
                 &mut redirects,
+                &mut in_redirects,
                 &mut cmd_heredocs,
                 &mut cmd_herestrings,
                 &mut pending_opens,
@@ -370,6 +380,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             flush_cmd(
                 &mut words,
                 &mut redirects,
+                &mut in_redirects,
                 &mut cmd_heredocs,
                 &mut cmd_herestrings,
                 &mut pending_opens,
@@ -482,6 +493,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
             redirects.push(token);
             expect_redir = false;
         } else if expect_in_redir {
+            in_redirects.push(token);
             expect_in_redir = false;
         } else if expect_herestring {
             cmd_herestrings.push(token);
@@ -493,6 +505,7 @@ pub fn parse_shell(input: &str) -> ParsedScript {
     flush_cmd(
         &mut words,
         &mut redirects,
+        &mut in_redirects,
         &mut cmd_heredocs,
         &mut cmd_herestrings,
         &mut pending_opens,
@@ -661,6 +674,7 @@ mod tests {
         assert!(parsed.commands.len() >= 6);
         assert_eq!(parsed.commands[0].words, vec!["echo", "hi"]);
         assert_eq!(parsed.commands[0].redirects, vec!["out.txt"]);
+        assert_eq!(parsed.commands[1].in_redirects, vec!["in.txt"]);
         assert_eq!(parsed.nested.len(), 4);
 
         let sub = parse_shell("(cd /tmp); echo x > a.txt");

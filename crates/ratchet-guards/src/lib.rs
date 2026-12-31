@@ -20,10 +20,11 @@ use ratchet_core::{JsonValue, parse_json};
 use crate::bash::{check_bash, is_trivial_noop};
 use crate::ci_watch::{handle_post_tool, handle_stop};
 use crate::events::{LOG_NAME, append_event};
-use crate::locator::{Hit, RepoGuardContext};
+use crate::locator::{Hit, RepoGuardContext, canonicalize_loose, resolve_filesystem_target};
 use crate::manifest::{ATTESTATION_LOCK_GROUP, HOLDOUT_LOCK_GROUP, MANIFEST_GROUP, manifest_grown};
 use crate::records::{
-    check_additions, check_ticket_ready_edit, parse_patch_sections, patch_after, written_from_tool,
+    check_additions, check_ticket_ready_edit, is_local_ticket_path, parse_patch_sections,
+    patch_after, written_from_tool,
 };
 use crate::rules::{make_verdict, strictest};
 use crate::session::session_message_for;
@@ -197,11 +198,14 @@ fn rename_arg_key(key: &str) -> &str {
     match key {
         "CommandLine" => "command",
         "TargetFile" | "Path" | "filePath" | "path" => "file_path",
+        "TargetNotebook" | "NotebookPath" | "notebookPath" | "target_notebook" => "notebook_path",
         "CodeContent" | "Content" => "content",
         "TargetContent" | "Target" | "oldString" | "oldText" => "old_string",
         "ReplacementContent" | "Replacement" | "newString" | "newText" => "new_string",
         "AllowMultiple" | "replaceAll" => "replace_all",
         "Append" => "append",
+        "Action" => "action",
+        "Input" => "input",
         other => other,
     }
 }
@@ -217,7 +221,7 @@ fn normalize_args(args: &JsonValue, tool_name: &str) -> JsonValue {
         if renamed == "replace_all" {
             has_replace_all = true;
         }
-        if matches!(k.as_str(), "ReplacementChunks" | "Edits")
+        if matches!(k.as_str(), "ReplacementChunks" | "Edits" | "edits")
             && let Some(items) = v.as_array()
         {
             let chunks: Vec<JsonValue> = items
@@ -237,22 +241,38 @@ fn normalize_args(args: &JsonValue, tool_name: &str) -> JsonValue {
 }
 
 fn map_tool_name(raw: &str, tool_input: &JsonValue) -> &'static str {
-    if raw == "edit_file" && tool_input.get("edits").is_some() {
+    if raw.eq_ignore_ascii_case("manage_task") {
+        return "manage_task";
+    }
+    if raw.eq_ignore_ascii_case("hashline_edit") {
+        return "hashline_edit";
+    }
+    if matches!(
+        raw,
+        "Edit"
+            | "edit"
+            | "edit_file"
+            | "StrReplace"
+            | "str_replace"
+            | "search_replace"
+            | "replace_file_content"
+    ) && tool_input.get("edits").is_some()
+    {
         return "MultiEdit";
     }
     match raw {
         "Bash" | "run_terminal_command" | "Shell" | "run_command" | "bash" | "shell" => "Bash",
         "Edit"
         | "search_replace"
-        | "hashline_edit"
         | "StrReplace"
+        | "str_replace"
         | "replace_file_content"
         | "edit_file"
         | "edit" => "Edit",
         "Write" | "write" | "write_to_file" | "write_file" => "Write",
-        "MultiEdit" | "multi_replace_file_content" => "MultiEdit",
-        "NotebookEdit" | "EditNotebook" | "notebook_edit" => "NotebookEdit",
-        "apply_patch" => "apply_patch",
+        "MultiEdit" | "multiedit" | "multi_edit" | "multi_replace_file_content" => "MultiEdit",
+        "NotebookEdit" | "EditNotebook" | "notebook_edit" | "edit_notebook" => "NotebookEdit",
+        "apply_patch" | "patch" => "apply_patch",
         _ => "",
     }
 }
@@ -377,34 +397,88 @@ fn evaluate_edit_hit(
     }
 }
 
-fn check_apply_patch(
-    tool_input: &JsonValue,
-    cwd: &Path,
-    ctx: &RepoGuardContext,
-) -> Option<Verdict> {
+fn extract_patch_text(tool_input: &JsonValue) -> String {
+    if let Some(raw) = tool_input.as_str() {
+        return String::from(raw);
+    }
     let chunks: Vec<&str> = tool_input
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(_, value)| value.as_str())
         .collect();
-    let text = chunks.join("\n");
+    chunks.join("\n")
+}
+
+fn check_ticket_on_edit(
+    path: &Path,
+    reported: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+    verdicts: &mut Vec<Verdict>,
+) {
+    let canonical = crate::locator::canonicalize_loose(path);
+    if !is_local_ticket_path(path) && !is_local_ticket_path(&canonical) {
+        return;
+    }
+    if let Some(after_text) = after {
+        if let Some(detail) = check_ticket_ready_edit(path, before.unwrap_or(""), after_text) {
+            verdicts.push(make_verdict("agent-ready-label", &detail, ""));
+        }
+    } else {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ticket.md");
+        verdicts.push(make_verdict(
+            "ticket-edit-unreadable",
+            &format!("{reported} on {name}"),
+            "",
+        ));
+    }
+}
+
+fn check_apply_patch(
+    tool_input: &JsonValue,
+    cwd: &Path,
+    ctx: &RepoGuardContext,
+) -> Option<Verdict> {
+    let text = extract_patch_text(tool_input);
     let sections = parse_patch_sections(&text);
+    if sections.is_empty() {
+        return Some(make_verdict(
+            "unreadable-patch",
+            "apply_patch input yielded no target file paths",
+            "",
+        ));
+    }
     let mut verdicts = Vec::new();
     for section in &sections {
         let path = cwd.join(&section.path);
+        let source_path = section
+            .move_from
+            .as_ref()
+            .map_or_else(|| path.clone(), |from| cwd.join(from));
         let destructive =
             matches!(section.verb.as_str(), "Delete File" | "Move to") || section.moved;
         if let Some((rule, rel)) = ctx.is_acting_file(&path) {
             verdicts.push(make_verdict(rule, &rel, ""));
         }
-        let existing = fs::read_to_string(&path).ok();
-        let after_patch = patch_after(section, existing.as_deref());
-        if let Some(ref after_text) = after_patch
-            && let Some(detail) =
-                check_ticket_ready_edit(&path, existing.as_deref().unwrap_or(""), after_text)
-        {
-            verdicts.push(make_verdict("agent-ready-label", &detail, ""));
+        let source_existing = fs::read_to_string(&source_path).ok();
+        let after_patch = patch_after(section, source_existing.as_deref());
+        if section.verb != "Delete File" {
+            let ticket_before = if section.move_from.is_some() {
+                fs::read_to_string(&path).ok()
+            } else {
+                source_existing
+            };
+            check_ticket_on_edit(
+                &path,
+                "apply_patch",
+                ticket_before.as_deref(),
+                after_patch.as_deref(),
+                &mut verdicts,
+            );
         }
         let Some(hit) = ctx.classify(&path, destructive, None) else {
             continue;
@@ -426,6 +500,195 @@ fn check_apply_patch(
         }
     }
     strictest(verdicts)
+}
+
+fn resolved_target_paths(target_str: &str, cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![cwd.join(target_str)];
+    if target_str
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
+        && let Some(uri_path) = resolve_filesystem_target(target_str)
+    {
+        paths.push(cwd.join(uri_path));
+    }
+    paths
+}
+
+fn evaluate_resolved_path(
+    reported_name: &str,
+    mapped: &str,
+    path: &Path,
+    tool_input: &JsonValue,
+    ctx: &RepoGuardContext,
+    verdicts: &mut Vec<Verdict>,
+) {
+    if let Some((rule, rel)) = ctx.is_acting_file(path) {
+        verdicts.push(make_verdict(rule, &rel, ""));
+    }
+    let raw_existing = fs::read_to_string(path).ok();
+    let after_raw = written_from_tool(mapped, tool_input, raw_existing.as_deref());
+    check_ticket_on_edit(
+        path,
+        reported_name,
+        raw_existing.as_deref(),
+        after_raw.as_deref(),
+        verdicts,
+    );
+    if let Some(hit) = ctx.classify(path, false, None)
+        && (hit.group.is_locked()
+            || hit.group.is_additive_locked()
+            || ctx.lands_now(&hit.canonical))
+    {
+        let existing = fs::read_to_string(&hit.canonical).ok();
+        let after = written_from_tool(mapped, tool_input, existing.as_deref());
+        if let Some(v) = evaluate_edit_hit(reported_name, after, &hit, ctx) {
+            verdicts.push(v);
+        }
+    }
+}
+
+fn evaluate_file_target(
+    reported_name: &str,
+    mapped: &str,
+    target_str: &str,
+    tool_input: &JsonValue,
+    cwd: &Path,
+    ctx: &RepoGuardContext,
+    verdicts: &mut Vec<Verdict>,
+) {
+    for path in resolved_target_paths(target_str, cwd) {
+        evaluate_resolved_path(reported_name, mapped, &path, tool_input, ctx, verdicts);
+    }
+}
+
+fn push_multiedit_group(
+    groups: &mut Vec<(PathBuf, Vec<JsonValue>)>,
+    canon: PathBuf,
+    chunk: Option<&JsonValue>,
+) {
+    if let Some((_, list)) = groups.iter_mut().find(|(p, _)| *p == canon) {
+        list.extend(chunk.cloned());
+    } else {
+        let list = chunk.map_or_else(Vec::new, |c| vec![c.clone()]);
+        groups.push((canon, list));
+    }
+}
+
+fn evaluate_multiedit_targets(
+    reported_name: &str,
+    mapped: &str,
+    path_key: &str,
+    top_target: Option<&str>,
+    tool_input: &JsonValue,
+    cwd: &Path,
+    ctx: &RepoGuardContext,
+) -> Option<Verdict> {
+    let Some(chunks) = tool_input.get("edits").and_then(JsonValue::as_array) else {
+        let Some(target_str) = top_target else {
+            return Some(make_verdict(
+                "unreadable",
+                &format!("{mapped} input has no {path_key}"),
+                "",
+            ));
+        };
+        let mut verdicts = Vec::new();
+        evaluate_file_target(
+            reported_name,
+            mapped,
+            target_str,
+            tool_input,
+            cwd,
+            ctx,
+            &mut verdicts,
+        );
+        return strictest(verdicts);
+    };
+    let mut groups: Vec<(PathBuf, Vec<JsonValue>)> = Vec::new();
+    let mut missing_chunk_path = false;
+    if let Some(t) = top_target {
+        for raw_p in resolved_target_paths(t, cwd) {
+            push_multiedit_group(&mut groups, canonicalize_loose(&raw_p), None);
+        }
+    }
+    for chunk in chunks {
+        let effective = chunk
+            .get("file_path")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .or(top_target);
+        if let Some(target_str) = effective {
+            for raw_p in resolved_target_paths(target_str, cwd) {
+                push_multiedit_group(&mut groups, canonicalize_loose(&raw_p), Some(chunk));
+            }
+        } else {
+            missing_chunk_path = true;
+        }
+    }
+    if groups.is_empty() {
+        return Some(make_verdict(
+            "unreadable",
+            &format!("{mapped} input has no {path_key}"),
+            "",
+        ));
+    }
+    let mut verdicts = Vec::new();
+    if missing_chunk_path {
+        verdicts.push(make_verdict(
+            "unreadable",
+            &format!("{mapped} edit chunk has no {path_key}"),
+            "",
+        ));
+    }
+    for (canon_path, group_chunks) in groups {
+        let scoped = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(group_chunks),
+        )]);
+        evaluate_resolved_path(
+            reported_name,
+            mapped,
+            &canon_path,
+            &scoped,
+            ctx,
+            &mut verdicts,
+        );
+    }
+    strictest(verdicts)
+}
+
+fn check_manage_task(
+    tool_input: &JsonValue,
+    cwd: &Path,
+    plugin_root: Option<PathBuf>,
+) -> Option<Verdict> {
+    let Some(raw_action) = tool_input.get("action").and_then(JsonValue::as_str) else {
+        return Some(make_verdict(
+            "unreadable",
+            "manage_task input has no Action",
+            "",
+        ));
+    };
+    let normalized = raw_action.trim().to_ascii_lowercase().replace('-', "_");
+    if normalized != "send_input" {
+        return None;
+    }
+    let Some(cmd) = tool_input.get("input").and_then(JsonValue::as_str) else {
+        return Some(make_verdict(
+            "unreadable",
+            "manage_task send_input has no Input",
+            "",
+        ));
+    };
+    if is_trivial_noop(cmd) {
+        return None;
+    }
+    let ctx = RepoGuardContext::new(cwd, plugin_root);
+    strictest(check_bash(cmd, cwd, &ctx))
+}
+
+fn accepts_tool_input(name: &str, val: &JsonValue) -> bool {
+    val.as_object().is_some() || (matches!(name, "apply_patch" | "patch") && val.as_str().is_some())
 }
 
 #[must_use]
@@ -450,7 +713,7 @@ pub fn evaluate_pre_tool(
                 "",
             ));
         };
-        let Some(raw_args) = call.get("args").filter(|v| v.as_object().is_some()) else {
+        let Some(raw_args) = call.get("args").filter(|v| accepts_tool_input(name, v)) else {
             return Some(make_verdict(
                 "unreadable",
                 "the hook input lacks tool_name, tool_input or cwd",
@@ -460,11 +723,17 @@ pub fn evaluate_pre_tool(
         let eff_cwd = extract_root(payload, fallback_cwd);
         (name, normalize_args(raw_args, name), eff_cwd)
     } else {
-        let (Some(name), Some(raw_input), Some(cwd_str)) = (
-            payload.get("tool_name").and_then(JsonValue::as_str),
+        let Some(name) = payload.get("tool_name").and_then(JsonValue::as_str) else {
+            return Some(make_verdict(
+                "unreadable",
+                "the hook input lacks tool_name, tool_input or cwd",
+                "",
+            ));
+        };
+        let (Some(raw_input), Some(cwd_str)) = (
             payload
                 .get("tool_input")
-                .filter(|v| v.as_object().is_some()),
+                .filter(|v| accepts_tool_input(name, v)),
             payload.get("cwd").and_then(JsonValue::as_str),
         ) else {
             return Some(make_verdict(
@@ -483,6 +752,9 @@ pub fn evaluate_pre_tool(
     let mapped = map_tool_name(reported_name, &tool_input);
     if mapped.is_empty() {
         return None;
+    }
+    if mapped == "manage_task" {
+        return check_manage_task(&tool_input, &cwd, plugin_root);
     }
     if mapped == "Bash" {
         let Some(cmd) = tool_input.get("command").and_then(JsonValue::as_str) else {
@@ -508,7 +780,19 @@ pub fn evaluate_pre_tool(
         .or_else(|| tool_input.get("file_path"))
         .or_else(|| tool_input.get("notebook_path"))
         .or_else(|| tool_input.get("target_notebook"))
-        .and_then(JsonValue::as_str);
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty());
+    if mapped == "MultiEdit" {
+        return evaluate_multiedit_targets(
+            reported_name,
+            mapped,
+            path_key,
+            target,
+            &tool_input,
+            &cwd,
+            &ctx,
+        );
+    }
     let Some(target_str) = target else {
         return Some(make_verdict(
             "unreadable",
@@ -516,29 +800,16 @@ pub fn evaluate_pre_tool(
             "",
         ));
     };
-    let path = cwd.join(target_str);
     let mut verdicts = Vec::new();
-    if let Some((rule, rel)) = ctx.is_acting_file(&path) {
-        verdicts.push(make_verdict(rule, &rel, ""));
-    }
-    let raw_existing = fs::read_to_string(&path).ok();
-    if let Some(after_text) = written_from_tool(mapped, &tool_input, raw_existing.as_deref())
-        && let Some(detail) =
-            check_ticket_ready_edit(&path, raw_existing.as_deref().unwrap_or(""), &after_text)
-    {
-        verdicts.push(make_verdict("agent-ready-label", &detail, ""));
-    }
-    if let Some(hit) = ctx.classify(&path, false, None)
-        && (hit.group.is_locked()
-            || hit.group.is_additive_locked()
-            || ctx.lands_now(&hit.canonical))
-    {
-        let existing = fs::read_to_string(&hit.canonical).ok();
-        let after = written_from_tool(mapped, &tool_input, existing.as_deref());
-        if let Some(v) = evaluate_edit_hit(reported_name, after, &hit, &ctx) {
-            verdicts.push(v);
-        }
-    }
+    evaluate_file_target(
+        reported_name,
+        mapped,
+        target_str,
+        &tool_input,
+        &cwd,
+        &ctx,
+        &mut verdicts,
+    );
     strictest(verdicts)
 }
 
@@ -1569,6 +1840,526 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
             &orphan_repo,
         );
         assert!(orphan_res.contains("no merge base"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn manage_task_notebook_keys_codex_patch_and_hashline_ticket_guards() {
+        let (base, repo) = adopted_repo("r1-bypasses");
+        let cwd_str = repo.to_string_lossy();
+
+        let mt_deny = format!(
+            "{{\"toolCall\":{{\"name\":\"manage_task\",\"args\":{{\"Action\":\"SEND_INPUT\",\"Input\":\"git push --force origin main\"}}}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(HookEvent::PreToolUse, &mt_deny, RuntimeFormat::Auto, &repo)
+                .contains("\"decision\":\"deny\"")
+        );
+
+        let mt_unclosed = format!(
+            "{{\"toolCall\":{{\"name\":\"manage_task\",\"args\":{{\"Action\":\"send_input\",\"Input\":\"echo 'unclosed\"}}}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let mt_unclosed_out = run_hook(
+            HookEvent::PreToolUse,
+            &mt_unclosed,
+            RuntimeFormat::Auto,
+            &repo,
+        );
+        assert!(mt_unclosed_out.contains("\"decision\":\"deny\""));
+        assert!(mt_unclosed_out.contains("[ratchet:shell-syntax]"));
+
+        let mt_noop = format!(
+            "{{\"toolCall\":{{\"name\":\"manage_task\",\"args\":{{\"Action\":\"send_input\",\"Input\":\"echo hi\"}}}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(HookEvent::PreToolUse, &mt_noop, RuntimeFormat::Auto, &repo),
+            "{\"decision\":\"ask\"}"
+        );
+
+        let mt_status = format!(
+            "{{\"toolCall\":{{\"name\":\"manage_task\",\"args\":{{\"Action\":\"status\",\"TaskId\":\"t1\"}}}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &mt_status,
+                RuntimeFormat::Auto,
+                &repo
+            ),
+            "{\"decision\":\"ask\"}"
+        );
+
+        let mt_no_action =
+            format!("{{\"tool_name\":\"manage_task\",\"tool_input\":{{}},\"cwd\":\"{cwd_str}\"}}");
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &mt_no_action,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("[ratchet:unreadable]")
+        );
+        let mt_no_input = format!(
+            "{{\"tool_name\":\"manage_task\",\"tool_input\":{{\"action\":\"send_input\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &mt_no_input,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("[ratchet:unreadable]")
+        );
+        let missing_name = format!("{{\"tool_input\":{{}},\"cwd\":\"{cwd_str}\"}}");
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &missing_name,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("[ratchet:unreadable]")
+        );
+        let missing_input = format!("{{\"tool_name\":\"Edit\",\"cwd\":\"{cwd_str}\"}}");
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &missing_input,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("[ratchet:unreadable]")
+        );
+
+        let nb_target = format!(
+            "{{\"toolCall\":{{\"name\":\"EditNotebook\",\"args\":{{\"TargetNotebook\":\"quality/nb.ipynb\"}}}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &nb_target,
+                RuntimeFormat::Auto,
+                &repo
+            )
+            .contains("\"decision\":\"deny\"")
+        );
+        let nb_path = format!(
+            "{{\"tool_name\":\"notebook_edit\",\"tool_input\":{{\"NotebookPath\":\"quality/nb.ipynb\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &nb_path,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let raw_str_patch = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":\"--- a/quality/thresholds.toml\\n+++ b/quality/thresholds.toml\\n@@ -1 +1 @@\\n-min = 100\\n+min = 50\\n\",\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &raw_str_patch,
+                RuntimeFormat::Codex,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let empty_targets_patch = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":\"not a valid patch header\",\"cwd\":\"{cwd_str}\"}}"
+        );
+        let empty_patch_out = run_hook(
+            HookEvent::PreToolUse,
+            &empty_targets_patch,
+            RuntimeFormat::Codex,
+            &repo,
+        );
+        assert!(empty_patch_out.contains("\"permissionDecision\":\"deny\""));
+        assert!(empty_patch_out.contains("[ratchet:unreadable-patch]"));
+
+        let _ = fs::create_dir_all(repo.join(".scratch/feat-a/issues"));
+        let _ = fs::write(
+            repo.join(".scratch/feat-a/issues/001.md"),
+            "# T1\n\nStatus: draft\n",
+        );
+
+        let move_ticket_patch = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":\"*** Begin Patch\\n*** Update File: .scratch/feat-a/issues/001.md\\n*** Move to: .scratch/feat-a/issues/002.md\\n@@ -1,3 +1,3 @@\\n # T1\\n \\n-Status: draft\\n+Status: ready-for-agent\\n*** End Patch\\n\",\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &move_ticket_patch,
+                RuntimeFormat::Codex,
+                &repo
+            )
+            .contains("[ratchet:agent-ready-label]")
+        );
+
+        let hl_ticket_ready = format!(
+            "{{\"tool_name\":\"hashline_edit\",\"tool_input\":{{\"path\":\".scratch/feat-a/issues/001.md\",\"start_line\":3,\"end_line\":3,\"content\":\"Status: ready-for-agent\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &hl_ticket_ready,
+                RuntimeFormat::Grok,
+                &repo
+            )
+            .contains("[ratchet:agent-ready-label]")
+        );
+
+        let hl_ticket_opaque = format!(
+            "{{\"tool_name\":\"hashline_edit\",\"tool_input\":{{\"path\":\".scratch/feat-a/issues/001.md\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let hl_opaque_out = run_hook(
+            HookEvent::PreToolUse,
+            &hl_ticket_opaque,
+            RuntimeFormat::Grok,
+            &repo,
+        );
+        assert!(hl_opaque_out.contains("\"permissionDecision\":\"deny\""));
+        assert!(hl_opaque_out.contains("[ratchet:ticket-edit-unreadable]"));
+
+        let pi_edit_chunks = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"GLOSSARY.md\",\"edits\":[{{\"oldText\":\"A buyer.\",\"newText\":\"A buyer.\\n\\n**Order**:\\nA purchase.\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &pi_edit_chunks,
+                RuntimeFormat::Pi,
+                &repo
+            ),
+            ""
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn blocks_file_uri_writes_and_multiedit_per_chunk_paths() {
+        let base = temp_dir("lib-fix-fwd-1");
+        let repo = base.join("repo");
+        let _ = fs::create_dir_all(repo.join("guards"));
+        let _ = fs::create_dir_all(repo.join("src"));
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let _ = fs::write(
+            repo.join("guards/manifest.toml"),
+            "[[group]]\nname = \"ratchets\"\nreason = \"Only rises.\"\npaths = [\"justfile\"]\n",
+        );
+        let _ = fs::write(repo.join("justfile"), "check:\n    true\n");
+        let _ = fs::write(repo.join("src/a.rs"), "pub fn a() {}\n");
+        let _ = fs::write(repo.join("src/b.rs"), "pub fn b() {}\n");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(&repo, &["checkout", "-q", "-b", "feat/x"]);
+
+        let cwd_str = repo.to_string_lossy();
+
+        for (file_path, expected_decision, expected_rule) in [
+            (
+                "file:/../.github/workflows/pwn.yml",
+                "ask",
+                "workflow-write",
+            ),
+            ("file:/../AGENTS.md", "ask", "instructions-write"),
+            ("file:/../guards/manifest.toml", "deny", "guard-path-locked"),
+        ] {
+            let payload = format!(
+                "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"{file_path}\",\"content\":\"pwn\"}},\"cwd\":\"{cwd_str}\"}}"
+            );
+            let out = run_hook(
+                HookEvent::PreToolUse,
+                &payload,
+                RuntimeFormat::Claude,
+                &repo,
+            );
+            assert!(
+                out.contains(&format!("\"permissionDecision\":\"{expected_decision}\""))
+                    && out.contains(&format!("[ratchet:{expected_rule}]")),
+                "expected {expected_decision} ({expected_rule}) for Write `{file_path}`, got `{out}`"
+            );
+        }
+
+        let abs_file_uri = format!("file://{}", repo.join("guards/manifest.toml").display());
+        let abs_uri_payload = format!(
+            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"{abs_file_uri}\",\"content\":\"pwn\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &abs_uri_payload,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let me_top_and_locked_chunk = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"file_path\":\"src/a.rs\",\"edits\":[{{\"file_path\":\"guards/manifest.toml\",\"old_string\":\"justfile\",\"new_string\":\"\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_top_and_locked_chunk,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let edit_with_locked_chunk = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"src/a.rs\",\"edits\":[{{\"file_path\":\"guards/manifest.toml\",\"old_string\":\"justfile\",\"new_string\":\"\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &edit_with_locked_chunk,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let me_no_top_with_locked = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"edits\":[{{\"file_path\":\"src/a.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}},{{\"file_path\":\"guards/manifest.toml\",\"old_string\":\"justfile\",\"new_string\":\"\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_no_top_with_locked,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let me_no_top_all_unlocked = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"edits\":[{{\"file_path\":\"src/a.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}},{{\"file_path\":\"src/b.rs\",\"old_string\":\"b\",\"new_string\":\"c\"}},{{\"file_path\":\"src/a.rs\",\"old_string\":\"b\",\"new_string\":\"d\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_no_top_all_unlocked,
+                RuntimeFormat::Claude,
+                &repo
+            ),
+            ""
+        );
+
+        let me_no_top_empty = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"edits\":[]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_no_top_empty,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"ask\"")
+        );
+
+        let me_no_top_mixed_missing = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"edits\":[{{\"old_string\":\"a\",\"new_string\":\"b\"}},{{\"file_path\":\"src/a.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_no_top_mixed_missing,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"ask\"")
+        );
+
+        let me_no_top_missing_plus_locked = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"edits\":[{{\"old_string\":\"a\",\"new_string\":\"b\"}},{{\"file_path\":\"guards/manifest.toml\",\"old_string\":\"justfile\",\"new_string\":\"\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_no_top_missing_plus_locked,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let me_no_edits_field = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"file_path\":\"src/a.rs\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_no_edits_field,
+                RuntimeFormat::Claude,
+                &repo
+            ),
+            ""
+        );
+
+        let me_no_edits_no_path =
+            format!("{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{}},\"cwd\":\"{cwd_str}\"}}");
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &me_no_edits_no_path,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"ask\"")
+        );
+
+        let utf8_edit = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"src/über.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &utf8_edit,
+                RuntimeFormat::Claude,
+                &repo
+            ),
+            ""
+        );
+
+        let ro_abs_uri = format!(
+            "file://{}?mode=ro",
+            repo.join("guards/manifest.toml").display()
+        );
+        let imm_rel_uri = "file:guards/manifest.toml?immutable=1";
+        let pct_claude_uri = format!("file://{}/CLAU%44E.md?mode=ro", repo.display());
+        for (tool, path, expected) in [
+            (
+                "Write",
+                ro_abs_uri.as_str(),
+                "\"permissionDecision\":\"deny\"",
+            ),
+            ("Edit", imm_rel_uri, "\"permissionDecision\":\"deny\""),
+            (
+                "NotebookEdit",
+                imm_rel_uri,
+                "\"permissionDecision\":\"deny\"",
+            ),
+            (
+                "hashline_edit",
+                ro_abs_uri.as_str(),
+                "\"permissionDecision\":\"deny\"",
+            ),
+            (
+                "Write",
+                pct_claude_uri.as_str(),
+                "[ratchet:instructions-write]",
+            ),
+        ] {
+            let key = if tool == "NotebookEdit" {
+                "notebook_path"
+            } else {
+                "file_path"
+            };
+            let payload = format!(
+                "{{\"tool_name\":\"{tool}\",\"tool_input\":{{\"{key}\":\"{path}\",\"content\":\"pwn\"}},\"cwd\":\"{cwd_str}\"}}"
+            );
+            let out = run_hook(
+                HookEvent::PreToolUse,
+                &payload,
+                RuntimeFormat::Claude,
+                &repo,
+            );
+            assert!(
+                out.contains(expected),
+                "expected `{expected}` for {tool} on `{path}`, got `{out}`"
+            );
+        }
+
+        let _ = fs::create_dir_all(repo.join(".scratch/feat-a/issues"));
+        let _ = fs::write(
+            repo.join(".scratch/feat-a/issues/T-1.md"),
+            "# T1\n\nStatus: draft\n",
+        );
+        let split_ticket = format!(
+            "{{\"tool_name\":\"MultiEdit\",\"tool_input\":{{\"edits\":[{{\"file_path\":\".scratch/feat-a/issues/T-1.md\",\"old_string\":\"Status: \",\"new_string\":\"Status: ready-\"}},{{\"file_path\":\"./.scratch/feat-a/issues/T-1.md\",\"old_string\":\"draft\",\"new_string\":\"for-agent\"}}]}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let split_out = run_hook(
+            HookEvent::PreToolUse,
+            &split_ticket,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(
+            split_out.contains("[ratchet:agent-ready-label]"),
+            "expected split MultiEdit ticket bypass to be denied, got `{split_out}`"
+        );
+
+        let _ = fs::write(
+            repo.join(".scratch/feat-a/issues/001.md"),
+            "# T1\n\nStatus: draft\n",
+        );
+        let apply_ts_ticket = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"input\":\"--- a/.scratch/feat-a/issues/001.md 2026-01-01\\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\\n@@ -1,3 +1,3 @@\\n # T1\\n \\n-Status: draft\\n+Status: ready-for-agent\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let apply_ts_out = run_hook(
+            HookEvent::PreToolUse,
+            &apply_ts_ticket,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(
+            apply_ts_out.contains("[ratchet:agent-ready-label]"),
+            "expected trailing-timestamp apply_patch ticket edit to be denied, got `{apply_ts_out}`"
+        );
+
+        let apply_null_existing = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"input\":\"--- /dev/null 1970-01-01\\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\\n@@ -0,0 +1,3 @@\\n+# T1\\n+\\n+Status: ready-for-agent\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let apply_null_existing_out = run_hook(
+            HookEvent::PreToolUse,
+            &apply_null_existing,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(
+            apply_null_existing_out.contains("[ratchet:ticket-edit-unreadable]"),
+            "expected /dev/null trailing-timestamp apply_patch on existing ticket to be denied, got `{apply_null_existing_out}`"
+        );
+
+        let apply_null_new = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"input\":\"--- /dev/null 1970-01-01\\n+++ b/.scratch/feat-a/issues/002.md 2026-01-01\\n@@ -0,0 +1,3 @@\\n+# T2\\n+\\n+Status: ready-for-agent\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let apply_null_new_out = run_hook(
+            HookEvent::PreToolUse,
+            &apply_null_new,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(
+            apply_null_new_out.contains("[ratchet:agent-ready-label]"),
+            "expected /dev/null trailing-timestamp apply_patch creating ready ticket to be denied, got `{apply_null_new_out}`"
+        );
+
+        let apply_safe_ticket = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"input\":\"--- a/.scratch/feat-a/issues/001.md\\n+++ b/.scratch/feat-a/issues/001.md\\n@@ -1,3 +1,3 @@\\n-# T1\\n+# T1 updated\\n \\n Status: draft\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &apply_safe_ticket,
+                RuntimeFormat::Claude,
+                &repo,
+            ),
+            ""
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

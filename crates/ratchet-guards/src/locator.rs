@@ -188,6 +188,99 @@ pub fn has_glob_meta(word: &str) -> bool {
     word.contains(['*', '?', '['])
 }
 
+fn strip_uri_query_and_fragment(raw: &str) -> &str {
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    without_frag.split('?').next().unwrap_or(without_frag)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[must_use]
+pub fn resolve_filesystem_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(":memory:") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(after) = lower.strip_prefix("file:") {
+        let orig_after = &trimmed[5..];
+        let body = if after.starts_with("//localhost/") {
+            &orig_after[11..]
+        } else if after.starts_with("///") {
+            &orig_after[2..]
+        } else if after.starts_with("//") {
+            return None;
+        } else {
+            orig_after
+        };
+        let path_part = percent_decode_uri_path(strip_uri_query_and_fragment(body));
+        return (!path_part.is_empty()).then_some(path_part);
+    }
+    if let Some(after) = lower.strip_prefix("sqlite:") {
+        if after.starts_with(":memory:") {
+            return None;
+        }
+        let orig_after = &trimmed[7..];
+        let body = if after.starts_with("//") {
+            &orig_after[2..]
+        } else {
+            orig_after
+        };
+        let path_part = strip_uri_query_and_fragment(body);
+        return (!path_part.is_empty() && !path_part.eq_ignore_ascii_case(":memory:"))
+            .then(|| String::from(path_part));
+    }
+    if let Some(colon) = trimmed.find(':') {
+        let scheme = &trimmed[..colon];
+        let is_scheme = colon >= 2
+            && scheme
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if is_scheme {
+            let rest = &trimmed[colon + 1..];
+            if rest.starts_with("//")
+                || matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "mailto" | "data" | "urn" | "tel" | "about" | "blob" | "javascript"
+                )
+            {
+                return None;
+            }
+        }
+    }
+    Some(String::from(trimmed))
+}
+
 fn walk_glob_segments(base: &Path, first: &str, rest: &[String], out: &mut Vec<PathBuf>) {
     if !has_glob_meta(first) {
         let next = base.join(first);
@@ -434,17 +527,36 @@ impl RepoGuardContext {
             .filter(|c| !matches!(c, Component::ParentDir))
             .collect();
         let rel = clean.to_string_lossy();
-        match_manifest(&self.session_manifest, &rel, destructive, Scope::Repository).is_some()
-            || match_manifest(&self.git_state, &rel, destructive, Scope::Repository).is_some()
+        match_manifest(
+            &self.session_manifest,
+            &rel,
+            destructive,
+            false,
+            Scope::Repository,
+        )
+        .is_some()
+            || match_manifest(&self.git_state, &rel, destructive, false, Scope::Repository)
+                .is_some()
     }
 
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn classify(
         &self,
         path: &Path,
         destructive: bool,
         removing_from: Option<&Path>,
+    ) -> Option<Hit> {
+        self.classify_with_root(path, destructive, removing_from, removing_from.is_some())
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn classify_with_root(
+        &self,
+        path: &Path,
+        destructive: bool,
+        removing_from: Option<&Path>,
+        removing_root: bool,
     ) -> Option<Hit> {
         let canonical = canonicalize_loose(path);
         let canon_str = canonical.to_string_lossy();
@@ -452,6 +564,7 @@ impl RepoGuardContext {
             &self.attestation_lock,
             &canon_str,
             destructive,
+            removing_root,
             Scope::Absolute,
         ) {
             return Some(Hit {
@@ -464,6 +577,7 @@ impl RepoGuardContext {
             &self.session_manifest,
             &canon_str,
             destructive,
+            removing_root,
             Scope::Absolute,
         ) {
             return Some(Hit {
@@ -475,18 +589,26 @@ impl RepoGuardContext {
         let home = canonicalize_loose(&home_dir());
         if let Ok(rel_home) = canonical.strip_prefix(&home) {
             let rel_str = rel_home.to_string_lossy();
-            if let Some(group) =
-                match_manifest(&self.attestation_lock, &rel_str, destructive, Scope::Home)
-            {
+            if let Some(group) = match_manifest(
+                &self.attestation_lock,
+                &rel_str,
+                destructive,
+                removing_root,
+                Scope::Home,
+            ) {
                 return Some(Hit {
                     path: format!("~/{rel_str}"),
                     group: group.clone(),
                     canonical,
                 });
             }
-            if let Some(group) =
-                match_manifest(&self.session_manifest, &rel_str, destructive, Scope::Home)
-            {
+            if let Some(group) = match_manifest(
+                &self.session_manifest,
+                &rel_str,
+                destructive,
+                removing_root,
+                Scope::Home,
+            ) {
                 return Some(Hit {
                     path: format!("~/{rel_str}"),
                     group: group.clone(),
@@ -505,9 +627,13 @@ impl RepoGuardContext {
                 && let Some(holdout) = load_holdout_lock(&canon_root)
             {
                 let rel_str = rel.to_string_lossy();
-                if let Some(group) =
-                    match_manifest(&holdout, &rel_str, destructive, Scope::Repository)
-                {
+                if let Some(group) = match_manifest(
+                    &holdout,
+                    &rel_str,
+                    destructive,
+                    removing_root,
+                    Scope::Repository,
+                ) {
                     return Some(Hit {
                         path: rel_str.into_owned(),
                         group: group.clone(),
@@ -525,9 +651,13 @@ impl RepoGuardContext {
             if !disposable && let Ok(rel) = canonical.strip_prefix(&canon_root) {
                 let rel_str = rel.to_string_lossy();
                 let locked = manifest.with_manifest_lock();
-                if let Some(group) =
-                    match_manifest(&locked, &rel_str, destructive, Scope::Repository)
-                {
+                if let Some(group) = match_manifest(
+                    &locked,
+                    &rel_str,
+                    destructive,
+                    removing_root,
+                    Scope::Repository,
+                ) {
                     return Some(Hit {
                         path: rel_str.into_owned(),
                         group: group.clone(),
@@ -542,9 +672,13 @@ impl RepoGuardContext {
                 && let Ok(rel) = canonical.strip_prefix(&canon_root)
             {
                 let rel_str = rel.to_string_lossy();
-                if let Some(group) =
-                    match_manifest(&self.git_state, &rel_str, destructive, Scope::Repository)
-                {
+                if let Some(group) = match_manifest(
+                    &self.git_state,
+                    &rel_str,
+                    destructive,
+                    removing_root,
+                    Scope::Repository,
+                ) {
                     return Some(Hit {
                         path: rel_str.into_owned(),
                         group: group.clone(),
@@ -667,10 +801,11 @@ fn match_manifest<'a>(
     manifest: &'a Manifest,
     relative: &str,
     destructive: bool,
+    removing_root: bool,
     scope: Scope,
 ) -> Option<&'a Group> {
     if destructive {
-        manifest.group_below(relative, scope)
+        manifest.group_below_with_root(relative, scope, removing_root)
     } else {
         manifest.group_of(relative, scope)
     }
@@ -968,6 +1103,97 @@ mod tests {
         );
         assert_eq!(ctx.is_acting_file(&repo), None);
         assert_eq!(ctx.is_acting_file(&repo.join("src/app.py")), None);
+        assert_eq!(
+            ctx.is_acting_file(&repo.join("file:/../.github/workflows/pwn.yml")),
+            Some(("workflow-write", String::from(".github/workflows/pwn.yml")))
+        );
+        assert_eq!(
+            ctx.is_acting_file(&repo.join("file:/../AGENTS.md")),
+            Some(("instructions-write", String::from("AGENTS.md")))
+        );
+        assert_eq!(
+            ctx.is_acting_file(&repo.join("http://a/../../.github/workflows/pwn.yml")),
+            Some(("workflow-write", String::from(".github/workflows/pwn.yml")))
+        );
+        assert_eq!(
+            ctx.is_acting_file(&repo.join("a?mode=ro/../AGENTS.md")),
+            Some(("instructions-write", String::from("AGENTS.md")))
+        );
+        assert_eq!(
+            ctx.is_acting_file(&PathBuf::from(format!(
+                "{}/AGENTS.md?mode=ro",
+                repo.to_string_lossy()
+            ))),
+            None
+        );
+        assert_eq!(
+            ctx.is_acting_file(Path::new("https://example.com/.gemini/rules.md")),
+            None
+        );
+        assert_eq!(super::resolve_filesystem_target(""), None);
+        assert_eq!(super::resolve_filesystem_target(":memory:"), None);
+        assert_eq!(super::resolve_filesystem_target("sqlite::memory:"), None);
+        assert_eq!(
+            super::resolve_filesystem_target("sqlite:///tmp/test.db").as_deref(),
+            Some("/tmp/test.db")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("sqlite:/tmp/test.db?cache=shared").as_deref(),
+            Some("/tmp/test.db")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("sqlite:/tmp/test.db?mode=ro").as_deref(),
+            Some("/tmp/test.db")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file://localhost/tmp/a.db").as_deref(),
+            Some("/tmp/a.db")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file:///tmp/a.db#frag").as_deref(),
+            Some("/tmp/a.db")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file://remote/share/a.db"),
+            None
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file:/home/u/.gemini/db?mode=ro").as_deref(),
+            Some("/home/u/.gemini/db")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file:///tmp/CLAU%44E.md?immutable=1").as_deref(),
+            Some("/tmp/CLAUDE.md")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file:///tmp/a%2fb%ZZ?mode=ro").as_deref(),
+            Some("/tmp/a/b%ZZ")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("file:///tmp/a%2Fb?mode=ro").as_deref(),
+            Some("/tmp/a/b")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("postgres://localhost/db"),
+            None
+        );
+        assert_eq!(super::resolve_filesystem_target("mailto:a@b.c"), None);
+        assert_eq!(
+            super::resolve_filesystem_target("plain/file.db?mode=ro").as_deref(),
+            Some("plain/file.db?mode=ro")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("plain/file.db?cache=shared").as_deref(),
+            Some("plain/file.db?cache=shared")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("custom:local/path").as_deref(),
+            Some("custom:local/path")
+        );
+        assert_eq!(
+            super::resolve_filesystem_target("crates/a/src/lib.rs:10").as_deref(),
+            Some("crates/a/src/lib.rs:10")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

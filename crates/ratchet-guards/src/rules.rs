@@ -244,6 +244,24 @@ fn rule_spec(rule: &str) -> RuleSpec {
             way_out: "Run `just check-push`, push the branch, and watch CI (`gh run list --branch <branch>` / `gh run watch <id>`), or narrow to a single file/test when debugging a CI failure.",
             owner_ask: false,
         },
+        "shell-syntax" => RuleSpec {
+            decision: Decision::Deny,
+            because: "contains an unclosed quote, backtick, or command substitution that the shell parser cannot read",
+            way_out: "Close every single quote, double quote, backtick, and `$(...)` substitution in the shell command and rerun.",
+            owner_ask: false,
+        },
+        "unreadable-patch" => RuleSpec {
+            decision: Decision::Deny,
+            because: "passes a patch whose target file paths cannot be parsed",
+            way_out: "Format the patch with `*** Add File:` / `*** Update File:` / `*** Delete File:` headers or unified diff `--- a/<path>` / `+++ b/<path>` headers and rerun.",
+            owner_ask: false,
+        },
+        "ticket-edit-unreadable" => RuleSpec {
+            decision: Decision::Deny,
+            because: "edits a local ticket record with arguments whose resulting text cannot be reconstructed to check ticket triage status",
+            way_out: "Edit the ticket with explicit `old_string`/`new_string`, valid line range and replacement content, or `Write` so the guard can verify its `Status` line.",
+            owner_ask: false,
+        },
         _ => RuleSpec {
             decision: Decision::Ask,
             because: "The guard could not check this tool call",
@@ -359,6 +377,9 @@ mod tests {
             "workflow-write",
             "instructions-write",
             "ci-sharded-local",
+            "shell-syntax",
+            "unreadable-patch",
+            "ticket-edit-unreadable",
             "unreadable",
         ];
         for rule in rules {

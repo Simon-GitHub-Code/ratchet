@@ -163,12 +163,12 @@ pub fn cache_release(plugin_root: &Path, versions_dir: Option<&Path>) -> Option<
     Some(target)
 }
 
-fn int_ceiling(table: &TomlValue, key: &str, legacy: &str) -> Option<i64> {
-    table
-        .get(key)
-        .or_else(|| (!legacy.is_empty()).then(|| table.get(legacy)).flatten())
-        .and_then(TomlValue::as_i64)
-        .filter(|&v| v >= 0)
+fn format_ceiling(table: &TomlValue, key: &str) -> Option<String> {
+    match table.get(key)? {
+        TomlValue::Int(n) if *n >= 0 => Some(n.to_string()),
+        TomlValue::Float(f) if *f >= 0.0 && f.is_finite() => Some(format!("{f}")),
+        _ => None,
+    }
 }
 
 fn change_size_note(root: &Path) -> Option<String> {
@@ -180,20 +180,20 @@ fn change_size_note(root: &Path) -> Option<String> {
     let change = parsed.get("ceilings")?.get("change")?;
     let metrics = [
         (
-            int_ceiling(change, "decision_points", ""),
+            format_ceiling(change, "decision_points"),
             "added decision points",
         ),
         (
-            int_ceiling(change, "architecture_parts", ""),
+            format_ceiling(change, "cognitive_delta"),
+            "cognitive complexity delta",
+        ),
+        (
+            format_ceiling(change, "halstead_bugs_delta"),
+            "Halstead bugs delta",
+        ),
+        (
+            format_ceiling(change, "architecture_parts"),
             "touched architecture parts",
-        ),
-        (
-            int_ceiling(change, "product_lines", "lines"),
-            "added product lines",
-        ),
-        (
-            int_ceiling(change, "product_files", "files"),
-            "product files",
         ),
     ];
     let parts: Vec<String> = metrics
@@ -204,7 +204,7 @@ fn change_size_note(root: &Path) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Change size (ADR 0124): soft escalation at {}. `change-size` never fails CI red on raw lines, files, decision points, or parts; changes past these ceilings route to owner merge (`merge: owner`) once `deployed`, while net-negative refactors and pre-`deployed` builds are exempt. Do not split, trim, or line-golf coherent work to chase raw line counts.",
+        "Change size (ADR 0124): soft escalation at {}. `change-size` never fails CI red; changes past complexity or architectural-breadth ceilings route to owner merge (`merge: owner`) once `deployed`, while net-negative refactors and pre-`deployed` builds are exempt.",
         parts.join(", ")
     ))
 }
@@ -342,7 +342,7 @@ mod tests {
         let _ = fs::create_dir_all(base.join("quality"));
         let _ = fs::write(
             base.join("quality/thresholds.toml"),
-            "[ceilings.change]\ndecision_points = 100\nproduct_lines = 400\n",
+            "[ceilings.change]\ndecision_points = 100\ncognitive_delta = 45\nhalstead_bugs_delta = 1.5\narchitecture_parts = -1\nproduct_lines = 400\nproduct_files = 20\n",
         );
         let _ = fs::write(base.join("justfile"), "check-push:\n    @echo ok\n");
         let _ = fs::create_dir_all(base.join(".github/workflows"));
@@ -355,6 +355,12 @@ mod tests {
         let no_stance = session_message(&base, None);
         assert!(no_stance.as_deref().is_some_and(|s| {
             s.contains("Change size (ADR 0124)")
+                && s.contains("100 added decision points")
+                && s.contains("45 cognitive complexity delta")
+                && s.contains("1.5 Halstead bugs delta")
+                && !s.contains("product lines")
+                && !s.contains("product files")
+                && !s.contains("400")
                 && s.contains("just check-push")
                 && s.contains("Next, for the owner to type:")
         }));

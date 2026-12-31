@@ -26,6 +26,368 @@ pub struct PatchSection {
     pub path: String,
     pub body: String,
     pub moved: bool,
+    pub move_from: Option<String>,
+}
+
+fn decode_c_quoted_path(inner: &str) -> String {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if (b'0'..=b'7').contains(&next)
+                && let (Some(&d1), Some(&d2)) = (bytes.get(i + 2), bytes.get(i + 3))
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = (((next - b'0') & 0b11) << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+            let decoded = match next {
+                b'a' => 0x07,
+                b'b' => 0x08,
+                b'f' => 0x0c,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 0x0b,
+                other => other,
+            };
+            out.push(decoded);
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unquote_diff_path(raw: &str) -> String {
+    let field = raw.trim().split('\t').next().unwrap_or("").trim();
+    if field.starts_with('"')
+        && let Some(close) = find_closing_quote(field)
+    {
+        return decode_c_quoted_path(&field[1..close]);
+    }
+    String::from(field)
+}
+
+fn unquoted_first_token(raw: &str) -> Option<String> {
+    let field = raw.trim().split('\t').next().unwrap_or("").trim();
+    if field.starts_with('"') {
+        return None;
+    }
+    field
+        .split_whitespace()
+        .next()
+        .filter(|first| *first != field && *first != "/dev/null")
+        .map(String::from)
+}
+
+fn find_closing_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_diff_git_header(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("diff --git ")?.trim();
+    if rest.starts_with('"') {
+        let close = find_closing_quote(rest)?;
+        let after = rest[close + 1..].strip_prefix(' ')?.trim();
+        return Some((unquote_diff_path(&rest[..=close]), unquote_diff_path(after)));
+    }
+    if let Some(split_pos) = rest.find(" b/").or_else(|| rest.find(" \"b/")) {
+        return Some((
+            unquote_diff_path(&rest[..split_pos]),
+            unquote_diff_path(&rest[split_pos + 1..]),
+        ));
+    }
+    let (first, second) = rest.split_once(' ')?;
+    let second = second.trim();
+    if first.is_empty() || second.is_empty() || (second.contains(' ') && !second.starts_with('"')) {
+        return None;
+    }
+    Some((unquote_diff_path(first), unquote_diff_path(second)))
+}
+
+fn strip_leading_components(path: &str, strip_p: usize) -> String {
+    let mut cur = path;
+    for _ in 0..strip_p {
+        let trimmed = cur.trim_start_matches('/');
+        if let Some((_, rest)) = trimmed.split_once('/')
+            && !rest.is_empty()
+        {
+            cur = rest;
+        } else {
+            break;
+        }
+    }
+    String::from(cur)
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum HeaderPath {
+    #[default]
+    Unset,
+    DevNull,
+    Path(String),
+}
+
+impl HeaderPath {
+    fn into_path(self) -> Option<String> {
+        match self {
+            Self::Path(p) => Some(p),
+            Self::Unset | Self::DevNull => None,
+        }
+    }
+}
+
+fn clean_unified_path(raw: &str) -> HeaderPath {
+    let unquoted = unquote_diff_path(raw);
+    if unquoted.is_empty() || unquoted == "/dev/null" {
+        HeaderPath::DevNull
+    } else {
+        HeaderPath::Path(unquoted)
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum UnifiedFileMode {
+    #[default]
+    Modify,
+    New,
+    Deleted,
+}
+
+#[derive(Default)]
+struct UnifiedBlock {
+    in_git: bool,
+    mode: UnifiedFileMode,
+    git_old: Option<String>,
+    git_new: Option<String>,
+    rename_from: Option<String>,
+    rename_to: Option<String>,
+    minus_header: HeaderPath,
+    plus_header: HeaderPath,
+    minus_first_token: Option<String>,
+    plus_first_token: Option<String>,
+    in_hunk: bool,
+    hunk_lines: Vec<String>,
+}
+
+impl UnifiedBlock {
+    fn has_any(&self) -> bool {
+        self.in_git
+            || self.minus_header != HeaderPath::Unset
+            || self.plus_header != HeaderPath::Unset
+            || self.rename_from.is_some()
+            || self.rename_to.is_some()
+    }
+
+    fn finish(self, strip_p: usize, out: &mut Vec<PatchSection>) {
+        if !self.has_any() {
+            return;
+        }
+        let strip = |opt: Option<String>, n: usize| opt.map(|p| strip_leading_components(&p, n));
+        let minus_was_null = self.minus_header == HeaderPath::DevNull;
+        let plus_was_null = self.plus_header == HeaderPath::DevNull;
+        let git_old = strip(self.git_old, strip_p);
+        let git_new = strip(self.git_new, strip_p);
+        let minus = strip(self.minus_header.into_path(), strip_p);
+        let plus = strip(self.plus_header.into_path(), strip_p);
+        let minus_first = strip(self.minus_first_token, strip_p);
+        let plus_first = strip(self.plus_first_token, strip_p);
+        let rename_strip = strip_p.saturating_sub(1);
+        let rename_from = strip(self.rename_from, rename_strip);
+        let rename_to = strip(self.rename_to, rename_strip);
+        let old_p = if self.mode == UnifiedFileMode::New || minus_was_null {
+            None
+        } else {
+            rename_from
+                .clone()
+                .or_else(|| minus.clone())
+                .or_else(|| git_old.clone())
+        };
+        let new_p = if self.mode == UnifiedFileMode::Deleted || plus_was_null {
+            None
+        } else {
+            rename_to
+                .clone()
+                .or_else(|| plus.clone())
+                .or_else(|| git_new.clone())
+        };
+        let plus_verb = if old_p.is_none() && new_p.is_some() {
+            "Add File"
+        } else {
+            "Update File"
+        };
+        let mut covered = Vec::new();
+        let body = self.hunk_lines.join("\n");
+        match (old_p, new_p) {
+            (None, Some(path)) => {
+                covered.push(path.clone());
+                out.push(simple_section("Add File", path, body.clone()));
+            }
+            (Some(path), None) => {
+                covered.push(path.clone());
+                out.push(simple_section("Delete File", path, body.clone()));
+            }
+            (Some(old_file), Some(new_file)) if old_file == new_file => {
+                covered.push(new_file.clone());
+                out.push(simple_section("Update File", new_file, body.clone()));
+            }
+            (Some(old_file), Some(new_file)) => {
+                covered.push(old_file.clone());
+                covered.push(new_file.clone());
+                out.push(PatchSection {
+                    verb: String::from("Update File"),
+                    path: old_file.clone(),
+                    body: body.clone(),
+                    moved: true,
+                    move_from: None,
+                });
+                out.push(PatchSection {
+                    verb: String::from("Move to"),
+                    path: new_file,
+                    body: body.clone(),
+                    moved: false,
+                    move_from: Some(old_file),
+                });
+            }
+            (None, None) => {}
+        }
+        push_extra_unified_targets(
+            plus_first,
+            plus_verb,
+            body,
+            [
+                git_old,
+                git_new,
+                minus,
+                plus,
+                minus_first,
+                rename_from,
+                rename_to,
+            ],
+            &mut covered,
+            out,
+        );
+    }
+}
+
+fn simple_section(verb: &str, path: String, body: String) -> PatchSection {
+    PatchSection {
+        verb: String::from(verb),
+        path,
+        body,
+        moved: false,
+        move_from: None,
+    }
+}
+
+fn push_extra_unified_targets(
+    plus_first: Option<String>,
+    plus_verb: &str,
+    body: String,
+    candidates: [Option<String>; 7],
+    covered: &mut Vec<String>,
+    out: &mut Vec<PatchSection>,
+) {
+    if let Some(extra_plus) = plus_first
+        && !covered.iter().any(|c| c == &extra_plus)
+    {
+        covered.push(extra_plus.clone());
+        out.push(simple_section(plus_verb, extra_plus, body));
+    }
+    for extra in candidates.into_iter().flatten() {
+        if !covered.iter().any(|c| c == &extra) {
+            covered.push(extra.clone());
+            out.push(simple_section("Delete File", extra, String::new()));
+        }
+    }
+}
+
+#[must_use]
+pub fn parse_unified_diff_sections(text: &str, strip_p: usize) -> Vec<PatchSection> {
+    let raw_lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut sections = Vec::new();
+    let mut cur = UnifiedBlock::default();
+    let mut idx = 0;
+    while idx < raw_lines.len() {
+        let line = raw_lines[idx];
+        idx += 1;
+        if line.starts_with("diff --git ") {
+            std::mem::take(&mut cur).finish(strip_p, &mut sections);
+            cur.in_git = true;
+            if let Some((old, new)) = parse_diff_git_header(line) {
+                cur.git_old = Some(old);
+                cur.git_new = Some(new);
+            }
+            continue;
+        }
+        if !cur.in_hunk && line.starts_with("new file mode ") {
+            cur.mode = UnifiedFileMode::New;
+        } else if !cur.in_hunk && line.starts_with("deleted file mode ") {
+            cur.mode = UnifiedFileMode::Deleted;
+        } else if !cur.in_hunk
+            && let Some(from) = line.strip_prefix("rename from ")
+        {
+            cur.rename_from = Some(unquote_diff_path(from));
+        } else if !cur.in_hunk
+            && let Some(to) = line.strip_prefix("rename to ")
+        {
+            cur.rename_to = Some(unquote_diff_path(to));
+        } else if let Some(raw_old) = line.strip_prefix("--- ")
+            && let Some(raw_new) = raw_lines
+                .get(idx)
+                .and_then(|next| next.strip_prefix("+++ "))
+        {
+            if cur.plus_header != HeaderPath::Unset || cur.in_hunk {
+                std::mem::take(&mut cur).finish(strip_p, &mut sections);
+            }
+            cur.minus_header = clean_unified_path(raw_old);
+            cur.minus_first_token = unquoted_first_token(raw_old);
+            idx += 1;
+            cur.plus_header = clean_unified_path(raw_new);
+            cur.plus_first_token = unquoted_first_token(raw_new);
+            cur.in_hunk = false;
+        } else if (cur.plus_header != HeaderPath::Unset || cur.in_git) && line.starts_with("@@") {
+            cur.in_hunk = true;
+            cur.hunk_lines.push(String::from(line));
+        } else if cur.in_hunk {
+            if line.starts_with([' ', '+', '-', '\\']) {
+                cur.hunk_lines.push(String::from(line));
+            } else if line.is_empty()
+                && raw_lines
+                    .get(idx)
+                    .is_some_and(|next| next.starts_with([' ', '+', '-', '@']))
+            {
+                cur.hunk_lines.push(String::from(" "));
+            } else {
+                cur.in_hunk = false;
+            }
+        }
+    }
+    cur.finish(strip_p, &mut sections);
+    sections
 }
 
 #[must_use]
@@ -48,6 +410,9 @@ pub fn parse_patch_sections(text: &str) -> Vec<PatchSection> {
             }
         }
         offset += line_len + 1;
+    }
+    if headers.is_empty() {
+        return parse_unified_diff_sections(text, 1);
     }
     let mut sections = Vec::with_capacity(headers.len());
     for (idx, (_, end_header, verb, path)) in headers.iter().enumerate() {
@@ -72,33 +437,78 @@ pub fn parse_patch_sections(text: &str) -> Vec<PatchSection> {
             path: path.clone(),
             body: String::from(body),
             moved,
+            move_from: None,
         });
+    }
+    let mut idx = 0;
+    while idx + 1 < sections.len() {
+        if sections[idx].verb == "Update File" && sections[idx + 1].verb == "Move to" {
+            let src = sections[idx].path.clone();
+            sections[idx + 1].move_from = Some(src);
+            if sections[idx].body.trim().is_empty() && !sections[idx + 1].body.trim().is_empty() {
+                let shared = sections[idx + 1].body.clone();
+                sections[idx].body = shared;
+            } else if !sections[idx].body.trim().is_empty()
+                && sections[idx + 1].body.trim().is_empty()
+            {
+                let shared = sections[idx].body.clone();
+                sections[idx + 1].body = shared;
+            }
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    for unified in parse_unified_diff_sections(text, 1) {
+        if !sections
+            .iter()
+            .any(|s| s.verb == unified.verb && s.path == unified.path)
+        {
+            sections.push(unified);
+        }
     }
     sections
 }
 
 #[must_use]
 pub fn patch_after(section: &PatchSection, existing: Option<&str>) -> Option<String> {
+    if section.verb == "Delete File" {
+        return None;
+    }
     let lines: Vec<&str> = section
         .body
         .lines()
-        .filter(|line| *line != "*** End of File")
+        .filter(|line| *line != "*** End of File" && !line.starts_with("\\ "))
         .collect();
     if section.verb == "Add File" {
-        if lines.is_empty() || lines.iter().any(|line| !line.starts_with('+')) {
+        let content_lines: Vec<&str> = lines
+            .into_iter()
+            .filter(|line| !line.starts_with("@@"))
+            .collect();
+        if content_lines.is_empty() || content_lines.iter().any(|line| !line.starts_with('+')) {
             return None;
         }
-        let joined: Vec<&str> = lines.iter().map(|line| &line[1..]).collect();
+        let joined: Vec<&str> = content_lines.iter().map(|line| &line[1..]).collect();
         return Some(format!("{}\n", joined.join("\n")));
     }
+    if (section.moved || section.move_from.is_some()) && lines.is_empty() {
+        return existing.map(String::from);
+    }
     let mut hunks: Vec<Vec<&str>> = Vec::new();
-    for line in &lines {
+    for (idx, &line) in lines.iter().enumerate() {
         if line.starts_with("@@") {
             hunks.push(Vec::new());
         } else if let Some(current) = hunks.last_mut()
             && line.starts_with([' ', '-', '+'])
         {
             current.push(line);
+        } else if let Some(current) = hunks.last_mut()
+            && line.is_empty()
+            && lines
+                .get(idx + 1)
+                .is_some_and(|next| next.starts_with([' ', '-', '+']))
+        {
+            current.push(" ");
         } else {
             return None;
         }
@@ -151,6 +561,223 @@ fn apply_single_edit(text: &str, edit: &JsonValue) -> Option<String> {
     Some(text.replace(old, new))
 }
 
+fn apply_multi_edit(text: &str, edits: &[JsonValue]) -> Option<String> {
+    if edits.is_empty() {
+        return None;
+    }
+    if edits.len() == 1
+        && edits[0]
+            .get("old_string")
+            .and_then(JsonValue::as_str)
+            .is_some_and(str::is_empty)
+    {
+        return apply_single_edit(text, &edits[0]);
+    }
+    let mut spans: Vec<(usize, usize, usize, &str)> = Vec::new();
+    for (chunk_idx, edit) in edits.iter().enumerate() {
+        let old = edit.get("old_string").and_then(JsonValue::as_str)?;
+        let new = edit.get("new_string").and_then(JsonValue::as_str)?;
+        let replace_all = match edit.get("replace_all") {
+            None => false,
+            Some(val) => val.as_bool()?,
+        };
+        if old.is_empty() {
+            return None;
+        }
+        let matches: Vec<(usize, &str)> = text.match_indices(old).collect();
+        if matches.is_empty() || (!replace_all && matches.len() > 1) {
+            return None;
+        }
+        for (start, _) in matches {
+            spans.push((start, start + old.len(), chunk_idx, new));
+        }
+    }
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    for pair in spans.windows(2) {
+        if pair[1].0 < pair[0].1 || pair[0].0 == pair[1].0 {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, _, replacement) in spans {
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn parse_line_anchor(val: &JsonValue) -> Option<usize> {
+    if let Some(n) = val.as_u64() {
+        return usize::try_from(n).ok();
+    }
+    if let Some(raw) = val.as_str() {
+        let trimmed = raw.trim();
+        let unprefixed = trimmed.strip_prefix(['L', 'l']).unwrap_or(trimmed);
+        let head = unprefixed.split([':', '#', '-']).next().unwrap_or("");
+        return (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| head.parse::<usize>().ok())
+            .flatten();
+    }
+    val.get("line").and_then(parse_line_anchor)
+}
+
+fn first_key<'a>(obj: &'a JsonValue, keys: &[&str]) -> Option<&'a JsonValue> {
+    for &key in keys {
+        if let Some(val) = obj.get(key) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_replacement_lines(item: &JsonValue) -> Option<Vec<String>> {
+    let val = first_key(
+        item,
+        &[
+            "content",
+            "replacement",
+            "new_string",
+            "new_text",
+            "newText",
+            "lines",
+        ],
+    )?;
+    if let Some(s) = val.as_str() {
+        let body = s.strip_suffix('\n').unwrap_or(s);
+        return Some(body.split('\n').map(String::from).collect());
+    }
+    let arr = val.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let line = entry.as_str()?;
+        let clean = line.strip_suffix('\n').unwrap_or(line);
+        out.extend(clean.split('\n').map(String::from));
+    }
+    Some(out)
+}
+
+fn parse_hashline_splice(
+    item: &JsonValue,
+    line_count: usize,
+    is_empty_file: bool,
+) -> Option<(usize, usize, Vec<String>)> {
+    let kind = first_key(item, &["op", "operation", "mode", "action"])
+        .and_then(JsonValue::as_str)
+        .unwrap_or("replace")
+        .to_ascii_lowercase();
+    let start = first_key(
+        item,
+        &[
+            "start_line",
+            "startLine",
+            "line",
+            "from_line",
+            "fromLine",
+            "pos",
+            "anchor",
+            "start_ref",
+            "target",
+        ],
+    )
+    .and_then(parse_line_anchor)?;
+    let end = first_key(
+        item,
+        &["end_line", "endLine", "to_line", "toLine", "end", "end_ref"],
+    )
+    .and_then(parse_line_anchor)
+    .unwrap_or(start);
+
+    match kind.as_str() {
+        "delete" | "delete_lines" | "remove" => {
+            if start == 0 || start > end || end > line_count {
+                return None;
+            }
+            Some((start - 1, end, Vec::new()))
+        }
+        "insert_after" | "after" | "append" => {
+            if start > line_count {
+                return None;
+            }
+            Some((start, start, extract_replacement_lines(item)?))
+        }
+        "insert_before" | "before" | "prepend" => {
+            if start == 0 || start > line_count + 1 {
+                return None;
+            }
+            Some((start - 1, start - 1, extract_replacement_lines(item)?))
+        }
+        "replace" | "replace_lines" | "edit" => {
+            let lines = extract_replacement_lines(item)?;
+            if is_empty_file && start == 1 && end == 1 {
+                return Some((0, 0, lines));
+            }
+            if start == 0 || start > end || end > line_count {
+                return None;
+            }
+            Some((start - 1, end, lines))
+        }
+        _ => None,
+    }
+}
+
+fn apply_hashline_edit(existing: Option<&str>, tool_input: &JsonValue) -> Option<String> {
+    if tool_input.get("old_string").is_some() && tool_input.get("new_string").is_some() {
+        return apply_single_edit(existing.unwrap_or(""), tool_input);
+    }
+    let raw = existing?;
+    let ops_slice: &[JsonValue] = if let Some(arr) =
+        first_key(tool_input, &["edits", "operations", "changes"]).and_then(JsonValue::as_array)
+    {
+        if arr.is_empty() {
+            return None;
+        }
+        arr
+    } else {
+        std::slice::from_ref(tool_input)
+    };
+
+    let trailing_nl = raw.ends_with('\n');
+    let body = raw.strip_suffix('\n').unwrap_or(raw);
+    let orig_lines: Vec<&str> = if raw.is_empty() {
+        Vec::new()
+    } else {
+        body.split('\n').collect()
+    };
+
+    let mut splices: Vec<(usize, usize, usize, Vec<String>)> = Vec::with_capacity(ops_slice.len());
+    for (idx, item) in ops_slice.iter().enumerate() {
+        let (s, e, lines) = parse_hashline_splice(item, orig_lines.len(), raw.is_empty())?;
+        splices.push((s, e, idx, lines));
+    }
+    splices.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    for pair in splices.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return None;
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len());
+    let mut cursor = 0;
+    for (s, e, _, repl) in splices {
+        out_lines.extend(orig_lines[cursor..s].iter().map(|&l| String::from(l)));
+        out_lines.extend(repl);
+        cursor = e;
+    }
+    out_lines.extend(orig_lines[cursor..].iter().map(|&l| String::from(l)));
+    if out_lines.is_empty() {
+        return Some(String::new());
+    }
+    let joined = out_lines.join("\n");
+    Some(if trailing_nl || raw.is_empty() {
+        format!("{joined}\n")
+    } else {
+        joined
+    })
+}
+
 #[must_use]
 pub fn written_from_tool(
     tool: &str,
@@ -174,14 +801,10 @@ pub fn written_from_tool(
     }
     if tool == "MultiEdit" {
         let edits = tool_input.get("edits").and_then(JsonValue::as_array)?;
-        if edits.is_empty() {
-            return None;
-        }
-        let mut current = String::from(existing.unwrap_or(""));
-        for edit in edits {
-            current = apply_single_edit(&current, edit)?;
-        }
-        return Some(current);
+        return apply_multi_edit(existing.unwrap_or(""), edits);
+    }
+    if tool == "hashline_edit" {
+        return apply_hashline_edit(existing, tool_input);
     }
     None
 }
@@ -813,7 +1436,7 @@ pub fn extract_ticket_statuses(text: &str) -> HashSet<String> {
     let mut found = HashSet::new();
     for line in text.lines() {
         let stripped = line.trim().trim_start_matches('*');
-        let lower = stripped.to_lowercase();
+        let lower = stripped.to_ascii_lowercase();
         let Some(after_word) = lower.strip_prefix("status") else {
             continue;
         };
@@ -1181,5 +1804,517 @@ mod tests {
             .is_none()
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn unified_diff_codex_move_parallel_multiedit_and_hashline_edit() {
+        let codex_move = "*** Begin Patch\n*** Update File: old.md\n*** Move to: new.md\n@@ -1 +1 @@\n-Status: draft\n+Status: ready-for-agent\n*** End Patch\n";
+        let move_secs = parse_patch_sections(codex_move);
+        assert_eq!(move_secs.len(), 2);
+        assert!(move_secs[0].moved);
+        assert_eq!(move_secs[1].move_from.as_deref(), Some("old.md"));
+        assert_eq!(
+            patch_after(&move_secs[0], Some("Status: draft\n")).as_deref(),
+            Some("Status: ready-for-agent\n")
+        );
+        assert_eq!(
+            patch_after(&move_secs[1], Some("Status: draft\n")).as_deref(),
+            Some("Status: ready-for-agent\n")
+        );
+
+        let pure_move =
+            "*** Begin Patch\n*** Update File: a.md\n*** Move to: b.md\n*** End Patch\n";
+        let pure_secs = parse_patch_sections(pure_move);
+        assert_eq!(
+            patch_after(&pure_secs[1], Some("hello\n")).as_deref(),
+            Some("hello\n")
+        );
+        let blank_ctx = parse_patch_sections(
+            "*** Begin Patch\n*** Update File: ctx.txt\n@@\n top\n\n-mid\n+new\n*** End Patch\n",
+        );
+        assert_eq!(
+            patch_after(&blank_ctx[0], Some("top\n\nmid\n")).as_deref(),
+            Some("top\n\nnew\n")
+        );
+        let del_sec = parse_patch_sections("*** Delete File: z.txt\n");
+        assert_eq!(patch_after(&del_sec[0], Some("z")), None);
+
+        let unified = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 111..222 100644\n",
+            "--- a/src/a.rs\t2026-01-01\n",
+            "+++ b/src/a.rs\t2026-01-01\n",
+            "@@ -1,3 +1,3 @@\n",
+            " fn a() {}\n",
+            "\n",
+            "-let x = 1;\n",
+            "+let x = 2;\n",
+            "\\ No newline at end of file\n",
+            "diff --git \"a/sp ace.txt\" \"b/sp ace.txt\"\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ \"b/sp ace.txt\"\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+line1\n",
+            "+line2\n",
+            "diff --git a/gone.txt b/gone.txt\n",
+            "deleted file mode 100644\n",
+            "--- a/gone.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-bye\n",
+            "diff --git a/from.md b/to.md\n",
+            "similarity index 90%\n",
+            "rename from from.md\n",
+            "rename to to.md\n",
+            "--- a/from.md\n",
+            "+++ b/to.md\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "not-a-hunk-trailer\n",
+        );
+        let u_secs = parse_patch_sections(unified);
+        assert_eq!(u_secs.len(), 5);
+        assert_eq!(u_secs[0].verb, "Update File");
+        assert_eq!(u_secs[0].path, "src/a.rs");
+        assert_eq!(
+            patch_after(&u_secs[0], Some("fn a() {}\n\nlet x = 1;")).as_deref(),
+            Some("fn a() {}\n\nlet x = 2;")
+        );
+        assert_eq!(u_secs[1].verb, "Add File");
+        assert_eq!(u_secs[1].path, "sp ace.txt");
+        assert_eq!(
+            patch_after(&u_secs[1], None).as_deref(),
+            Some("line1\nline2\n")
+        );
+        assert_eq!(u_secs[2].verb, "Delete File");
+        assert_eq!(u_secs[2].path, "gone.txt");
+        assert_eq!(u_secs[3].verb, "Update File");
+        assert!(u_secs[3].moved);
+        assert_eq!(u_secs[4].verb, "Move to");
+        assert_eq!(u_secs[4].move_from.as_deref(), Some("from.md"));
+
+        let standalone = "--- plain.txt\n+++ plain.txt\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1 @@\n+hi\n";
+        let s_secs = parse_patch_sections(standalone);
+        assert_eq!(s_secs.len(), 2);
+        assert_eq!(s_secs[0].path, "plain.txt");
+        assert_eq!(s_secs[1].path, "added.txt");
+        assert_eq!(parse_patch_sections("diff --git malformed\n").len(), 0);
+        assert_eq!(parse_patch_sections("diff --git x/a y/b extra\n").len(), 0);
+        let polyglot = concat!(
+            "*** Update File: src/safe.rs\n",
+            "@@\n-a\n+b\n",
+            "diff --git a/justfile b/justfile\n",
+            "--- a/justfile\n",
+            "+++ b/justfile\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let poly_secs = parse_patch_sections(polyglot);
+        assert!(poly_secs.iter().any(|s| s.path == "src/safe.rs"));
+        assert!(poly_secs.iter().any(|s| s.path == "justfile"));
+        let poly_dup = concat!(
+            "*** Update File: src/safe.rs\n",
+            "@@\n-a\n+b\n",
+            "--- a/src/safe.rs\n",
+            "+++ b/src/safe.rs\n",
+            "@@ -1 +1 @@\n-a\n+b\n",
+        );
+        assert_eq!(parse_patch_sections(poly_dup).len(), 1);
+        let shadowed = concat!(
+            "diff --git a/justfile b/justfile\n",
+            "--- a/justfile\n",
+            "+++ b/justfile\n",
+            "@@ -1,2 +1,2 @@\n",
+            "--- a/src/safe.rs\n",
+            "+++ b/src/safe.rs\n",
+        );
+        let shadow_secs = super::parse_unified_diff_sections(shadowed, 1);
+        assert_eq!(shadow_secs.len(), 2);
+        assert_eq!(shadow_secs[0].path, "justfile");
+        assert_eq!(shadow_secs[1].path, "src/safe.rs");
+
+        let trailing_unified = concat!(
+            "diff --git a/safe.txt b/safe.txt\n",
+            "--- a/safe.txt\n",
+            "+++ b/safe.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "--- a/CLAUDE.md\n",
+            "+++ b/CLAUDE.md\n",
+            "@@ -1 +1 @@\n",
+            "-ok\n",
+            "+pwn\n",
+        );
+        let trailing_secs = super::parse_unified_diff_sections(trailing_unified, 1);
+        assert_eq!(trailing_secs.len(), 2);
+        assert_eq!(trailing_secs[0].path, "safe.txt");
+        assert_eq!(trailing_secs[1].path, "CLAUDE.md");
+
+        assert_eq!(
+            super::unquote_diff_path("\"a/CLAU\\104E.md\"\t2026-01-01"),
+            "a/CLAUDE.md"
+        );
+        assert_eq!(
+            super::unquote_diff_path("\"a/AGEN\\124S.md\" 2026-01-01"),
+            "a/AGENTS.md"
+        );
+        assert_eq!(
+            super::unquote_diff_path("\"a/AGEN\\124S.md\" foo"),
+            "a/AGENTS.md"
+        );
+        let quoted_ts = super::parse_unified_diff_sections(
+            "--- \"a/AGEN\\124S.md\" 2026-01-01\n+++ \"b/AGEN\\124S.md\" foo\n@@ -1 +1 @@\n-a\n+b\n",
+            1,
+        );
+        assert_eq!(quoted_ts.len(), 1);
+        assert_eq!(quoted_ts[0].path, "AGENTS.md");
+        let unquoted_ts = super::parse_unified_diff_sections(
+            "--- a/AGENTS.md 2026-01-01\n+++ b/AGENTS.md 2026-01-01\n@@ -1 +1 @@\n-a\n+b\n",
+            1,
+        );
+        assert!(unquoted_ts.iter().any(|s| s.path == "AGENTS.md 2026-01-01"));
+        assert!(unquoted_ts.iter().any(|s| s.path == "AGENTS.md"));
+        let dev_null_ts = super::parse_unified_diff_sections(
+            "--- /dev/null 1970-01-01\n+++ b/AGENTS.md 2026-01-01\n@@ -0,0 +1 @@\n+x\n",
+            1,
+        );
+        assert!(dev_null_ts.iter().any(|s| s.path == "AGENTS.md"));
+        assert!(!dev_null_ts.iter().any(|s| s.path == "/dev/null"));
+
+        let ticket_ts = super::parse_unified_diff_sections(
+            "--- a/.scratch/feat-a/issues/001.md 2026-01-01\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\n@@ -1,3 +1,3 @@\n # T1\n \n-Status: draft\n+Status: ready-for-agent\n",
+            1,
+        );
+        assert_eq!(
+            ticket_ts
+                .iter()
+                .find(|s| s.path == ".scratch/feat-a/issues/001.md")
+                .map(|sec| (
+                    sec.verb.as_str(),
+                    patch_after(sec, Some("# T1\n\nStatus: draft\n")),
+                )),
+            Some((
+                "Update File",
+                Some(String::from("# T1\n\nStatus: ready-for-agent\n")),
+            ))
+        );
+        let ticket_null_ts = super::parse_unified_diff_sections(
+            "--- /dev/null 1970-01-01\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\n@@ -0,0 +1,3 @@\n+# T1\n+\n+Status: ready-for-agent\n",
+            1,
+        );
+        assert_eq!(
+            ticket_null_ts
+                .iter()
+                .find(|s| s.path == ".scratch/feat-a/issues/001.md")
+                .map(|sec| (
+                    sec.verb.as_str(),
+                    patch_after(sec, None),
+                    patch_after(sec, Some("# T1\n\nStatus: draft\n")),
+                )),
+            Some((
+                "Update File",
+                Some(String::from("# T1\n\nStatus: ready-for-agent\n")),
+                None,
+            ))
+        );
+        assert_eq!(
+            super::unquote_diff_path("\"\\a\\b\\f\\n\\r\\t\\v\\\\\\\"\\303\\274\""),
+            "\x07\x08\x0c\n\r\t\x0b\\\"ü"
+        );
+        assert_eq!(
+            super::parse_diff_git_header("diff --git a/safe.txt \"b/CLAU\\104E.md\""),
+            Some((String::from("a/safe.txt"), String::from("b/CLAUDE.md")))
+        );
+        assert_eq!(
+            super::parse_diff_git_header("diff --git \"a/q \\\"1\\\"\" \"b/CLAU\\104E.md\""),
+            Some((String::from("a/q \"1\""), String::from("b/CLAUDE.md")))
+        );
+        assert_eq!(
+            super::parse_diff_git_header("diff --git \"unterminated"),
+            None
+        );
+        let strip_p2 = super::parse_unified_diff_sections(
+            "--- x/y/justfile\n+++ x/y/justfile\n@@ -1 +1 @@\n-a\n+b\n",
+            2,
+        );
+        assert_eq!(strip_p2[0].path, "justfile");
+
+        let base_doc = "Section1\nA buyer.\nSection2\nA bill.\n";
+        let non_overlap = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(vec![
+                JsonValue::Object(vec![
+                    (
+                        String::from("old_string"),
+                        JsonValue::Str(String::from("A buyer.")),
+                    ),
+                    (
+                        String::from("new_string"),
+                        JsonValue::Str(String::from("A buyer.\nOrder: A bill.")),
+                    ),
+                    (String::from("replace_all"), JsonValue::Bool(true)),
+                ]),
+                JsonValue::Object(vec![
+                    (
+                        String::from("old_string"),
+                        JsonValue::Str(String::from("A bill.")),
+                    ),
+                    (
+                        String::from("new_string"),
+                        JsonValue::Str(String::from("A bill.\n_Avoid_: receipt")),
+                    ),
+                    (String::from("replace_all"), JsonValue::Bool(true)),
+                ]),
+            ]),
+        )]);
+        assert_eq!(
+            written_from_tool("MultiEdit", &non_overlap, Some(base_doc)).as_deref(),
+            Some("Section1\nA buyer.\nOrder: A bill.\nSection2\nA bill.\n_Avoid_: receipt\n")
+        );
+
+        let single_empty_old = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                (String::from("old_string"), JsonValue::Str(String::new())),
+                (
+                    String::from("new_string"),
+                    JsonValue::Str(String::from("created")),
+                ),
+            ])]),
+        )]);
+        assert_eq!(
+            written_from_tool("MultiEdit", &single_empty_old, Some("")).as_deref(),
+            Some("created")
+        );
+        let double_empty_old = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(vec![
+                JsonValue::Object(vec![
+                    (String::from("old_string"), JsonValue::Str(String::new())),
+                    (
+                        String::from("new_string"),
+                        JsonValue::Str(String::from("1")),
+                    ),
+                ]),
+                JsonValue::Object(vec![
+                    (String::from("old_string"), JsonValue::Str(String::new())),
+                    (
+                        String::from("new_string"),
+                        JsonValue::Str(String::from("2")),
+                    ),
+                ]),
+            ]),
+        )]);
+        assert_eq!(
+            written_from_tool("MultiEdit", &double_empty_old, Some("")),
+            None
+        );
+        let overlapping = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(vec![
+                JsonValue::Object(vec![
+                    (
+                        String::from("old_string"),
+                        JsonValue::Str(String::from("ab")),
+                    ),
+                    (
+                        String::from("new_string"),
+                        JsonValue::Str(String::from("x")),
+                    ),
+                ]),
+                JsonValue::Object(vec![
+                    (
+                        String::from("old_string"),
+                        JsonValue::Str(String::from("bc")),
+                    ),
+                    (
+                        String::from("new_string"),
+                        JsonValue::Str(String::from("y")),
+                    ),
+                ]),
+            ]),
+        )]);
+        assert_eq!(
+            written_from_tool("MultiEdit", &overlapping, Some("abc")),
+            None
+        );
+        let unmatched_multi = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                (
+                    String::from("old_string"),
+                    JsonValue::Str(String::from("a")),
+                ),
+                (
+                    String::from("new_string"),
+                    JsonValue::Str(String::from("b")),
+                ),
+            ])]),
+        )]);
+        assert_eq!(
+            written_from_tool("MultiEdit", &unmatched_multi, Some("aa")),
+            None
+        );
+
+        let hl_fallback = JsonValue::Object(vec![
+            (
+                String::from("old_string"),
+                JsonValue::Str(String::from("draft")),
+            ),
+            (
+                String::from("new_string"),
+                JsonValue::Str(String::from("ready")),
+            ),
+        ]);
+        assert_eq!(
+            written_from_tool("hashline_edit", &hl_fallback, Some("Status: draft")).as_deref(),
+            Some("Status: ready")
+        );
+        assert_eq!(
+            written_from_tool("hashline_edit", &JsonValue::Object(vec![]), None),
+            None
+        );
+        assert_eq!(
+            written_from_tool(
+                "hashline_edit",
+                &JsonValue::Object(vec![(String::from("edits"), JsonValue::Array(vec![]))]),
+                Some("a\n"),
+            ),
+            None
+        );
+
+        let hl_ops = JsonValue::Object(vec![(
+            String::from("edits"),
+            JsonValue::Array(vec![
+                JsonValue::Object(vec![
+                    (
+                        String::from("op"),
+                        JsonValue::Str(String::from("insert_before")),
+                    ),
+                    (String::from("line"), JsonValue::U64(1)),
+                    (
+                        String::from("content"),
+                        JsonValue::Str(String::from("top\n")),
+                    ),
+                ]),
+                JsonValue::Object(vec![
+                    (String::from("op"), JsonValue::Str(String::from("replace"))),
+                    (String::from("pos"), JsonValue::Str(String::from("L2:a1b2"))),
+                    (
+                        String::from("end"),
+                        JsonValue::Object(vec![(String::from("line"), JsonValue::U64(2))]),
+                    ),
+                    (
+                        String::from("lines"),
+                        JsonValue::Array(vec![JsonValue::Str(String::from("mid\n"))]),
+                    ),
+                ]),
+                JsonValue::Object(vec![
+                    (String::from("op"), JsonValue::Str(String::from("delete"))),
+                    (String::from("start_line"), JsonValue::U64(3)),
+                ]),
+                JsonValue::Object(vec![
+                    (
+                        String::from("op"),
+                        JsonValue::Str(String::from("insert_after")),
+                    ),
+                    (String::from("start_line"), JsonValue::U64(3)),
+                    (
+                        String::from("replacement"),
+                        JsonValue::Str(String::from("bot")),
+                    ),
+                ]),
+            ]),
+        )]);
+        assert_eq!(
+            written_from_tool("hashline_edit", &hl_ops, Some("one\ntwo\nthree\nfour")).as_deref(),
+            Some("top\none\nmid\nbot\nfour")
+        );
+
+        let hl_empty_file = JsonValue::Object(vec![
+            (String::from("start_line"), JsonValue::U64(1)),
+            (
+                String::from("content"),
+                JsonValue::Str(String::from("first")),
+            ),
+        ]);
+        assert_eq!(
+            written_from_tool("hashline_edit", &hl_empty_file, Some("")).as_deref(),
+            Some("first\n")
+        );
+        let hl_delete_all = JsonValue::Object(vec![
+            (String::from("op"), JsonValue::Str(String::from("delete"))),
+            (String::from("start_line"), JsonValue::U64(1)),
+        ]);
+        assert_eq!(
+            written_from_tool("hashline_edit", &hl_delete_all, Some("only\n")).as_deref(),
+            Some("")
+        );
+
+        for bad_hl in [
+            JsonValue::Object(vec![
+                (String::from("op"), JsonValue::Str(String::from("delete"))),
+                (String::from("start_line"), JsonValue::U64(0)),
+            ]),
+            JsonValue::Object(vec![
+                (
+                    String::from("op"),
+                    JsonValue::Str(String::from("insert_after")),
+                ),
+                (String::from("start_line"), JsonValue::U64(9)),
+                (String::from("content"), JsonValue::Str(String::from("x"))),
+            ]),
+            JsonValue::Object(vec![
+                (
+                    String::from("op"),
+                    JsonValue::Str(String::from("insert_before")),
+                ),
+                (String::from("start_line"), JsonValue::U64(0)),
+                (String::from("content"), JsonValue::Str(String::from("x"))),
+            ]),
+            JsonValue::Object(vec![
+                (String::from("op"), JsonValue::Str(String::from("replace"))),
+                (String::from("start_line"), JsonValue::U64(9)),
+                (String::from("content"), JsonValue::Str(String::from("x"))),
+            ]),
+            JsonValue::Object(vec![
+                (String::from("op"), JsonValue::Str(String::from("unknown"))),
+                (String::from("start_line"), JsonValue::U64(1)),
+            ]),
+            JsonValue::Object(vec![
+                (String::from("start_line"), JsonValue::U64(1)),
+                (
+                    String::from("lines"),
+                    JsonValue::Array(vec![JsonValue::U64(1)]),
+                ),
+            ]),
+            JsonValue::Object(vec![
+                (String::from("start_line"), JsonValue::U64(1)),
+                (String::from("content"), JsonValue::U64(1)),
+            ]),
+            JsonValue::Object(vec![(String::from("start_line"), JsonValue::U64(1))]),
+            JsonValue::Object(vec![(
+                String::from("edits"),
+                JsonValue::Array(vec![
+                    JsonValue::Object(vec![
+                        (String::from("start_line"), JsonValue::U64(1)),
+                        (String::from("end_line"), JsonValue::U64(2)),
+                        (String::from("content"), JsonValue::Str(String::from("x"))),
+                    ]),
+                    JsonValue::Object(vec![
+                        (String::from("start_line"), JsonValue::U64(2)),
+                        (String::from("content"), JsonValue::Str(String::from("y"))),
+                    ]),
+                ]),
+            )]),
+        ] {
+            assert_eq!(
+                written_from_tool("hashline_edit", &bad_hl, Some("a\nb\n")),
+                None
+            );
+        }
     }
 }
