@@ -2932,10 +2932,13 @@ export function truncated(x: number): number
                 SourceLang::Rust,
                 "#[test]\nfn t() {\n let Some(x) = f() else {",
             ),
+            ("src/a.py", SourceLang::Python, "def ()"),
             ("src/a.py", SourceLang::Python, "def f("),
             ("src/a.py", SourceLang::Python, "def f():\n"),
+            ("src/a.ts", SourceLang::TsJs, "const = () => {}"),
             ("src/a.ts", SourceLang::TsJs, "const f = ("),
             ("src/a.ts", SourceLang::TsJs, "const f = () => {"),
+            ("src/a.ts", SourceLang::TsJs, "function () {}"),
             ("src/a.ts", SourceLang::TsJs, "function f("),
             ("src/a.ts", SourceLang::TsJs, "function f() {"),
             ("src/a.ts", SourceLang::TsJs, "class C { m("),
@@ -2949,7 +2952,7 @@ export function truncated(x: number): number
             (
                 "src/a.rs",
                 SourceLang::Rust,
-                "fn f(xs: Vec<i32>, a: bool, b: bool, c: bool) -> bool { let _ = xs.iter().map(|x| x + 1); a && b && c }\nfn dup() {}\nfn dup() {}",
+                "fn f(xs: Vec<i32>, a: bool, b: bool, c: bool) -> bool { let _ = xs.iter().map(|x| x + 1); a && b && c }\nimpl S { fn rec(&self) { self.rec(); } }\nfn dup() {}\nfn dup() {}",
             ),
             (
                 "src/a.py",
@@ -2974,5 +2977,17 @@ export function truncated(x: number): number
         assert_eq!(ceilings.max_cognitive, Some(25));
         let empty_stats = compute_summary_stats(&[]);
         assert_eq!(empty_stats.peak_cognitive, 0);
+
+        let dir = temp_repo("metrics-empty-toml-bin");
+        let _ = fs::write(dir.join("ratchet.toml"), "[project]\nname = \"x\"\n");
+        let loaded = load_metrics_ceilings(&dir, &MetricsCeilingsOverride::default());
+        assert_eq!(loaded.max_cognitive, Some(25));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::write(dir.join("src/bad.rs"), [0xffu8, 0xfeu8]);
+        let bin_rep = evaluate_code_metrics(&dir, &MetricsOptions::default());
+        assert!(bin_rep.ok);
+        let added = collect_added_lines_since_base(&dir, "HEAD");
+        assert_eq!(added.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
