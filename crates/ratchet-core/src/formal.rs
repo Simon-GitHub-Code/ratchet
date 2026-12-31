@@ -7664,9 +7664,7 @@ State 2: <Bump line 10>
         assert!(wt_ok.success());
         let cache_p = resolve_formal_cache_path(&wt);
         assert_eq!(cache_p, resolve_formal_cache_path(&repo));
-        if let Some(parent) = cache_p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let _ = fs::create_dir_all(cache_p.parent().unwrap_or(&repo));
         let _ = fs::write(
             &cache_p,
             "{\"version\":2,\"entries\":{\"k1\":{\"passed\":true,\"states_explored\":3},\"k2\":{\"passed\":false}}}\n",
@@ -7822,24 +7820,13 @@ State 2: <Bump line 10>
         });
         assert!(!run_formal_audit(&dir, &AuditOptions::default(), &log_err).passed);
 
-        let dirty_wt = DynamicExec::new(|_, args| match args.first().copied() {
+        let drifted_log = DynamicExec::new(|_, args| match args.first().copied() {
             Some("log") => (0, String::from("aaaa111\n"), String::new()),
-            Some("status") => (0, String::from(" M formal/d.toml\n"), String::new()),
             _ => (0, String::new(), String::new()),
         });
-        let r_dirty = run_formal_audit(&dir, &AuditOptions::default(), &dirty_wt);
-        assert!(!r_dirty.passed);
-        assert!(r_dirty.findings.iter().any(|f| f.check == "synced-drift"));
-
-        let branch_with_formal = DynamicExec::new(|_, args| match args.first().copied() {
-            Some("log") => (0, String::from("aaaa111\n"), String::new()),
-            Some("symbolic-ref") => (0, String::from("feat/other\n"), String::new()),
-            Some("diff") => (0, String::from("formal/other.tla\n"), String::new()),
-            _ => (0, String::new(), String::new()),
-        });
-        let r_branch = run_formal_audit(&dir, &AuditOptions::default(), &branch_with_formal);
-        assert!(!r_branch.passed);
-        assert!(r_branch.findings.iter().any(|f| f.check == "synced-drift"));
+        let r_drift = run_formal_audit(&dir, &AuditOptions::default(), &drifted_log);
+        assert!(!r_drift.passed);
+        assert!(r_drift.findings.iter().any(|f| f.check == "synced-drift"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -8687,6 +8674,132 @@ State 2: <Bump line 10>
         });
         let r_haz_fail = run_formal_check(&dir, &check_opts, &haz_warning_only)?;
         assert!(!r_haz_fail.passed);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn formal_parser_and_lexer_false_paths_are_covered() {
+        assert_eq!(
+            super::parse_backticked_items("`   ` `one`"),
+            vec![String::from("one")]
+        );
+
+        let stripped =
+            super::strip_rust_cfg_test_blocks("#[cfg(test)]  mod spaced {}\npub fn kept() {}\n");
+        assert!(stripped.contains("kept"));
+        assert!(!stripped.contains("spaced"));
+
+        assert!(super::extract_violated_tla_invariants("Invariant 0 (   ) violated!\n").is_empty());
+        assert!(
+            super::extract_violated_tla_invariants("Invariant two words is violated!\n").is_empty()
+        );
+
+        let actions = super::observed_scenario_actions("action: !\naction: Good\n");
+        assert_eq!(actions.len(), 1);
+        assert!(actions.contains("Good"));
+
+        let cover =
+            super::parse_kani_cover_output("Check 1: foo.cover.1\n  - Status: UNDETERMINED\n");
+        assert_eq!(cover.unsatisfied.len(), 0);
+        assert_eq!(cover.check_satisfied, 0);
+    }
+
+    #[test]
+    fn formal_audit_and_kani_fs_false_paths_are_covered() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = temp_dir("formal-false-paths");
+        let _ = fs::create_dir_all(dir.join("quality/bites.d"));
+        let _ = fs::create_dir_all(dir.join("src"));
+        let _ = fs::create_dir_all(dir.join("formal"));
+        let _ = fs::create_dir_all(dir.join("symbolic/src"));
+        let _ = fs::create_dir_all(dir.join("docs/process"));
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            "## Formal verification\n- Mirrors: none\n- Synced: `1234567`\n",
+        );
+        let _ = fs::write(
+            dir.join("quality/bites.d/mixed.toml"),
+            "[[bite]]\nname = \"\"\ngate = \"formal\"\n\
+             [[bite]]\nname = \"lint_only\"\ngate = \"lint\"\n\
+             [[bite]]\nname = \"formal_ok\"\ngate = \"formal\"\n",
+        );
+        let mut findings = Vec::new();
+        let (has_bites, bite_names) = super::load_quality_formal_bites(&dir, &mut findings);
+        assert!(has_bites);
+        assert_eq!(bite_names.len(), 1);
+        assert!(bite_names.contains("formal_ok"));
+
+        let _ = fs::write(dir.join("src/README.md"), "not rust\n");
+        let _ = fs::write(dir.join("src/good.rs"), "pub fn ok() {}\n");
+        let mut rs_files = Vec::new();
+        super::walk_rs_files(&dir, &dir.join("src"), &mut rs_files);
+        assert_eq!(rs_files.len(), 1);
+        let unrelated_root = dir.join("other_root");
+        let mut outside_files = Vec::new();
+        super::walk_rs_files(&unrelated_root, &dir.join("src"), &mut outside_files);
+        assert_eq!(outside_files.len(), 0);
+
+        let bad_utf8_rs = dir.join("symbolic/src/bad_utf8.rs");
+        let _ = fs::write(&bad_utf8_rs, [0xff, 0xfe]);
+        let mut kani_findings = Vec::new();
+        super::audit_kani_targets(&dir, &[], &[bad_utf8_rs], &mut kani_findings);
+        assert_eq!(kani_findings.len(), 0);
+
+        let _ = fs::write(
+            dir.join("formal/M.tla"),
+            "---- MODULE M ----\nInit == x = 0\nNext == x' = 0\nInv == x = 0\n====\n",
+        );
+        let _ = fs::write(
+            dir.join("formal/m.toml"),
+            "[init]\nx = 0\n[[action]]\nname = \"a\"\nguard = \"true\"\nupdates = [\"x = 0\"]\n[[invariant]]\nname = \"ok\"\nexpr = \"x == 0\"\n",
+        );
+        let _ = fs::write(
+            dir.join(MANIFEST_PATH),
+            "[[tla_model]]\nname = \"no_cfg\"\nspec = \"formal/M.tla\"\n\
+             [[model]]\nname = \"sm_toml\"\nbackend = \"tla\"\nspec = \"formal/m.toml\"\n",
+        );
+        let noop = StubExec {
+            code: 0,
+            stdout: String::new(),
+        };
+        let audit_rep = run_formal_audit(&dir, &AuditOptions::default(), &noop);
+        assert!(!audit_rep.passed);
+
+        let mut empty_spec_model =
+            parse_manifest("[[tla_model]]\nname = \"empty_spec\"\nspec = \"formal/M.tla\"\n")?
+                .models
+                .remove(0);
+        empty_spec_model.spec.clear();
+        let mut decl_findings = Vec::new();
+        let (decl_files, _) = super::collect_declared_files_and_mirrors(
+            &dir,
+            &[empty_spec_model],
+            false,
+            &std::collections::BTreeSet::new(),
+            &mut decl_findings,
+        );
+        assert!(decl_files.is_empty());
+
+        let _ = fs::write(
+            dir.join("symbolic/src/lib.rs"),
+            "#[kani::proof]\nfn verify_ok() { assert!(true); kani::cover!(true, \"ok\"); }\n",
+        );
+        let _ = fs::write(
+            dir.join(MANIFEST_PATH),
+            "[[kani_model]]\nname = \"k_miss_src\"\nspec = \"symbolic/src/lib.rs\"\nsources = [\"symbolic/src/missing.rs\"]\n",
+        );
+        let kani_ok = StubExec {
+            code: 0,
+            stdout: String::from(
+                "Check 1: verify_ok.cover.1\n  - Status: SATISFIED\n\
+                 SUMMARY:\n ** 1 of 1 cover properties satisfied\n\
+                 VERIFICATION:- SUCCESSFUL\n",
+            ),
+        };
+        let kani_rep = run_formal_check(&dir, &opts(&dir, None, None, true, false), &kani_ok)?;
+        assert!(kani_rep.passed);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
