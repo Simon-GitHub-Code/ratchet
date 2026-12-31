@@ -444,9 +444,7 @@ pub fn evaluate_rust_purity(root: &Path, opts: &RustPurityOptions) -> RustPurity
         .arg("check")
         .arg("--target")
         .arg(&opts.target);
-    if root.join("Cargo.lock").is_file() {
-        cmd.arg("--locked");
-    }
+    cmd.args(root.join("Cargo.lock").is_file().then_some("--locked"));
     for krate in &crates {
         cmd.arg("-p").arg(krate);
     }
@@ -1438,7 +1436,10 @@ mod tests {
     #[test]
     fn stdlib_table_is_strictly_sorted() {
         for pair in PYTHON_STDLIB.windows(2) {
-            assert!(pair[0] < pair[1], "unsorted: {} >= {}", pair[0], pair[1]);
+            assert!(
+                pair[0] < pair[1],
+                "PYTHON_STDLIB must be sorted for binary_search"
+            );
         }
     }
 
