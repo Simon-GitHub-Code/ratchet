@@ -893,16 +893,21 @@ const fn ecosystem_sample_rel(ecosystem: Ecosystem) -> &'static str {
     }
 }
 
-fn package_sample_files(pkg: &WorkspacePackage) -> Vec<String> {
+fn package_sample_files(pkg: &WorkspacePackage, has_root_src_cargo: bool) -> Vec<String> {
     if pkg.root == "." {
         if pkg.ecosystem == Ecosystem::Node {
-            vec![
+            let mut samples = vec![
                 pkg.manifest_path.clone(),
                 String::from("index.ts"),
                 String::from("web/index.ts"),
                 String::from("app/index.ts"),
                 String::from("frontend/index.ts"),
-            ]
+                String::from("src/web/index.ts"),
+            ];
+            if !has_root_src_cargo {
+                samples.push(String::from("src/index.ts"));
+            }
+            samples
         } else {
             vec![
                 pkg.manifest_path.clone(),
@@ -918,14 +923,54 @@ fn package_sample_files(pkg: &WorkspacePackage) -> Vec<String> {
     }
 }
 
-fn gate_overlaps_package(gate_paths: &[String], pkg: &WorkspacePackage) -> bool {
+fn gate_overlaps_package(
+    gate_paths: &[String],
+    pkg: &WorkspacePackage,
+    has_root_src_cargo: bool,
+) -> bool {
     let root_prefix = format!("{}/", pkg.root);
-    let samples = package_sample_files(pkg);
+    let samples = package_sample_files(pkg, has_root_src_cargo);
     gate_paths.iter().any(|pat| {
         let norm_pat = normalize_rel_path(pat);
         samples.iter().any(|s| glob_matches(&norm_pat, s))
             || (pkg.root != "." && (norm_pat == pkg.root || norm_pat.starts_with(&root_prefix)))
     })
+}
+
+fn is_worktree_diff_git_state_gate(gate: &GateConfig) -> bool {
+    matches!(
+        gate.name.as_str(),
+        "markers" | "suppressions" | "guard-diff" | "change-size" | "ratchet-lowered"
+    ) || [
+        "gate markers",
+        "gate suppressions",
+        "gate guard-diff",
+        "gate change-size",
+        "gate ratchet-lowered",
+    ]
+    .iter()
+    .any(|needle| gate.command.contains(needle))
+}
+
+fn worktree_dirty_fingerprint(root: &Path, cache: &mut FileFingerprintCache) -> Option<String> {
+    git_dirs(root)?;
+    let raw = git_output(root, &["status", "--porcelain", "-z"])?;
+    let mut buf = Vec::new();
+    push_framed(&mut buf, "status_z", raw.as_bytes());
+    let mut tokens = raw.split('\0').filter(|s| !s.is_empty());
+    while let Some(entry) = tokens.next() {
+        let status = entry.get(..2).unwrap_or("");
+        let rel = entry.get(3..).unwrap_or("");
+        if status.bytes().any(|b| matches!(b, b'R' | b'C')) {
+            let _ = tokens.next();
+        }
+        if !rel.is_empty()
+            && let Some(digest) = cache.hash_file(root, rel)
+        {
+            push_framed(&mut buf, rel, digest.as_bytes());
+        }
+    }
+    Some(encode_hex(&sha256(&buf)))
 }
 
 #[must_use]
@@ -1219,7 +1264,7 @@ impl WorkspaceGraph {
             });
             let pkg_match = affected_pkgs
                 .iter()
-                .any(|pkg| gate_overlaps_package(&gate.paths, pkg));
+                .any(|pkg| gate_overlaps_package(&gate.paths, pkg, self.has_root_src_cargo));
             if direct_match || pkg_match {
                 out.push(gate.name.clone());
             }
@@ -1272,21 +1317,30 @@ impl WorkspaceGraph {
         repo_fp: &str,
         cache: &mut FileFingerprintCache,
     ) -> String {
+        let worktree_diff = is_worktree_diff_git_state_gate(gate);
         let git_state = is_git_state_gate(gate)
             .then(|| git_state_fingerprint(root))
             .flatten();
+        let worktree_dirty = worktree_diff
+            .then(|| worktree_dirty_fingerprint(root, cache))
+            .flatten();
         if gate.paths.is_empty() {
-            if let Some(gs) = git_state {
+            if git_state.is_some() || worktree_dirty.is_some() {
                 let mut buf = Vec::new();
                 push_framed(&mut buf, "repo_fp", repo_fp.as_bytes());
-                push_framed(&mut buf, "git_state", gs.as_bytes());
+                if let Some(gs) = git_state {
+                    push_framed(&mut buf, "git_state", gs.as_bytes());
+                }
+                if let Some(wd) = worktree_dirty {
+                    push_framed(&mut buf, "worktree_dirty", wd.as_bytes());
+                }
                 return encode_hex(&sha256(&buf));
             }
             return repo_fp.to_owned();
         }
         let mut related_pkgs = BTreeSet::new();
         for pkg in &self.packages {
-            if gate_overlaps_package(&gate.paths, pkg) {
+            if gate_overlaps_package(&gate.paths, pkg, self.has_root_src_cargo) {
                 for dep in self.transitive_dependencies(&pkg.name) {
                     related_pkgs.insert(dep);
                 }
@@ -1317,8 +1371,14 @@ impl WorkspaceGraph {
                 push_framed(&mut buf, &tag, digest.as_bytes());
             }
         }
+        if worktree_diff {
+            push_framed(&mut buf, "repo_fp", repo_fp.as_bytes());
+        }
         if let Some(gs) = git_state {
             push_framed(&mut buf, "git_state", gs.as_bytes());
+        }
+        if let Some(wd) = worktree_dirty {
+            push_framed(&mut buf, "worktree_dirty", wd.as_bytes());
         }
         encode_hex(&sha256(&buf))
     }
@@ -2260,5 +2320,193 @@ command = "echo all"
         assert_eq!(super::ecosystem_sample_rel(Ecosystem::Python), "mod.py");
         assert_eq!(super::ecosystem_sample_rel(Ecosystem::Node), "index.ts");
         assert_eq!(super::ecosystem_sample_rel(Ecosystem::Go), "main.go");
+    }
+
+    #[test]
+    fn root_node_src_web_and_pure_node_src_invalidate_on_manifest_edits() {
+        let dir = temp_dir("morpheus-web-invalidation");
+        write_file(
+            &dir,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/core\"]\n",
+        );
+        write_file(
+            &dir,
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"morpheus-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(&dir, "crates/core/src/lib.rs", "pub fn core() {}\n");
+        write_file(
+            &dir,
+            "package.json",
+            "{\"name\":\"morpheus-web\",\"version\":\"1.0.0\"}\n",
+        );
+        write_file(&dir, "tsconfig.json", "{\"compilerOptions\":{}}\n");
+        write_file(&dir, "biome.json", "{\"linter\":{\"enabled\":true}}\n");
+        write_file(&dir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        write_file(&dir, "vite.config.ts", "export default { base: '/' };\n");
+        write_file(&dir, "src/web/app.ts", "export const ok = true;\n");
+
+        let cfg = RatchetConfig::parse(concat!(
+            "[project]\nname = \"morpheus\"\nschema_version = 1\n",
+            "[[gate]]\nname = \"web-lint\"\ntier = \"0\"\ncommand = \"biome check src/web\"\npaths = [\"src/web/**\"]\n",
+            "[[gate]]\nname = \"rust-lint\"\ntier = \"0\"\ncommand = \"cargo clippy\"\npaths = [\"crates/**/*.rs\"]\n",
+        ))
+        .unwrap_or_default();
+
+        let compute_fps = |root: &Path| {
+            let files = list_workspace_files(root);
+            let graph = WorkspaceGraph::discover_from_files(root, &files);
+            let mut cache = FileFingerprintCache::new();
+            let repo_fp = WorkspaceGraph::repo_fingerprint(root, &files, &mut cache);
+            let pkg_fps = graph.package_fingerprints(root, &files, &mut cache);
+            let web_fp =
+                graph.gate_fingerprint(root, &files, &cfg.gates[0], &pkg_fps, &repo_fp, &mut cache);
+            let rust_fp =
+                graph.gate_fingerprint(root, &files, &cfg.gates[1], &pkg_fps, &repo_fp, &mut cache);
+            (graph, web_fp, rust_fp)
+        };
+
+        let (graph0, mut prev_web, base_rust) = compute_fps(&dir);
+        for (rel, body) in [
+            (
+                "package.json",
+                "{\"name\":\"morpheus-web\",\"version\":\"1.0.1\"}\n",
+            ),
+            ("biome.json", "{\"linter\":{\"enabled\":false}}\n"),
+            ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.1'\n"),
+            ("vite.config.ts", "export default { base: '/app' };\n"),
+        ] {
+            assert_eq!(
+                graph0.affected_gates(&cfg, &[String::from(rel)]),
+                vec![String::from("web-lint")],
+                "expected {rel} to affect only web-lint"
+            );
+            write_file(&dir, rel, body);
+            let (_, next_web, next_rust) = compute_fps(&dir);
+            assert_ne!(
+                next_web, prev_web,
+                "expected {rel} edit to invalidate web-lint"
+            );
+            assert_eq!(
+                next_rust, base_rust,
+                "expected {rel} edit not to invalidate rust-lint"
+            );
+            prev_web = next_web;
+        }
+
+        let pure_node = temp_dir("pure-node-src");
+        write_file(&pure_node, "package.json", "{\"name\":\"only-node\"}\n");
+        write_file(&pure_node, "src/index.ts", "export const x = 1;\n");
+        let pure_cfg = RatchetConfig::parse(
+            "[project]\nname = \"n\"\nschema_version = 1\n[[gate]]\nname = \"node-lint\"\ntier = \"0\"\ncommand = \"biome check src\"\npaths = [\"src/**\"]\n",
+        )
+        .unwrap_or_default();
+        let pure_files = list_workspace_files(&pure_node);
+        let pure_graph = WorkspaceGraph::discover_from_files(&pure_node, &pure_files);
+        assert_eq!(
+            pure_graph.affected_gates(&pure_cfg, &[String::from("package.json")]),
+            vec![String::from("node-lint")]
+        );
+        let _ = fs::remove_dir_all(&pure_node);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worktree_diffing_git_state_gates_invalidate_on_unstaged_edits_even_with_paths() {
+        let dir = temp_dir("wt-git-state-invalidation");
+        let wt2 = temp_dir("wt-git-state-invalidation-wt2");
+        let _ = fs::remove_dir_all(&wt2);
+        write_file(&dir, "src/lib.rs", "pub fn clean() -> i32 { 1 }\n");
+        write_file(&dir, "other/notes.txt", "clean note\n");
+        write_file(&dir, ".claude/settings.json", "{}\n");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status();
+            assert!(st.is_ok_and(|s| s.success()), "git {args:?} failed");
+        };
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        run_git(
+            &dir,
+            &[
+                "add",
+                "-f",
+                "src/lib.rs",
+                "other/notes.txt",
+                ".claude/settings.json",
+            ],
+        );
+        run_git(&dir, &["commit", "-q", "--no-gpg-sign", "-m", "feat: base"]);
+        run_git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt2.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+
+        let cfg = RatchetConfig::parse(concat!(
+            "[project]\nname = \"wt\"\nschema_version = 1\n",
+            "[[gate]]\nname = \"markers\"\ntier = \"0\"\ncommand = \"ratchet gate markers\"\npaths = [\"src/**\"]\n",
+            "[[gate]]\nname = \"markers-all\"\ntier = \"0\"\ncommand = \"ratchet gate markers\"\n",
+            "[[gate]]\nname = \"suppressions\"\ntier = \"0\"\ncommand = \"ratchet gate suppressions\"\npaths = [\"src/**\"]\n",
+            "[[gate]]\nname = \"guard-diff\"\ntier = \"0\"\ncommand = \"ratchet gate guard-diff\"\npaths = [\"src/**\"]\n",
+        ))
+        .unwrap_or_default();
+
+        let fps_for = |root: &Path| -> Vec<String> {
+            let files = list_workspace_files(root);
+            let graph = WorkspaceGraph::discover_from_files(root, &files);
+            let mut cache = FileFingerprintCache::new();
+            let repo_fp = WorkspaceGraph::repo_fingerprint(root, &files, &mut cache);
+            let pkg_fps = graph.package_fingerprints(root, &files, &mut cache);
+            cfg.gates
+                .iter()
+                .map(|g| graph.gate_fingerprint(root, &files, g, &pkg_fps, &repo_fp, &mut cache))
+                .collect()
+        };
+
+        let clean_wt1 = fps_for(&dir);
+        let clean_wt2 = fps_for(&wt2);
+        assert_eq!(clean_wt1, clean_wt2);
+
+        write_file(
+            &wt2,
+            "other/notes.txt",
+            "TODO unstaged edit outside gate paths\n",
+        );
+        let dirty_outside_wt2 = fps_for(&wt2);
+        assert_ne!(clean_wt1[0], dirty_outside_wt2[0]);
+        assert_ne!(clean_wt1[1], dirty_outside_wt2[1]);
+        assert_ne!(clean_wt1[2], dirty_outside_wt2[2]);
+        assert_ne!(clean_wt1[3], dirty_outside_wt2[3]);
+
+        run_git(&wt2, &["checkout", "--", "other/notes.txt"]);
+        write_file(&wt2, ".claude/settings.json", "{\"bypass\":true}\n");
+        let dirty_claude_wt2 = fps_for(&wt2);
+        assert_ne!(clean_wt1[3], dirty_claude_wt2[3]);
+
+        run_git(&wt2, &["checkout", "--", ".claude/settings.json"]);
+        run_git(&wt2, &["mv", "other/notes.txt", "other/renamed.txt"]);
+        let renamed_wt2 = fps_for(&wt2);
+        assert_ne!(clean_wt1[0], renamed_wt2[0]);
+
+        run_git(
+            &dir,
+            &["worktree", "remove", "--force", &wt2.to_string_lossy()],
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

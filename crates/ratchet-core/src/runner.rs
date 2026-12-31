@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
+use std::fs;
 #[cfg(unix)]
 use std::io::Read as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -694,7 +693,6 @@ pub struct BiteSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BitesConfig {
     pub setup: Vec<String>,
-    pub forbid_generic_expect: bool,
     pub bites: Vec<BiteSpec>,
 }
 
@@ -1067,13 +1065,6 @@ fn parse_bite_setup(
 fn parse_bites_manifest_text(label: &str, text: &str, out: &mut BitesConfig) -> Result<(), String> {
     let parsed = parse_toml(text).map_err(|e| format!("{label}: {e}"))?;
     out.setup.extend(parse_bite_setup(label, &parsed)?);
-    if parsed
-        .get("forbid_generic_expect")
-        .and_then(TomlValue::as_bool)
-        == Some(true)
-    {
-        out.forbid_generic_expect = true;
-    }
     let Some(items) = parsed.get("bite").and_then(TomlValue::as_array) else {
         return Ok(());
     };
@@ -1203,7 +1194,15 @@ fn resolve_bite_cargo_target_with(
     )
 }
 
-fn resolve_bite_cargo_target(root: &Path, sandbox: &Path, slot: usize) -> (PathBuf, bool) {
+fn resolve_bite_cargo_target(
+    root: &Path,
+    sandbox: &Path,
+    slot: usize,
+    ephemeral: bool,
+) -> (PathBuf, bool) {
+    if ephemeral {
+        return (sandbox.join("target"), false);
+    }
     let env_val = std::env::var_os("CARGO_TARGET_DIR");
     resolve_bite_cargo_target_with(root, sandbox, slot, env_val.as_deref())
 }
@@ -1864,15 +1863,20 @@ fn bite_repo_hash(root: &Path) -> String {
     digest[..16].to_owned()
 }
 
+static SLOT_LOCK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct BiteSlotLease {
     path: PathBuf,
     lock_path: Option<PathBuf>,
+    lock_owner: Option<String>,
     ephemeral: bool,
 }
 
 impl Drop for BiteSlotLease {
     fn drop(&mut self) {
-        if let Some(ref lp) = self.lock_path {
+        if let (Some(lp), Some(owner)) = (&self.lock_path, &self.lock_owner)
+            && fs::read_to_string(lp).ok().as_deref() == Some(owner.as_str())
+        {
             let _ = fs::remove_file(lp);
         }
         if self.ephemeral {
@@ -1881,23 +1885,37 @@ impl Drop for BiteSlotLease {
     }
 }
 
-fn try_lock_slot_file(lock_path: &Path) -> bool {
-    let write_pid = |p: &Path| -> bool {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(p)
-            .and_then(|mut f| writeln!(f, "{}", std::process::id()))
-            .is_ok()
-    };
-    if write_pid(lock_path) {
-        return true;
+fn is_stale_slot_lock(lock_path: &Path) -> bool {
+    if crate::fleet::pid_file_is_alive(lock_path) {
+        return false;
     }
-    if !crate::fleet::pid_file_is_alive(lock_path) {
+    if let Ok(meta) = fs::metadata(lock_path)
+        && meta.len() == 0
+        && meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < std::time::Duration::from_secs(5))
+    {
+        return false;
+    }
+    true
+}
+
+fn try_lock_slot_file(lock_path: &Path) -> Option<String> {
+    let seq = SLOT_LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let owner = format!("{} {seq}\n", std::process::id());
+    let tmp = lock_path.with_extension(format!("lock.tmp.{}.{seq}", std::process::id()));
+    if fs::write(&tmp, &owner).is_err() {
+        return None;
+    }
+    let mut acquired = fs::hard_link(&tmp, lock_path).is_ok();
+    if !acquired && is_stale_slot_lock(lock_path) {
         let _ = fs::remove_file(lock_path);
-        return write_pid(lock_path);
+        acquired = fs::hard_link(&tmp, lock_path).is_ok();
     }
-    false
+    let _ = fs::remove_file(&tmp);
+    acquired.then_some(owner)
 }
 
 fn prune_dead_origin_bite_slots() {
@@ -1945,7 +1963,7 @@ fn acquire_bite_slot(root: &Path, slot: usize) -> BiteSlotLease {
                 temp.join(format!("ratchet-bite-slot-{repo_hash}-{slot}.lock")),
             )
         };
-    if try_lock_slot_file(&lock_path) {
+    if let Some(owner) = try_lock_slot_file(&lock_path) {
         let _ = fs::create_dir_all(&slot_dir);
         let canon = canonicalize_or_self(root);
         let _ = fs::write(
@@ -1955,12 +1973,14 @@ fn acquire_bite_slot(root: &Path, slot: usize) -> BiteSlotLease {
         return BiteSlotLease {
             path: slot_dir,
             lock_path: Some(lock_path),
+            lock_owner: Some(owner),
             ephemeral: false,
         };
     }
     BiteSlotLease {
         path: make_temp_sandbox(&format!("ephemeral-{slot}")),
         lock_path: None,
+        lock_owner: None,
         ephemeral: true,
     }
 }
@@ -2371,7 +2391,11 @@ fn make_temp_sandbox(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("ratchet-bite-{tag}-{}-{nanos}", std::process::id()))
+    let seq = SLOT_LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "ratchet-bite-{tag}-{}-{nanos}-{seq}",
+        std::process::id()
+    ))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2610,7 +2634,7 @@ fn bite_matches_changed_path(bite: &BiteSpec, gate: Option<&GateConfig>, changed
             .any(|arg| arg_matches_changed_path(arg, norm))
 }
 
-fn load_base_bites_from_git(root: &Path) -> Option<Vec<BiteSpec>> {
+fn load_base_bites_from_git(root: &Path) -> Option<BitesConfig> {
     git_dirs(root)?;
     let base_sha = crate::ci_ops::base_commit(root, None)?;
     let mut cfg = BitesConfig::default();
@@ -2641,11 +2665,12 @@ fn load_base_bites_from_git(root: &Path) -> Option<Vec<BiteSpec>> {
         let raw = mr_git_show(root, &base_sha, rel)?;
         parse_bites_manifest_text(rel, &raw, &mut cfg).ok()?;
     }
-    Some(cfg.bites)
+    Some(cfg)
 }
 
 fn partition_changed_bites(
     config: &RatchetConfig,
+    setup: &[String],
     bites: Vec<BiteSpec>,
     root: &Path,
     executor: &dyn CommandExecutor,
@@ -2663,9 +2688,13 @@ fn partition_changed_bites(
     let gate_map: BTreeMap<&str, &GateConfig> =
         config.gates.iter().map(|g| (g.name.as_str(), g)).collect();
     if changed_paths.iter().any(|p| is_bite_manifest_path(p)) {
-        let Some(base_bites) = load_base_bites_from_git(root) else {
+        let Some(base_cfg) = load_base_bites_from_git(root) else {
             return (bites, Vec::new());
         };
+        if base_cfg.setup != setup {
+            return (bites, Vec::new());
+        }
+        let base_bites = base_cfg.bites;
         let non_manifest_paths: Vec<&String> = changed_paths
             .iter()
             .filter(|p| !is_bite_manifest_path(p))
@@ -2705,7 +2734,7 @@ fn filter_changed_bites(
     root: &Path,
     executor: &dyn CommandExecutor,
 ) -> Vec<BiteSpec> {
-    partition_changed_bites(config, bites, root, executor).0
+    partition_changed_bites(config, &[], bites, root, executor).0
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -2830,11 +2859,10 @@ fn execute_single_bite(
     root: &Path,
     root_stamp: &str,
     check_plantable: bool,
-    strict_expect: bool,
     silent_if_passed: bool,
     executor: &dyn CommandExecutor,
 ) -> BiteRunRecord {
-    if strict_expect && let Some(violation) = bite_expect_hygiene_violation(bite) {
+    if let Some(violation) = bite_expect_hygiene_violation(bite) {
         return BiteRunRecord {
             idx,
             outcome: BiteOutcome {
@@ -2852,7 +2880,8 @@ fn execute_single_bite(
     }
     let lease = acquire_bite_slot(root, slot);
     let sandbox = &lease.path;
-    let (cargo_target, persistent_target) = resolve_bite_cargo_target(root, sandbox, slot);
+    let (cargo_target, persistent_target) =
+        resolve_bite_cargo_target(root, sandbox, slot, lease.ephemeral);
     let (outcome, dur_ms, cpu_secs, exit_code) = if check_plantable {
         run_plantable_bite_in_slot(bite, root, sandbox, root_stamp)
     } else if let Some(gate) = gate {
@@ -2909,7 +2938,6 @@ pub fn run_bites_with_options(
 ) -> Result<BiteReport, String> {
     prune_dead_origin_bite_slots();
     let bites_cfg = load_bites_config(root)?;
-    let strict_expect = config_forbids_generic_expect(root, config, &bites_cfg);
     let setup = bites_cfg.setup;
     let bites = bites_cfg.bites;
     let pr_gates: BTreeSet<&str> = config
@@ -2926,7 +2954,7 @@ pub fn run_bites_with_options(
         .collect();
     let mut unchanged_plantable = Vec::new();
     if opts.changed {
-        let (full, plant_only) = partition_changed_bites(config, filtered, root, executor);
+        let (full, plant_only) = partition_changed_bites(config, &setup, filtered, root, executor);
         filtered = full;
         unchanged_plantable = plant_only;
     }
@@ -3012,7 +3040,6 @@ pub fn run_bites_with_options(
                             root,
                             stamp_ref,
                             plant_mode,
-                            strict_expect,
                             silent_pass,
                             &sys,
                         );
@@ -3037,7 +3064,6 @@ pub fn run_bites_with_options(
                 root,
                 &root_stamp,
                 plant_mode,
-                strict_expect,
                 silent_pass,
                 executor,
             ));
@@ -3054,7 +3080,6 @@ pub fn run_bites_with_options(
             root,
             &root_stamp,
             plant_mode,
-            strict_expect,
             silent_pass,
             executor,
         ));
@@ -3263,18 +3288,17 @@ fn evaluate_bite_output(bite: &BiteSpec, exit_code: i32, combined: &str) -> (boo
             );
         }
     }
-    if !bite.allow_crash
-        && bite.expect.is_empty()
-        && (combined.contains("Traceback (most recent call last)")
-            || combined.contains("panicked at"))
-    {
-        return (
-            false,
-            String::from("gate crashed instead of emitting expected diagnostic"),
-        );
-    }
     for expected in &bite.expect {
         if !combined.contains(expected.as_str()) {
+            if !bite.allow_crash
+                && (combined.contains("Traceback (most recent call last)")
+                    || combined.contains("panicked at"))
+            {
+                return (
+                    false,
+                    String::from("gate crashed instead of emitting expected diagnostic"),
+                );
+            }
             let tail = format_bite_output_tail(combined);
             return (
                 false,
@@ -3410,49 +3434,9 @@ pub struct MergeReadyOptions {
     pub report_path: Option<PathBuf>,
 }
 
-fn strip_ratchet_toml_bite_section(text: &str) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
-    let mut in_bite = false;
-    let mut forbid_generic = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_bite = trimmed == "[bite]";
-            if in_bite {
-                continue;
-            }
-        }
-        if in_bite {
-            if let Some((k, v)) = trimmed.split_once('=')
-                && k.trim() == "forbid_generic_expect"
-                && v.split('#').next().map(str::trim) == Some("true")
-            {
-                forbid_generic = true;
-            }
-            continue;
-        }
-        out.push_str(line);
-    }
-    (out, forbid_generic)
-}
-
-fn load_ratchet_config_with_bite_flag(
-    path: &Path,
-) -> Result<(RatchetConfig, bool), crate::config::ConfigError> {
-    let text = fs::read_to_string(path)
-        .map_err(|err| crate::config::ConfigError::Io(format!("{}: {err}", path.display())))?;
-    let (cleaned, forbid_from_bite_tbl) = strip_ratchet_toml_bite_section(&text);
-    let mut cfg = RatchetConfig::parse(&cleaned)?;
-    if forbid_from_bite_tbl {
-        cfg.opt_ins
-            .insert(String::from("forbid_generic_expect"), true);
-    }
-    Ok((cfg, forbid_from_bite_tbl))
-}
-
 #[must_use]
 pub fn load_config_or_manifest(root: &Path) -> Option<RatchetConfig> {
-    if let Ok((cfg, _)) = load_ratchet_config_with_bite_flag(&root.join(CONFIG_FILENAME)) {
+    if let Ok(cfg) = RatchetConfig::load(&root.join(CONFIG_FILENAME)) {
         return Some(cfg);
     }
     let manifest_path = root.join("guards/manifest.toml");
@@ -4647,6 +4631,49 @@ fn is_default_base_ref(root: &Path, candidate: &str) -> bool {
     false
 }
 
+fn default_branch_ref(root: &Path) -> Option<String> {
+    git_dirs(root)?;
+    let mut candidates = Vec::new();
+    if let Some(sym) = mr_git(
+        root,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    ) {
+        let trimmed = sym.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_owned());
+        }
+    }
+    for name in [
+        "origin/main",
+        "main",
+        "origin/master",
+        "master",
+        "origin/trunk",
+        "trunk",
+    ] {
+        candidates.push(String::from(name));
+    }
+    for cand in candidates {
+        let rev = format!("{cand}^{{commit}}");
+        if mr_git(root, &["rev-parse", "--verify", "--quiet", &rev]).is_some() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn is_hex_base_on_default_branch(root: &Path, sha: &str) -> bool {
+    let Some(default_ref) = default_branch_ref(root) else {
+        return false;
+    };
+    mr_git(root, &["merge-base", "--is-ancestor", sha, &default_ref]).is_some()
+}
+
 fn check_non_default_base_reasons(
     root: &Path,
     base: &str,
@@ -4663,15 +4690,19 @@ fn check_non_default_base_reasons(
         ));
     }
     let trimmed_base = base.trim();
-    if !trimmed_base.is_empty()
-        && !crate::ci_ops::is_hex_commit(trimmed_base)
-        && !is_default_base_ref(root, trimmed_base)
-    {
-        reasons.push(format!(
-            "non-default-base: merge-ready evaluated against stacked base '{trimmed_base}'; verify against default branch before merging"
-        ));
+    if !trimmed_base.is_empty() {
+        let base_is_default = if crate::ci_ops::is_hex_commit(trimmed_base) {
+            is_hex_base_on_default_branch(root, trimmed_base)
+        } else {
+            is_default_base_ref(root, trimmed_base)
+        };
+        if !base_is_default {
+            reasons.push(format!(
+                "non-default-base: merge-ready evaluated against stacked base '{trimmed_base}'; verify against default branch before merging"
+            ));
+        }
     }
-    if gh_event == Some("pull_request")
+    if matches!(gh_event, Some("pull_request" | "pull_request_target"))
         && let Some(gh_b) = gh_base_ref.map(str::trim).filter(|s| !s.is_empty())
         && !is_default_base_ref(root, gh_b)
     {
@@ -5049,18 +5080,6 @@ fn bite_expect_hygiene_violation(bite: &BiteSpec) -> Option<String> {
     None
 }
 
-fn config_forbids_generic_expect(
-    root: &Path,
-    cfg: &RatchetConfig,
-    bites_cfg: &BitesConfig,
-) -> bool {
-    if bites_cfg.forbid_generic_expect || cfg.opt_ins.get("forbid_generic_expect") == Some(&true) {
-        return true;
-    }
-    fs::read_to_string(root.join(CONFIG_FILENAME))
-        .is_ok_and(|raw| strip_ratchet_toml_bite_section(&raw).1)
-}
-
 fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding>) {
     let Ok(bites_cfg) = load_bites_config(root) else {
         return;
@@ -5069,7 +5088,6 @@ fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding
     if bites.is_empty() {
         return;
     }
-    let strict_expect = config_forbids_generic_expect(root, cfg, &bites_cfg);
     let bit_gates: BTreeSet<&str> = bites.iter().map(|b| b.gate.as_str()).collect();
     for gate in &cfg.gates {
         if matches!(gate.tier.as_str(), "0" | "1")
@@ -5100,9 +5118,8 @@ fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding
             }
         }
         if let Some(msg) = bite_expect_hygiene_violation(bite) {
-            let severity = if strict_expect { "error" } else { "warn" };
             findings.push(AuditFinding {
-                severity: String::from(severity),
+                severity: String::from("error"),
                 message: msg,
             });
         }
@@ -5113,7 +5130,7 @@ fn audit_bites(root: &Path, cfg: &RatchetConfig, findings: &mut Vec<AuditFinding
 pub fn run_audit(root: &Path) -> AuditReport {
     let mut findings = Vec::new();
     let cfg_path = root.join(CONFIG_FILENAME);
-    let (cfg, _) = match load_ratchet_config_with_bite_flag(&cfg_path) {
+    let cfg = match RatchetConfig::load(&cfg_path) {
         Ok(loaded) => loaded,
         Err(err) => {
             findings.push(AuditFinding {
@@ -6246,31 +6263,34 @@ paths = [".claude/**"]
 [[bite]]
 gate = "lint"
 name = "w1"
-expect = "bad"
+expect = "bad-diagnostic"
 forbid = ["never-seen"]
 write = { path = "src/new.txt", content = ["a", "b"] }
 
 [[bite]]
 gate = "lint"
 name = "r1"
-expect = ["oops"]
+expect = ["oops-lint"]
 forbid = ["secret"]
 replace = { path = "src/app.txt", old = "clean", new = "dirty" }
 
 [[bite]]
 gate = "lint"
 name = "rm1"
+expect = "removed-file"
 remove = ["src/drop.txt"]
 
 [[bite]]
 gate = "lint"
 name = "p1"
+expect = "patch-failed"
 allow_crash = true
 patch = "quality/bites/a.patch"
 
 [[bite]]
 gate = "missing"
 name = "m1"
+expect = "missing-gate"
 write = { path = "src/x.txt", content = "x" }
 "#,
         );
@@ -6288,13 +6308,13 @@ write = { path = "src/x.txt", content = "x" }
         let mock = MockExecutor::new(vec![
             CommandOutput {
                 exit_code: 1,
-                stdout: String::from("bad"),
+                stdout: String::from("bad-diagnostic"),
                 stderr: String::new(),
                 duration_ms: 1,
             },
             CommandOutput {
                 exit_code: 1,
-                stdout: String::from("oops secret"),
+                stdout: String::from("oops-lint secret"),
                 stderr: String::new(),
                 duration_ms: 1,
             },
@@ -6331,6 +6351,7 @@ write = { path = "src/x.txt", content = "x" }
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn run_bites_reports_fault_setup_and_diagnostic_errors() {
         let dir = temp_dir("bites-err");
         let _ = fs::create_dir_all(dir.join("src"));
@@ -6352,11 +6373,13 @@ replace = [{ path = "src/app.txt", old = "notfound", new = "x" }]
 [[bite]]
 gate = "lint"
 name = "bad-patch"
+expect = "patch-failed"
 patch = "quality/bites/missing.patch"
 
 [[bite]]
 gate = "lint"
 name = "nongit-patch"
+expect = "patch-failed"
 patch = "quality/bites/nongit.patch"
 
 [[bite]]
@@ -6368,16 +6391,19 @@ write = { path = "src/x.txt", content = "x" }
 [[bite]]
 gate = "lint"
 name = "missing-file-replace"
+expect = "replace-failed"
 replace = { path = "src/missing.txt", old = "a", new = "b" }
 
 [[bite]]
 gate = "lint"
 name = "remove-missing"
+expect = "remove-failed"
 remove = ["src/never-existed.txt"]
 
 [[bite]]
 gate = "lint"
 name = "crash-diag"
+expect = "crash-expected"
 write = { path = "src/crash.txt", content = "c" }
 "#,
         );
@@ -6908,7 +6934,7 @@ write = { path = "src/crash.txt", content = "c" }
         let _ = fs::create_dir_all(dir.join("quality"));
         let _ = fs::write(
             dir.join("quality/bites.toml"),
-            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\n[bite.replace]\npath = \"missing.py\"\nold = \"x\"\nnew = \"y\"\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad\"\nexpect = \"replace-failed\"\n[bite.replace]\npath = \"missing.py\"\nold = \"x\"\nnew = \"y\"\n",
         );
         let loaded_for_changed = load_bites(&dir).unwrap_or_default();
         let unrelated_bites = filter_changed_bites(
@@ -6979,7 +7005,7 @@ write = { path = "src/crash.txt", content = "c" }
         let _ = fs::write(dir.join("src.py"), "x = 1\n");
         let _ = fs::write(
             dir.join("quality/bites.toml"),
-            "[[bite]]\ngate = \"lint\"\nname = \"b1\"\n[bite.replace]\npath = \"src.py\"\nold = \"x = 1\"\nnew = \"x = 2\"\n[[bite]]\ngate = \"test\"\nname = \"b2\"\n[bite.write]\npath = \"extra.py\"\ncontent = \"bad\"\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"b1\"\nexpect = \"syntax-error\"\n[bite.replace]\npath = \"src.py\"\nold = \"x = 1\"\nnew = \"x = 2\"\n[[bite]]\ngate = \"test\"\nname = \"b2\"\nexpect = \"syntax-error\"\n[bite.write]\npath = \"extra.py\"\ncontent = \"bad\"\n",
         );
         let timing_file = dir.join("bite-timing.jsonl");
         let _ = fs::write(
@@ -7013,7 +7039,7 @@ write = { path = "src/crash.txt", content = "c" }
             &MockExecutor::new(vec![CommandOutput {
                 exit_code: 1,
                 stdout: String::new(),
-                stderr: String::from("bit!"),
+                stderr: String::from("syntax-error"),
                 duration_ms: 1,
             }]),
         );
@@ -7530,7 +7556,7 @@ write = { path = "src/crash.txt", content = "c" }
                 .any(|f| f.message.contains("allowed-test-domain"))
         );
         assert!(report.findings.iter().any(|f| {
-            f.severity == "warn"
+            f.severity == "error"
                 && f.message.contains("tautology-test-only")
                 && f.message.contains("FAIL")
         }));
@@ -8236,6 +8262,7 @@ command = "true"
                 "[[bite]]\n",
                 "gate = \"lint\"\n",
                 "name = \"glob-miss\"\n",
+                "expect = [\"REMOVE_MISSING\"]\n",
                 "remove = [\"does/not/match/**\"]\n\n",
                 "[[bite]]\n",
                 "gate = \"lint\"\n",
@@ -8386,7 +8413,7 @@ paths = ["src/**"]
                 "[[bite]]\n",
                 "gate = \"sanitizers\"\n",
                 "name = \"t2-san\"\n",
-                "expect = [\"SAN\"]\n",
+                "expect = [\"SANITIZER_ERR\"]\n",
                 "write = { path = \"src/san.rs\", content = \"s\" }\n",
             ),
         );
@@ -9077,7 +9104,6 @@ paths = ["src/**"]
 
         // Non-deployed + no-change-ceiling branches + no-doors-active branch
         git_run(&["checkout", "-q", "main"]);
-        git_run(&["checkout", "-q", "-b", "feat/predeploy"]);
         write_f(
             "docs/process/binding.md",
             "# Binding\n\n- Life events: none\n",
@@ -9210,7 +9236,7 @@ paths = ["src/**"]
                 "[[bite]]\n",
                 "gate = \"lint\"\n",
                 "name = \"setup-fails\"\n",
-                "expect = [\"never\"]\n",
+                "expect = [\"never-seen\"]\n",
                 "remove = [\"src/engram/**\"]\n",
             ),
         );
@@ -9416,7 +9442,7 @@ paths = ["src/**"]
                 "[[bite]]\n",
                 "gate = \"unit\"\n",
                 "name = \"break-add\"\n",
-                "expect = [\"FAILED\"]\n",
+                "expect = [\"test result: FAILED\"]\n",
                 "replace = [{ path = \"src/lib.rs\", old = \"a + b\", new = \"a - b\" }]\n\n",
                 "[[bite]]\n",
                 "gate = \"clean-probe\"\n",
@@ -9530,7 +9556,6 @@ paths = ["src/**"]
         let _ = fs::write(
             dir.join("quality/bites.toml"),
             concat!(
-                "forbid_generic_expect = true\n",
                 "[[bite]]\ngate = \"api\"\nname = \"openapi-ver\"\n",
                 "expect = [\"\\\"version\\\":\\\"0.0.0-bad\\\"\"]\n",
                 "json_pointer = { path = \"contracts/openapi.v1.json\", pointer = \"/info/version\", value = \"0.0.0-bad\" }\n",
@@ -9553,7 +9578,6 @@ paths = ["src/**"]
         let _ = fs::write(dir.join("quality/bites.d/ignored.txt"), "skip\n");
 
         let bites_cfg = super::load_bites_config(&dir).unwrap_or_default();
-        assert!(bites_cfg.forbid_generic_expect);
         assert_eq!(bites_cfg.bites.len(), 3);
         assert_eq!(bites_cfg.bites[0].fault.kind(), "json_pointer");
         assert_eq!(bites_cfg.bites[2].fault.kind(), "regex_replace");
@@ -9755,9 +9779,24 @@ paths = ["src/**"]
         let contended = super::acquire_bite_slot(&dead_origin, 7);
         assert!(contended.ephemeral);
         let contended_path = contended.path.clone();
+        let (ephem_target, ephem_persistent) =
+            super::resolve_bite_cargo_target(&dead_origin, &contended_path, 7, contended.ephemeral);
+        assert!(!ephem_persistent);
+        assert_eq!(ephem_target, contended_path.join("target"));
         let _ = fs::create_dir_all(&contended_path);
         drop(contended);
         assert!(!contended_path.exists());
+
+        let fresh_empty = dir.join("fresh-empty.lock");
+        let _ = fs::write(&fresh_empty, "");
+        assert!(!super::is_stale_slot_lock(&fresh_empty));
+        assert!(super::try_lock_slot_file(&fresh_empty).is_none());
+        let _ = fs::remove_file(&fresh_empty);
+
+        let bad_lock_parent = dir.join("not-a-dir");
+        let _ = fs::write(&bad_lock_parent, "file");
+        assert!(super::try_lock_slot_file(&bad_lock_parent.join("slot.lock")).is_none());
+
         let _ = fs::remove_dir_all(&dead_origin);
         super::prune_dead_origin_bite_slots();
         assert!(dead_slot_path.exists());
@@ -9781,6 +9820,7 @@ paths = ["src/**"]
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn persistent_bite_slots_and_manifest_diff_selection_work() {
         let dir = temp_dir("r3-slot-and-diff");
         let _ = fs::create_dir_all(dir.join("src"));
@@ -9879,6 +9919,26 @@ paths = ["src/**"]
             vec!["unchanged-ok", "will-edit", "newly-added"]
         );
 
+        test_git_ok(&dir, &["checkout", "-q", "main"]);
+        test_git_ok(&dir, &["checkout", "-q", "-b", "feat/edit-setup-only"]);
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            concat!(
+                "setup = [\"echo setup-changed\"]\n\n",
+                "[[bite]]\ngate = \"g\"\nname = \"unchanged-ok\"\nexpect = [\"SLOT_PATH=\"]\nreplace = { path = \"src/a.rs\", old = \"1\", new = \"0\" }\n",
+            ),
+        );
+        test_git_ok(&dir, &["add", "quality/bites.toml"]);
+        test_git_ok(
+            &dir,
+            &["commit", "-q", "--no-gpg-sign", "-m", "chore: edit setup"],
+        );
+        let setup_changed_listed: Vec<String> =
+            run_bites_with_options(&cfg, &dir, &opts_list, &SystemExecutor)
+                .ok()
+                .map_or_default(|r| r.outcomes.into_iter().map(|o| o.name).collect());
+        assert_eq!(setup_changed_listed, vec!["unchanged-ok", "will-edit"]);
+
         let _ = fs::remove_dir_all(dir.join(".git"));
         let nongit_prep = super::acquire_bite_slot(&dir, 0);
         assert!(super::prepare_bite_sandbox(&dir, &nongit_prep.path, "nongit").is_ok());
@@ -9890,7 +9950,7 @@ paths = ["src/**"]
     }
 
     #[test]
-    fn expect_hygiene_rejects_generic_empty_and_short_phrases_when_strict() {
+    fn expect_hygiene_rejects_generic_empty_and_short_phrases_by_default() {
         let dir = temp_dir("r3-hygiene");
         let _ = fs::create_dir_all(dir.join("quality"));
         let _ = fs::create_dir_all(dir.join("src"));
@@ -9899,19 +9959,18 @@ paths = ["src/**"]
             dir.join(CONFIG_FILENAME),
             concat!(
                 "[project]\nname = \"hygiene\"\nschema_version = 1\nmerge = \"agent\"\n\n",
-                "[bite]\nforbid_generic_expect = true # strict\nother_key = 1\n\n",
                 "[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"echo concrete diagnostic message FAIL && exit 1\"\n",
             ),
         );
         let cfg = load_config_or_manifest(&dir).unwrap_or_default();
-        assert_eq!(cfg.opt_ins.get("forbid_generic_expect"), Some(&true));
 
         for bad_expect_toml in [
             "[[bite]]\ngate = \"lint\"\nname = \"no-exp\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
             "[[bite]]\ngate = \"lint\"\nname = \"empty-exp\"\nexpect = \"\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
-            "[[bite]]\ngate = \"lint\"\nname = \"fail-exp\"\nexpect = \"FAILED\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"fail-exp\"\nexpect = \"FAIL\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"error-exp\"\nexpect = \"ERROR\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
             "[[bite]]\ngate = \"lint\"\nname = \"exit1-exp\"\nexpect = \"Exit Code 1\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
-            "[[bite]]\ngate = \"lint\"\nname = \"short-exp\"\nexpect = \"err:\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
+            "[[bite]]\ngate = \"lint\"\nname = \"short-exp\"\nexpect = \"err12\"\nwrite = { path = \"src/x.rs\", content = \"x\" }\n",
         ] {
             let _ = fs::write(dir.join("quality/bites.toml"), bad_expect_toml);
             assert!(!run_audit(&dir).ok, "{bad_expect_toml}");
@@ -9954,6 +10013,7 @@ paths = ["src/**"]
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn stacked_non_default_base_blocks_auto_merge_ready() {
         let dir = temp_dir("r3-stacked-base");
         let _ = fs::create_dir_all(&dir);
@@ -9973,16 +10033,44 @@ paths = ["src/**"]
         run_git(&["init", "-q", "-b", "develop"]);
         run_git(&["add", "-A"]);
         run_git(&["commit", "-q", "--no-gpg-sign", "-m", "feat: init"]);
+        let default_sha = super::mr_git(&dir, &["rev-parse", "HEAD"])
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         run_git(&["update-ref", "refs/remotes/origin/develop", "HEAD"]);
         run_git(&[
             "symbolic-ref",
             "refs/remotes/origin/HEAD",
             "refs/remotes/origin/develop",
         ]);
+        run_git(&["checkout", "-q", "-b", "feat/stacked-parent"]);
+        let _ = fs::write(dir.join("README.md"), "# Demo stacked\n");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "feat: parent"]);
+        let stacked_sha = super::mr_git(&dir, &["rev-parse", "HEAD"])
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+
         assert!(super::is_default_base_ref(&dir, "develop"));
         assert!(super::is_default_base_ref(&dir, "origin/main"));
         assert!(super::is_default_base_ref(&dir, "refs/heads/master"));
         assert!(!super::is_default_base_ref(&dir, "feat/stacked-parent"));
+        assert!(super::is_hex_base_on_default_branch(&dir, &default_sha));
+        assert!(!super::is_hex_base_on_default_branch(&dir, &stacked_sha));
+
+        let no_default = temp_dir("r3-no-default-branch");
+        let _ = fs::create_dir_all(&no_default);
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&no_default)
+            .args(["init", "-q", "-b", "custom-only"])
+            .output();
+        assert!(!super::is_hex_base_on_default_branch(
+            &no_default,
+            &default_sha
+        ));
+        let _ = fs::remove_dir_all(&no_default);
 
         let mut reasons = Vec::new();
         super::check_non_default_base_reasons(
@@ -9996,15 +10084,40 @@ paths = ["src/**"]
         assert_eq!(reasons.len(), 3);
         assert!(reasons.iter().all(|r| r.starts_with("non-default-base:")));
 
+        let mut pr_target_reasons = Vec::new();
+        super::check_non_default_base_reasons(
+            &dir,
+            &stacked_sha,
+            None,
+            Some("pull_request_target"),
+            Some("feat/stacked-parent"),
+            &mut pr_target_reasons,
+        );
+        assert_eq!(pr_target_reasons.len(), 2);
+        assert!(
+            pr_target_reasons
+                .iter()
+                .all(|r| r.starts_with("non-default-base:"))
+        );
+
+        let mut default_sha_reasons = Vec::new();
+        super::check_non_default_base_reasons(&dir, "", None, None, None, &mut default_sha_reasons);
+        super::check_non_default_base_reasons(
+            &dir,
+            &default_sha,
+            None,
+            Some("pull_request_target"),
+            Some("develop"),
+            &mut default_sha_reasons,
+        );
+        assert_eq!(default_sha_reasons, Vec::<String>::new());
+
         let stacked_mr = evaluate_merge_ready_with_options(
             &cfg,
             &dir,
-            "feat/stacked-parent",
+            &stacked_sha,
             "HEAD",
-            &MergeReadyOptions {
-                target: Some(String::from("feat/stacked-parent")),
-                ..MergeReadyOptions::default()
-            },
+            &MergeReadyOptions::default(),
             &MockExecutor::new(vec![]),
         );
         assert!(!stacked_mr.ready);
