@@ -766,6 +766,22 @@ pub fn skip_balanced(tokens: &[Token<'_>], start: usize, open: TokKind, close: T
     tokens.len()
 }
 
+#[must_use]
+pub(crate) fn inner_span<'a>(
+    tokens: &'a [Token<'a>],
+    open: usize,
+    end: usize,
+    close: TokKind,
+) -> &'a [Token<'a>] {
+    let start = open + 1;
+    let stop = if end > start && tokens.get(end - 1).is_some_and(|t| t.kind == close) {
+        end - 1
+    } else {
+        end
+    };
+    tokens.get(start..stop).unwrap_or(&[])
+}
+
 fn is_test_cfg_inner(inner: &[Token<'_>]) -> bool {
     if inner.len() == 1 && inner[0].text == "test" {
         return true;
@@ -799,11 +815,19 @@ fn is_test_cfg_inner(inner: &[Token<'_>]) -> bool {
 }
 
 fn parse_rust_attr_end(tokens: &[Token<'_>], idx: usize) -> Option<(usize, bool)> {
-    if tokens.get(idx)?.text != "#" || tokens.get(idx + 1)?.kind != TokKind::OpenBracket {
+    if tokens.get(idx)?.text != "#" {
         return None;
     }
-    let end = skip_balanced(tokens, idx + 1, TokKind::OpenBracket, TokKind::CloseBracket);
-    let body = &tokens[idx + 2..end.saturating_sub(1)];
+    let open = if tokens.get(idx + 1)?.text == "!" {
+        idx + 2
+    } else {
+        idx + 1
+    };
+    if tokens.get(open)?.kind != TokKind::OpenBracket {
+        return None;
+    }
+    let end = skip_balanced(tokens, open, TokKind::OpenBracket, TokKind::CloseBracket);
+    let body = inner_span(tokens, open, end, TokKind::CloseBracket);
     let is_cfg_test = body.len() >= 4
         && body[0].text == "cfg"
         && body[1].kind == TokKind::OpenParen
@@ -871,12 +895,41 @@ pub fn strip_rust_cfg_test_tokens<'a>(tokens: &[Token<'a>]) -> Vec<Token<'a>> {
     out
 }
 
-fn find_rust_attr_close_bracket(bytes: &[u8], open_bracket: usize) -> Option<usize> {
+fn skip_ascii_ws(bytes: &[u8], mut j: usize) -> usize {
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    j
+}
+
+fn skip_rust_non_code_at(src: &str, i: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        return Some(consume_block_comment(bytes, i, true));
+    }
+    if let Some((body_start, hashes)) = classify_rust_raw_string(bytes, i) {
+        return Some(consume_rust_raw_string(bytes, body_start, hashes));
+    }
+    if bytes[i] == b'"' {
+        return Some(consume_quoted_string(bytes, i + 1, b'"', true));
+    }
+    consume_rust_char_literal(src, i)
+}
+
+fn find_rust_attr_close_bracket(src: &str, open_bracket: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
     let mut j = open_bracket;
     let mut depth = 0usize;
     while j < bytes.len() {
-        if bytes[j] == b'"' {
-            j = consume_quoted_string(bytes, j + 1, b'"', true);
+        if let Some(next_j) = skip_rust_non_code_at(src, j) {
+            j = next_j;
             continue;
         }
         if bytes[j] == b'[' {
@@ -900,37 +953,18 @@ pub fn rust_has_cfg_test(src: &str) -> bool {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+        if let Some(next_i) = skip_rust_non_code_at(src, i) {
+            i = next_i;
             continue;
         }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = consume_block_comment(bytes, i, true);
-            continue;
-        }
-        if let Some((body_start, hashes)) = classify_rust_raw_string(bytes, i) {
-            i = consume_rust_raw_string(bytes, body_start, hashes);
-            continue;
-        }
-        if b == b'"' {
-            i = consume_quoted_string(bytes, i + 1, b'"', true);
-            continue;
-        }
-        if let Some(end) = consume_rust_char_literal(src, i) {
-            i = end;
-            continue;
-        }
-        if b == b'#' {
+        if bytes[i] == b'#' {
             let attr_start = i;
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+            let mut j = skip_ascii_ws(bytes, i + 1);
+            if bytes.get(j) == Some(&b'!') {
+                j = skip_ascii_ws(bytes, j + 1);
             }
             if bytes.get(j) == Some(&b'[')
-                && let Some(close) = find_rust_attr_close_bracket(bytes, j)
+                && let Some(close) = find_rust_attr_close_bracket(src, j)
             {
                 let slice = &src[attr_start..=close];
                 if slice.contains("cfg") && slice.contains("test") {
@@ -1128,5 +1162,34 @@ def calc(x):
             skip_balanced(&go_toks, 0, TokKind::OpenBrace, TokKind::CloseBrace),
             go_toks.len()
         );
+    }
+
+    #[test]
+    fn rust_attr_raw_strings_chars_comments_inner_and_truncated_eof() {
+        assert!(rust_has_cfg_test(
+            "#[doc = r#\"\\\"#]\n#[cfg(test)]\nmod t { const S: &str = \"a]\"; }"
+        ));
+        assert!(rust_has_cfg_test(
+            "#[attr('[')]\n#[cfg(test)]\nmod t { const C: char = ']'; }"
+        ));
+        assert!(rust_has_cfg_test(
+            "#[allow(\n // [note\n dead_code\n)]\n#[cfg(test)]\nmod t { /* ] */ }"
+        ));
+        assert!(rust_has_cfg_test(
+            "#[allow(/* /* [ */ ] */ dead_code)]\n#[cfg(test)]\nmod t {}"
+        ));
+        assert!(rust_has_cfg_test("#![cfg(test)]\nfn test_only() {}"));
+        assert!(rust_has_cfg_test("#! [cfg(test)]\nfn test_only() {}"));
+        assert!(!rust_has_cfg_test("#![allow(dead_code)]\nfn prod() {}"));
+
+        let inner_stripped =
+            strip_rust_cfg_test_tokens(&lex_source(SourceLang::Rust, "#![cfg(test)]\nfn h() {}"));
+        assert_eq!(inner_stripped.len(), 0);
+
+        for truncated in ["#", "#!", "#foo", "#!foo", "#[", "#![", "#[cfg(test"] {
+            let toks = lex_source(SourceLang::Rust, truncated);
+            let _ = strip_rust_cfg_test_tokens(&toks);
+            assert!(!rust_has_cfg_test(truncated));
+        }
     }
 }

@@ -9,7 +9,7 @@ use crate::toml::{TomlValue, parse_toml};
 use crate::workspace::{list_workspace_files, normalize_rel_path};
 
 use super::lexer::{
-    SourceLang, TokKind, Token, is_product_exempt_test_path, lex_source,
+    SourceLang, TokKind, Token, inner_span, is_product_exempt_test_path, lex_source,
     load_configured_test_globs, skip_balanced, strip_rust_cfg_test_tokens,
 };
 use super::{
@@ -505,7 +505,7 @@ fn extract_rust_or_go_fn<'a>(
     let mut recv = active_owner;
     if lang == SourceLang::Go && tokens.get(j).is_some_and(|t| t.kind == TokKind::OpenParen) {
         let after_recv = skip_balanced(tokens, j, TokKind::OpenParen, TokKind::CloseParen);
-        recv = tokens[j + 1..after_recv.saturating_sub(1)]
+        recv = inner_span(tokens, j, after_recv, TokKind::CloseParen)
             .iter()
             .rev()
             .find(|t| t.kind == TokKind::Ident)
@@ -526,7 +526,10 @@ fn extract_rust_or_go_fn<'a>(
         return None;
     }
     let after_params = skip_balanced(tokens, j, TokKind::OpenParen, TokKind::CloseParen);
-    let params = count_params(lang, &tokens[j + 1..after_params.saturating_sub(1)]);
+    let params = count_params(
+        lang,
+        inner_span(tokens, j, after_params, TokKind::CloseParen),
+    );
     let mut k = after_params;
     while k < tokens.len() {
         match tokens[k].kind {
@@ -540,7 +543,7 @@ fn extract_rust_or_go_fn<'a>(
                         line: tokens[idx].line,
                         params,
                         sig_tokens: &tokens[idx..k],
-                        body_tokens: &tokens[k + 1..end.saturating_sub(1)],
+                        body_tokens: inner_span(tokens, k, end, TokKind::CloseBrace),
                     },
                     end,
                 ));
@@ -569,7 +572,7 @@ fn extract_py_fn<'a>(
     let after_params = skip_balanced(tokens, idx + 2, TokKind::OpenParen, TokKind::CloseParen);
     let params = count_params(
         SourceLang::Python,
-        &tokens[idx + 3..after_params.saturating_sub(1)],
+        inner_span(tokens, idx + 2, after_params, TokKind::CloseParen),
     );
     let mut k = after_params;
     while k < tokens.len() && tokens[k].kind != TokKind::Colon {
@@ -585,7 +588,7 @@ fn extract_py_fn<'a>(
                 line: tokens[idx].line,
                 params,
                 sig_tokens: &tokens[idx..=k],
-                body_tokens: &tokens[body_start + 1..end.saturating_sub(1)],
+                body_tokens: inner_span(tokens, body_start, end, TokKind::CloseBrace),
             },
             end,
         ))
@@ -678,7 +681,10 @@ fn extract_ts_arrow_var_fn<'a>(
         return None;
     }
     let after_p = skip_balanced(tokens, j, TokKind::OpenParen, TokKind::CloseParen);
-    let params = count_params(SourceLang::TsJs, &tokens[j + 1..after_p.saturating_sub(1)]);
+    let params = count_params(
+        SourceLang::TsJs,
+        inner_span(tokens, j, after_p, TokKind::CloseParen),
+    );
     let k = skip_ts_return_annotation(tokens, after_p, true);
     if tokens.get(k).map(|t| t.kind) == Some(TokKind::FatArrow)
         && tokens.get(k + 1).map(|t| t.kind) == Some(TokKind::OpenBrace)
@@ -691,7 +697,7 @@ fn extract_ts_arrow_var_fn<'a>(
                 line: tokens[idx].line,
                 params,
                 sig_tokens: &tokens[idx..=k],
-                body_tokens: &tokens[k + 2..end.saturating_sub(1)],
+                body_tokens: inner_span(tokens, k + 1, end, TokKind::CloseBrace),
             },
             end,
         ));
@@ -716,7 +722,10 @@ fn extract_ts_fn<'a>(
             return None;
         }
         let after_p = skip_balanced(tokens, j, TokKind::OpenParen, TokKind::CloseParen);
-        let params = count_params(SourceLang::TsJs, &tokens[j + 1..after_p.saturating_sub(1)]);
+        let params = count_params(
+            SourceLang::TsJs,
+            inner_span(tokens, j, after_p, TokKind::CloseParen),
+        );
         let k = skip_ts_return_annotation(tokens, after_p, false);
         if tokens.get(k).map(|t| t.kind) == Some(TokKind::OpenBrace) {
             let end = skip_balanced(tokens, k, TokKind::OpenBrace, TokKind::CloseBrace);
@@ -727,7 +736,7 @@ fn extract_ts_fn<'a>(
                     line: tok.line,
                     params,
                     sig_tokens: &tokens[idx..k],
-                    body_tokens: &tokens[k + 1..end.saturating_sub(1)],
+                    body_tokens: inner_span(tokens, k, end, TokKind::CloseBrace),
                 },
                 end,
             ));
@@ -747,7 +756,10 @@ fn extract_ts_fn<'a>(
         let j = skip_angles(tokens, idx + 1);
         if tokens.get(j).map(|t| t.kind) == Some(TokKind::OpenParen) {
             let after_p = skip_balanced(tokens, j, TokKind::OpenParen, TokKind::CloseParen);
-            let params = count_params(SourceLang::TsJs, &tokens[j + 1..after_p.saturating_sub(1)]);
+            let params = count_params(
+                SourceLang::TsJs,
+                inner_span(tokens, j, after_p, TokKind::CloseParen),
+            );
             let k = skip_ts_return_annotation(tokens, after_p, false);
             if tokens.get(k).map(|t| t.kind) == Some(TokKind::OpenBrace) {
                 let end = skip_balanced(tokens, k, TokKind::OpenBrace, TokKind::CloseBrace);
@@ -758,7 +770,7 @@ fn extract_ts_fn<'a>(
                         line: tok.line,
                         params,
                         sig_tokens: &tokens[idx..k],
-                        body_tokens: &tokens[k + 1..end.saturating_sub(1)],
+                        body_tokens: inner_span(tokens, k, end, TokKind::CloseBrace),
                     },
                     end,
                 ));
@@ -972,7 +984,7 @@ fn count_rust_match_non_wildcard_arms(
     open_brace: usize,
     end_brace: usize,
 ) -> usize {
-    let inner = &body[open_brace + 1..end_brace.saturating_sub(1)];
+    let inner = inner_span(body, open_brace, end_brace, TokKind::CloseBrace);
     let mut depth = 0usize;
     let mut arm_start = 0usize;
     let mut arms = 0usize;
@@ -1334,7 +1346,7 @@ fn collect_rust_use_roots(tokens: &[Token<'_>], i: usize, roots: &mut BTreeSet<S
     j += 1;
     if tokens.get(j).map(|t| t.kind) == Some(TokKind::OpenBrace) {
         let end = skip_balanced(tokens, j, TokKind::OpenBrace, TokKind::CloseBrace);
-        let inner = &tokens[j + 1..end.saturating_sub(1)];
+        let inner = inner_span(tokens, j, end, TokKind::CloseBrace);
         let mut depth = 0usize;
         let mut at_start = true;
         for tok in inner {
@@ -1453,7 +1465,7 @@ fn compute_efferent_fanout(lang: SourceLang, tokens: &[Token<'_>]) -> usize {
             SourceLang::Go if tokens[i].text == "import" => {
                 if tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenParen) {
                     let end = skip_balanced(tokens, i + 1, TokKind::OpenParen, TokKind::CloseParen);
-                    for tok in &tokens[i + 2..end.saturating_sub(1)] {
+                    for tok in inner_span(tokens, i + 1, end, TokKind::CloseParen) {
                         if tok.kind == TokKind::Literal {
                             roots.insert(tok.text.trim_matches(['"', '`']).to_owned());
                         }
@@ -2907,6 +2919,37 @@ export function truncated(x: number): number
                 "expected {expected} with real complexity, got {:?}",
                 ts_metrics.functions
             );
+        }
+    }
+
+    #[test]
+    fn truncated_eof_delimiters_never_panic() {
+        for (path, lang, src) in [
+            ("src/a.rs", SourceLang::Rust, "#["),
+            ("src/a.rs", SourceLang::Rust, "#!["),
+            ("src/a.rs", SourceLang::Rust, "fn f("),
+            ("src/a.rs", SourceLang::Rust, "fn f() {"),
+            ("src/a.rs", SourceLang::Rust, "fn f() { match x { ;"),
+            ("src/a.rs", SourceLang::Rust, "use std::{"),
+            (
+                "src/a.rs",
+                SourceLang::Rust,
+                "#[test]\nfn t() {\n let Some(x) = f() else {",
+            ),
+            ("src/a.py", SourceLang::Python, "def f("),
+            ("src/a.py", SourceLang::Python, "def f():\n"),
+            ("src/a.ts", SourceLang::TsJs, "const f = ("),
+            ("src/a.ts", SourceLang::TsJs, "const f = () => {"),
+            ("src/a.ts", SourceLang::TsJs, "function f("),
+            ("src/a.ts", SourceLang::TsJs, "function f() {"),
+            ("src/a.ts", SourceLang::TsJs, "class C { m("),
+            ("src/a.ts", SourceLang::TsJs, "class C { m() {"),
+            ("src/a.go", SourceLang::Go, "import ("),
+            ("src/a.go", SourceLang::Go, "func ("),
+            ("src/a.go", SourceLang::Go, "func f("),
+            ("src/a.go", SourceLang::Go, "func f() {"),
+        ] {
+            let _ = analyze_source_metrics(path, lang, src);
         }
     }
 }

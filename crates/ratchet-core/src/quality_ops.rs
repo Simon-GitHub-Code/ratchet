@@ -2812,18 +2812,13 @@ fn expand_cargo_reverse_cone(
             continue;
         }
         let tpref = pkg_tests_prefix(&pkg.root);
-        let mut has_integ = false;
         for &cand in all_set.range(tpref.as_str()..) {
             if !cand.starts_with(&tpref) {
                 break;
             }
             if is_rust_integration_entrypoint(cand, &tpref) {
                 impacted.insert(cand.to_owned());
-                has_integ = true;
             }
-        }
-        if has_integ {
-            continue;
         }
         let src_pref = format!("{}/", pkg_src_prefix(&pkg.root));
         let lib_rs = format!("{src_pref}lib.rs");
@@ -2859,17 +2854,18 @@ fn expand_cargo_reverse_cone(
             });
         }
         if let Some(found) = first_unit_test {
-            let mut added_entry = false;
-            if all_set.contains(lib_rs.as_str()) {
-                impacted.insert(lib_rs);
-                added_entry = true;
-            }
-            if all_set.contains(main_rs.as_str()) {
-                impacted.insert(main_rs);
-                added_entry = true;
-            }
-            if !added_entry {
+            let bin_pref = format!("{src_pref}bin/");
+            if found.starts_with(&bin_pref)
+                || (!all_set.contains(lib_rs.as_str()) && !all_set.contains(main_rs.as_str()))
+            {
                 impacted.insert(found.to_owned());
+            } else {
+                if all_set.contains(lib_rs.as_str()) {
+                    impacted.insert(lib_rs);
+                }
+                if all_set.contains(main_rs.as_str()) {
+                    impacted.insert(main_rs);
+                }
             }
         }
     }
@@ -11364,6 +11360,96 @@ def test_self_var():
         let no_git = temp_dir("r4-no-git-changed");
         assert_eq!(git_changed_files(&no_git, "HEAD"), Vec::<String>::new());
         let _ = fs::remove_dir_all(&no_git);
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn r4_changed_tests_emits_both_integ_and_src_unit_tests_and_bin_entry() {
+        let ws_dir = temp_dir("r4-cone-both-and-bin");
+        init_git(&ws_dir);
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/core\", \"crates/both\", \"crates/libbin\"]\n",
+            ),
+            (
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "crates/both/Cargo.toml",
+                "[package]\nname = \"demo-both\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            (
+                "crates/libbin/Cargo.toml",
+                "[package]\nname = \"demo-libbin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+            ),
+            ("crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n"),
+            (
+                "crates/both/src/lib.rs",
+                "pub fn b() -> i32 { demo_core::val() }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_unit() { assert_eq!(1, 1); }\n}\n",
+            ),
+            (
+                "crates/both/tests/cli.rs",
+                "#[test]\nfn ok_integ() { assert_eq!(1, 1); }\n",
+            ),
+            (
+                "crates/libbin/src/lib.rs",
+                "pub fn helper() -> i32 { demo_core::val() }\n",
+            ),
+            (
+                "crates/libbin/src/bin/tool.rs",
+                "fn main() { let _ = demo_libbin::helper(); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_tool() { assert_eq!(1, 1); }\n}\n",
+            ),
+        ] {
+            write_rel(&ws_dir, rel, body);
+        }
+        git_run(&ws_dir, &["add", "."]);
+        git_run(&ws_dir, &["commit", "-m", "init"]);
+
+        let all_files = git_seen_files(&ws_dir);
+        let mapped = map_changed_files_to_tests(
+            &ws_dir,
+            &[String::from("crates/core/src/lib.rs")],
+            &all_files,
+        );
+        assert!(
+            mapped.contains(&String::from("crates/both/tests/cli.rs")),
+            "{mapped:?}"
+        );
+        assert!(
+            mapped.contains(&String::from("crates/both/src/lib.rs")),
+            "{mapped:?}"
+        );
+        assert!(
+            mapped.contains(&String::from("crates/libbin/src/bin/tool.rs")),
+            "{mapped:?}"
+        );
+        assert!(
+            !mapped.contains(&String::from("crates/libbin/src/lib.rs")),
+            "{mapped:?}"
+        );
+
+        let ws_graph = WorkspaceGraph::discover_from_files(&ws_dir, &all_files);
+        let tool_args = build_batched_cargo_test_args(
+            &ws_dir,
+            &[
+                String::from("cargo"),
+                String::from("test"),
+                String::from("--workspace"),
+            ],
+            &[String::from("crates/libbin/src/bin/tool.rs")],
+            &ws_graph,
+        );
+        assert_eq!(
+            tool_args,
+            Some(vec![
+                String::from("cargo"),
+                String::from("test"),
+                String::from("-p"),
+                String::from("demo-libbin"),
+            ])
+        );
         let _ = fs::remove_dir_all(&ws_dir);
     }
 

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::lexer::{
     SourceLang, TokKind, Token, classify_rust_raw_string, consume_quoted_string,
-    consume_rust_char_literal, consume_rust_raw_string, lex_source, skip_balanced,
+    consume_rust_char_literal, consume_rust_raw_string, inner_span, lex_source, skip_balanced,
     strip_comments_preserving_lines,
 };
 use super::{
@@ -366,7 +366,7 @@ fn check_rust_vacuity_tokens(
                 if toks[j].kind == TokKind::OpenBrace {
                     if j > i + 1 && toks[j - 1].text == "else" {
                         let end = skip_balanced(&toks, j, TokKind::OpenBrace, TokKind::CloseBrace);
-                        let else_toks = &toks[j + 1..end.saturating_sub(1)];
+                        let else_toks = inner_span(&toks, j, end, TokKind::CloseBrace);
                         if let Some(ret_pos) = else_toks.iter().position(|t| t.text == "return") {
                             let next_tok = else_toks.get(ret_pos + 1);
                             let returns_err =
@@ -1571,5 +1571,12 @@ fn t6() {
                 .any(|f| f.kind == KIND_ZERO_ASSERTION && f.test_name.is_empty()),
             "{empty_findings:?}"
         );
+
+        for truncated in [
+            "#[test]\nfn t() {\n let Some(x) = f() else {",
+            "#[test]\nfn t() {\n let Some(x) = f() else { return",
+        ] {
+            let _ = check_brace_tautologies_upgraded("tests/trunc.rs", truncated, &[]);
+        }
     }
 }
