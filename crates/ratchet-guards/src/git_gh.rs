@@ -823,25 +823,20 @@ fn collect_apply_blobs(
 
 fn is_git_apply_read_only(sub_args: &[String]) -> bool {
     let pre_dd = sub_args.split(|a| a == "--").next().unwrap_or(sub_args);
-    let (mut stat, mut numstat, mut summary, mut check, mut apply) =
-        (false, false, false, false, false);
+    let mut saw_read_only = false;
     for arg in pre_dd {
+        if !arg.starts_with('-') {
+            continue;
+        }
         match arg.as_str() {
-            "-h" | "--help" => return true,
-            "--stat" => stat = true,
-            "--no-stat" => stat = false,
-            "--numstat" => numstat = true,
-            "--no-numstat" => numstat = false,
-            "--summary" => summary = true,
-            "--no-summary" => summary = false,
-            "--check" => check = true,
-            "--no-check" => check = false,
-            "--apply" => apply = true,
-            "--no-apply" => apply = false,
-            _ => {}
+            "--stat" | "--numstat" | "--summary" | "--check" | "-h" | "--help" => {
+                saw_read_only = true;
+            }
+            "-v" | "--verbose" => {}
+            _ => return false,
         }
     }
-    !apply && (stat || numstat || summary || check)
+    saw_read_only
 }
 
 fn check_git_apply<F>(
@@ -2472,6 +2467,24 @@ mod tests {
                 .iter()
                 .any(|v| v.rule == "ticket-edit-unreadable")
         );
+        let heredoc_ts_ticket = "git apply <<'EOF'\n--- a/.scratch/feat-a/issues/001.md 2026-01-01\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\n@@ -1,3 +1,3 @@\n # T1\n \n-Status: draft\n+Status: ready-for-agent\nEOF";
+        assert!(
+            check_bash(heredoc_ts_ticket, &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "agent-ready-label")
+        );
+        let heredoc_devnull_ts_existing = "git apply <<'EOF'\n--- /dev/null 1970-01-01\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\n@@ -0,0 +1,3 @@\n+# T1\n+\n+Status: ready-for-agent\nEOF";
+        assert!(
+            check_bash(heredoc_devnull_ts_existing, &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "ticket-edit-unreadable")
+        );
+        let heredoc_devnull_ts_new = "git apply <<'EOF'\n--- /dev/null 1970-01-01\n+++ b/.scratch/feat-a/issues/003.md 2026-01-01\n@@ -0,0 +1,3 @@\n+# T3\n+\n+Status: ready-for-agent\nEOF";
+        assert!(
+            check_bash(heredoc_devnull_ts_new, &repo, &ctx)
+                .iter()
+                .any(|v| v.rule == "agent-ready-label")
+        );
 
         assert_eq!(
             super::parse_porcelain_z_paths("?\0?? u.txt\0!! i.txt\0M  a.rs\0R  new.rs\0old.rs\0"),
@@ -2680,6 +2693,26 @@ mod tests {
                 "git apply --numstat --no-numstat --summary --no-summary {}",
                 evil_patch.to_string_lossy()
             ),
+            format!(
+                "git apply --exclude --stat {}",
+                evil_patch.to_string_lossy()
+            ),
+            format!("git apply --exclude -h {}", evil_patch.to_string_lossy()),
+            format!(
+                "git apply --exclude --help {}",
+                evil_patch.to_string_lossy()
+            ),
+            format!("git apply --stat --ap {}", evil_patch.to_string_lossy()),
+            format!("git apply --stat --no-st {}", evil_patch.to_string_lossy()),
+            format!("git apply --check --no-ch {}", evil_patch.to_string_lossy()),
+            format!(
+                "git apply --stat --app --check {}",
+                evil_patch.to_string_lossy()
+            ),
+            format!(
+                "git apply --stat --apply --no-apply {}",
+                evil_patch.to_string_lossy()
+            ),
             String::from("git restore -Ws HEAD~3 ."),
             String::from("git restore -Sws HEAD~3 ."),
             String::from("git restore -WsHEAD~3 ."),
@@ -2715,10 +2748,7 @@ mod tests {
         );
         assert_eq!(
             check_bash(
-                &format!(
-                    "git apply --stat --apply --no-apply {}",
-                    evil_patch.to_string_lossy()
-                ),
+                &format!("git apply -v --stat {}", evil_patch.to_string_lossy()),
                 &repo,
                 &ctx
             )

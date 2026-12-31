@@ -231,38 +231,25 @@ impl UnifiedBlock {
                 .or_else(|| plus.clone())
                 .or_else(|| git_new.clone())
         };
+        let plus_verb = if old_p.is_none() && new_p.is_some() {
+            "Add File"
+        } else {
+            "Update File"
+        };
         let mut covered = Vec::new();
         let body = self.hunk_lines.join("\n");
         match (old_p, new_p) {
             (None, Some(path)) => {
                 covered.push(path.clone());
-                out.push(PatchSection {
-                    verb: String::from("Add File"),
-                    path,
-                    body,
-                    moved: false,
-                    move_from: None,
-                });
+                out.push(simple_section("Add File", path, body.clone()));
             }
             (Some(path), None) => {
                 covered.push(path.clone());
-                out.push(PatchSection {
-                    verb: String::from("Delete File"),
-                    path,
-                    body,
-                    moved: false,
-                    move_from: None,
-                });
+                out.push(simple_section("Delete File", path, body.clone()));
             }
             (Some(old_file), Some(new_file)) if old_file == new_file => {
                 covered.push(new_file.clone());
-                out.push(PatchSection {
-                    verb: String::from("Update File"),
-                    path: new_file,
-                    body,
-                    moved: false,
-                    move_from: None,
-                });
+                out.push(simple_section("Update File", new_file, body.clone()));
             }
             (Some(old_file), Some(new_file)) => {
                 covered.push(old_file.clone());
@@ -277,7 +264,7 @@ impl UnifiedBlock {
                 out.push(PatchSection {
                     verb: String::from("Move to"),
                     path: new_file,
-                    body,
+                    body: body.clone(),
                     moved: false,
                     move_from: Some(old_file),
                 });
@@ -285,13 +272,15 @@ impl UnifiedBlock {
             (None, None) => {}
         }
         push_extra_unified_targets(
+            plus_first,
+            plus_verb,
+            body,
             [
                 git_old,
                 git_new,
                 minus,
                 plus,
                 minus_first,
-                plus_first,
                 rename_from,
                 rename_to,
             ],
@@ -301,21 +290,34 @@ impl UnifiedBlock {
     }
 }
 
+fn simple_section(verb: &str, path: String, body: String) -> PatchSection {
+    PatchSection {
+        verb: String::from(verb),
+        path,
+        body,
+        moved: false,
+        move_from: None,
+    }
+}
+
 fn push_extra_unified_targets(
-    candidates: [Option<String>; 8],
+    plus_first: Option<String>,
+    plus_verb: &str,
+    body: String,
+    candidates: [Option<String>; 7],
     covered: &mut Vec<String>,
     out: &mut Vec<PatchSection>,
 ) {
+    if let Some(extra_plus) = plus_first
+        && !covered.iter().any(|c| c == &extra_plus)
+    {
+        covered.push(extra_plus.clone());
+        out.push(simple_section(plus_verb, extra_plus, body));
+    }
     for extra in candidates.into_iter().flatten() {
         if !covered.iter().any(|c| c == &extra) {
             covered.push(extra.clone());
-            out.push(PatchSection {
-                verb: String::from("Delete File"),
-                path: extra,
-                body: String::new(),
-                moved: false,
-                move_from: None,
-            });
+            out.push(simple_section("Delete File", extra, String::new()));
         }
     }
 }
@@ -1973,6 +1975,43 @@ mod tests {
         );
         assert!(dev_null_ts.iter().any(|s| s.path == "AGENTS.md"));
         assert!(!dev_null_ts.iter().any(|s| s.path == "/dev/null"));
+
+        let ticket_ts = super::parse_unified_diff_sections(
+            "--- a/.scratch/feat-a/issues/001.md 2026-01-01\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\n@@ -1,3 +1,3 @@\n # T1\n \n-Status: draft\n+Status: ready-for-agent\n",
+            1,
+        );
+        assert_eq!(
+            ticket_ts
+                .iter()
+                .find(|s| s.path == ".scratch/feat-a/issues/001.md")
+                .map(|sec| (
+                    sec.verb.as_str(),
+                    patch_after(sec, Some("# T1\n\nStatus: draft\n")),
+                )),
+            Some((
+                "Update File",
+                Some(String::from("# T1\n\nStatus: ready-for-agent\n")),
+            ))
+        );
+        let ticket_null_ts = super::parse_unified_diff_sections(
+            "--- /dev/null 1970-01-01\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\n@@ -0,0 +1,3 @@\n+# T1\n+\n+Status: ready-for-agent\n",
+            1,
+        );
+        assert_eq!(
+            ticket_null_ts
+                .iter()
+                .find(|s| s.path == ".scratch/feat-a/issues/001.md")
+                .map(|sec| (
+                    sec.verb.as_str(),
+                    patch_after(sec, None),
+                    patch_after(sec, Some("# T1\n\nStatus: draft\n")),
+                )),
+            Some((
+                "Update File",
+                Some(String::from("# T1\n\nStatus: ready-for-agent\n")),
+                None,
+            ))
+        );
         assert_eq!(
             super::unquote_diff_path("\"\\a\\b\\f\\n\\r\\t\\v\\\\\\\"\\303\\274\""),
             "\x07\x08\x0c\n\r\t\x0b\\\"ü"

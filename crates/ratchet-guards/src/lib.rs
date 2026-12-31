@@ -2307,6 +2307,52 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
             "expected split MultiEdit ticket bypass to be denied, got `{split_out}`"
         );
 
+        let _ = fs::write(
+            repo.join(".scratch/feat-a/issues/001.md"),
+            "# T1\n\nStatus: draft\n",
+        );
+        let apply_ts_ticket = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"input\":\"--- a/.scratch/feat-a/issues/001.md 2026-01-01\\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\\n@@ -1,3 +1,3 @@\\n # T1\\n \\n-Status: draft\\n+Status: ready-for-agent\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let apply_ts_out = run_hook(
+            HookEvent::PreToolUse,
+            &apply_ts_ticket,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(
+            apply_ts_out.contains("[ratchet:agent-ready-label]"),
+            "expected trailing-timestamp apply_patch ticket edit to be denied, got `{apply_ts_out}`"
+        );
+
+        let apply_null_existing = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"input\":\"--- /dev/null 1970-01-01\\n+++ b/.scratch/feat-a/issues/001.md 2026-01-01\\n@@ -0,0 +1,3 @@\\n+# T1\\n+\\n+Status: ready-for-agent\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let apply_null_existing_out = run_hook(
+            HookEvent::PreToolUse,
+            &apply_null_existing,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(
+            apply_null_existing_out.contains("[ratchet:ticket-edit-unreadable]"),
+            "expected /dev/null trailing-timestamp apply_patch on existing ticket to be denied, got `{apply_null_existing_out}`"
+        );
+
+        let apply_null_new = format!(
+            "{{\"tool_name\":\"apply_patch\",\"tool_input\":{{\"input\":\"--- /dev/null 1970-01-01\\n+++ b/.scratch/feat-a/issues/002.md 2026-01-01\\n@@ -0,0 +1,3 @@\\n+# T2\\n+\\n+Status: ready-for-agent\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let apply_null_new_out = run_hook(
+            HookEvent::PreToolUse,
+            &apply_null_new,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(
+            apply_null_new_out.contains("[ratchet:agent-ready-label]"),
+            "expected /dev/null trailing-timestamp apply_patch creating ready ticket to be denied, got `{apply_null_new_out}`"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }
