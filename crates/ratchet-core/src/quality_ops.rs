@@ -11540,6 +11540,9 @@ def test_self_var():
                 .iter()
                 .any(|p| p.contains("crates/a/src/mod.rs:1:"))
         );
+        let mut empty_refs = BTreeSet::new();
+        extract_schema_refs_from_type("#/components/schemas/", &mut empty_refs);
+        assert_eq!(empty_refs.len(), 0);
         let _ = fs::remove_dir_all(&ws_dir);
     }
 

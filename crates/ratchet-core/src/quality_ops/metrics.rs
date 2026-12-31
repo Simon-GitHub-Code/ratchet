@@ -2960,6 +2960,11 @@ export function truncated(x: number): number
                 SourceLang::Python,
                 "from import x\nimport , os ;,\n",
             ),
+            (
+                "src/a.py",
+                SourceLang::Python,
+                "def f(x):\n    if x == 1:\n        return 1\n    elif x == 2: return 2\n",
+            ),
             ("src/a.go", SourceLang::Go, "import ("),
             ("src/a.go", SourceLang::Go, "package p\nimport\n"),
             ("src/a.go", SourceLang::Go, "func ("),
