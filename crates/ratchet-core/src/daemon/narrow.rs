@@ -570,10 +570,10 @@ fn collect_rust_packages(cwd: &Path, existing: &[String]) -> Option<Vec<String>>
             continue;
         }
         let pkg = cargo_package_name_for_file(cwd, rel)?;
-        if !pkgs.contains(&pkg) {
-            pkgs.push(pkg);
-        }
+        pkgs.push(pkg);
     }
+    pkgs.sort();
+    pkgs.dedup();
     (!pkgs.is_empty()).then_some(pkgs)
 }
 
@@ -781,9 +781,9 @@ fn try_plan_dirty_js_and_go(
                 }
                 found_cfg = Some(cand);
             }
-            let rel_cfg = found_cfg?
-                .strip_prefix(cwd)
-                .ok()?
+            let rel_cfg = found_cfg
+                .as_deref()
+                .map(|p| p.strip_prefix(cwd).unwrap_or(p))?
                 .to_string_lossy()
                 .replace('\\', "/");
             let bin = resolve_tool(cwd, "tsc")?;

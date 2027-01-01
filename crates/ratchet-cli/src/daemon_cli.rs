@@ -137,18 +137,16 @@ pub fn collect_dirty_changed_paths(root: &Path) -> Vec<String> {
     else {
         return Vec::new();
     };
-    let mut paths = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout)
+    let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| l.len() >= 4)
-    {
-        let rest = &line[3..];
-        let path = rest.split_once(" -> ").map_or(rest, |(_, new)| new).trim();
-        let norm = path.trim_matches('"').trim_start_matches("./");
-        if !norm.is_empty() {
-            paths.push(norm.to_owned());
-        }
-    }
+        .map(|line| {
+            let rest = &line[3..];
+            let path = rest.split_once(" -> ").map_or(rest, |(_, new)| new).trim();
+            path.trim_matches('"').trim_start_matches("./").to_owned()
+        })
+        .filter(|norm| !norm.is_empty())
+        .collect();
     paths.sort();
     paths.dedup();
     paths

@@ -643,25 +643,26 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         .collect();
     let mut ordered_results = BTreeMap::new();
     if !verdict_shadow && slots.iter().all(|s| s.cached.is_some()) {
-        for item in &slots {
-            if let Some(ref cached) = item.cached {
-                let (over_ceiling, warn) =
-                    compute_ceiling_warning(&cfg, &item.gate, cached.duration_ms);
-                let res = DaemonGateResult {
-                    name: item.gate.name.clone(),
-                    tier: item.gate.tier.clone(),
-                    command: item.gate.command.clone(),
-                    passed: cached.passed,
-                    exit_code: cached.exit_code,
-                    duration_ms: 0,
-                    over_ceiling,
-                    cache_hit: true,
-                    narrowed: false,
-                    stdout: cached.stdout.clone(),
-                    stderr: cached.stderr.clone(),
-                };
-                ordered_results.insert(item.idx, (res, warn, None));
-            }
+        for (item, cached) in slots
+            .iter()
+            .filter_map(|s| s.cached.as_ref().map(|c| (s, c)))
+        {
+            let (over_ceiling, warn) =
+                compute_ceiling_warning(&cfg, &item.gate, cached.duration_ms);
+            let res = DaemonGateResult {
+                name: item.gate.name.clone(),
+                tier: item.gate.tier.clone(),
+                command: item.gate.command.clone(),
+                passed: cached.passed,
+                exit_code: cached.exit_code,
+                duration_ms: 0,
+                over_ceiling,
+                cache_hit: true,
+                narrowed: false,
+                stdout: cached.stdout.clone(),
+                stderr: cached.stderr.clone(),
+            };
+            ordered_results.insert(item.idx, (res, warn, None));
         }
     } else {
         let workers = daemon_worker_count();

@@ -234,11 +234,9 @@ fn run_watch_process(
     }
     let _ = child.kill();
     let _ = child.wait();
-    if !running.load(Ordering::SeqCst) {
-        drop(reader_handle);
-    } else if let Some(h) = reader_handle {
-        let _ = h.join();
-    }
+    let _ = reader_handle
+        .filter(|_| running.load(Ordering::SeqCst))
+        .map(JoinHandle::join);
 }
 
 fn spawn_os_watch_thread(
@@ -333,16 +331,16 @@ pub(super) fn spawn_watch_coordinator_with(
         }
     }));
     if watch_enabled {
-        if let Some(os_handle) = spawn_os_watch_thread(
+        let maybe_handle = spawn_os_watch_thread(
             backend,
             repo_root.clone(),
             Arc::clone(&debounce),
             Arc::clone(&running),
-        ) {
-            handles.push(os_handle);
-        } else if poll_ms > 0 {
-            handles.push(spawn_poll_thread(repo_root, poll_ms, debounce, running));
-        }
+        )
+        .or_else(|| {
+            (poll_ms > 0).then(|| spawn_poll_thread(repo_root, poll_ms, debounce, running))
+        });
+        handles.extend(maybe_handle);
     }
     handles
 }

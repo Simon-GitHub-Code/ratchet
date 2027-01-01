@@ -1768,9 +1768,7 @@ mod tests {
             });
         assert!(handle.is_ok());
         handle_post_tool_with(&edit_payload, &repo, 1, &|_, _, _| None);
-        if let Ok(h) = handle {
-            h.stop();
-        }
+        let _ = handle.map(ratchet_core::daemon::DaemonHandle::stop);
         let _ = fs::remove_dir_all(&base);
     }
 }
