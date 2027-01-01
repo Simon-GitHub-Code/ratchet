@@ -306,6 +306,8 @@ mod tests {
         let _ = fs::create_dir_all(&repo);
         run_git(&origin, &["init", "--bare", "-q", "-b", "main"]);
         run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
         run_git(
             &repo,
             &["remote", "add", "origin", &origin.to_string_lossy()],
@@ -386,6 +388,8 @@ mod tests {
 
         let no_remote = temp_dir("local-only");
         run_git(&no_remote, &["init", "-q", "-b", "main"]);
+        run_git(&no_remote, &["config", "user.name", "Test"]);
+        run_git(&no_remote, &["config", "user.email", "test@example.com"]);
         let _ = fs::write(no_remote.join("x.txt"), "1\n");
         run_git(&no_remote, &["add", "x.txt"]);
         run_git(&no_remote, &["commit", "-q", "-m", "init"]);
