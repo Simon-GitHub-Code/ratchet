@@ -462,6 +462,7 @@ fn parse_binding_gates(
             paths,
             tool: tool.to_owned(),
             resource_lock: None,
+            depends_on: Vec::new(),
         });
     }
     gates

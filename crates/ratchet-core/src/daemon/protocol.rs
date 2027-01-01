@@ -21,7 +21,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use super::scheduler::{ScheduledSlot, run_phased_dag, schedule_slot};
+use super::scheduler::{
+    ScheduledSlot, resolve_gate_dependencies, run_phased_dag, run_phased_dag_with_deps,
+    schedule_slot,
+};
 use super::watch::{DebounceState, spawn_watch_coordinator};
 use super::{
     CacheDiskLock, CachedGateEntry, CachedGateSummary, DaemonCacheDisk, DaemonCheckReport,
@@ -463,6 +466,7 @@ fn run_single_daemon_slot(
             over_ceiling,
             cache_hit: true,
             narrowed: false,
+            blocked_by: None,
             stdout: cached.stdout.clone(),
             stderr: cached.stderr.clone(),
         };
@@ -499,6 +503,7 @@ fn run_single_daemon_slot(
         over_ceiling,
         cache_hit: false,
         narrowed,
+        blocked_by: None,
         stdout: out.stdout,
         stderr: out.stderr,
     };
@@ -536,10 +541,73 @@ fn run_shadow_daemon_hit(
         over_ceiling,
         cache_hit: !outcome.contradiction,
         narrowed,
+        blocked_by: None,
         stdout: out.stdout,
         stderr: out.stderr,
     };
     (res, warn, outcome.report)
+}
+
+fn blocked_daemon_outcome(slot: &PlannedDaemonSlot, upstream: String) -> DaemonSlotOutcome {
+    let res = DaemonGateResult {
+        name: slot.gate.name.clone(),
+        tier: slot.gate.tier.clone(),
+        command: slot.gate.command.clone(),
+        passed: false,
+        exit_code: 0,
+        duration_ms: 0,
+        over_ceiling: false,
+        cache_hit: false,
+        narrowed: false,
+        blocked_by: Some(upstream),
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    (res, None, None)
+}
+
+fn collect_blocked_daemon_results(
+    slots: &[PlannedDaemonSlot],
+    outcomes: Vec<(usize, Option<bool>, Option<String>)>,
+    ordered_results: &mut BTreeMap<usize, DaemonSlotOutcome>,
+) {
+    ordered_results.extend(outcomes.into_iter().filter_map(|(idx, _, reason)| {
+        reason.map(|upstream| (idx, blocked_daemon_outcome(&slots[idx], upstream)))
+    }));
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn apply_daemon_tier_ceilings_and_shadow(
+    cfg: &RatchetConfig,
+    tier_totals: &BTreeMap<String, u64>,
+    results: &[DaemonGateResult],
+    ceiling_warnings: &mut Vec<String>,
+    all_passed: bool,
+) -> bool {
+    for (tier, ceiling) in [
+        ("0", cfg.ceilings.tier0_seconds),
+        ("1", cfg.ceilings.tier1_seconds),
+        ("2", cfg.ceilings.tier2_seconds),
+    ] {
+        if let (Some(ms), Some(secs)) = (tier_totals.get(tier), ceiling)
+            && (*ms as f64) > secs * 1000.0
+        {
+            ceiling_warnings.push(format!("tier {tier} took {ms}ms exceeding ceiling {secs}s"));
+        }
+    }
+    let shadow_mode = cfg.opt_ins.get(crate::shadow::SHADOW_MODE_OPT_IN) == Some(&true);
+    if shadow_mode && !all_passed {
+        let failed_count = results
+            .iter()
+            .filter(|r| !r.passed && r.blocked_by.is_none())
+            .count();
+        ceiling_warnings.push(format!(
+            "shadow_mode: {failed_count} failing gate(s) downgraded to warnings"
+        ));
+        true
+    } else {
+        all_passed
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -659,6 +727,7 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
                 over_ceiling,
                 cache_hit: true,
                 narrowed: false,
+                blocked_by: None,
                 stdout: cached.stdout.clone(),
                 stderr: cached.stderr.clone(),
             };
@@ -666,30 +735,35 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         }
     } else {
         let workers = daemon_worker_count();
+        let gate_refs: Vec<&GateConfig> = slots.iter().map(|s| &s.gate).collect();
+        let deps = resolve_gate_dependencies(&gate_refs);
+        let gate_names: Vec<String> = slots.iter().map(|s| s.gate.name.clone()).collect();
         let stream_lock = Mutex::new(&mut *stream);
         let out_map: Mutex<BTreeMap<usize, DaemonSlotOutcome>> = Mutex::new(BTreeMap::new());
-        let _ = run_phased_dag(&schedule, workers, fail_fast, &|idx| {
-            let item = &slots[idx];
-            let (res, warn, contradiction) = run_single_daemon_slot(
-                item,
-                &repo_root,
-                &cfg,
-                &changed,
-                verdict_shadow,
-                stream_events,
-                &stream_lock,
-                state_arc,
-            );
-            let passed = res.passed && contradiction.is_none();
-            let mut guard = out_map
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(idx, (res, warn, contradiction));
-            passed
-        });
+        let outcomes =
+            run_phased_dag_with_deps(&schedule, &deps, &gate_names, workers, fail_fast, &|idx| {
+                let item = &slots[idx];
+                let (res, warn, contradiction) = run_single_daemon_slot(
+                    item,
+                    &repo_root,
+                    &cfg,
+                    &changed,
+                    verdict_shadow,
+                    stream_events,
+                    &stream_lock,
+                    state_arc,
+                );
+                let passed = res.passed && contradiction.is_none();
+                let mut guard = out_map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.insert(idx, (res, warn, contradiction));
+                passed
+            });
         ordered_results = out_map
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        collect_blocked_daemon_results(&slots, outcomes, &mut ordered_results);
         let _ = stream_lock;
     }
     let mut contradictions = Vec::new();
@@ -706,7 +780,7 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         }
         if gate_res.cache_hit {
             hits = hits.saturating_add(1);
-        } else {
+        } else if gate_res.blocked_by.is_none() {
             misses_count = misses_count.saturating_add(1);
         }
         if let Some(w) = warn {
@@ -737,35 +811,20 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
             .to_json();
             write_json_line(stream, &done_line);
         }
-        let stop_early = !gate_res.passed && fail_fast;
+        let stop_early = !gate_res.passed && fail_fast && gate_res.blocked_by.is_none();
         results.push(gate_res);
         if stop_early {
             break;
         }
     }
 
-    for (tier, ceiling) in [
-        ("0", cfg.ceilings.tier0_seconds),
-        ("1", cfg.ceilings.tier1_seconds),
-        ("2", cfg.ceilings.tier2_seconds),
-    ] {
-        if let (Some(ms), Some(secs)) = (tier_totals.get(tier), ceiling)
-            && (*ms as f64) > secs * 1000.0
-        {
-            ceiling_warnings.push(format!("tier {tier} took {ms}ms exceeding ceiling {secs}s"));
-        }
-    }
-
-    let shadow_mode = cfg.opt_ins.get(crate::shadow::SHADOW_MODE_OPT_IN) == Some(&true);
-    let report_passed = if shadow_mode && !all_passed {
-        let failed_count = results.iter().filter(|r| !r.passed).count();
-        ceiling_warnings.push(format!(
-            "shadow_mode: {failed_count} failing gate(s) downgraded to warnings"
-        ));
-        true
-    } else {
-        all_passed
-    };
+    let report_passed = apply_daemon_tier_ceilings_and_shadow(
+        &cfg,
+        &tier_totals,
+        &results,
+        &mut ceiling_warnings,
+        all_passed,
+    );
 
     let report = DaemonCheckReport {
         passed: report_passed && contradictions.is_empty(),
@@ -778,6 +837,9 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
     };
     write_json_line(stream, &report.to_json());
     for gate_res in &report.results {
+        if gate_res.blocked_by.is_some() {
+            continue;
+        }
         emit_gate_run_telemetry(
             &repo_root,
             &cfg.project.name,

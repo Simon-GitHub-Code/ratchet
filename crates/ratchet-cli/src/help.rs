@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 pub type Entry = (&'static str, &'static str, &'static str);
 
-const CHECK_FLAGS: &str = "[--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--changed <csv>] [--runner <bin>] [--report <p>] [--jobs <n>] [--first <g...>] [--serial <g...>] [--alone <g...>] [--wide <g...>] [--budget <s|loop>] [--partial] [--root <d>] [--fail-fast] [--verdict-shadow] [--daemon|--no-daemon] [--socket <p>] [--json] [-- <recipes...>]";
+const CHECK_FLAGS: &str = "[--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--changed <csv>] [--runner <bin>] [--report <p>] [--jobs <n>] [--first <g...>] [--serial <g...>] [--alone <g...>] [--wide <g...>] [--budget <s|loop>] [--partial] [--root <d>] [--fail-fast] [--verdict-shadow] [--verbose] [--daemon|--no-daemon] [--socket <p>] [--json] [-- <recipes...>]";
 
 pub const ENTRIES: &[Entry] = &[
     (
@@ -231,6 +231,11 @@ pub const ENTRIES: &[Entry] = &[
         "restack",
         "[--onto <ref>] [--remote <name>] [--push] [--dry-run] [--json]",
         "Safely rebase a non-default stack branch with lease verification",
+    ),
+    (
+        "explain",
+        "[<topic> | --list] [--json]",
+        "Explain a built-in gate, guard rule, concept, or local dispute",
     ),
     (
         "safeguard",
@@ -704,7 +709,11 @@ pub const ENTRIES: &[Entry] = &[
         "Render the live gate, ceiling, cache, owed, and guard TUI",
     ),
     ("version", "[--json]", "Print the CLI version and target"),
-    ("self-check", "", "Verify the built-in guard protocol"),
+    (
+        "self-check",
+        "[--root <d>]",
+        "Verify the built-in guard protocol and docs budget",
+    ),
 ];
 
 fn find(path: &str) -> Option<&'static Entry> {

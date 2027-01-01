@@ -1685,6 +1685,91 @@ fn run_restack_command(
     }
 }
 
+fn run_explain_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut topic: Option<&str> = None;
+    let mut list_mode = false;
+    let mut json_mode = false;
+    for &arg in args {
+        match arg {
+            "--list" => list_mode = true,
+            "--json" => json_mode = true,
+            other if other.starts_with('-') => {
+                let _ = writeln!(stderr, "ratchet explain: unknown option '{other}'");
+                return ExitCode::Usage;
+            }
+            pos => {
+                if topic.is_some() {
+                    let _ = writeln!(stderr, "ratchet explain: unexpected argument '{pos}'");
+                    return ExitCode::Usage;
+                }
+                topic = Some(pos);
+            }
+        }
+    }
+    if list_mode {
+        let mut items = ratchet_core::explain::list_core_topics();
+        for rule in ratchet_guards::rules::RULE_NAMES {
+            items.push((String::from(rule), String::from("rule")));
+        }
+        let written = if json_mode {
+            let arr = items
+                .iter()
+                .map(|(id, kind)| {
+                    JsonValue::Object(vec![
+                        (String::from("id"), JsonValue::Str(id.clone())),
+                        (String::from("kind"), JsonValue::Str(kind.clone())),
+                    ])
+                })
+                .collect();
+            writeln!(stdout, "{}", JsonValue::Array(arr).to_json())
+        } else {
+            let mut out = String::new();
+            for (id, kind) in &items {
+                out.push_str(kind);
+                out.push('\t');
+                out.push_str(id);
+                out.push('\n');
+            }
+            write!(stdout, "{out}")
+        };
+        return written.map_or(ExitCode::Error, |()| ExitCode::Ok);
+    }
+    let Some(key) = topic else {
+        let _ = writeln!(
+            stderr,
+            "ratchet explain: missing topic (pass <gate|rule|concept|dispute> or --list)"
+        );
+        return ExitCode::Usage;
+    };
+    let entry = ratchet_core::explain::explain_topic(key, cwd).or_else(|| {
+        ratchet_guards::rules::explain_rule(key).map(|r| ratchet_core::explain::ExplainEntry {
+            kind: String::from("rule"),
+            id: String::from(r.rule),
+            summary: format!("{} ({})", r.decision.as_str(), r.because),
+            guidance: String::from(r.way_out),
+            example: format!("ratchet explain {}", r.rule),
+        })
+    });
+    let Some(found) = entry else {
+        let _ = writeln!(
+            stderr,
+            "ratchet explain: unknown topic '{key}' (try `ratchet explain --list`)"
+        );
+        return ExitCode::Usage;
+    };
+    let written = if json_mode {
+        writeln!(stdout, "{}", found.to_json())
+    } else {
+        write!(stdout, "{}", found.format_text())
+    };
+    written.map_or(ExitCode::Error, |()| ExitCode::Ok)
+}
+
 pub(crate) fn dispatch_command(
     refs: &[&str],
     cwd: &Path,
@@ -1699,6 +1784,7 @@ pub(crate) fn dispatch_command(
         }
         ["enforce", rest @ ..] => run_enforce_command(rest, cwd, executor, stdout, stderr),
         ["restack", rest @ ..] => run_restack_command(rest, cwd, stdout, stderr),
+        ["explain", rest @ ..] => run_explain_command(rest, cwd, stdout, stderr),
         ["safeguard", rest @ ..] => run_safeguard_command(rest, cwd, stdout, stderr),
         ["migrate", rest @ ..] => run_migrate_command(rest, cwd, stdout, stderr),
         ["pack", rest @ ..] => run_pack_command(rest, cwd, stdout, stderr),

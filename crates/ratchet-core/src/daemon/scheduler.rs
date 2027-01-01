@@ -50,6 +50,71 @@ pub fn infer_resource_lock(gate: &GateConfig) -> Option<String> {
     None
 }
 
+fn extract_ratchet_markers(command: &str) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    for (idx, &raw) in tokens.iter().enumerate() {
+        let tok = raw.trim_matches(|c: char| matches!(c, '\'' | '"' | ';' | ',' | ')' | '('));
+        let Some(pos) = tok.find(".ratchet/") else {
+            continue;
+        };
+        let rest = &tok[pos..];
+        let end = rest
+            .find(['\'', '"', ';', ',', ')', '>', '<', '&', '|'])
+            .unwrap_or(rest.len());
+        let marker = &rest[..end];
+        if marker.len() <= ".ratchet/".len() {
+            continue;
+        }
+        let prev = idx.checked_sub(1).and_then(|p| tokens.get(p)).copied();
+        let is_write = prev.is_some_and(|p| {
+            matches!(
+                p,
+                ">" | ">>" | "touch" | "tee" | "--out" | "--report" | "-o"
+            ) || p.ends_with('>')
+        }) || raw.starts_with('>');
+        found.push((marker.to_owned(), is_write));
+    }
+    found
+}
+
+#[must_use]
+pub fn resolve_gate_dependencies(gates: &[&GateConfig]) -> Vec<Vec<usize>> {
+    let mut producers: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut parsed_markers: Vec<Vec<(String, bool)>> = Vec::with_capacity(gates.len());
+    for (idx, gate) in gates.iter().enumerate() {
+        let markers = extract_ratchet_markers(&gate.command);
+        for (marker, is_write) in &markers {
+            if *is_write {
+                producers.entry(marker.clone()).or_insert(idx);
+            }
+        }
+        parsed_markers.push(markers);
+    }
+    let mut deps: Vec<Vec<usize>> = Vec::with_capacity(gates.len());
+    for (idx, gate) in gates.iter().enumerate() {
+        let mut set: BTreeSet<usize> = BTreeSet::new();
+        for dep_name in &gate.depends_on {
+            if let Some(dep_idx) = gates.iter().position(|g| &g.name == dep_name)
+                && dep_idx != idx
+            {
+                set.insert(dep_idx);
+            }
+        }
+        for (marker, is_write) in &parsed_markers[idx] {
+            if !*is_write
+                && let Some(&prod_idx) = producers.get(marker)
+                && prod_idx != idx
+            {
+                set.insert(prod_idx);
+            }
+        }
+        deps.push(set.into_iter().collect());
+    }
+    deps
+}
+
 #[must_use]
 pub fn schedule_slot(
     idx: usize,
@@ -176,6 +241,207 @@ pub fn run_phased_dag(
     out
 }
 
+fn resolve_slot_deps(
+    slot: &ScheduledSlot,
+    deps: &[Vec<usize>],
+    names: &[String],
+    status: &std::collections::BTreeMap<usize, (Option<bool>, Option<String>)>,
+) -> (Option<String>, bool) {
+    let slot_deps = deps.get(slot.idx).map_or(&[][..], Vec::as_slice);
+    let mut waiting = false;
+    for &dep_idx in slot_deps {
+        match status.get(&dep_idx) {
+            Some((Some(true), _)) => {}
+            Some((_, reason)) => {
+                let dep_name = reason
+                    .clone()
+                    .unwrap_or_else(|| names.get(dep_idx).cloned().unwrap_or_default());
+                return (Some(dep_name), false);
+            }
+            None => waiting = true,
+        }
+    }
+    (None, waiting)
+}
+
+fn propagate_blocked(
+    pending: &[&ScheduledSlot],
+    deps: &[Vec<usize>],
+    names: &[String],
+    status: &mut std::collections::BTreeMap<usize, (Option<bool>, Option<String>)>,
+    out: &mut Vec<(usize, Option<bool>, Option<String>)>,
+) {
+    let mut rest: Vec<&ScheduledSlot> = pending.to_vec();
+    loop {
+        let mut next: Vec<&ScheduledSlot> = Vec::new();
+        let mut progressed = false;
+        for slot in rest {
+            let (upstream, _) = resolve_slot_deps(slot, deps, names, status);
+            if let Some(root) = upstream {
+                status.insert(slot.idx, (None, Some(root.clone())));
+                out.push((slot.idx, None, Some(root)));
+                progressed = true;
+            } else {
+                next.push(slot);
+            }
+        }
+        if !progressed {
+            break;
+        }
+        rest = next;
+    }
+}
+
+fn step_dep_wave<'a>(
+    remaining: Vec<&'a ScheduledSlot>,
+    deps: &[Vec<usize>],
+    names: &[String],
+    status: &mut std::collections::BTreeMap<usize, (Option<bool>, Option<String>)>,
+    out: &mut Vec<(usize, Option<bool>, Option<String>)>,
+) -> (u8, Vec<&'a ScheduledSlot>, Vec<&'a ScheduledSlot>) {
+    let current_phase = remaining[0].phase;
+    let mut ready: Vec<&ScheduledSlot> = Vec::new();
+    let mut blocked_now: Vec<(usize, String)> = Vec::new();
+    let mut deferred: Vec<&ScheduledSlot> = Vec::new();
+    for slot in remaining {
+        if slot.phase != current_phase {
+            deferred.push(slot);
+            continue;
+        }
+        let (failed_upstream, waiting) = resolve_slot_deps(slot, deps, names, status);
+        if let Some(upstream) = failed_upstream {
+            blocked_now.push((slot.idx, upstream));
+        } else if waiting {
+            deferred.push(slot);
+        } else {
+            ready.push(slot);
+        }
+    }
+    let had_blocked = !blocked_now.is_empty();
+    for (idx, upstream) in blocked_now {
+        status.insert(idx, (None, Some(upstream.clone())));
+        out.push((idx, None, Some(upstream)));
+    }
+    if ready.is_empty() && !had_blocked {
+        let mut stuck = Vec::new();
+        let mut later = Vec::new();
+        for slot in deferred {
+            if slot.phase == current_phase {
+                stuck.push(slot);
+            } else {
+                later.push(slot);
+            }
+        }
+        for slot in stuck {
+            let dep_idx = deps
+                .get(slot.idx)
+                .and_then(|d| d.first())
+                .copied()
+                .unwrap_or(slot.idx);
+            let upstream = names.get(dep_idx).cloned().unwrap_or_default();
+            status.insert(slot.idx, (None, Some(upstream.clone())));
+            out.push((slot.idx, None, Some(upstream)));
+        }
+        deferred = later;
+    }
+    (current_phase, ready, deferred)
+}
+
+#[must_use]
+pub fn run_phased_dag_with_deps(
+    items: &[ScheduledSlot],
+    deps: &[Vec<usize>],
+    names: &[String],
+    workers: usize,
+    fail_fast: bool,
+    run: &(dyn Fn(usize) -> bool + Sync),
+) -> Vec<(usize, Option<bool>, Option<String>)> {
+    let mut status: std::collections::BTreeMap<usize, (Option<bool>, Option<String>)> =
+        std::collections::BTreeMap::new();
+    let mut remaining: Vec<&ScheduledSlot> = items.iter().collect();
+    remaining.sort_by_key(|s| (s.phase, s.idx));
+    let mut out: Vec<(usize, Option<bool>, Option<String>)> = Vec::with_capacity(items.len());
+    let mut tripped_phase: Option<u8> = None;
+    while !remaining.is_empty() {
+        let peek_phase = remaining[0].phase;
+        if tripped_phase.is_some_and(|p| peek_phase > p) {
+            propagate_blocked(&remaining, deps, names, &mut status, &mut out);
+            break;
+        }
+        let (current_phase, ready, deferred) =
+            step_dep_wave(remaining, deps, names, &mut status, &mut out);
+        if ready.is_empty() {
+            remaining = deferred;
+            continue;
+        }
+        let (any_failed, results) = run_single_phase(&ready, workers, fail_fast, run);
+        for (idx, passed) in results {
+            status.insert(idx, (Some(passed), None));
+            out.push((idx, Some(passed), None));
+        }
+        if any_failed && fail_fast {
+            propagate_blocked(&deferred, deps, names, &mut status, &mut out);
+            break;
+        }
+        if any_failed && current_phase <= 1 {
+            tripped_phase = Some(current_phase);
+        }
+        remaining = deferred;
+    }
+    out
+}
+
+pub fn run_phased_dag_serial_with_deps(
+    items: &[ScheduledSlot],
+    deps: &[Vec<usize>],
+    names: &[String],
+    fail_fast: bool,
+    run: &mut dyn FnMut(usize) -> bool,
+) -> Vec<(usize, Option<bool>, Option<String>)> {
+    let mut status: std::collections::BTreeMap<usize, (Option<bool>, Option<String>)> =
+        std::collections::BTreeMap::new();
+    let mut remaining: Vec<&ScheduledSlot> = items.iter().collect();
+    remaining.sort_by_key(|s| s.phase);
+    let mut out: Vec<(usize, Option<bool>, Option<String>)> = Vec::with_capacity(items.len());
+    let mut tripped_phase: Option<u8> = None;
+    while !remaining.is_empty() {
+        let peek_phase = remaining[0].phase;
+        if tripped_phase.is_some_and(|p| peek_phase > p) {
+            propagate_blocked(&remaining, deps, names, &mut status, &mut out);
+            break;
+        }
+        let (current_phase, ready, deferred) =
+            step_dep_wave(remaining, deps, names, &mut status, &mut out);
+        if ready.is_empty() {
+            remaining = deferred;
+            continue;
+        }
+        let mut any_failed = false;
+        let mut stopped = false;
+        for slot in ready {
+            let passed = run(slot.idx);
+            status.insert(slot.idx, (Some(passed), None));
+            out.push((slot.idx, Some(passed), None));
+            if !passed {
+                any_failed = true;
+                if fail_fast {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if stopped {
+            propagate_blocked(&deferred, deps, names, &mut status, &mut out);
+            break;
+        }
+        if any_failed && current_phase <= 1 {
+            tripped_phase = Some(current_phase);
+        }
+        remaining = deferred;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -195,6 +461,7 @@ mod tests {
             paths: Vec::new(),
             tool: String::new(),
             resource_lock: lock.map(str::to_owned),
+            depends_on: Vec::new(),
         }
     }
 
@@ -330,5 +597,207 @@ mod tests {
         ];
         let ff_res = run_phased_dag(&ff_items, 2, true, &|idx| idx != 0);
         assert_eq!(ff_res, vec![(0, false)]);
+    }
+
+    #[test]
+    fn resolves_markers_and_collapses_blocked_dependents() {
+        let mut g_clippy = mk_gate("clippy", "0", "cargo clippy > .ratchet/tier0-rust.ok", None);
+        g_clippy.depends_on = Vec::new();
+        let g_lint = mk_gate("lint", "0", "cat .ratchet/tier0-rust.ok", None);
+        let g_types = mk_gate("types", "0", "cat .ratchet/tier0-rust.ok", None);
+        let mut g_dead = mk_gate("deadcode", "0", "echo dead", None);
+        g_dead.depends_on = vec![String::from("lint")];
+        let g_tier1 = mk_gate("unit", "1", "echo unit", None);
+        let mut g_empty = mk_gate("empty", "0", "echo .ratchet/", None);
+        g_empty.depends_on = vec![String::from("empty")];
+        let gates = [&g_clippy, &g_lint, &g_types, &g_dead, &g_tier1, &g_empty];
+        let deps = resolve_gate_dependencies(&gates);
+        assert_eq!(deps[0], Vec::<usize>::new());
+        assert_eq!(deps[1], vec![0]);
+        assert_eq!(deps[2], vec![0]);
+        assert_eq!(deps[3], vec![1]);
+        assert_eq!(deps[5], Vec::<usize>::new());
+
+        let items = vec![
+            ScheduledSlot {
+                idx: 0,
+                phase: 1,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 1,
+                phase: 1,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 2,
+                phase: 1,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 3,
+                phase: 1,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 4,
+                phase: 2,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 5,
+                phase: 1,
+                lock: None,
+            },
+        ];
+        let names: Vec<String> = gates.iter().map(|g| g.name.clone()).collect();
+        let par = run_phased_dag_with_deps(&items, &deps, &names, 2, false, &|idx| idx != 0);
+        assert!(
+            par.iter()
+                .any(|(i, p, b)| *i == 0 && *p == Some(false) && b.is_none())
+        );
+        assert!(
+            par.iter()
+                .any(|(i, p, b)| *i == 1 && p.is_none() && b.as_deref() == Some("clippy"))
+        );
+        assert!(
+            par.iter()
+                .any(|(i, p, b)| *i == 2 && p.is_none() && b.as_deref() == Some("clippy"))
+        );
+        assert!(
+            par.iter()
+                .any(|(i, p, b)| *i == 3 && p.is_none() && b.as_deref() == Some("clippy"))
+        );
+
+        let ff_par =
+            run_phased_dag_with_deps(&items[..4], &deps[..4], &names[..4], 1, true, &|_| false);
+        assert!(
+            ff_par
+                .iter()
+                .any(|(i, _, b)| *i == 1 && b.as_deref() == Some("clippy"))
+        );
+
+        let ser = run_phased_dag_serial_with_deps(
+            &items[..5],
+            &deps[..5],
+            &names[..5],
+            false,
+            &mut |idx| idx != 0,
+        );
+        assert!(
+            ser.iter()
+                .any(|(i, p, b)| *i == 3 && p.is_none() && b.as_deref() == Some("clippy"))
+        );
+        let ser_ff = run_phased_dag_serial_with_deps(
+            &items[..4],
+            &deps[..4],
+            &names[..4],
+            true,
+            &mut |_| false,
+        );
+        assert!(
+            ser_ff
+                .iter()
+                .any(|(i, _, b)| *i == 1 && b.as_deref() == Some("clippy"))
+        );
+
+        let cyc_items = vec![
+            ScheduledSlot {
+                idx: 0,
+                phase: 1,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 1,
+                phase: 1,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 2,
+                phase: 2,
+                lock: None,
+            },
+        ];
+        let cyc_deps = vec![vec![1], vec![0], vec![]];
+        let cyc_names = vec![String::from("a"), String::from("b"), String::from("c")];
+        let cyc_res =
+            run_phased_dag_with_deps(&cyc_items, &cyc_deps, &cyc_names, 1, false, &|_| true);
+        assert!(
+            cyc_res
+                .iter()
+                .any(|(i, _, b)| *i == 0 && b.as_deref() == Some("b"))
+        );
+        assert!(cyc_res.iter().any(|(i, _, b)| *i == 2 && b.is_none()));
+
+        let cross_deps = vec![vec![], vec![0], vec![]];
+        let cross_items = vec![
+            ScheduledSlot {
+                idx: 0,
+                phase: 1,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 1,
+                phase: 2,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 2,
+                phase: 2,
+                lock: None,
+            },
+        ];
+        let cross_names = vec![String::from("p0"), String::from("p1"), String::from("p2")];
+        let cross_res =
+            run_phased_dag_with_deps(&cross_items, &cross_deps, &cross_names, 1, false, &|_| {
+                false
+            });
+        assert!(
+            cross_res
+                .iter()
+                .any(|(i, _, b)| *i == 1 && b.as_deref() == Some("p0"))
+        );
+        let cross_ser = run_phased_dag_serial_with_deps(
+            &cross_items,
+            &cross_deps,
+            &cross_names,
+            false,
+            &mut |_| false,
+        );
+        assert!(
+            cross_ser
+                .iter()
+                .any(|(i, _, b)| *i == 1 && b.as_deref() == Some("p0"))
+        );
+        let tier2_items = vec![
+            ScheduledSlot {
+                idx: 0,
+                phase: 2,
+                lock: None,
+            },
+            ScheduledSlot {
+                idx: 1,
+                phase: 2,
+                lock: None,
+            },
+        ];
+        let tier2_deps = vec![vec![], vec![]];
+        let tier2_names = vec![String::from("t2a"), String::from("t2b")];
+        let tier2_ser = run_phased_dag_serial_with_deps(
+            &tier2_items,
+            &tier2_deps,
+            &tier2_names,
+            false,
+            &mut |i| i != 0,
+        );
+        assert_eq!(tier2_ser.len(), 2);
+        let pass_deps = vec![vec![], vec![0]];
+        let pass_res =
+            run_phased_dag_with_deps(&tier2_items, &pass_deps, &tier2_names, 1, false, &|_| true);
+        assert_eq!(
+            pass_res.iter().filter(|(_, p, _)| *p == Some(true)).count(),
+            2
+        );
+        let _ = extract_ratchet_markers("echo ok | tee .ratchet/out.ok");
     }
 }

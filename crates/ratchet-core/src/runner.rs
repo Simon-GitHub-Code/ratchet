@@ -98,6 +98,7 @@ pub struct GateRunResult {
     pub exit_code: i32,
     pub duration_ms: u64,
     pub over_ceiling: bool,
+    pub blocked_by: Option<String>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -117,7 +118,7 @@ impl CheckReport {
             .results
             .iter()
             .map(|r| {
-                JsonValue::Object(vec![
+                let mut fields = vec![
                     (String::from("name"), JsonValue::Str(r.name.clone())),
                     (String::from("tier"), JsonValue::Str(r.tier.clone())),
                     (String::from("command"), JsonValue::Str(r.command.clone())),
@@ -131,7 +132,11 @@ impl CheckReport {
                         String::from("over_ceiling"),
                         JsonValue::Bool(r.over_ceiling),
                     ),
-                ])
+                ];
+                if let Some(ref upstream) = r.blocked_by {
+                    fields.push((String::from("blocked_by"), JsonValue::Str(upstream.clone())));
+                }
+                JsonValue::Object(fields)
             })
             .collect();
         let warnings = self
@@ -151,16 +156,38 @@ impl CheckReport {
 
     #[must_use]
     pub fn format_text(&self) -> String {
+        self.format_text_with_verbose(false)
+    }
+
+    #[must_use]
+    pub fn format_text_with_verbose(&self, verbose: bool) -> String {
         let mut out = String::new();
         for res in &self.results {
+            if let Some(ref upstream) = res.blocked_by {
+                let _ = writeln!(
+                    out,
+                    "[BLOCKED] tier {} {} (blocked_by: {upstream})",
+                    res.tier, res.name
+                );
+                continue;
+            }
             let status = if res.passed { "PASS" } else { "FAIL" };
             let _ = writeln!(
                 out,
                 "[{status}] tier {} {} ({}ms)",
                 res.tier, res.name, res.duration_ms
             );
-            if !res.passed && !res.stderr.trim().is_empty() {
-                let _ = writeln!(out, "  {}", res.stderr.trim());
+            if !res.passed {
+                let card = crate::failure_card::extract_failure_card(
+                    &res.name,
+                    &res.command,
+                    &res.stdout,
+                    &res.stderr,
+                );
+                out.push_str(&card.format_5_lines());
+                if verbose && !res.stderr.trim().is_empty() {
+                    let _ = writeln!(out, "  stderr: {}", res.stderr.trim());
+                }
             }
         }
         for warn in &self.ceiling_warnings {
@@ -221,57 +248,66 @@ pub fn run_gates(
             )
         })
         .collect();
+    let deps = crate::daemon::resolve_gate_dependencies(&selected);
+    let gate_names: Vec<String> = selected.iter().map(|g| g.name.clone()).collect();
     let mut outputs: BTreeMap<usize, CommandOutput> = BTreeMap::new();
+    let mut blocked: BTreeMap<usize, String> = BTreeMap::new();
     if executor.supports_parallel() && selected.len() > 1 {
         let workers = std::thread::available_parallelism()
             .map_or(2, |n| n.get().min(4))
             .max(1);
         let out_lock = std::sync::Mutex::new(BTreeMap::new());
-        let _ = crate::daemon::run_phased_dag(&schedule, workers, filter.fail_fast, &|idx| {
-            let out = SystemExecutor.run_shell(&selected[idx].command, root);
-            let passed = out.exit_code == 0;
-            let mut guard = out_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(idx, out);
-            passed
-        });
+        let outcomes = crate::daemon::run_phased_dag_with_deps(
+            &schedule,
+            &deps,
+            &gate_names,
+            workers,
+            filter.fail_fast,
+            &|idx| {
+                let out = SystemExecutor.run_shell(&selected[idx].command, root);
+                let passed = out.exit_code == 0;
+                let mut guard = out_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.insert(idx, out);
+                passed
+            },
+        );
         outputs = out_lock
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (idx, _passed, reason) in outcomes {
+            blocked.extend(reason.map(|u| (idx, u)));
+        }
     } else {
-        let mut order: Vec<(u8, usize, usize)> = schedule
-            .iter()
+        let mut ordered_slots: Vec<(usize, crate::daemon::ScheduledSlot)> = schedule
+            .into_iter()
             .map(|s| {
                 let serial_pos = filter
                     .serial
                     .iter()
                     .position(|n| n == &selected[s.idx].name)
                     .unwrap_or(usize::MAX);
-                (s.phase, serial_pos, s.idx)
+                (serial_pos, s)
             })
             .collect();
-        order.sort_unstable();
-        let mut phase_failed = false;
-        let mut current_phase: Option<u8> = None;
-        for (phase, _, idx) in order {
-            if let Some(prev) = current_phase
-                && phase != prev
-                && phase_failed
-                && (prev <= 1 || filter.fail_fast)
-            {
-                break;
-            }
-            current_phase = Some(phase);
-            let out = executor.run_shell(&selected[idx].command, root);
-            let passed = out.exit_code == 0;
-            outputs.insert(idx, out);
-            if !passed {
-                phase_failed = true;
-                if filter.fail_fast {
-                    break;
-                }
-            }
+        ordered_slots.sort_by_key(|(serial_pos, s)| (s.phase, *serial_pos, s.idx));
+        let serial_schedule: Vec<crate::daemon::ScheduledSlot> =
+            ordered_slots.into_iter().map(|(_, s)| s).collect();
+        let outcomes = crate::daemon::run_phased_dag_serial_with_deps(
+            &serial_schedule,
+            &deps,
+            &gate_names,
+            filter.fail_fast,
+            &mut |idx| {
+                let out = executor.run_shell(&selected[idx].command, root);
+                let passed = out.exit_code == 0;
+                outputs.insert(idx, out);
+                passed
+            },
+        );
+        for (idx, _passed, reason) in outcomes {
+            blocked.extend(reason.map(|u| (idx, u)));
         }
     }
 
@@ -281,8 +317,26 @@ pub fn run_gates(
     let mut total_ms = 0u64;
     let mut all_passed = true;
 
-    for (idx, out) in outputs {
-        let gate = selected[idx];
+    for (idx, gate) in selected.iter().enumerate() {
+        if let Some(upstream) = blocked.remove(&idx) {
+            all_passed = false;
+            results.push(GateRunResult {
+                name: gate.name.clone(),
+                tier: gate.tier.clone(),
+                command: gate.command.clone(),
+                passed: false,
+                exit_code: 0,
+                duration_ms: 0,
+                over_ceiling: false,
+                blocked_by: Some(upstream),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+            continue;
+        }
+        let Some(out) = outputs.remove(&idx) else {
+            continue;
+        };
         let passed = out.exit_code == 0;
         if !passed {
             all_passed = false;
@@ -322,6 +376,7 @@ pub fn run_gates(
             exit_code: out.exit_code,
             duration_ms: out.duration_ms,
             over_ceiling,
+            blocked_by: None,
             stdout: out.stdout,
             stderr: out.stderr,
         });
@@ -344,7 +399,10 @@ pub fn run_gates(
 
     let shadow_mode = config.opt_ins.get(crate::shadow::SHADOW_MODE_OPT_IN) == Some(&true);
     let report_passed = if shadow_mode && !all_passed {
-        let failed_count = results.iter().filter(|r| !r.passed).count();
+        let failed_count = results
+            .iter()
+            .filter(|r| !r.passed && r.blocked_by.is_none())
+            .count();
         ceiling_warnings.push(format!(
             "shadow_mode: {failed_count} failing gate(s) downgraded to warnings"
         ));
@@ -408,6 +466,7 @@ fn run_one_recipe(
                 exit_code: 127,
                 duration_ms: 0,
                 over_ceiling: false,
+                blocked_by: None,
                 stdout: String::new(),
                 stderr: String::from("empty runner command"),
             },
@@ -432,6 +491,7 @@ fn run_one_recipe(
                 exit_code,
                 duration_ms,
                 over_ceiling: false,
+                blocked_by: None,
                 stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
             }
@@ -444,6 +504,7 @@ fn run_one_recipe(
             exit_code: 127,
             duration_ms,
             over_ceiling: false,
+            blocked_by: None,
             stdout: String::new(),
             stderr: err.to_string(),
         },
@@ -863,6 +924,22 @@ paths = [".claude/**"]
 
     #[test]
     fn system_executor_runs_shell_and_handles_missing_binary() {
+        struct MapExec {
+            outs: std::collections::BTreeMap<&'static str, CommandOutput>,
+        }
+        impl CommandExecutor for MapExec {
+            fn run_shell(&self, command: &str, _cwd: &Path) -> CommandOutput {
+                self.outs.get(command).cloned().unwrap_or(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                })
+            }
+            fn run_program(&self, _p: &str, _a: &[&str], cwd: &Path) -> CommandOutput {
+                self.run_shell("", cwd)
+            }
+        }
         let dir = temp_dir("sysexec");
         let exec = SystemExecutor;
         let ok = exec.run_shell("echo hello", &dir);
@@ -872,6 +949,72 @@ paths = [".claude/**"]
         let missing = exec.run_program("nonexistent-ratchet-binary-xyz", &[], &dir);
         assert_eq!(missing.exit_code, 127);
         assert_ne!(missing.stderr, "");
+
+        let dep_cfg = RatchetConfig::parse(
+            "[project]\nname = \"dep\"\nschema_version = 1\n[[gate]]\nname = \"clippy\"\ntier = \"0\"\ncommand = \"cargo clippy > .ratchet/tier0-rust.ok\"\n[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"cat .ratchet/tier0-rust.ok\"\n[[gate]]\nname = \"types\"\ntier = \"0\"\ncommand = \"cat .ratchet/tier0-rust.ok\"\n[[gate]]\nname = \"deadcode\"\ntier = \"0\"\ncommand = \"echo dead\"\ndepends_on = [\"lint\"]\n",
+        );
+        let _ = (MapExec {
+            outs: std::collections::BTreeMap::new(),
+        })
+        .run_program("", &[], &dir);
+        assert!(dep_cfg.is_ok());
+        let cfg = dep_cfg.unwrap_or_default();
+        let mut fail_outputs = std::collections::BTreeMap::new();
+        fail_outputs.insert(
+            "cargo clippy > .ratchet/tier0-rust.ok",
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::from(
+                    "error[E0308]: mismatched types\n  --> crates/a/src/lib.rs:42:5\n",
+                ),
+                duration_ms: 5,
+            },
+        );
+        let rep = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![String::from("0")],
+                ..CheckFilter::default()
+            },
+            &MapExec { outs: fail_outputs },
+        );
+        assert!(!rep.passed);
+        assert_eq!(
+            rep.results
+                .iter()
+                .filter(|r| r.blocked_by.as_deref() == Some("clippy"))
+                .count(),
+            3
+        );
+        let compact = rep.format_text();
+        assert!(compact.contains("  gate: clippy"));
+        assert!(compact.contains("[BLOCKED] tier 0 lint (blocked_by: clippy)"));
+        assert!(!compact.contains("  stderr:"));
+        assert!(rep.format_text_with_verbose(true).contains("  stderr:"));
+        assert!(rep.to_json().contains("\"blocked_by\":\"clippy\""));
+
+        let par_dep_cfg = RatchetConfig::parse(
+            "[project]\nname = \"pdep\"\nschema_version = 1\n[[gate]]\nname = \"clippy\"\ntier = \"0\"\ncommand = \"false\"\n[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"true\"\ndepends_on = [\"clippy\"]\n",
+        )
+        .unwrap_or_default();
+        let par_rep = run_gates(
+            &par_dep_cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![String::from("0")],
+                ..CheckFilter::default()
+            },
+            &exec,
+        );
+        assert!(!par_rep.passed);
+        assert!(
+            par_rep
+                .results
+                .iter()
+                .any(|r| r.name == "lint" && r.blocked_by.as_deref() == Some("clippy"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

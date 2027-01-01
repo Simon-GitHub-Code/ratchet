@@ -184,6 +184,7 @@ pub fn load_config_or_manifest(root: &Path) -> Option<RatchetConfig> {
         paths: Vec::new(),
         tool: String::new(),
         resource_lock: None,
+        depends_on: Vec::new(),
     });
     Some(cfg)
 }
