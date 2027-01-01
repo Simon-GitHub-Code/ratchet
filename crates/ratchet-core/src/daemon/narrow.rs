@@ -756,6 +756,7 @@ fn try_plan_dirty_js_and_go(
                 return None;
             }
             let mut found_cfg: Option<PathBuf> = None;
+            let mut rel_cfg = String::new();
             for f in &ts_files {
                 let mut cur = cwd.join(f).parent().map(Path::to_path_buf);
                 let mut cfg = None;
@@ -779,13 +780,13 @@ fn try_plan_dirty_js_and_go(
                 {
                     return None;
                 }
+                rel_cfg = cand
+                    .strip_prefix(cwd)
+                    .unwrap_or(&cand)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 found_cfg = Some(cand);
             }
-            let rel_cfg = found_cfg
-                .as_deref()
-                .map(|p| p.strip_prefix(cwd).unwrap_or(p))?
-                .to_string_lossy()
-                .replace('\\', "/");
             let bin = resolve_tool(cwd, "tsc")?;
             Some(DirtyCommandPlan::Direct {
                 bin,
