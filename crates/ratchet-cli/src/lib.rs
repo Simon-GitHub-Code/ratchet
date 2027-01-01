@@ -740,6 +740,10 @@ fn run_bite_command(
                     let _ = writeln!(stderr, "ratchet bite: invalid --limit '{val}'");
                     return ExitCode::Usage;
                 };
+                if n == 0 {
+                    let _ = writeln!(stderr, "ratchet bite: --limit must be at least 1");
+                    return ExitCode::Usage;
+                }
                 opts.limit = Some(n);
                 i += 2;
             }
@@ -6414,12 +6418,17 @@ expect = "lint-error"
             &["bite", "--jobs", "0"],
             &["bite", "--limit"],
             &["bite", "--limit", "bad"],
+            &["bite", "--limit", "0"],
             &["bite", "--limit", "1.5"],
             &["bite", "--changed", "--pull-request-gates"],
             &["bite", "--shard", "1/2", "--shard-check", "2"],
             &["bite", "--unknown"],
         ] {
-            assert_eq!(invoke_dir(bad, &dir, &sys).0, ExitCode::Usage, "{bad:?}");
+            let (bad_c, _, bad_e) = invoke_dir(bad, &dir, &sys);
+            assert_eq!(bad_c, ExitCode::Usage, "{bad:?}");
+            if *bad == ["bite", "--limit", "0"] {
+                assert!(bad_e.contains("--limit must be at least 1"), "{bad_e}");
+            }
         }
 
         let (self_c, self_o, _) = invoke_dir(&["bite", "--self"], &dir, &sys);

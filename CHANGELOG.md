@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.2
+
+Patch release failing closed on unreadable `quality/bites.d` directories and non-UTF-8/unreadable fragments in `ratchet conformance`, reporting the exact fragment path in conformance findings, rejecting `--limit 0` in `ratchet bite`, and aligning `--limit` documentation.
+
+Upgrade from `1.1.1` using the README's Upgrading section (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Fail closed on unreadable `quality/bites.d` and report exact fragment paths (`crates/ratchet-core/src/conformance.rs`, closes #691).** Replaces silent `.unwrap_or_default()` in `load_parsed_bites` with a structured `LoadedBites` result (`present`, `entries`, `problems`) that surfaces `list_bites_files` and `fs::read_to_string` errors as `bites` findings, and emits each finding's exact fragment path (e.g., `quality/bites.d/99-bad.toml` or `quality/bites.d`) in `ConformanceFinding::path`.
+- **Reject `--limit 0` in `ratchet bite` (`crates/ratchet-cli/src/lib.rs`, closes #691).** Returns `ExitCode::Usage` with `ratchet bite: --limit must be at least 1` when `--limit 0` is passed.
+- **Align `--limit` docs (`skills/method/tiers.md`, `docs/adr/0069-a-pull-request-proves-the-gates-its-change-could-affect-and-the-merge-proves-them-all.md`, closes #691).** Clarifies that `TIMED OUT` is controlled by `bite-run` in `quality/thresholds.toml` (default 900 seconds) while `--limit <N>` caps the number of bites executed (at least 1).
+
 ## 1.1.1
 
 Patch release fixing split `quality/bites.d/*.toml` loading in `ratchet conformance`, adding binary version and identity to the `ratchetd` cache key, documenting `daemon install-service` in CLI help, and enforcing `--limit N` in `ratchet bite`.

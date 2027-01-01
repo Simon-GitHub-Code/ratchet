@@ -534,26 +534,45 @@ fn collect_replaces(val: &TomlValue, out: &mut Vec<(String, String)>) {
     }
 }
 
-fn load_parsed_bites(root: &Path) -> (bool, ParsedBites) {
-    let mut out = ParsedBites::default();
-    let files = crate::runner::list_bites_files(root).unwrap_or_default();
+#[derive(Debug, Default)]
+struct LoadedBites {
+    present: bool,
+    entries: Vec<BiteEntry>,
+    problems: Vec<(String, String)>,
+}
+
+fn load_parsed_bites(root: &Path) -> LoadedBites {
+    let mut out = LoadedBites::default();
+    let files = match crate::runner::list_bites_files(root) {
+        Ok(files) => files,
+        Err(err) => {
+            out.present = true;
+            out.problems.push((
+                String::from("quality/bites.d"),
+                format!("could not list bites files: {err}"),
+            ));
+            return out;
+        }
+    };
     if files.is_empty() {
-        return (false, out);
+        return out;
     }
+    out.present = true;
     for (label, path) in files {
-        let text = fs::read_to_string(&path).unwrap_or_default();
-        let parsed = parse_bites_toml(&text);
-        out.entries.extend(parsed.entries);
-        for prob in parsed.problems {
-            let msg = if label == BITES_REL {
-                prob
-            } else {
-                format!("{label}: {prob}")
-            };
-            out.problems.push(msg);
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let parsed = parse_bites_toml(&text);
+                out.entries.extend(parsed.entries);
+                for prob in parsed.problems {
+                    out.problems.push((label.clone(), prob));
+                }
+            }
+            Err(err) => {
+                out.problems.push((label, format!("could not read: {err}")));
+            }
         }
     }
-    (true, out)
+    out
 }
 
 #[must_use]
@@ -570,7 +589,7 @@ pub fn check_incidents(root: &Path) -> IncidentsReport {
         }
     }
     paths.sort();
-    let (_, parsed_bites) = load_parsed_bites(root);
+    let parsed_bites = load_parsed_bites(root);
     let held: BTreeSet<String> = parsed_bites
         .entries
         .iter()
@@ -2867,8 +2886,8 @@ fn check_bites(
         Vec::new()
     };
 
-    let (has_bites, parsed) = load_parsed_bites(root);
-    if !has_bites {
+    let loaded = load_parsed_bites(root);
+    if !loaded.present {
         if !bound_gates.is_empty() {
             findings.push(ConformanceFinding::new(
                 "bites",
@@ -2879,8 +2898,8 @@ fn check_bites(
         return;
     }
 
-    for prob in parsed.problems {
-        findings.push(ConformanceFinding::new("bites", BITES_REL, prob));
+    for (file, prob) in loaded.problems {
+        findings.push(ConformanceFinding::new("bites", file, prob));
     }
 
     let known_gates: BTreeSet<String> = if has_binding_gates {
@@ -2894,7 +2913,7 @@ fn check_bites(
     let mut proofs_by_gate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     validate_bite_entries(
         root,
-        &parsed.entries,
+        &loaded.entries,
         &known_gates,
         &tracked_set,
         &mut gates_with_bites,
@@ -5590,12 +5609,49 @@ jobs:
             rep_bad
                 .findings
                 .iter()
-                .any(|f| f.rule == "bites" && f.problem.contains("quality/bites.d/99-bad.toml")),
+                .any(|f| f.rule == "bites" && f.path == "quality/bites.d/99-bad.toml"),
             "{:?}",
             rep_bad.findings
         );
 
-        for p in [d_only, d_main, d_combo, d_empty, d_bad] {
+        let d_utf8 = temp_dir("bites-d-utf8");
+        write(&d_utf8, "ratchet.toml", base_cfg);
+        write(&d_utf8, "quality/bites.d/01-lint.toml", bite_lint);
+        let _ = fs::write(d_utf8.join("quality/bites.d/bad-utf8.toml"), [0xff, 0xfe]);
+        let rep_utf8 = run_conformance(&d_utf8);
+        assert!(
+            rep_utf8.findings.iter().any(|f| f.rule == "bites"
+                && f.path == "quality/bites.d/bad-utf8.toml"
+                && f.problem.contains("could not read")),
+            "{:?}",
+            rep_utf8.findings
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let d_unreadable = temp_dir("bites-d-unreadable");
+            write(&d_unreadable, "ratchet.toml", base_cfg);
+            write(&d_unreadable, "quality/bites.toml", bite_lint);
+            let bites_d = d_unreadable.join("quality/bites.d");
+            let _ = fs::create_dir_all(&bites_d);
+            write(&d_unreadable, "quality/bites.d/01-test.toml", bite_test);
+            let _ = fs::set_permissions(&bites_d, fs::Permissions::from_mode(0o000));
+            let unreadable = fs::read_dir(&bites_d).is_err();
+            let rep_unreadable = run_conformance(&d_unreadable);
+            assert!(
+                !unreadable
+                    || rep_unreadable.findings.iter().any(|f| f.rule == "bites"
+                        && f.path == "quality/bites.d"
+                        && f.problem.contains("could not list bites files")),
+                "{:?}",
+                rep_unreadable.findings
+            );
+            let _ = fs::set_permissions(&bites_d, fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&d_unreadable);
+        }
+
+        for p in [d_only, d_main, d_combo, d_empty, d_bad, d_utf8] {
             let _ = fs::remove_dir_all(&p);
         }
     }
