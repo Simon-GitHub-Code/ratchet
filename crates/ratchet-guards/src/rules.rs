@@ -65,8 +65,8 @@ fn rule_spec(rule: &str) -> RuleSpec {
         },
         "queue-final-check" => RuleSpec {
             decision: Decision::Deny,
-            because: "a commit in a queue work tree before `drain.py check <ticket> --final` has passed, or on a one-ticket run's branch before `publish_check.py` has passed, leaves nothing to tell the orchestrator's commit from a role's",
-            way_out: "First run `drain.py check <ticket> --final` in a drain, or `publish_check.py` in a one-ticket run, and commit when it is green.",
+            because: "a commit in a queue work tree before `ratchet drain check <ticket> --final` has passed, or on a one-ticket run's branch before `ratchet publish-check` has passed, leaves nothing to tell the orchestrator's commit from a role's",
+            way_out: "First run `ratchet drain check <ticket> --final` in a drain, or `ratchet publish-check` in a one-ticket run, and commit when it is green.",
             owner_ask: false,
         },
         "skip-hooks" => RuleSpec {

@@ -173,7 +173,7 @@ jobs:
           path: |
             ${{ inputs.cache_path }}
             .ratchet/timing.jsonl
-          key: tier0-${{ runner.os }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
+          key: tier0-${{ runner.os }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}
           restore-keys: |
             tier0-${{ runner.os }}-
       - env:
@@ -226,7 +226,7 @@ jobs:
           path: |
             ${{ inputs.cache_path }}
             .ratchet/timing.jsonl
-          key: tier1-${{ runner.os }}-${{ matrix.gate }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
+          key: tier1-${{ runner.os }}-${{ matrix.gate }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}
           restore-keys: |
             tier1-${{ runner.os }}-${{ matrix.gate }}-
       - env:
@@ -278,7 +278,7 @@ jobs:
           path: |
             ${{ inputs.cache_path }}
             .ratchet/timing.jsonl
-          key: tier1-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}-${{ github.sha }}
+          key: tier1-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-${{ hashFiles(inputs.cache_key_files) }}-${{ hashFiles('quality/snapshots/**') }}
           restore-keys: |
             tier1-${{ runner.os }}-${{ matrix.gate }}-${{ matrix.shard }}-
       - env:

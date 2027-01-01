@@ -346,7 +346,7 @@ fn detect_action(command: &str, cwd: &Path) -> Option<PostAction> {
             if let Some(action) = detect_gh_action(words, &current) {
                 found = Some(action);
             }
-        } else if words.iter().any(|w| w.ends_with("watch_ci.py")) {
+        } else if name == "ratchet" && words.iter().skip(1).any(|w| w == "watch-ci") {
             found = Some(PostAction::ClearWatch {
                 target: current.clone(),
             });
@@ -1050,10 +1050,14 @@ mod tests {
             })
         );
         assert_eq!(
-            detect_action("python3 scripts/watch_ci.py --branch x", cwd),
+            detect_action("ratchet watch-ci --branch x", cwd),
             Some(PostAction::ClearWatch {
                 target: PathBuf::from("/tmp"),
             })
+        );
+        assert_eq!(
+            detect_action("python3 scripts/watch_ci.py --branch x", cwd),
+            None
         );
 
         assert_eq!(parse_push_refspec(":gone"), None);

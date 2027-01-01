@@ -4122,6 +4122,8 @@ fn append_prover_fingerprint(
         }
     }
     for key in [
+        "RATCHET_FORMAL_CACHE_DIR",
+        "RATCHET_TIER2_CACHE_DIR",
         "RATCHET_TLA_BIN",
         "MORPHEUS_TLA_BIN",
         "RATCHET_LEAN_BIN",
@@ -4129,6 +4131,8 @@ fn append_prover_fingerprint(
         "RATCHET_CHARON_BIN",
         "RATCHET_AENEAS_BIN",
         "RATCHET_KANI_CMD",
+        "RATCHET_TEST_POSTGRES_URL",
+        "RATCHET_PG_WRAPPER",
     ] {
         let val = first_env_var(&[key]);
         let _ = writeln!(material, "env:{key}={val}");
@@ -4325,15 +4329,57 @@ fn cache_roots_from(custom: &str) -> Vec<PathBuf> {
     roots
 }
 
+fn resolve_formal_env_with(
+    primary: &[&str],
+    legacy: &str,
+    lookup: &dyn Fn(&str) -> String,
+) -> (String, Option<String>) {
+    for key in primary {
+        let val = lookup(key);
+        if !val.trim().is_empty() {
+            return (val, None);
+        }
+    }
+    let fallback = lookup(legacy);
+    if !fallback.trim().is_empty() {
+        let preferred = primary.first().copied().unwrap_or("");
+        let warn = format!("warning: {legacy} is deprecated; use {preferred} instead");
+        return (fallback, Some(warn));
+    }
+    (String::new(), None)
+}
+
+fn resolve_formal_env_into(
+    primary: &[&str],
+    legacy: &str,
+    lookup: &dyn Fn(&str) -> String,
+    warn_out: &mut dyn std::io::Write,
+) -> String {
+    let (val, warning) = resolve_formal_env_with(primary, legacy, lookup);
+    if let Some(msg) = warning {
+        let _ = std::io::Write::write_fmt(warn_out, format_args!("{msg}\n"));
+    }
+    val
+}
+
+fn resolve_formal_env(primary: &[&str], legacy: &str) -> String {
+    resolve_formal_env_into(
+        primary,
+        legacy,
+        &|key| std::env::var(key).unwrap_or_default(),
+        &mut std::io::stderr(),
+    )
+}
+
 fn cache_roots() -> Vec<PathBuf> {
-    cache_roots_from(&first_env_var(&[
-        "RATCHET_FORMAL_CACHE_DIR",
+    cache_roots_from(&resolve_formal_env(
+        &["RATCHET_FORMAL_CACHE_DIR", "RATCHET_TIER2_CACHE_DIR"],
         "MORPHEUS_TIER2_CACHE_DIR",
-    ]))
+    ))
 }
 
 fn resolve_tla_binary(meta: &FormalMeta) -> Result<String, FormalError> {
-    let env_override = first_env_var(&["RATCHET_TLA_BIN", "MORPHEUS_TLA_BIN"]);
+    let env_override = resolve_formal_env(&["RATCHET_TLA_BIN"], "MORPHEUS_TLA_BIN");
     resolve_tla_binary_in(meta, &env_override, &cache_roots())
 }
 
@@ -4375,7 +4421,7 @@ fn resolve_tla_binary_in(
 }
 
 fn resolve_lean_binary(meta: &FormalMeta) -> String {
-    let env_override = first_env_var(&["RATCHET_LEAN_BIN", "MORPHEUS_LEAN_BIN"]);
+    let env_override = resolve_formal_env(&["RATCHET_LEAN_BIN"], "MORPHEUS_LEAN_BIN");
     resolve_lean_binary_in(meta, &env_override, &cache_roots())
 }
 
@@ -4843,11 +4889,37 @@ fn observed_scenario_actions(trace_text: &str) -> BTreeSet<String> {
 }
 
 fn build_tla_driver_shell(
+    root: &Path,
     model: &ModelEntry,
     primary_trace: &Path,
     alt_trace: &Path,
     seed: &str,
     alt_seed: &str,
+) -> String {
+    let pg_url = resolve_formal_env(&["RATCHET_TEST_POSTGRES_URL"], "MORPHEUS_TEST_POSTGRES_URL");
+    let pg_wrapper = first_env_var(&["RATCHET_PG_WRAPPER"]);
+    build_tla_driver_shell_with(
+        root,
+        model,
+        primary_trace,
+        alt_trace,
+        seed,
+        alt_seed,
+        &pg_url,
+        &pg_wrapper,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tla_driver_shell_with(
+    root: &Path,
+    model: &ModelEntry,
+    primary_trace: &Path,
+    alt_trace: &Path,
+    seed: &str,
+    alt_seed: &str,
+    pg_url: &str,
+    pg_wrapper: &str,
 ) -> String {
     let base_cmd = if model.driver_cmd.trim().is_empty() {
         let cargo_part = format!(
@@ -4855,8 +4927,14 @@ fn build_tla_driver_shell(
             shell_quote(&model.driver_pkg),
             shell_quote(&model.driver_test)
         );
-        if model.needs_pg && first_env_var(&["MORPHEUS_TEST_POSTGRES_URL"]).is_empty() {
-            format!("python3 scripts/with_pg.py -- {cargo_part}")
+        if model.needs_pg && pg_url.trim().is_empty() {
+            if !pg_wrapper.trim().is_empty() {
+                format!("{pg_wrapper} {cargo_part}")
+            } else if root.join("scripts/with_pg.py").is_file() {
+                format!("python3 scripts/with_pg.py -- {cargo_part}")
+            } else {
+                cargo_part
+            }
         } else {
             cargo_part
         }
@@ -4898,7 +4976,8 @@ fn verify_tla_trace_conformance(
         |_| format!("{seed}-alt"),
         |n| (n.saturating_add(17)).to_string(),
     );
-    let driver_shell = build_tla_driver_shell(model, &primary_path, &alt_path, seed, &alt_seed);
+    let driver_shell =
+        build_tla_driver_shell(root, model, &primary_path, &alt_path, seed, &alt_seed);
     let drv_out = executor.run_shell(&driver_shell, root);
     if drv_out.exit_code != 0 {
         let _ = fs::remove_dir_all(&tmp);
@@ -5632,7 +5711,7 @@ fn run_lean_differential_bridge(
     let lp = shell_quote(&build_dir.to_string_lossy());
     let sd = shell_quote(seed);
     let full_cmd = format!(
-        "export RATCHET_LEAN_BIN={lb} MORPHEUS_LEAN_BIN={lb} RATCHET_LEAN_PATH={lp} MORPHEUS_LEAN_PATH={lp} MORPHEUS_LEAN_REQUIRE=1 RATCHET_FORMAL_SEED={sd} MORPHEUS_FORMAL_SEED={sd} CARGO_INCREMENTAL=0; {base_cmd}"
+        "export RATCHET_LEAN_BIN={lb} MORPHEUS_LEAN_BIN={lb} RATCHET_LEAN_PATH={lp} MORPHEUS_LEAN_PATH={lp} RATCHET_LEAN_REQUIRE=1 MORPHEUS_LEAN_REQUIRE=1 RATCHET_FORMAL_SEED={sd} MORPHEUS_FORMAL_SEED={sd} CARGO_INCREMENTAL=0; {base_cmd}"
     );
     let out = executor.run_shell(&full_cmd, root);
     if out.exit_code != 0 {
@@ -7541,6 +7620,125 @@ State 2: <Bump line 10>
             super::resolve_lean_binary_in(&meta, "", std::slice::from_ref(&dir)).contains("4.99.0")
         );
         let _ = super::resolve_lean_binary(&super::FormalMeta::default());
+
+        let both_set = |k: &str| {
+            if k == "RATCHET_TLA_BIN" {
+                String::from("/opt/tla")
+            } else if k == "MORPHEUS_TLA_BIN" {
+                String::from("/old/tla")
+            } else {
+                String::new()
+            }
+        };
+        assert_eq!(
+            super::resolve_formal_env_with(&["RATCHET_TLA_BIN"], "MORPHEUS_TLA_BIN", &both_set),
+            (String::from("/opt/tla"), None)
+        );
+        assert_eq!(
+            super::resolve_formal_env_with(&["MISSING_PRIMARY"], "MORPHEUS_TLA_BIN", &both_set),
+            (
+                String::from("/old/tla"),
+                Some(String::from(
+                    "warning: MORPHEUS_TLA_BIN is deprecated; use MISSING_PRIMARY instead"
+                ))
+            )
+        );
+        assert_eq!(
+            super::resolve_formal_env_with(&["RATCHET_TLA_BIN"], "MORPHEUS_TLA_BIN", &|k| {
+                if k == "MORPHEUS_TLA_BIN" {
+                    String::from("/old/tla")
+                } else {
+                    String::new()
+                }
+            }),
+            (
+                String::from("/old/tla"),
+                Some(String::from(
+                    "warning: MORPHEUS_TLA_BIN is deprecated; use RATCHET_TLA_BIN instead"
+                ))
+            )
+        );
+        assert_eq!(
+            super::resolve_formal_env_with(&["RATCHET_TLA_BIN"], "MORPHEUS_TLA_BIN", &|_| {
+                String::new()
+            }),
+            (String::new(), None)
+        );
+        let mut warn_buf = Vec::new();
+        assert_eq!(
+            super::resolve_formal_env_into(
+                &["RATCHET_TLA_BIN"],
+                "MORPHEUS_TLA_BIN",
+                &|k| if k == "MORPHEUS_TLA_BIN" {
+                    String::from("/old/tla")
+                } else {
+                    String::new()
+                },
+                &mut warn_buf,
+            ),
+            "/old/tla"
+        );
+        assert!(String::from_utf8_lossy(&warn_buf).contains("MORPHEUS_TLA_BIN is deprecated"));
+
+        let pg_model = super::ModelEntry {
+            name: String::from("pg_test"),
+            backend: super::FormalBackend::Tla,
+            spec: String::new(),
+            config: String::new(),
+            sources: Vec::new(),
+            mirrors: Vec::new(),
+            prover_cmd: String::new(),
+            prover_version: String::new(),
+            allowed_axioms: Vec::new(),
+            differential_cmd: String::new(),
+            differential_pkg: String::new(),
+            differential_test: String::new(),
+            driver_cmd: String::new(),
+            driver_pkg: String::from("pkg"),
+            driver_test: String::from("tst"),
+            needs_pg: true,
+            mode: String::new(),
+            max_states: 0,
+            min_states: 0,
+            min_states_explicit: None,
+            min_depth: 0,
+            min_depth_explicit: None,
+            max_depth: None,
+            allow_bounded: false,
+            hazard_reachability: Vec::new(),
+            required_actions: Vec::new(),
+            negative_actions: Vec::new(),
+            negative_mutation: None,
+            theorems: Vec::new(),
+            witness_theorems: Vec::new(),
+            aeneas_source: None,
+            aeneas_crate_name: String::new(),
+            aeneas_output: None,
+            code_bites: Vec::new(),
+            planted_fault_spec: String::new(),
+        };
+        let trace = dir.join("t.scenario");
+        let alt = dir.join("a.scenario");
+        let wrapped = super::build_tla_driver_shell_with(
+            &dir,
+            &pg_model,
+            &trace,
+            &alt,
+            "1",
+            "2",
+            "",
+            "custom-pg --",
+        );
+        assert!(wrapped.contains("custom-pg -- cargo nextest run"));
+        let plain =
+            super::build_tla_driver_shell_with(&dir, &pg_model, &trace, &alt, "1", "2", "", "");
+        assert!(!plain.contains("with_pg.py"));
+        let scripts_dir = dir.join("scripts");
+        let _ = fs::create_dir_all(&scripts_dir);
+        let _ = fs::write(scripts_dir.join("with_pg.py"), "");
+        let legacy_pg =
+            super::build_tla_driver_shell_with(&dir, &pg_model, &trace, &alt, "1", "2", "", "");
+        assert!(legacy_pg.contains("python3 scripts/with_pg.py -- cargo nextest run"));
 
         meta.aeneas_version = String::from("vtest");
         let adir = dir.join("morpheus-aeneas-vtest");

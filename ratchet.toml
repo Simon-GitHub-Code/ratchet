@@ -1,0 +1,143 @@
+[project]
+name = "ratchet"
+ratchet_version = "1.1.2"
+schema_version = 1
+application_types = ["cli"]
+lifecycle = "deployed"
+merge = "agent"
+default_branch = "main"
+
+[[gate]]
+name = "lint"
+question = "Do formatting and lint checks pass?"
+tier = "0"
+command = "just lint"
+tool = "ruff"
+
+[[gate]]
+name = "types"
+question = "Do static type checks pass?"
+tier = "0"
+command = "just types"
+tool = "ty"
+
+[[gate]]
+name = "leaks"
+question = "Are stack leaks absent?"
+tier = "0"
+command = "just leaks"
+tool = "leaks"
+
+[[gate]]
+name = "metrics"
+question = "Do product code metrics stay within ceilings?"
+tier = "0"
+command = "just metrics"
+tool = "ratchet"
+
+[[gate]]
+name = "validate"
+question = "Is the plugin manifest valid?"
+tier = "0"
+command = "just validate"
+tool = "claude"
+
+[[gate]]
+name = "parse-workflow"
+question = "Do workflow scripts parse cleanly?"
+tier = "0"
+command = "just parse-workflow"
+tool = "node"
+
+[[gate]]
+name = "parse-adapters"
+question = "Do TypeScript guard adapters parse cleanly?"
+tier = "0"
+command = "just parse-adapters"
+tool = "node"
+
+[[gate]]
+name = "rust-lint"
+question = "Do Rust formatting and clippy pass with zero warnings?"
+tier = "0"
+command = "just rust-lint"
+tool = "cargo"
+
+[[gate]]
+name = "test"
+question = "Do hook and eval tests pass with 100% branch coverage?"
+tier = "1"
+command = "just test"
+shards = 4
+tool = "pytest"
+
+[[gate]]
+name = "conformance-self-test"
+question = "Do self-check, pins, adopt, and conformance pass on a clean repo?"
+tier = "1"
+command = "just conformance-self-test"
+tool = "ratchet"
+
+[[gate]]
+name = "lowered-smoke"
+question = "Does ratchet-lowered pass clean and catch lowered thresholds?"
+tier = "1"
+command = "just lowered-smoke"
+tool = "ratchet"
+
+[[gate]]
+name = "bite"
+question = "Do built-in gates bite on planted faults?"
+tier = "1"
+command = "just bite"
+tool = "ratchet"
+
+[[gate]]
+name = "rust-test"
+question = "Do Rust unit and CLI tests pass?"
+tier = "1"
+command = "just rust-test"
+tool = "cargo"
+
+[[gate]]
+name = "rust-cov"
+question = "Does Rust line coverage stay at 100%?"
+tier = "1"
+command = "just rust-cov"
+tool = "cargo"
+
+[ceilings]
+tier0_seconds = 90.0
+tier1_seconds = 180.0
+
+[ceilings.per_gate]
+lint = 30.0
+types = 60.0
+leaks = 15.0
+metrics = 30.0
+validate = 30.0
+parse-workflow = 10.0
+parse-adapters = 10.0
+test = 120.0
+conformance-self-test = 30.0
+lowered-smoke = 10.0
+bite = 90.0
+tier0 = 90.0
+tier1 = 180.0
+gates = 120.0
+check = 240.0
+check-fast = 240.0
+rust-lint = 60.0
+rust-test = 120.0
+rust-cov = 120.0
+
+[ceilings.thresholds]
+max_cognitive = 162.0
+max_cyclomatic = 115.0
+max_halstead_volume = 21400.0
+max_halstead_difficulty = 98.0
+max_halstead_bugs = 7.2
+max_nesting = 11.0
+max_params = 13.0
+max_lcom4 = 24.0
+max_fanout = 39.0
