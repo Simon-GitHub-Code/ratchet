@@ -79,6 +79,11 @@ jobs:
           if grep -qx "skip=true" "$tmp/judge.out" 2>/dev/null; then
             skip=true
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.check.outputs.skip != 'true'
+        with:
+          name: ratchet-bin
+          path: target/release/ratchet
   # Why: a pull request of records and pages alone runs only the tests that read the pages it
   # changes (`ratchet lane` holds the mapping), under the same job names, so a required check still
   # reports. Any change touching `crates/` or `.github/workflows/ci.yml` forces the full lane.
@@ -98,14 +103,25 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 2026-11-15
+        if: needs.proven.result != 'success'
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.proven.result != 'success'
       - run: cargo build --release --locked --bin ratchet
+        if: needs.proven.result != 'success'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.proven.result != 'success'
         with:
           name: ratchet-bin
           path: target/release/ratchet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.proven.result == 'success'
+        with:
+          name: ratchet-bin
+          path: target/release
+      - run: chmod +x target/release/ratchet
+        if: needs.proven.result == 'success'
       - id: lane
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}

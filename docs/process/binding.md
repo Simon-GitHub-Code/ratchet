@@ -16,9 +16,9 @@ This repository holds the Ratchet plugin itself and dogfoods the method's tiered
 | workflow syntax | parse-js and python compile | 0 | `workflows/` | `just parse-workflow` |
 | adapter syntax | parse-js | 0 | `adapters/` | `just parse-adapters` |
 | test suite and 100% branch coverage | pytest | 1 | `pyproject.toml` | `just test` |
-| template conformance self-test | conformance | 1 | `scripts/conformance.py` | `just conformance-self-test` |
+| template conformance self-test | conformance | 1 | `ratchet conformance` | `just conformance-self-test` |
 | threshold lowering check | lowered | 1 | `quality/thresholds.toml` | `just lowered-smoke` |
-| shipped gate bite proof | bite | 1 | `scripts/bite.py` | `just bite` |
+| shipped gate bite proof | bite | 1 | `ratchet bite --self` | `just bite` |
 | Rust lint and formatting | cargo fmt and clippy | 0 | `Cargo.toml` | `just rust-lint` |
 | Rust unit and CLI tests | cargo test | 1 | `Cargo.toml` | `just rust-test` |
 | Rust line coverage | cargo llvm-cov | 1 | 100% lines | `just rust-cov` |
