@@ -461,6 +461,7 @@ fn parse_binding_gates(
             shards,
             paths,
             tool: tool.to_owned(),
+            resource_lock: None,
         });
     }
     gates

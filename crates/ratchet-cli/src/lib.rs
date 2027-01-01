@@ -234,6 +234,7 @@ struct CheckCliArgs {
     tiers: Vec<String>,
     gate: Option<String>,
     gates: Vec<String>,
+    changed: Vec<String>,
     first: Vec<String>,
     serial: Vec<String>,
     serial_groups: Vec<Vec<String>>,
@@ -301,6 +302,7 @@ fn parse_check_args(
     let mut tier_override: Option<String> = None;
     let mut gate: Option<String> = None;
     let mut gates: Vec<String> = Vec::new();
+    let mut changed: Vec<String> = Vec::new();
     let mut first: Vec<String> = Vec::new();
     let mut serial: Vec<String> = Vec::new();
     let mut serial_groups: Vec<Vec<String>> = Vec::new();
@@ -351,6 +353,14 @@ fn parse_check_args(
                     return None;
                 };
                 gates = parse_csv_flag(val, "--gates", stderr)?;
+                i += 2;
+            }
+            "--changed" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet check: --changed requires a CSV list");
+                    return None;
+                };
+                changed = parse_csv_flag(val, "--changed", stderr)?;
                 i += 2;
             }
             "--first" => {
@@ -453,9 +463,6 @@ fn parse_check_args(
             }
         }
     }
-    if !first.is_empty() || !serial.is_empty() || report.is_some() {
-        daemon_mode = DaemonMode::Direct;
-    }
     let tiers: Vec<String> = tier_override.map_or_else(
         || default_tiers.iter().map(|s| (*s).to_owned()).collect(),
         |t| vec![t],
@@ -464,6 +471,7 @@ fn parse_check_args(
         tiers,
         gate,
         gates,
+        changed,
         first,
         serial,
         serial_groups,
@@ -486,6 +494,33 @@ fn parse_check_args(
 
 #[allow(clippy::cast_precision_loss)]
 fn write_check_report(root: &Path, report_path: &Path, report: &CheckReport) {
+    let target = root.join(report_path);
+    for res in &report.results {
+        let secs = (res.duration_ms as f64) / 1000.0;
+        let status = if res.passed { "green" } else { "failed" };
+        let mut fields = vec![
+            (String::from("key"), JsonValue::Str(res.name.clone())),
+            (
+                String::from("seconds"),
+                JsonValue::Float(format!("{secs:.3}")),
+            ),
+            (String::from("status"), JsonValue::Str(String::from(status))),
+            (
+                String::from("exit"),
+                JsonValue::I64(i64::from(res.exit_code)),
+            ),
+        ];
+        fields.extend(run_stamp(root, None));
+        let _ = append_jsonl(&target, &JsonValue::Object(fields));
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn write_daemon_check_report(
+    root: &Path,
+    report_path: &Path,
+    report: &ratchet_core::daemon::DaemonCheckReport,
+) {
     let target = root.join(report_path);
     for res in &report.results {
         let secs = (res.duration_ms as f64) / 1000.0;
@@ -546,14 +581,21 @@ fn run_check_command(
             ExitCode::Ok
         };
     }
-    if cli.daemon_mode != DaemonMode::Direct
-        && let Some(code) = daemon_cli::try_check_via_daemon(
+    if cli.daemon_mode != DaemonMode::Direct {
+        let changed = if cli.changed.is_empty() {
+            daemon_cli::collect_dirty_changed_paths(&work_root)
+        } else {
+            cli.changed.clone()
+        };
+        if let Some((code, drep)) = daemon_cli::try_check_via_daemon(
             &work_root,
             &ratchet_core::daemon::DaemonCheckRequest {
                 tiers: cli.tiers.clone(),
                 gate: cli.gate.clone(),
                 gates: cli.gates.clone(),
-                changed: Vec::new(),
+                changed,
+                first: cli.first.clone(),
+                serial: cli.serial.clone(),
                 stream: !cli.json_mode,
                 fail_fast: cli.fail_fast,
                 verdict_shadow: cli.verdict_shadow,
@@ -562,9 +604,12 @@ fn run_check_command(
             cli.socket_override.as_deref(),
             cli.daemon_mode == DaemonMode::AutoStart,
             stdout,
-        )
-    {
-        return code;
+        ) {
+            if let Some(ref rep) = cli.report {
+                write_daemon_check_report(&work_root, rep, &drep);
+            }
+            return code;
+        }
     }
     let Some(cfg) = load_config_or_err(&work_root, stderr) else {
         return ExitCode::Error;
@@ -3102,6 +3147,7 @@ paths = ["crates/b/**"]
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: ratchet_core::daemon::DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
 
@@ -3135,6 +3181,31 @@ paths = ["crates/b/**"]
         let (c, out, _) = invoke_dir(&["check", "--socket", &sock_s, "--json"], &dir, &sys);
         assert_eq!(c, ExitCode::Ok);
         assert!(out.contains("\"cache_hits\":2"));
+
+        let (c_chg_err, _, _) = invoke_dir(&["check", "--changed"], &dir, &sys);
+        assert_eq!(c_chg_err, ExitCode::Usage);
+
+        let daemon_rep = dir.join(".ratchet/drep.jsonl");
+        let (c_chg, _, _) = invoke_dir(
+            &[
+                "check",
+                "--socket",
+                &sock_s,
+                "--changed",
+                "crates/a/src/lib.rs",
+                "--first",
+                "g-a",
+                "--serial",
+                "g-b",
+                "--report",
+                ".ratchet/drep.jsonl",
+                "--json",
+            ],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_chg, ExitCode::Ok);
+        assert!(daemon_rep.is_file());
 
         let (c, out, _) = invoke_dir(&["check", "--no-daemon"], &dir, &sys);
         assert_eq!(c, ExitCode::Ok);

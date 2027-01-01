@@ -183,6 +183,7 @@ pub fn load_config_or_manifest(root: &Path) -> Option<RatchetConfig> {
         shards: None,
         paths: Vec::new(),
         tool: String::new(),
+        resource_lock: None,
     });
     Some(cfg)
 }

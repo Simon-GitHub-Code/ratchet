@@ -7,6 +7,8 @@ use std::sync::atomic::AtomicU64;
 mod cache;
 mod narrow;
 mod protocol;
+mod scheduler;
+mod watch;
 
 use cache::{CacheDiskLock, daemon_command_cache_key};
 pub use cache::{CachedGateEntry, DaemonCacheDisk, command_hash};
@@ -14,13 +16,19 @@ pub use narrow::{execute_gate_streaming, execute_gate_streaming_with_changed};
 use narrow::{execute_planned_gate_streaming, plan_dirty_command};
 pub use protocol::{
     DaemonHandle, check_via_daemon, execute_program_streaming, ping, query_status, query_workspace,
-    run_daemon_foreground, send_invalidate, send_shutdown, start_daemon_background,
+    run_daemon_foreground, send_edit_notify, send_edit_notify_to_socket, send_invalidate,
+    send_shutdown, start_daemon_background,
 };
+#[allow(clippy::wildcard_imports)]
+pub use scheduler::*;
+#[allow(clippy::wildcard_imports)]
+pub use watch::*;
 
 pub const DAEMON_SOCK_ENV: &str = "RATCHET_DAEMON_SOCK";
 pub const DAEMON_AUTO_ENV: &str = "RATCHET_DAEMON";
 pub const DEFAULT_SOCKET_REL: &str = ".ratchet/ratchetd.sock";
 pub const DEFAULT_POLL_MS: u64 = 500;
+pub const DEFAULT_DEBOUNCE_MS: u64 = 250;
 pub(super) const MAX_HISTORY_ENTRIES: usize = 256;
 pub(super) static CACHE_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) static CACHE_LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -85,6 +93,7 @@ pub fn cache_path_for_repo(repo_root: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DaemonGateResult {
     pub name: String,
     pub tier: String,
@@ -94,6 +103,7 @@ pub struct DaemonGateResult {
     pub duration_ms: u64,
     pub over_ceiling: bool,
     pub cache_hit: bool,
+    pub narrowed: bool,
     pub stdout: String,
     pub stderr: String,
 }
@@ -122,6 +132,7 @@ impl DaemonGateResult {
                 JsonValue::Bool(self.over_ceiling),
             ),
             (String::from("cache_hit"), JsonValue::Bool(self.cache_hit)),
+            (String::from("narrowed"), JsonValue::Bool(self.narrowed)),
             (String::from("stdout"), JsonValue::Str(self.stdout.clone())),
             (String::from("stderr"), JsonValue::Str(self.stderr.clone())),
         ])
@@ -138,6 +149,10 @@ impl DaemonGateResult {
             duration_ms: val.get("duration_ms")?.as_u64()?,
             over_ceiling: val.get("over_ceiling")?.as_bool()?,
             cache_hit: val.get("cache_hit")?.as_bool()?,
+            narrowed: val
+                .get("narrowed")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
             stdout: val
                 .get("stdout")
                 .and_then(JsonValue::as_str)
@@ -257,7 +272,13 @@ impl DaemonCheckReport {
         let mut out = String::new();
         for res in &self.results {
             let status = if res.passed { "PASS" } else { "FAIL" };
-            let tag = if res.cache_hit { " [cached]" } else { "" };
+            let tag = if res.cache_hit {
+                " [cached]"
+            } else if res.narrowed {
+                " [narrowed]"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
                 "[{status}] tier {} {} ({}ms){tag}",
@@ -426,6 +447,8 @@ pub struct DaemonCheckRequest {
     pub gate: Option<String>,
     pub gates: Vec<String>,
     pub changed: Vec<String>,
+    pub first: Vec<String>,
+    pub serial: Vec<String>,
     pub stream: bool,
     pub fail_fast: bool,
     pub verdict_shadow: bool,
@@ -436,6 +459,7 @@ pub struct DaemonConfig {
     pub repo_root: PathBuf,
     pub socket_path: PathBuf,
     pub poll_ms: u64,
+    pub debounce_ms: u64,
     pub watch: bool,
 }
 
@@ -447,6 +471,7 @@ impl DaemonConfig {
             repo_root,
             socket_path,
             poll_ms: DEFAULT_POLL_MS,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: true,
         }
     }
@@ -461,9 +486,11 @@ use narrow::{
 };
 #[cfg(test)]
 use protocol::{
-    DaemonState, diff_snapshots, next_idle_wait_ms, prewarm_affected_gates,
-    resolve_daemon_worker_count, send_single_request, snapshot_tree, tier_rank,
+    DaemonState, diff_snapshots, prewarm_affected_gates, resolve_daemon_worker_count,
+    send_single_request, snapshot_tree, tier_rank,
 };
+#[cfg(test)]
+use watch::next_idle_wait_ms;
 
 #[cfg(test)]
 mod tests {
@@ -477,12 +504,13 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::{
-        CachedGateEntry, DaemonCacheDisk, DaemonCheckRequest, DaemonConfig, DaemonError,
-        DaemonState, DaemonStatus, cache_path_for_repo, check_via_daemon, command_hash,
-        default_socket_path, diff_snapshots, execute_gate_streaming, execute_program_streaming,
-        pid_path_for_socket, ping, prewarm_affected_gates, query_status, query_workspace,
-        resolve_socket_path, run_daemon_foreground, send_invalidate, send_shutdown,
-        send_single_request, snapshot_tree, start_daemon_background, tier_rank,
+        CachedGateEntry, DEFAULT_DEBOUNCE_MS, DaemonCacheDisk, DaemonCheckRequest, DaemonConfig,
+        DaemonError, DaemonState, DaemonStatus, DirtyCommandPlan, cache_path_for_repo,
+        check_via_daemon, command_hash, default_socket_path, diff_snapshots,
+        execute_gate_streaming, execute_program_streaming, pid_path_for_socket, ping,
+        prewarm_affected_gates, query_status, query_workspace, resolve_socket_path,
+        run_daemon_foreground, send_invalidate, send_shutdown, send_single_request, snapshot_tree,
+        start_daemon_background, tier_rank,
     };
     use crate::config::CONFIG_FILENAME;
 
@@ -571,6 +599,7 @@ paths = ["crates/c/**"]
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         };
         let handle = start_daemon_background(config.clone())?;
@@ -714,6 +743,7 @@ command = "echo deep"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 40,
+            debounce_ms: 20,
             watch: true,
         };
         let handle = start_daemon_background(cfg)?;
@@ -786,6 +816,7 @@ command = "echo deep"
             repo_root: dir.clone(),
             socket_path: fg_sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         };
         let fg_sock_client = fg_sock.clone();
@@ -989,6 +1020,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         let subset_req = DaemonCheckRequest {
@@ -1056,6 +1088,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
 
@@ -1107,6 +1140,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 25,
+            debounce_ms: 20,
             watch: true,
         })?;
 
@@ -1164,6 +1198,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         assert_eq!(ping(&sock)?, std::process::id());
@@ -1176,6 +1211,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         assert_eq!(ping(&sock)?, std::process::id());
@@ -1249,12 +1285,14 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock_a.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         let handle_b = start_daemon_background(DaemonConfig {
             repo_root: wt.clone(),
             socket_path: sock_b.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
 
@@ -1346,6 +1384,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         let ff_req = DaemonCheckRequest {
@@ -1610,6 +1649,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 5_000,
+            debounce_ms: 20,
             watch: false,
         });
         assert!(handle.is_ok());
@@ -1881,6 +1921,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         assert!(ping(&sock).is_ok());
@@ -2015,6 +2056,7 @@ command = "echo ran > '{}'"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
 
@@ -2062,6 +2104,28 @@ command = "echo ran > '{}'"
                 && r.contradictions[0].contains("CONTRADICTION:")
                 && r.format_text().contains("CONTRADICTION:")
         }));
+        let narrowed_rep = super::DaemonCheckReport {
+            passed: true,
+            total_ms: 1,
+            cache_hits: 0,
+            cache_misses: 1,
+            results: vec![super::DaemonGateResult {
+                name: String::from("fmt"),
+                tier: String::from("0"),
+                command: String::from("cargo fmt --check"),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 1,
+                over_ceiling: false,
+                cache_hit: false,
+                narrowed: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            }],
+            ceiling_warnings: Vec::new(),
+            contradictions: Vec::new(),
+        };
+        assert!(narrowed_rep.format_text().contains("[narrowed]"));
 
         let recheck = check_via_daemon(
             &sock,
@@ -2079,5 +2143,234 @@ command = "echo ran > '{}'"
         let _ = fs::remove_dir_all(&flag_dir);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn concurrent_ping_and_status_do_not_block_behind_running_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("concurrent-ping");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            "[project]\nname = \"conc\"\nschema_version = 1\n[[gate]]\nname = \"slow\"\ntier = \"0\"\ncommand = \"sleep 0.45 && echo done\"\n",
+        );
+        let sock = dir.join(".ratchet/conc.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
+            watch: false,
+        })?;
+        let sock_bg = sock.clone();
+        let check_thread = thread::spawn(move || {
+            check_via_daemon(
+                &sock_bg,
+                &DaemonCheckRequest {
+                    gate: Some(String::from("slow")),
+                    ..DaemonCheckRequest::default()
+                },
+                &mut noop_chunk,
+            )
+        });
+        thread::sleep(Duration::from_millis(80));
+        let t0 = Instant::now();
+        let pid = ping(&sock)?;
+        let ping_ms = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        let st = query_status(&sock)?;
+        let status_ms = t1.elapsed().as_millis();
+        assert!(pid > 0);
+        assert!(st.running);
+        assert!(ping_ms < 200, "ping blocked: {ping_ms}ms");
+        assert!(status_ms < 200, "status blocked: {status_ms}ms");
+        let check_res = check_thread.join();
+        assert!(check_res.is_ok_and(|r| r.is_ok_and(|rep| rep.passed)));
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn notify_cancels_superseded_prewarm_and_converges_on_latest_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("cancel-prewarm");
+        let started = dir.join(".ratchet/gen1-started");
+        let gen1_done = dir.join(".ratchet/gen1-done");
+        write_file(&dir, "src/a.rs", "pub fn a() -> i32 { 1 }\n");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            &format!(
+                "[project]\nname = \"cancel\"\nschema_version = 1\n[[gate]]\nname = \"slow-pre\"\ntier = \"0\"\ncommand = \"if [ ! -f '{}' ]; then echo go > '{}'; sleep 1.5; echo done > '{}'; else echo fast; fi\"\n",
+                started.display(),
+                started.display(),
+                gen1_done.display(),
+            ),
+        );
+        let sock = dir.join(".ratchet/cancel.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            debounce_ms: 20,
+            watch: false,
+        })?;
+        let g1 = super::send_edit_notify_to_socket(&sock, &[String::from("src/a.rs")]);
+        assert_eq!(g1, Some(1));
+        for _ in 0..40 {
+            if started.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started.exists());
+        let g2 = super::send_edit_notify_to_socket(&sock, &[String::from("src/a.rs")]);
+        assert_eq!(g2, Some(2));
+        for _ in 0..40 {
+            if query_status(&sock).is_ok_and(|s| s.prewarmed >= 1) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !gen1_done.exists(),
+            "superseded generation 1 was not cancelled"
+        );
+        assert!(query_status(&sock).is_ok_and(|s| s.prewarmed >= 1));
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_tier0_barrier_speculative_t1_and_expanded_narrowing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("dag-and-narrow");
+        let t1_ran = dir.join(".ratchet/t1-ran");
+        write_file(
+            &dir,
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(&dir, "crates/a/src/lib.rs", "pub fn a() {}\n");
+        write_file(&dir, "py/test_mod.py", "def test_ok(): pass\n");
+        write_file(&dir, "web/tsconfig.json", "{}\n");
+        write_file(&dir, "web/app.ts", "export const x = 1;\n");
+        write_file(&dir, "go/pkg/a.go", "package pkg\n");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            &format!(
+                "[project]\nname = \"dag\"\nschema_version = 1\n[[gate]]\nname = \"t0\"\ntier = \"0\"\ncommand = \"if [ -f .ratchet/fail-t0 ]; then exit 1; else echo ok; fi\"\n[[gate]]\nname = \"t1\"\ntier = \"1\"\npaths = [\"crates/a/**\"]\ncommand = \"echo ran > '{}'\"\n",
+                t1_ran.display()
+            ),
+        );
+        let sock = dir.join(".ratchet/dag.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            debounce_ms: 20,
+            watch: false,
+        })?;
+        write_file(&dir, ".ratchet/fail-t0", "1");
+        let blocked = check_via_daemon(
+            &sock,
+            &DaemonCheckRequest {
+                tiers: vec![String::from("0"), String::from("1")],
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(blocked.is_ok_and(|r| !r.passed && r.results.len() == 1));
+        assert!(!t1_ran.exists(), "Tier 1 ran despite Tier 0 failure");
+
+        let _ = fs::remove_file(dir.join(".ratchet/fail-t0"));
+        let g = super::send_edit_notify_to_socket(&sock, &[String::from("crates/a/src/lib.rs")]);
+        assert!(g.is_some());
+        for _ in 0..40 {
+            if t1_ran.exists() && query_status(&sock).is_ok_and(|s| s.prewarmed >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            t1_ran.exists(),
+            "scoped Tier 1 should prewarm after Tier 0 passes"
+        );
+        handle.stop();
+
+        let fake_bin = dir.join("fake-bin");
+        let _ = fs::create_dir_all(&fake_bin);
+        for tool in ["cargo", "ruff", "pytest", "vitest", "tsc", "go", "uv"] {
+            let p = fake_bin.join(tool);
+            let _ = fs::write(&p, "#!/bin/sh\necho ok\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let local_bin = dir.join("node_modules/.bin");
+        let _ = fs::create_dir_all(&local_bin);
+        for tool in ["vitest", "tsc"] {
+            let p = local_bin.join(tool);
+            let _ = fs::write(&p, "#!/bin/sh\necho ok\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let prev_path = std::env::var_os("PATH");
+        assert!(
+            matches!(
+                super::plan_dirty_command(
+                    "cargo clippy --workspace --all-targets",
+                    &dir,
+                    &[String::from("crates/a/src/lib.rs")],
+                ),
+                DirtyCommandPlan::Direct { narrowed: true, ref args, .. }
+                    if args.iter().any(|a| a == "-p") && args.iter().any(|a| a == "pkg-a")
+            ),
+            "expected narrowed cargo clippy"
+        );
+        assert!(matches!(
+            super::plan_dirty_command(
+                "cargo nextest run --workspace",
+                &dir,
+                &[String::from("crates/a/src/lib.rs")],
+            ),
+            DirtyCommandPlan::Direct { narrowed: true, .. }
+        ));
+        assert!(matches!(
+            super::plan_dirty_command("pnpm exec vitest run", &dir, &[String::from("web/app.ts")],),
+            DirtyCommandPlan::Direct { narrowed: true, .. }
+        ));
+        assert!(matches!(
+            super::plan_dirty_command(
+                "pnpm exec tsc --noEmit",
+                &dir,
+                &[String::from("web/app.ts")],
+            ),
+            DirtyCommandPlan::Direct { narrowed: true, .. }
+        ));
+        let _ = prev_path;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_generation_prewarm_returns_immediately() {
+        let dir = temp_repo("stale-gen");
+        let st = Arc::new(Mutex::new(DaemonState::new(
+            dir.clone(),
+            dir.join(".ratchet/s.sock"),
+        )));
+        let gen_counter = std::sync::atomic::AtomicU64::new(5);
+        super::protocol::prewarm_affected_gates_for_gen(&st, &[], &gen_counter, 4);
+        assert!(query_status(&dir.join(".ratchet/s.sock")).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
