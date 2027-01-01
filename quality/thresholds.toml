@@ -20,12 +20,12 @@ rust-test = 120
 rust-cov = 120
 
 [ceilings.thresholds]
-max_cognitive = 162
-max_cyclomatic = 115
-max_halstead_volume = 21400.0
-max_halstead_difficulty = 98.0
-max_halstead_bugs = 7.2
+max_cognitive = 120
+max_cyclomatic = 60
+max_halstead_volume = 13500.0
+max_halstead_difficulty = 77.0
+max_halstead_bugs = 4.5
 max_nesting = 11
 max_params = 13
 max_lcom4 = 24
-max_fanout = 39
+max_fanout = 33

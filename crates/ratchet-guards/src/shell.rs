@@ -146,262 +146,233 @@ fn scan_unquoted_heredoc_nested(body: &str, nested: &mut Vec<String>, unclosed: 
     }
 }
 
-#[must_use]
-pub fn parse_shell(input: &str) -> ParsedScript {
-    let bytes = input.as_bytes();
-    let mut pos = 0;
-    let mut commands: Vec<SimpleCommand> = Vec::new();
-    let mut nested: Vec<String> = Vec::new();
-    let mut heredocs: Vec<String> = Vec::new();
-    let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
+#[allow(clippy::struct_excessive_bools)]
+struct ShellParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    commands: Vec<SimpleCommand>,
+    nested: Vec<String>,
+    heredocs: Vec<String>,
+    pending_heredocs: Vec<PendingHeredoc>,
+    words: Vec<String>,
+    redirects: Vec<String>,
+    in_redirects: Vec<String>,
+    cmd_heredocs: Vec<usize>,
+    cmd_herestrings: Vec<String>,
+    expect_redir: bool,
+    expect_in_redir: bool,
+    expect_herestring: bool,
+    pending_opens: usize,
+    unclosed: bool,
+}
 
-    let mut words: Vec<String> = Vec::new();
-    let mut redirects: Vec<String> = Vec::new();
-    let mut in_redirects: Vec<String> = Vec::new();
-    let mut cmd_heredocs: Vec<usize> = Vec::new();
-    let mut cmd_herestrings: Vec<String> = Vec::new();
-    let mut expect_redir = false;
-    let mut expect_in_redir = false;
-    let mut expect_herestring = false;
-    let mut pending_opens = 0usize;
-    let mut unclosed = false;
+impl<'a> ShellParser<'a> {
+    const fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+            commands: Vec::new(),
+            nested: Vec::new(),
+            heredocs: Vec::new(),
+            pending_heredocs: Vec::new(),
+            words: Vec::new(),
+            redirects: Vec::new(),
+            in_redirects: Vec::new(),
+            cmd_heredocs: Vec::new(),
+            cmd_herestrings: Vec::new(),
+            expect_redir: false,
+            expect_in_redir: false,
+            expect_herestring: false,
+            pending_opens: 0,
+            unclosed: false,
+        }
+    }
 
-    let flush_cmd = |words_vec: &mut Vec<String>,
-                     redirs_vec: &mut Vec<String>,
-                     in_redirs_vec: &mut Vec<String>,
-                     hd_vec: &mut Vec<usize>,
-                     hs_vec: &mut Vec<String>,
-                     opens_ref: &mut usize,
-                     piped: bool,
-                     then: &str,
-                     out: &mut Vec<SimpleCommand>| {
-        if !words_vec.is_empty()
-            || !redirs_vec.is_empty()
-            || !in_redirs_vec.is_empty()
-            || !hd_vec.is_empty()
-            || !hs_vec.is_empty()
+    fn flush_cmd(&mut self, piped: bool, then: &str) {
+        if !self.words.is_empty()
+            || !self.redirects.is_empty()
+            || !self.in_redirects.is_empty()
+            || !self.cmd_heredocs.is_empty()
+            || !self.cmd_herestrings.is_empty()
         {
-            out.push(SimpleCommand {
-                words: std::mem::take(words_vec),
-                redirects: std::mem::take(redirs_vec),
-                in_redirects: std::mem::take(in_redirs_vec),
-                heredocs: std::mem::take(hd_vec),
-                herestrings: std::mem::take(hs_vec),
+            self.commands.push(SimpleCommand {
+                words: std::mem::take(&mut self.words),
+                redirects: std::mem::take(&mut self.redirects),
+                in_redirects: std::mem::take(&mut self.in_redirects),
+                heredocs: std::mem::take(&mut self.cmd_heredocs),
+                herestrings: std::mem::take(&mut self.cmd_herestrings),
                 piped,
                 then: String::from(then),
-                opens: std::mem::take(opens_ref),
+                opens: std::mem::take(&mut self.pending_opens),
                 closes: 0,
             });
         }
-    };
+        self.expect_redir = false;
+        self.expect_in_redir = false;
+        self.expect_herestring = false;
+    }
 
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if matches!(b, b' ' | b'\t' | b'\r') {
-            pos += 1;
-            continue;
-        }
-        if b == b'#' {
-            while pos < bytes.len() && bytes[pos] != b'\n' {
-                pos += 1;
+    fn handle_newline(&mut self) {
+        self.flush_cmd(false, "\n");
+        self.pos += 1;
+        for item in self.pending_heredocs.drain(..) {
+            let (body, next_pos) =
+                consume_heredoc_body(self.input, self.pos, &item.delimiter, item.strip_tabs);
+            self.pos = next_pos;
+            if !item.quoted {
+                scan_unquoted_heredoc_nested(&body, &mut self.nested, &mut self.unclosed);
             }
-            continue;
+            self.heredocs[item.index] = body;
         }
-        if b == b'\n' {
-            flush_cmd(
-                &mut words,
-                &mut redirects,
-                &mut in_redirects,
-                &mut cmd_heredocs,
-                &mut cmd_herestrings,
-                &mut pending_opens,
-                false,
-                "\n",
-                &mut commands,
-            );
-            expect_redir = false;
-            expect_in_redir = false;
-            expect_herestring = false;
-            pos += 1;
-            for item in pending_heredocs.drain(..) {
-                let (body, next_pos) =
-                    consume_heredoc_body(input, pos, &item.delimiter, item.strip_tabs);
-                pos = next_pos;
-                if !item.quoted {
-                    scan_unquoted_heredoc_nested(&body, &mut nested, &mut unclosed);
-                }
-                heredocs[item.index] = body;
-            }
-            continue;
-        }
-        if b == b';' {
-            flush_cmd(
-                &mut words,
-                &mut redirects,
-                &mut in_redirects,
-                &mut cmd_heredocs,
-                &mut cmd_herestrings,
-                &mut pending_opens,
-                false,
-                ";",
-                &mut commands,
-            );
-            expect_redir = false;
-            expect_in_redir = false;
-            expect_herestring = false;
-            pos += 1;
-            continue;
-        }
-        if b == b'|' {
-            let (step, op, is_pipe) = match bytes.get(pos + 1) {
-                Some(&b'|') => (2, "||", false),
-                Some(&b'&') => (2, "|&", true),
-                _ => (1, "|", true),
-            };
-            flush_cmd(
-                &mut words,
-                &mut redirects,
-                &mut in_redirects,
-                &mut cmd_heredocs,
-                &mut cmd_herestrings,
-                &mut pending_opens,
-                is_pipe,
-                op,
-                &mut commands,
-            );
-            expect_redir = false;
-            expect_in_redir = false;
-            expect_herestring = false;
-            pos += step;
-            continue;
-        }
-        if b == b'&' {
-            if bytes.get(pos + 1) == Some(&b'>') {
-                pos += if bytes.get(pos + 2) == Some(&b'>') {
-                    3
-                } else {
-                    2
-                };
-                expect_redir = true;
-                continue;
-            }
-            let (step, op) = if bytes.get(pos + 1) == Some(&b'&') {
-                (2, "&&")
+    }
+
+    fn handle_pipe(&mut self) {
+        let (step, op, is_pipe) = match self.bytes.get(self.pos + 1) {
+            Some(&b'|') => (2, "||", false),
+            Some(&b'&') => (2, "|&", true),
+            _ => (1, "|", true),
+        };
+        self.flush_cmd(is_pipe, op);
+        self.pos += step;
+    }
+
+    fn handle_ampersand(&mut self) {
+        if self.bytes.get(self.pos + 1) == Some(&b'>') {
+            self.pos += if self.bytes.get(self.pos + 2) == Some(&b'>') {
+                3
             } else {
-                (1, "&")
-            };
-            flush_cmd(
-                &mut words,
-                &mut redirects,
-                &mut in_redirects,
-                &mut cmd_heredocs,
-                &mut cmd_herestrings,
-                &mut pending_opens,
-                false,
-                op,
-                &mut commands,
-            );
-            expect_redir = false;
-            expect_in_redir = false;
-            expect_herestring = false;
-            pos += step;
-            continue;
-        }
-        if b == b'>' {
-            if bytes.get(pos + 1) == Some(&b'&') {
-                pos += 2;
-                while pos < bytes.len()
-                    && !matches!(bytes[pos], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&')
-                {
-                    pos += 1;
-                }
-                continue;
-            }
-            pos += if bytes.get(pos + 1).is_some_and(|&n| n == b'>' || n == b'|') {
                 2
-            } else {
-                1
             };
-            expect_redir = true;
-            continue;
+            self.expect_redir = true;
+            return;
         }
-        if b == b'<' {
-            if bytes.get(pos + 1) == Some(&b'<') {
-                if bytes.get(pos + 2) == Some(&b'<') {
-                    pos += 3;
-                    expect_herestring = true;
-                } else {
-                    pos += 2;
-                    let strip_tabs = bytes.get(pos) == Some(&b'-');
-                    if strip_tabs {
-                        pos += 1;
-                    }
-                    let (delimiter, quoted, next_pos) = read_heredoc_delim(input, pos);
-                    pos = next_pos;
-                    if !delimiter.is_empty() {
-                        let index = heredocs.len();
-                        heredocs.push(String::new());
-                        cmd_heredocs.push(index);
-                        pending_heredocs.push(PendingHeredoc {
-                            index,
-                            delimiter,
-                            strip_tabs,
-                            quoted,
-                        });
-                    }
-                }
-            } else {
-                pos += 1;
-                expect_in_redir = true;
-            }
-            continue;
-        }
-        if b == b'(' {
-            flush_cmd(
-                &mut words,
-                &mut redirects,
-                &mut in_redirects,
-                &mut cmd_heredocs,
-                &mut cmd_herestrings,
-                &mut pending_opens,
-                false,
-                "(",
-                &mut commands,
-            );
-            expect_redir = false;
-            expect_in_redir = false;
-            expect_herestring = false;
-            pending_opens += 1;
-            pos += 1;
-            continue;
-        }
-        if b == b')' {
-            flush_cmd(
-                &mut words,
-                &mut redirects,
-                &mut in_redirects,
-                &mut cmd_heredocs,
-                &mut cmd_herestrings,
-                &mut pending_opens,
-                false,
-                ")",
-                &mut commands,
-            );
-            expect_redir = false;
-            expect_in_redir = false;
-            expect_herestring = false;
-            if let Some(last) = commands.last_mut() {
-                last.closes += 1;
-            } else {
-                pending_opens = pending_opens.saturating_sub(1);
-            }
-            pos += 1;
-            continue;
-        }
+        let (step, op) = if self.bytes.get(self.pos + 1) == Some(&b'&') {
+            (2, "&&")
+        } else {
+            (1, "&")
+        };
+        self.flush_cmd(false, op);
+        self.pos += step;
+    }
 
+    fn handle_gt(&mut self) {
+        if self.bytes.get(self.pos + 1) == Some(&b'&') {
+            self.pos += 2;
+            while self.pos < self.bytes.len()
+                && !matches!(
+                    self.bytes[self.pos],
+                    b' ' | b'\t' | b'\n' | b';' | b'|' | b'&'
+                )
+            {
+                self.pos += 1;
+            }
+            return;
+        }
+        self.pos += if self
+            .bytes
+            .get(self.pos + 1)
+            .is_some_and(|&n| n == b'>' || n == b'|')
+        {
+            2
+        } else {
+            1
+        };
+        self.expect_redir = true;
+    }
+
+    fn handle_lt(&mut self) {
+        if self.bytes.get(self.pos + 1) != Some(&b'<') {
+            self.pos += 1;
+            self.expect_in_redir = true;
+            return;
+        }
+        if self.bytes.get(self.pos + 2) == Some(&b'<') {
+            self.pos += 3;
+            self.expect_herestring = true;
+            return;
+        }
+        self.pos += 2;
+        let strip_tabs = self.bytes.get(self.pos) == Some(&b'-');
+        if strip_tabs {
+            self.pos += 1;
+        }
+        let (delimiter, quoted, next_pos) = read_heredoc_delim(self.input, self.pos);
+        self.pos = next_pos;
+        if !delimiter.is_empty() {
+            let index = self.heredocs.len();
+            self.heredocs.push(String::new());
+            self.cmd_heredocs.push(index);
+            self.pending_heredocs.push(PendingHeredoc {
+                index,
+                delimiter,
+                strip_tabs,
+                quoted,
+            });
+        }
+    }
+
+    fn push_next_char(&mut self, token: &mut String) {
+        let ch = self.input[self.pos..].chars().next().unwrap_or('\0');
+        token.push(ch);
+        self.pos += ch.len_utf8();
+    }
+
+    fn consume_substitution(&mut self, sub: Option<(String, usize)>, token: Option<&mut String>) {
+        if let Some((body, next_pos)) = sub {
+            self.nested.push(body);
+            if let Some(tok) = token {
+                tok.push_str("_substitution_");
+            }
+            self.pos = next_pos;
+        } else {
+            self.unclosed = true;
+            self.pos = self.bytes.len();
+        }
+    }
+
+    fn consume_single_quoted(&mut self, token: &mut String) {
+        self.pos += 1;
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\'' {
+            self.pos += 1;
+        }
+        token.push_str(&self.input[start..self.pos]);
+        if self.pos < self.bytes.len() {
+            self.pos += 1;
+        } else {
+            self.unclosed = true;
+        }
+    }
+
+    fn consume_double_quoted(&mut self, token: &mut String) {
+        self.pos += 1;
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'"' {
+            if self.bytes[self.pos] == b'\\' && self.pos + 1 < self.bytes.len() {
+                self.pos += 1;
+                self.push_next_char(token);
+            } else if self.bytes[self.pos] == b'$' && self.bytes.get(self.pos + 1) == Some(&b'(') {
+                let sub = scan_command_sub(self.input, self.pos + 2);
+                self.consume_substitution(sub, None);
+            } else if self.bytes[self.pos] == b'`' {
+                let sub = scan_backtick(self.input, self.pos + 1);
+                self.consume_substitution(sub, None);
+            } else {
+                self.push_next_char(token);
+            }
+        }
+        if self.pos < self.bytes.len() {
+            self.pos += 1;
+        } else {
+            self.unclosed = true;
+        }
+    }
+
+    fn consume_word(&mut self) {
         let mut token = String::new();
-        while pos < bytes.len() {
-            let c = bytes[pos];
+        while self.pos < self.bytes.len() {
+            let c = self.bytes[self.pos];
             if matches!(
                 c,
                 b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'>' | b'<' | b'(' | b')'
@@ -409,115 +380,87 @@ pub fn parse_shell(input: &str) -> ParsedScript {
                 break;
             }
             if c == b'\'' {
-                pos += 1;
-                let start = pos;
-                while pos < bytes.len() && bytes[pos] != b'\'' {
-                    pos += 1;
-                }
-                token.push_str(&input[start..pos]);
-                if pos < bytes.len() {
-                    pos += 1;
-                } else {
-                    unclosed = true;
-                }
+                self.consume_single_quoted(&mut token);
             } else if c == b'"' {
-                pos += 1;
-                while pos < bytes.len() && bytes[pos] != b'"' {
-                    if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                        pos += 1;
-                        let ch = input[pos..].chars().next().unwrap_or('\0');
-                        token.push(ch);
-                        pos += ch.len_utf8();
-                    } else if bytes[pos] == b'$' && bytes.get(pos + 1) == Some(&b'(') {
-                        if let Some((sub, next_pos)) = scan_command_sub(input, pos + 2) {
-                            nested.push(sub);
-                            pos = next_pos;
-                        } else {
-                            unclosed = true;
-                            pos = bytes.len();
-                        }
-                    } else if bytes[pos] == b'`' {
-                        if let Some((sub, next_pos)) = scan_backtick(input, pos + 1) {
-                            nested.push(sub);
-                            pos = next_pos;
-                        } else {
-                            unclosed = true;
-                            pos = bytes.len();
-                        }
-                    } else {
-                        let ch = input[pos..].chars().next().unwrap_or('\0');
-                        token.push(ch);
-                        pos += ch.len_utf8();
-                    }
-                }
-                if pos < bytes.len() {
-                    pos += 1;
-                } else {
-                    unclosed = true;
-                }
-            } else if c == b'\\' && pos + 1 < bytes.len() {
-                pos += 1;
-                let ch = input[pos..].chars().next().unwrap_or('\0');
-                token.push(ch);
-                pos += ch.len_utf8();
-            } else if c == b'$' && bytes.get(pos + 1) == Some(&b'(') {
-                if let Some((sub, next_pos)) = scan_command_sub(input, pos + 2) {
-                    nested.push(sub);
-                    token.push_str("_substitution_");
-                    pos = next_pos;
-                } else {
-                    unclosed = true;
-                    pos = bytes.len();
-                }
+                self.consume_double_quoted(&mut token);
+            } else if c == b'\\' && self.pos + 1 < self.bytes.len() {
+                self.pos += 1;
+                self.push_next_char(&mut token);
+            } else if c == b'$' && self.bytes.get(self.pos + 1) == Some(&b'(') {
+                let sub = scan_command_sub(self.input, self.pos + 2);
+                self.consume_substitution(sub, Some(&mut token));
             } else if c == b'`' {
-                if let Some((sub, next_pos)) = scan_backtick(input, pos + 1) {
-                    nested.push(sub);
-                    token.push_str("_substitution_");
-                    pos = next_pos;
-                } else {
-                    unclosed = true;
-                    pos = bytes.len();
-                }
+                let sub = scan_backtick(self.input, self.pos + 1);
+                self.consume_substitution(sub, Some(&mut token));
             } else {
-                let ch = input[pos..].chars().next().unwrap_or('\0');
-                token.push(ch);
-                pos += ch.len_utf8();
+                self.push_next_char(&mut token);
             }
         }
-
-        if is_redir_fd(&token) && bytes.get(pos) == Some(&b'>') {
-            continue;
+        if is_redir_fd(&token) && self.bytes.get(self.pos) == Some(&b'>') {
+            return;
         }
-        if expect_redir {
-            redirects.push(token);
-            expect_redir = false;
-        } else if expect_in_redir {
-            in_redirects.push(token);
-            expect_in_redir = false;
-        } else if expect_herestring {
-            cmd_herestrings.push(token);
-            expect_herestring = false;
+        if self.expect_redir {
+            self.redirects.push(token);
+            self.expect_redir = false;
+        } else if self.expect_in_redir {
+            self.in_redirects.push(token);
+            self.expect_in_redir = false;
+        } else if self.expect_herestring {
+            self.cmd_herestrings.push(token);
+            self.expect_herestring = false;
         } else {
-            words.push(token);
+            self.words.push(token);
         }
     }
-    flush_cmd(
-        &mut words,
-        &mut redirects,
-        &mut in_redirects,
-        &mut cmd_heredocs,
-        &mut cmd_herestrings,
-        &mut pending_opens,
-        false,
-        "",
-        &mut commands,
-    );
-    ParsedScript {
-        commands,
-        nested,
-        heredocs,
-        unclosed,
+
+    fn parse(mut self) -> ParsedScript {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' => self.pos += 1,
+                b'#' => {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+                b'\n' => self.handle_newline(),
+                b';' => {
+                    self.flush_cmd(false, ";");
+                    self.pos += 1;
+                }
+                b'|' => self.handle_pipe(),
+                b'&' => self.handle_ampersand(),
+                b'>' => self.handle_gt(),
+                b'<' => self.handle_lt(),
+                b'(' => {
+                    self.flush_cmd(false, "(");
+                    self.pending_opens += 1;
+                    self.pos += 1;
+                }
+                b')' => {
+                    self.flush_cmd(false, ")");
+                    if let Some(last) = self.commands.last_mut() {
+                        last.closes += 1;
+                    } else {
+                        self.pending_opens = self.pending_opens.saturating_sub(1);
+                    }
+                    self.pos += 1;
+                }
+                _ => self.consume_word(),
+            }
+        }
+        self.flush_cmd(false, "");
+        ParsedScript {
+            commands: self.commands,
+            nested: self.nested,
+            heredocs: self.heredocs,
+            unclosed: self.unclosed,
+        }
     }
+}
+
+#[must_use]
+pub fn parse_shell(input: &str) -> ParsedScript {
+    ShellParser::new(input).parse()
 }
 
 fn scan_command_sub(input: &str, start: usize) -> Option<(String, usize)> {
