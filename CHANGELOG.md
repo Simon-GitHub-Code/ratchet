@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.1
+
+Patch release fixing split `quality/bites.d/*.toml` loading in `ratchet conformance`, adding binary version and identity to the `ratchetd` cache key, documenting `daemon install-service` in CLI help, and enforcing `--limit N` in `ratchet bite`.
+
+Upgrade from `1.1.0` using the README's Upgrading section (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Load `quality/bites.d/*.toml` in `ratchet conformance` (`crates/ratchet-core/src/{runner,conformance}.rs`, closes #689).** Extracts shared `runner::list_bites_files` and routes both conformance bite validation and incident `bite:` reference checks through `quality/bites.toml` plus lexicographically sorted `quality/bites.d/*.toml`, failing cleanly when neither exists or any fragment is malformed.
+- **Binary version and identity in `ratchetd` cache key (`crates/ratchet-core/src/daemon.rs`).** Mixes `CARGO_PKG_VERSION` and the resolved binary identity (`RATCHET_BIN` or `std::env::current_exe()` path, size, and mtime) into the persisted daemon cache key so upgrading `ratchet` automatically invalidates stale cached verdicts.
+- **Document `daemon install-service` in help (`crates/ratchet-cli/src/{help,lib}.rs`).** Lists `install-service` in `ratchet daemon --help` and top-level usage, and registers `daemon install-service` so `--help` and `-h` print usage and exit `0`.
+- **Enforce `--limit N` in `ratchet bite` (`crates/ratchet-core/src/runner.rs`, `crates/ratchet-cli/src/lib.rs`).** Adds `BiteOptions::limit`, parses `--limit` as `usize`, and truncates scheduled bites to `N` even when `--gate <name>` is specified.
+
 ## 1.1.0
 
 Minor release replacing raw line, statement, and file-count cliffs with a native zero-dependency code metrics engine, shipping all six generalized verification classes, hardening hooks across all six coding-agent runtimes, sharing `ratchetd` and `ratchet bite` caches across worktrees under `--git-common-dir`, adding stacked pull-request base diffing, making `ratchet upgrade` fail closed by default, and rotating the first-party Ed25519 pack registry key to `ratchet-first-party-v2`.

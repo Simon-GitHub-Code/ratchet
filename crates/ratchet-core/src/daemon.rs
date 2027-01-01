@@ -98,6 +98,59 @@ pub fn command_hash(command: &str) -> String {
     encode_hex(&sha256(command.as_bytes()))
 }
 
+fn ratchet_binary_identity_with(
+    version: &str,
+    env_bin: Option<&str>,
+    current_exe: Option<PathBuf>,
+) -> String {
+    let resolved = env_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or(current_exe);
+    let stamp = resolved.as_deref().map_or_else(
+        || String::from("unknown"),
+        |path| {
+            let meta = fs::metadata(path).ok();
+            let size = meta.as_ref().map_or(0, fs::Metadata::len);
+            let mtime_ns = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("{}:{size}:{mtime_ns}", path.display())
+        },
+    );
+    format!("v={version};bin={stamp}")
+}
+
+fn daemon_command_cache_key_with(
+    repo_root: &Path,
+    command: &str,
+    file_cache: &mut FileFingerprintCache,
+    version: &str,
+    env_bin: Option<&str>,
+    current_exe: Option<PathBuf>,
+) -> String {
+    let base = effective_command_hash(repo_root, command, file_cache);
+    let identity = ratchet_binary_identity_with(version, env_bin, current_exe);
+    encode_hex(&sha256(format!("{base}\0{identity}").as_bytes()))
+}
+
+fn daemon_command_cache_key(
+    repo_root: &Path,
+    command: &str,
+    file_cache: &mut FileFingerprintCache,
+) -> String {
+    daemon_command_cache_key_with(
+        repo_root,
+        command,
+        file_cache,
+        env!("CARGO_PKG_VERSION"),
+        std::env::var("RATCHET_BIN").ok().as_deref(),
+        std::env::current_exe().ok(),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedGateEntry {
     pub gate_name: String,
@@ -1827,7 +1880,8 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
                 &repo_fp,
                 &mut state.file_cache,
             );
-            let cmd_hash = effective_command_hash(&repo_root, &gate.command, &mut state.file_cache);
+            let cmd_hash =
+                daemon_command_cache_key(&repo_root, &gate.command, &mut state.file_cache);
             let cached = state.disk_cache.lookup(&gate.name, &input_fp, &cmd_hash);
             plan.push(PlannedDaemonSlot {
                 idx,
@@ -2187,7 +2241,8 @@ fn prewarm_affected_gates(state_arc: &Arc<Mutex<DaemonState>>, changed_paths: &[
                 &repo_fp,
                 &mut state.file_cache,
             );
-            let cmd_hash = effective_command_hash(&repo_root, &gate.command, &mut state.file_cache);
+            let cmd_hash =
+                daemon_command_cache_key(&repo_root, &gate.command, &mut state.file_cache);
             let already_valid = state
                 .disk_cache
                 .lookup(&gate.name, &input_fp, &cmd_hash)
@@ -3996,6 +4051,86 @@ command = "echo ran > '{}'"
                 .is_some(),
             "daemon shutdown clobbered peer cache entry"
         );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_cache_key_changes_with_version_and_binary_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("cache-key-identity");
+        let first_bin = dir.join("ratchet-first");
+        let second_bin = dir.join("ratchet-second");
+        fs::write(&first_bin, b"binary-a")?;
+        fs::write(&second_bin, b"binary-b-longer")?;
+        let first_bin_s = first_bin.to_string_lossy().into_owned();
+        let second_bin_s = second_bin.to_string_lossy().into_owned();
+        let mut fc = crate::workspace::FileFingerprintCache::default();
+
+        let k_v1 = super::daemon_command_cache_key_with(
+            &dir,
+            "echo ok",
+            &mut fc,
+            "1.0.10",
+            Some(&first_bin_s),
+            None,
+        );
+        let k_v2 = super::daemon_command_cache_key_with(
+            &dir,
+            "echo ok",
+            &mut fc,
+            "1.1.1",
+            Some(&first_bin_s),
+            None,
+        );
+        let k_bin_b = super::daemon_command_cache_key_with(
+            &dir,
+            "echo ok",
+            &mut fc,
+            "1.1.1",
+            Some(&second_bin_s),
+            None,
+        );
+        let k_exe_fallback = super::daemon_command_cache_key_with(
+            &dir,
+            "echo ok",
+            &mut fc,
+            "1.1.1",
+            Some("  "),
+            Some(first_bin),
+        );
+        let k_unknown =
+            super::daemon_command_cache_key_with(&dir, "echo ok", &mut fc, "1.1.1", None, None);
+
+        assert_ne!(k_v1, k_v2);
+        assert_ne!(k_v2, k_bin_b);
+        assert_eq!(k_v2, k_exe_fallback);
+        assert_ne!(k_v2, k_unknown);
+        let k_missing = super::daemon_command_cache_key_with(
+            &dir,
+            "echo ok",
+            &mut fc,
+            "1.1.1",
+            Some("/nonexistent/ratchet"),
+            None,
+        );
+        assert_ne!(k_v2, k_missing);
+
+        let mut cache = DaemonCacheDisk::default();
+        cache.record_entry(CachedGateEntry {
+            gate_name: String::from("lint"),
+            tier: String::from("0"),
+            command: String::from("echo ok"),
+            command_hash: k_v1,
+            input_fingerprint: String::from("fp"),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+        assert!(cache.lookup("lint", "fp", &k_v2).is_none());
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

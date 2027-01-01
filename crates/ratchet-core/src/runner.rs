@@ -1130,12 +1130,11 @@ fn parse_bites_manifest_text(label: &str, text: &str, out: &mut BitesConfig) -> 
 }
 
 #[allow(clippy::missing_errors_doc)]
-pub fn load_bites_config(root: &Path) -> Result<BitesConfig, String> {
-    let mut cfg = BitesConfig::default();
+pub fn list_bites_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut files = Vec::new();
     let main_path = root.join("quality/bites.toml");
     if main_path.is_file() {
-        let text = fs::read_to_string(&main_path).map_err(io_err)?;
-        parse_bites_manifest_text("quality/bites.toml", &text, &mut cfg)?;
+        files.push((String::from("quality/bites.toml"), main_path));
     }
     let dir_path = root.join("quality/bites.d");
     if dir_path.is_dir() {
@@ -1152,9 +1151,18 @@ pub fn load_bites_config(root: &Path) -> Result<BitesConfig, String> {
                 .unwrap_or(&frag)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let text = fs::read_to_string(&frag).map_err(io_err)?;
-            parse_bites_manifest_text(&label, &text, &mut cfg)?;
+            files.push((label, frag));
         }
+    }
+    Ok(files)
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn load_bites_config(root: &Path) -> Result<BitesConfig, String> {
+    let mut cfg = BitesConfig::default();
+    for (label, path) in list_bites_files(root)? {
+        let text = fs::read_to_string(&path).map_err(io_err)?;
+        parse_bites_manifest_text(&label, &text, &mut cfg)?;
     }
     Ok(cfg)
 }
@@ -2410,6 +2418,7 @@ pub struct BiteOptions {
     pub timing: Option<PathBuf>,
     pub check_plantable: bool,
     pub jobs: Option<usize>,
+    pub limit: Option<usize>,
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -2967,6 +2976,10 @@ pub fn run_bites_with_options(
             .filter_map(|(i, b)| (assigned[i] == index).then_some(b))
             .collect();
         unchanged_plantable.clear();
+    }
+    if let Some(limit) = opts.limit {
+        filtered.truncate(limit);
+        unchanged_plantable.truncate(limit.saturating_sub(filtered.len()));
     }
     if opts.list_only {
         let outcomes = filtered
@@ -9918,6 +9931,26 @@ paths = ["src/**"]
             mixed_listed,
             vec!["unchanged-ok", "will-edit", "newly-added"]
         );
+
+        let _ = fs::remove_file(&slot_log);
+        let opts_limited = BiteOptions {
+            gates: vec![String::from("g")],
+            jobs: Some(1),
+            limit: Some(1),
+            ..BiteOptions::default()
+        };
+        let limited_run = run_bites_with_options(&cfg, &dir, &opts_limited, &SystemExecutor);
+        assert!(
+            limited_run.as_ref().is_ok_and(|r| r.passed),
+            "{limited_run:?}"
+        );
+        assert_eq!(limited_run.map_or(0, |r| r.outcomes.len()), 1);
+        let limited_lines: Vec<String> = fs::read_to_string(&slot_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(limited_lines.len(), 1);
 
         test_git_ok(&dir, &["checkout", "-q", "main"]);
         test_git_ok(&dir, &["checkout", "-q", "-b", "feat/edit-setup-only"]);
