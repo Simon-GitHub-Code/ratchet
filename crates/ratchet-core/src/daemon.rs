@@ -1997,7 +1997,8 @@ command = "echo ran > '{}'"
     fn daemon_verdict_shadow_detects_poisoned_verdict_and_revokes_it()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_repo("verdict-shadow");
-        let ext_flag = temp_repo("verdict-shadow-flag").join("fail.flag");
+        let flag_dir = temp_repo("verdict-shadow-flag");
+        let ext_flag = flag_dir.join("fail.flag");
         let gate_cmd = format!(
             "if [ -f '{}' ]; then exit 1; else echo ok; fi",
             ext_flag.display()
@@ -2075,9 +2076,7 @@ command = "echo ran > '{}'"
         }));
 
         handle.stop();
-        if let Some(parent) = ext_flag.parent() {
-            let _ = fs::remove_dir_all(parent);
-        }
+        let _ = fs::remove_dir_all(&flag_dir);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -490,11 +490,11 @@ pub fn prune_cache(cache_root: &Path, max_bytes: u64, dry_run: bool) -> PruneRep
         if remaining <= target_bytes {
             break;
         }
-        if dry_run || fs::remove_file(&path).is_ok() {
-            remaining = remaining.saturating_sub(size);
-            reclaimed = reclaimed.saturating_add(size);
-            removed += 1;
-        }
+        let removed_now = dry_run || fs::remove_file(&path).is_ok();
+        let delta = u64::from(removed_now).saturating_mul(size);
+        remaining = remaining.saturating_sub(delta);
+        reclaimed = reclaimed.saturating_add(delta);
+        removed += usize::from(removed_now);
     }
     PruneReport {
         cache_root: cache_root.to_path_buf(),
