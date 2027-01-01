@@ -586,22 +586,21 @@ pub(super) fn prune_dead_origin_bite_slots() {
 }
 
 pub(super) fn acquire_bite_slot(root: &Path, slot: usize) -> BiteSlotLease {
-    let (slot_dir, lock_path) =
-        if let Some(common_dir) = crate::workspace::resolve_git_common_dir(root) {
-            let slots_root = common_dir.join("ratchet-bite-slots");
-            let _ = fs::create_dir_all(&slots_root);
-            (
-                slots_root.join(format!("slot-{slot}")),
-                slots_root.join(format!("slot-{slot}.lock")),
-            )
-        } else {
-            let temp = std::env::temp_dir();
-            let repo_hash = bite_repo_hash(root);
-            (
-                temp.join(format!("ratchet-bite-slot-{repo_hash}-{slot}")),
-                temp.join(format!("ratchet-bite-slot-{repo_hash}-{slot}.lock")),
-            )
-        };
+    let (slot_dir, lock_path) = if crate::workspace::resolve_git_common_dir(root).is_some() {
+        let slots_root = crate::verdict_cache::workspace_subdir(root, "bite-slots");
+        let _ = fs::create_dir_all(&slots_root);
+        (
+            slots_root.join(format!("slot-{slot}")),
+            slots_root.join(format!("slot-{slot}.lock")),
+        )
+    } else {
+        let temp = std::env::temp_dir();
+        let repo_hash = bite_repo_hash(root);
+        (
+            temp.join(format!("ratchet-bite-slot-{repo_hash}-{slot}")),
+            temp.join(format!("ratchet-bite-slot-{repo_hash}-{slot}.lock")),
+        )
+    };
     if let Some(owner) = try_lock_slot_file(&lock_path) {
         let _ = fs::create_dir_all(&slot_dir);
         let canon = canonicalize_or_self(root);

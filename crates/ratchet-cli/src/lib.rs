@@ -1,4 +1,5 @@
 mod attest_cmd;
+mod cache_cmd;
 mod ci_cmd;
 mod commands;
 mod conformance_cmd;
@@ -37,6 +38,7 @@ Commands:
   check-deep [--json]                      Run Tier 2 deep gates
   gate <name> [args...]                    Run a built-in zero-dependency Ratchet gate (--list, --help)
   daemon <start|stop|status|workspace|invalidate|install-service>  Manage local ratchetd gate daemon
+  cache <prune> [options]                  Manage the unified external verdict cache
   tui [--once] [--json] [--no-ansi]        Render live gate, ceiling, cache, owed, guard TUI
   bite [--self] [--changed] [--gate <n>...] [--shard <k/n>] [--shard-check [n]] [--timing <p>] [--merge-timing <d> --out <p>] [--list] [gates...]  Run or list quality/bites.toml proofs
   merge-ready [record] [--root <d>] [--base <r>] [--head <r>] [--target <b>] [--current] [--tier1 <s>] [--deep <p|s>] [--report <p>] [--attestation <p>] [--attestation-pubkey <p>] [--require-attestation] [--json]  Check merge policy, guards, and review attestation, or record a review verdict
@@ -227,6 +229,7 @@ const fn default_daemon_mode(auto: bool) -> DaemonMode {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct CheckCliArgs {
     tiers: Vec<String>,
     gate: Option<String>,
@@ -245,6 +248,7 @@ struct CheckCliArgs {
     recipes: Option<Vec<String>>,
     fail_fast: bool,
     json_mode: bool,
+    verdict_shadow: bool,
     daemon_mode: DaemonMode,
     socket_override: Option<PathBuf>,
 }
@@ -311,6 +315,7 @@ fn parse_check_args(
     let mut recipes: Option<Vec<String>> = None;
     let mut fail_fast = false;
     let mut json_mode = false;
+    let mut verdict_shadow = false;
     let mut daemon_mode = default_daemon_mode(daemon_cli::daemon_auto_enabled());
     let mut socket_override: Option<PathBuf> = None;
     let mut i = 0;
@@ -438,6 +443,10 @@ fn parse_check_args(
                 json_mode = true;
                 i += 1;
             }
+            "--verdict-shadow" => {
+                verdict_shadow = true;
+                i += 1;
+            }
             other => {
                 let _ = writeln!(stderr, "ratchet check: unexpected argument '{other}'");
                 return None;
@@ -469,6 +478,7 @@ fn parse_check_args(
         recipes,
         fail_fast,
         json_mode,
+        verdict_shadow,
         daemon_mode,
         socket_override,
     })
@@ -539,10 +549,15 @@ fn run_check_command(
     if cli.daemon_mode != DaemonMode::Direct
         && let Some(code) = daemon_cli::try_check_via_daemon(
             &work_root,
-            &cli.tiers,
-            cli.gate.as_deref(),
-            &cli.gates,
-            cli.fail_fast,
+            &ratchet_core::daemon::DaemonCheckRequest {
+                tiers: cli.tiers.clone(),
+                gate: cli.gate.clone(),
+                gates: cli.gates.clone(),
+                changed: Vec::new(),
+                stream: !cli.json_mode,
+                fail_fast: cli.fail_fast,
+                verdict_shadow: cli.verdict_shadow,
+            },
             cli.json_mode,
             cli.socket_override.as_deref(),
             cli.daemon_mode == DaemonMode::AutoStart,
@@ -1413,6 +1428,7 @@ fn dispatch_ops_and_formal_command(
             quality_cmd::run_quality_command(rest, cwd, stdin, stdout, stderr)
         }
         ["daemon", rest @ ..] => daemon_cli::run_daemon_command(rest, cwd, stdout, stderr),
+        ["cache", rest @ ..] => cache_cmd::run_cache_command(rest, cwd, stdout, stderr),
         ["tui", rest @ ..] => daemon_cli::run_tui_command(rest, cwd, stdout, stderr),
         _ => return None,
     };
@@ -3350,6 +3366,24 @@ paths = ["crates/b/**"]
             true,
         );
         assert_eq!(sibling_cmd.get_program(), fake_ratchetd.as_os_str());
+
+        let cache_dir = dir.join("ext-cache");
+        let cache_dir_s = cache_dir.to_string_lossy().into_owned();
+        let _ = fs::create_dir_all(&cache_dir);
+        let (c_cache, out_cache, err_cache) = invoke_dir(
+            &["cache", "prune", "--cache-dir", &cache_dir_s, "--dry-run"],
+            &dir,
+            &sys,
+        );
+        assert_eq!((c_cache, err_cache.as_str()), (ExitCode::Ok, ""));
+        assert!(out_cache.contains("ratchet cache prune (dry-run):"));
+
+        let (c_shadow, _, _) = invoke_dir(
+            &["check", "--verdict-shadow", "--no-daemon", "--tier", "0"],
+            &dir,
+            &sys,
+        );
+        assert_eq!(c_shadow, ExitCode::Ok);
 
         let stale_sock = dir.join(".ratchet/stale-check.sock");
         let _ = fs::write(&stale_sock, "stale");

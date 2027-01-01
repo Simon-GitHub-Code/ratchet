@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 pub type Entry = (&'static str, &'static str, &'static str);
 
-const CHECK_FLAGS: &str = "[--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--runner <bin>] [--report <p>] [--jobs <n>] [--first <g...>] [--serial <g...>] [--alone <g...>] [--wide <g...>] [--budget <s|loop>] [--partial] [--root <d>] [--fail-fast] [--daemon|--no-daemon] [--socket <p>] [--json] [-- <recipes...>]";
+const CHECK_FLAGS: &str = "[--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--runner <bin>] [--report <p>] [--jobs <n>] [--first <g...>] [--serial <g...>] [--alone <g...>] [--wide <g...>] [--budget <s|loop>] [--partial] [--root <d>] [--fail-fast] [--verdict-shadow] [--daemon|--no-daemon] [--socket <p>] [--json] [-- <recipes...>]";
 
 pub const ENTRIES: &[Entry] = &[
     (
@@ -143,7 +143,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "ci gate-cache",
-        "--key <k> [--root <dir>] [--cache-dir <dir>] [--report <jsonl>] [--input <spec>...] [--env <var>...] [--version-cmd <cmd>...] [--tool <spec>...] [--required-output <p>...] [--write-ok <p>] -- <cmd...>",
+        "--key <k> [--root <dir>] [--cache-dir <dir>] [--report <jsonl>] [--input <spec>...] [--env <var>...] [--version-cmd <cmd>...] [--tool <spec>...] [--required-output <p>...] [--write-ok <p>] [--verdict-shadow] -- <cmd...>",
         "Cache green gate outputs by input file digests, env vars, and tool versions",
     ),
     (
@@ -682,6 +682,16 @@ pub const ENTRIES: &[Entry] = &[
         "daemon install-service",
         "[--unit-dir <d>] [--bin <p>] [--repo <d>] [--print-only] [--no-systemctl]",
         "Install the systemd user unit for ratchetd",
+    ),
+    (
+        "cache",
+        "<prune> [args...]",
+        "Manage the unified external verdict cache",
+    ),
+    (
+        "cache prune",
+        "[--max-gb <n>] [--max-bytes <n>] [--cache-dir <d>] [--dry-run] [--json]",
+        "Prune cached verdicts and scratch artifacts oldest-first to 85% of the size limit",
     ),
     (
         "tui",

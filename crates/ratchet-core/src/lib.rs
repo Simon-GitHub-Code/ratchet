@@ -25,6 +25,7 @@ pub mod toml;
 pub mod triggers;
 pub mod tui;
 pub mod upgrade;
+pub mod verdict_cache;
 pub mod workspace;
 
 pub use config::{CONFIG_FILENAME, CURRENT_SCHEMA_VERSION, ConfigError, RatchetConfig};

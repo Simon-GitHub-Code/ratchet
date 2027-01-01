@@ -793,6 +793,21 @@ command = "exit 1"
             "\n{bad}\n{\"timestamp\":\"2026-12-10T00:00:00Z\",\"event\":\"pre-tool\",\"target\":\"guards/manifest.toml\",\"decision\":\"deny\"}\n",
         );
 
+        let mut seeded = crate::daemon::DaemonCacheDisk::default();
+        seeded.record_entry(crate::daemon::CachedGateEntry {
+            gate_name: String::from("seeded-fail"),
+            tier: String::from("0"),
+            command: String::from("false"),
+            command_hash: String::from("h"),
+            input_fingerprint: String::from("fp"),
+            passed: false,
+            exit_code: 1,
+            duration_ms: 2,
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+        seeded.save(&crate::daemon::cache_path_for_repo(&dir));
+
         let sock = dir.join(".ratchet/tui.sock");
         let cfg = DaemonConfig {
             repo_root: dir.clone(),

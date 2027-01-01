@@ -10,13 +10,15 @@ use crate::crypto::sha256_hex;
 use crate::json::{JsonValue, parse_json};
 use crate::pipeline::git_trimmed;
 use crate::telemetry::measure_child_cpu;
+use crate::verdict_cache::{
+    ToolDigest, VERDICT_SCHEMA_VERSION, VerdictKeyInput, VerdictRecord, VerdictStore,
+    check_shadow_contradiction, compute_verdict_key, default_cache_root, now_epoch_secs,
+};
 use crate::workspace::{
-    TRACKED_COMPILATION_ENV_VARS, push_framed, resolve_git_common_dir, resolve_local_or_path_tool,
-    resolve_node_tool_binary,
+    TRACKED_COMPILATION_ENV_VARS, resolve_local_or_path_tool, resolve_node_tool_binary,
 };
 
 pub const DEFAULT_CACHE_DIR: &str = ".ratchet/gate-cache";
-pub const COMMON_GATE_CACHE_DIR_NAME: &str = "ratchet-gate-cache";
 const RACY_NS: u128 = 2_000_000_000;
 const MAX_CACHED_BYTES: usize = 256 * 1024;
 const SKIP_DIRS: [&str; 13] = [
@@ -48,6 +50,7 @@ pub struct GateCacheOptions {
     pub write_ok: Option<PathBuf>,
     pub report: Option<PathBuf>,
     pub command: Vec<String>,
+    pub verdict_shadow: bool,
 }
 
 fn parse_truthy_env(val: Option<&str>) -> bool {
@@ -67,11 +70,8 @@ pub fn gate_cache_bypassed() -> bool {
 }
 
 #[must_use]
-pub fn default_gate_cache_dir(root: &Path) -> PathBuf {
-    resolve_git_common_dir(root).map_or_else(
-        || root.join(DEFAULT_CACHE_DIR),
-        |common| common.join(COMMON_GATE_CACHE_DIR_NAME),
-    )
+pub fn default_gate_cache_dir(_root: &Path) -> PathBuf {
+    default_cache_root()
 }
 
 #[must_use]
@@ -220,6 +220,21 @@ fn load_prior_stat(cached: &JsonValue) -> BTreeMap<String, FileStatEntry> {
     out
 }
 
+fn compute_inputs_cone(
+    root: &Path,
+    specs: &[String],
+    prior_stat: &BTreeMap<String, FileStatEntry>,
+) -> (Vec<(String, String)>, BTreeMap<String, FileStatEntry>) {
+    let now_ns = i128::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    )
+    .unwrap_or(0);
+    compute_inputs_cone_at(root, specs, prior_stat, now_ns)
+}
+
+#[cfg(test)]
 fn compute_inputs_digest(
     root: &Path,
     specs: &[String],
@@ -277,20 +292,17 @@ fn digest_entry(
     Some(format!("F:{digest}"))
 }
 
-fn append_entries_digest(
+fn append_entries_cone(
     entries: &[(String, PathBuf)],
     prior_stat: &BTreeMap<String, FileStatEntry>,
     next_stat: &mut BTreeMap<String, FileStatEntry>,
     now_ns: i128,
     racy_i128: i128,
-    buf: &mut Vec<u8>,
+    cone: &mut Vec<(String, String)>,
 ) {
     for (rel, full) in entries {
         if let Some(token) = digest_entry(rel, full, prior_stat, next_stat, now_ns, racy_i128) {
-            buf.extend_from_slice(rel.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(token.as_bytes());
-            buf.push(0);
+            cone.push((rel.clone(), token));
         }
     }
 }
@@ -340,34 +352,49 @@ pub fn expand_input_specs(root: &Path, specs: &[String]) -> Vec<String> {
     expanded
 }
 
+fn compute_inputs_cone_at(
+    root: &Path,
+    specs: &[String],
+    prior_stat: &BTreeMap<String, FileStatEntry>,
+    now_ns: i128,
+) -> (Vec<(String, String)>, BTreeMap<String, FileStatEntry>) {
+    let racy_i128 = i128::try_from(RACY_NS).unwrap_or(2_000_000_000);
+    let mut next_stat = BTreeMap::new();
+    let mut cone = Vec::new();
+    let expanded = expand_input_specs(root, specs);
+    for spec in &expanded {
+        let (rel_base, exts) = parse_input_spec(spec);
+        let entries = walk_input_spec(root, rel_base, &exts);
+        if entries.is_empty() {
+            cone.push((format!("spec:{spec}"), String::from("M")));
+            continue;
+        }
+        append_entries_cone(
+            &entries,
+            prior_stat,
+            &mut next_stat,
+            now_ns,
+            racy_i128,
+            &mut cone,
+        );
+    }
+    (cone, next_stat)
+}
+
+#[cfg(test)]
 fn compute_inputs_digest_at(
     root: &Path,
     specs: &[String],
     prior_stat: &BTreeMap<String, FileStatEntry>,
     now_ns: i128,
 ) -> (String, BTreeMap<String, FileStatEntry>) {
-    let racy_i128 = i128::try_from(RACY_NS).unwrap_or(2_000_000_000);
-    let mut next_stat = BTreeMap::new();
+    let (cone, next_stat) = compute_inputs_cone_at(root, specs, prior_stat, now_ns);
     let mut buf = Vec::new();
-    let expanded = expand_input_specs(root, specs);
-    for spec in &expanded {
-        let (rel_base, exts) = parse_input_spec(spec);
-        buf.extend_from_slice(b"S:");
-        buf.extend_from_slice(spec.as_bytes());
+    for (rel, token) in cone {
+        buf.extend_from_slice(rel.as_bytes());
         buf.push(0);
-        let entries = walk_input_spec(root, rel_base, &exts);
-        if entries.is_empty() {
-            buf.extend_from_slice(b"M\0");
-            continue;
-        }
-        append_entries_digest(
-            &entries,
-            prior_stat,
-            &mut next_stat,
-            now_ns,
-            racy_i128,
-            &mut buf,
-        );
+        buf.extend_from_slice(token.as_bytes());
+        buf.push(0);
     }
     (sha256_hex(&buf), next_stat)
 }
@@ -411,38 +438,19 @@ pub fn resolve_direct_command(cwd: &Path, command: &[String]) -> Vec<String> {
     command.to_vec()
 }
 
-fn tool_stamps(root: &Path, tools: &[String]) -> Vec<JsonValue> {
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut stamps = Vec::new();
+fn tool_digests(root: &Path, tools: &[String]) -> Vec<(String, ToolDigest)> {
+    let mut out = Vec::with_capacity(tools.len());
     for spec in tools {
         let name = spec.strip_prefix('@').unwrap_or(spec).trim();
         let Some(resolved) = resolve_tool_path(root, name) else {
-            stamps.push(JsonValue::Array(vec![
-                JsonValue::Str(spec.clone()),
-                JsonValue::Str(String::from("missing")),
-            ]));
+            out.push((spec.clone(), ToolDigest::Missing));
             continue;
         };
-        let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
-        let (size, mtime_ns) = fs::metadata(&canon).map_or((0, 0), |m| {
-            let (_, sz, mt, _) = lstat_tuple(&m);
-            (sz, i64::try_from(mt).unwrap_or(0))
-        });
-        let display_path = canon
-            .strip_prefix(&canon_root)
-            .or_else(|_| canon.strip_prefix(root))
-            .map_or_else(
-                |_| canon.to_string_lossy().into_owned(),
-                |rel| format!("rel:{}", rel.to_string_lossy().replace('\\', "/")),
-            );
-        stamps.push(JsonValue::Array(vec![
-            JsonValue::Str(spec.clone()),
-            JsonValue::Str(display_path),
-            JsonValue::U64(size),
-            JsonValue::I64(mtime_ns),
-        ]));
+        let bytes = fs::read(&resolved).unwrap_or_default();
+        let digest = sha256_hex(&bytes);
+        out.push((spec.clone(), ToolDigest::Hash(digest)));
     }
-    stamps
+    out
 }
 
 fn split_simple_cmd(raw: &str) -> Vec<String> {
@@ -474,45 +482,34 @@ fn version_stamps(root: &Path, cmds: &[String]) -> Vec<JsonValue> {
     stamps
 }
 
-fn compute_fingerprint(
+fn compute_verdict_key_for_opts(
     opts: &GateCacheOptions,
-    inputs_hash: &str,
+    mut input_cone: Vec<(String, String)>,
     versions: Vec<JsonValue>,
-    tools: Vec<JsonValue>,
+    tools: &[(String, ToolDigest)],
 ) -> String {
-    let mut buf = Vec::new();
-    push_framed(&mut buf, "schema", b"ratchet-gate-cache-v2");
-    push_framed(&mut buf, "key", opts.key.as_bytes());
-    push_framed(
-        &mut buf,
-        "cmd_len",
-        opts.command.len().to_string().as_bytes(),
-    );
-    for arg in &opts.command {
-        push_framed(&mut buf, "cmd_arg", arg.as_bytes());
+    if !versions.is_empty() {
+        let ver_json = JsonValue::Array(versions).to_json();
+        input_cone.push((
+            String::from("versions:all"),
+            sha256_hex(ver_json.as_bytes()),
+        ));
     }
-    push_framed(&mut buf, "inputs", inputs_hash.as_bytes());
-    let mut all_envs: Vec<&str> = opts.env_vars.iter().map(String::as_str).collect();
-    all_envs.extend(TRACKED_COMPILATION_ENV_VARS);
-    all_envs.sort_unstable();
-    all_envs.dedup();
-    for name in all_envs {
-        let tag = format!("env:{name}");
-        match std::env::var(name) {
-            Ok(val) => {
-                let mut v = Vec::with_capacity(4 + val.len());
-                v.extend_from_slice(b"set:");
-                v.extend_from_slice(val.as_bytes());
-                push_framed(&mut buf, &tag, &v);
-            }
-            Err(_) => push_framed(&mut buf, &tag, b"unset"),
-        }
-    }
-    let ver_json = JsonValue::Array(versions).to_json();
-    push_framed(&mut buf, "versions", ver_json.as_bytes());
-    let tools_json = JsonValue::Array(tools).to_json();
-    push_framed(&mut buf, "tools", tools_json.as_bytes());
-    sha256_hex(&buf)
+    let mut all_names: Vec<&str> = opts.env_vars.iter().map(String::as_str).collect();
+    all_names.extend(TRACKED_COMPILATION_ENV_VARS);
+    all_names.sort_unstable();
+    all_names.dedup();
+    let env_vars: Vec<(String, Option<String>)> = all_names
+        .into_iter()
+        .map(|name| (name.to_owned(), std::env::var(name).ok()))
+        .collect();
+    compute_verdict_key(&VerdictKeyInput {
+        gate_id: &opts.key,
+        command: &opts.command,
+        tool_digests: tools,
+        env_vars: &env_vars,
+        input_cone: &input_cone,
+    })
 }
 
 fn run_streaming_capture(
@@ -610,7 +607,8 @@ pub fn run_gate_cache(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    run_gate_cache_with_bypass(opts, gate_cache_bypassed(), stdout, stderr)
+    let bypass = gate_cache_bypassed() && !opts.verdict_shadow;
+    run_gate_cache_with_bypass(opts, bypass, stdout, stderr)
 }
 
 fn serialize_stat_entries(stat_map: BTreeMap<String, FileStatEntry>) -> Vec<(String, JsonValue)> {
@@ -660,32 +658,55 @@ pub fn run_gate_cache_with_bypass(
         record_timing(opts, "bypass", started.elapsed().as_secs_f64(), cpu_s, code);
         return code;
     }
-    let cache_path = opts.cache_dir.join(safe_cache_filename(&opts.key));
-    let cached = fs::read_to_string(&cache_path)
+    let stat_path = opts
+        .cache_dir
+        .join("stat")
+        .join(safe_cache_filename(&opts.key));
+    let prior_json = fs::read_to_string(&stat_path)
         .ok()
         .and_then(|t| parse_json(&t).ok())
         .unwrap_or(JsonValue::Object(Vec::new()));
-    let prior_stat = load_prior_stat(&cached);
-    let (inputs_hash, next_stat) = compute_inputs_digest(&opts.root, &opts.inputs, &prior_stat);
+    let prior_stat = load_prior_stat(&prior_json);
+    let (input_cone, next_stat) = compute_inputs_cone(&opts.root, &opts.inputs, &prior_stat);
     let versions = version_stamps(&opts.root, &opts.version_cmds);
-    let tools = tool_stamps(&opts.root, &opts.tools);
-    let fp = compute_fingerprint(opts, &inputs_hash, versions, tools);
+    let tools = tool_digests(&opts.root, &opts.tools);
+    let verdict_key = compute_verdict_key_for_opts(opts, input_cone, versions, &tools);
+    let store = VerdictStore::new(opts.cache_dir.clone());
     let outputs_present = opts
         .required_outputs
         .iter()
         .all(|p| resolve_under_root(&opts.root, p).exists());
-    if cached.get("fingerprint").and_then(JsonValue::as_str) == Some(fp.as_str()) && outputs_present
+    if let Some(cached) = store.get(&verdict_key)
+        && outputs_present
     {
-        if let Some(out_s) = cached.get("stdout").and_then(JsonValue::as_str)
-            && !out_s.is_empty()
-        {
-            let _ = stdout.write_all(out_s.as_bytes());
+        if opts.verdict_shadow {
+            let ((live_code, _, _), cpu_s) = measure_child_cpu(|| {
+                run_streaming_capture(&opts.command, &opts.root, stdout, stderr)
+            });
+            let outcome = check_shadow_contradiction(&store, &cached, live_code);
+            if let Some(report_msg) = outcome.report {
+                let _ = writeln!(stderr, "{report_msg}");
+                let _ = stderr.flush();
+                let _ = fs::remove_file(&stat_path);
+                record_timing(
+                    opts,
+                    "contradiction",
+                    started.elapsed().as_secs_f64(),
+                    cpu_s,
+                    2,
+                );
+                return 2;
+            }
+            write_ok_marker(&opts.root, opts.write_ok.as_deref());
+            record_timing(opts, "shadow-ok", started.elapsed().as_secs_f64(), cpu_s, 0);
+            return 0;
+        }
+        if !cached.stdout.is_empty() {
+            let _ = stdout.write_all(cached.stdout.as_bytes());
             let _ = stdout.flush();
         }
-        if let Some(err_s) = cached.get("stderr").and_then(JsonValue::as_str)
-            && !err_s.is_empty()
-        {
-            let _ = stderr.write_all(err_s.as_bytes());
+        if !cached.stderr.is_empty() {
+            let _ = stderr.write_all(cached.stderr.as_bytes());
             let _ = stderr.flush();
         }
         write_ok_marker(&opts.root, opts.write_ok.as_deref());
@@ -694,24 +715,29 @@ pub fn run_gate_cache_with_bypass(
     }
     let ((code, out_bytes, err_bytes), cpu_s) =
         measure_child_cpu(|| run_streaming_capture(&opts.command, &opts.root, stdout, stderr));
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if code == 0 {
+        let record = VerdictRecord {
+            schema_version: VERDICT_SCHEMA_VERSION,
+            key: verdict_key,
+            gate_id: opts.key.clone(),
+            command: opts.command.join(" "),
+            passed: true,
+            exit_code: 0,
+            duration_ms: elapsed_ms,
+            stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+            recorded_at_secs: now_epoch_secs(),
+        };
+        let _ = store.record_pass(&record);
         let stat_pairs = serialize_stat_entries(next_stat);
-        let payload = JsonValue::Object(vec![
-            (String::from("fingerprint"), JsonValue::Str(fp)),
-            (
-                String::from("stdout"),
-                JsonValue::Str(String::from_utf8_lossy(&out_bytes).into_owned()),
-            ),
-            (
-                String::from("stderr"),
-                JsonValue::Str(String::from_utf8_lossy(&err_bytes).into_owned()),
-            ),
-            (String::from("stat"), JsonValue::Object(stat_pairs)),
-        ]);
-        write_cache_atomic(&cache_path, &payload);
+        let stat_payload =
+            JsonValue::Object(vec![(String::from("stat"), JsonValue::Object(stat_pairs))]);
+        write_cache_atomic(&stat_path, &stat_payload);
         write_ok_marker(&opts.root, opts.write_ok.as_deref());
     } else {
-        let _ = fs::remove_file(&cache_path);
+        let _ = store.revoke(&verdict_key);
+        let _ = fs::remove_file(&stat_path);
     }
     record_timing(opts, "miss", started.elapsed().as_secs_f64(), cpu_s, code);
     code
@@ -788,6 +814,7 @@ mod tests {
                 String::from("-c"),
                 String::from("echo ok-out; echo ok-err >&2"),
             ],
+            verdict_shadow: false,
         };
 
         // Bypass mode
@@ -806,18 +833,18 @@ mod tests {
             run_gate_cache_with_bypass(&opts, false, &mut out, &mut err),
             0
         );
-        assert!(dir.join(DEFAULT_CACHE_DIR).join("lint.json").is_file());
+        assert!(dir.join(DEFAULT_CACHE_DIR).join("v1/verdicts").is_dir());
 
-        let mut empty_buf = Vec::new();
-        append_entries_digest(
+        let mut empty_cone = Vec::new();
+        append_entries_cone(
             &[(String::from("missing"), dir.join("missing"))],
             &BTreeMap::new(),
             &mut BTreeMap::new(),
             0,
             0,
-            &mut empty_buf,
+            &mut empty_cone,
         );
-        assert_eq!(empty_buf, Vec::<u8>::new());
+        assert_eq!(empty_cone, Vec::<(String, String)>::new());
         // Seed a valid stat entry so load_prior_stat, serialize_stat_entries, and stat-hit path are covered
         assert!(
             fs::symlink_metadata(dir.join("src/a.rs")).is_ok_and(|meta| {
@@ -913,7 +940,36 @@ mod tests {
             run_gate_cache_with_bypass(&bad_opts, false, &mut out, &mut err),
             1
         );
-        assert!(!dir.join(DEFAULT_CACHE_DIR).join("lint.json").exists());
+        assert!(!dir.join(DEFAULT_CACHE_DIR).join("stat/lint.json").exists());
+
+        // Shadow mode agrees when live passes and reports CONTRADICTION (exit 2) when poisoned
+        let mut shadow_opts = opts.clone();
+        shadow_opts.key = String::from("shadow-gate");
+        shadow_opts.verdict_shadow = true;
+        shadow_opts.command = vec![
+            String::from("sh"),
+            String::from("-c"),
+            String::from("if [ -f fail.flag ]; then exit 1; else echo ok; fi"),
+        ];
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_gate_cache_with_bypass(&shadow_opts, false, &mut out, &mut err),
+            0
+        );
+        assert_eq!(
+            run_gate_cache_with_bypass(&shadow_opts, false, &mut out, &mut err),
+            0
+        );
+        let _ = fs::write(dir.join("fail.flag"), "boom\n");
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_gate_cache_with_bypass(&shadow_opts, false, &mut out, &mut err),
+            2
+        );
+        assert!(String::from_utf8_lossy(&err).contains("CONTRADICTION:"));
+        let _ = fs::remove_file(dir.join("fail.flag"));
 
         // Missing binary and empty command
         let mut miss_opts = opts.clone();
@@ -1008,17 +1064,21 @@ mod tests {
         let tool_script = dir.join("bin/mytool.sh");
         write_exec_script(&tool_script, "#!/bin/sh\necho mytool 1.0\n");
 
+        let dir_tool = dir.join("dir-tool");
+        let _ = fs::create_dir_all(&dir_tool);
+        let dir_tool_s = dir_tool.to_string_lossy().into_owned();
         let specs = [
             String::from("@sh"),
             String::from("bin/mytool.sh"),
             tool_script.to_string_lossy().into_owned(),
             String::from("@__ratchet_no_such_tool__"),
+            dir_tool_s,
             String::new(),
         ];
-        let stamps_v1 = tool_stamps(&dir, &specs);
-        assert_eq!(stamps_v1.len(), 5);
+        let stamps_v1 = tool_digests(&dir, &specs);
+        assert_eq!(stamps_v1.len(), 6);
         write_exec_script(&tool_script, "#!/bin/sh\necho mytool 2.0-upgraded\n");
-        let stamps_v2 = tool_stamps(&dir, &specs);
+        let stamps_v2 = tool_digests(&dir, &specs);
         assert_ne!(stamps_v1, stamps_v2);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1039,7 +1099,7 @@ mod tests {
     #[test]
     fn shared_common_dir_and_expanded_rust_workspace_work() {
         let dir = temp_dir("common-and-rust-ws");
-        assert_eq!(default_gate_cache_dir(&dir), dir.join(DEFAULT_CACHE_DIR));
+        assert!(!default_gate_cache_dir(&dir).starts_with(&dir));
 
         let run_git = |cwd: &Path, args: &[&str]| {
             let status = Command::new("git")
@@ -1131,7 +1191,7 @@ mod tests {
         let shared_dir_a = default_gate_cache_dir(&dir);
         let shared_dir_b = default_gate_cache_dir(&wt);
         assert_eq!(shared_dir_a, shared_dir_b);
-        assert!(shared_dir_a.ends_with(COMMON_GATE_CACHE_DIR_NAME));
+        assert!(!shared_dir_a.starts_with(&dir));
 
         let direct_tool = dir.join("node_modules/.bin/fast-lint");
         write_exec_script(&direct_tool, "#!/bin/sh\necho direct:$1\n");
@@ -1152,7 +1212,7 @@ mod tests {
         let counter = dir.join("shared-runs.txt");
         let opts_a = GateCacheOptions {
             root: dir.clone(),
-            cache_dir: shared_dir_a,
+            cache_dir: temp_dir("shared-wt-cache"),
             key: String::from("shared-rust"),
             inputs: vec![String::from("Cargo.toml")],
             env_vars: Vec::new(),
@@ -1166,10 +1226,11 @@ mod tests {
                 String::from("-c"),
                 format!("echo run >> '{}'", counter.display()),
             ],
+            verdict_shadow: false,
         };
         let mut opts_b = opts_a.clone();
         opts_b.root = wt.clone();
-        opts_b.cache_dir = shared_dir_b;
+        let shared_cleanup = opts_a.cache_dir.clone();
 
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
@@ -1188,6 +1249,7 @@ mod tests {
             1
         );
 
+        let _ = fs::remove_dir_all(&shared_cleanup);
         let _ = fs::remove_dir_all(&wt);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1223,6 +1285,7 @@ mod tests {
                     counter_file.display()
                 ),
             ],
+            verdict_shadow: false,
         };
 
         let run_count = || {
@@ -1276,7 +1339,7 @@ mod tests {
             0
         );
         assert_eq!(fs::read_to_string(&ok_abs).unwrap_or_default(), "ok\n");
-        let missing_stamps = tool_stamps(
+        let missing_stamps = tool_digests(
             Path::new("/nonexistent/ratchet-gc-test"),
             &[String::from("missing_tool_xyz")],
         );

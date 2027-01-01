@@ -1368,6 +1368,7 @@ fn run_gate_cache_cmd(
     let mut tools = Vec::new();
     let mut required_outputs = Vec::new();
     let mut write_ok: Option<PathBuf> = None;
+    let mut verdict_shadow = false;
     let mut i = 0;
     while i < flag_args.len() {
         let (flag, inline) = split_opt(flag_args[i]);
@@ -1392,6 +1393,11 @@ fn run_gate_cache_cmd(
                 .map(|v| required_outputs.push(PathBuf::from(v))),
             "--write-ok" => take_opt(flag_args, &mut i, inline, flag, "gate-cache", stderr)
                 .map(|v| write_ok = Some(PathBuf::from(v))),
+            "--verdict-shadow" => {
+                verdict_shadow = true;
+                i += 1;
+                Ok(())
+            }
             other => {
                 let _ = writeln!(
                     stderr,
@@ -1435,6 +1441,7 @@ fn run_gate_cache_cmd(
             write_ok,
             report,
             command,
+            verdict_shadow,
         },
         stdout,
         stderr,
@@ -2382,6 +2389,49 @@ mod tests {
             fs::read_to_string(dir.join("done/ok.stamp")).unwrap_or_default(),
             "ok\n"
         );
+        let sc_dir = dir.join("shadow-cache");
+        let sc_s = sc_dir.to_string_lossy().into_owned();
+        let (sc_warm, _, _) = run_ci(
+            &[
+                "gate-cache",
+                "--key",
+                "sc",
+                "--root",
+                &d_s,
+                "--cache-dir",
+                &sc_s,
+                "--verdict-shadow",
+                "--",
+                "sh",
+                "-c",
+                "if [ -f fail.flag ]; then exit 1; else echo ok; fi",
+            ],
+            &dir,
+            "",
+        );
+        assert_eq!(sc_warm, ExitCode::Ok);
+        let _ = fs::write(dir.join("fail.flag"), "1\n");
+        let (sc_bad, _, sc_err) = run_ci(
+            &[
+                "gate-cache",
+                "--key",
+                "sc",
+                "--root",
+                &d_s,
+                "--cache-dir",
+                &sc_s,
+                "--verdict-shadow",
+                "--",
+                "sh",
+                "-c",
+                "if [ -f fail.flag ]; then exit 1; else echo ok; fi",
+            ],
+            &dir,
+            "",
+        );
+        assert_eq!(sc_bad, ExitCode::Usage);
+        assert!(sc_err.contains("CONTRADICTION:"));
+        let _ = fs::remove_file(dir.join("fail.flag"));
         let (lb_code, _, _) = run_ci(
             &[
                 "with-service",

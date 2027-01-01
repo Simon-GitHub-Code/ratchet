@@ -4599,7 +4599,7 @@ paths = ["src/**"]
             .collect();
         assert_eq!(after_lines.len(), 2);
         assert_eq!(after_lines[0], first_lines[0]);
-        assert!(after_lines[0].contains("ratchet-bite-slots/slot-0"));
+        assert!(after_lines[0].contains("bite-slots/slot-0"));
 
         let _ = fs::write(dir.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n");
         test_git_ok(&dir, &["add", "src/a.rs"]);
