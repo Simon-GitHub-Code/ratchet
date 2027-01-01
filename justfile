@@ -143,10 +143,10 @@ rust-lint:
     cargo clippy --workspace --all-targets -- -D warnings
 
 rust-test:
-    cargo test --workspace
+    tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && RATCHET_CACHE_DIR="$tmp" cargo test --workspace
 
 rust-cov:
-    cargo llvm-cov --workspace --fail-under-lines 100 --show-missing-lines
+    tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT && RATCHET_CACHE_DIR="$tmp" cargo llvm-cov --workspace --fail-under-lines 100 --show-missing-lines
 
 rust-build:
     cargo build --release --locked --bin ratchet
