@@ -654,7 +654,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "daemon",
-        "<start|stop|status|workspace|invalidate> [args...]",
+        "<start|stop|status|workspace|invalidate|install-service> [args...]",
         "Manage the local ratchetd gate daemon",
     ),
     (
@@ -677,6 +677,11 @@ pub const ENTRIES: &[Entry] = &[
         "daemon invalidate",
         "[--socket <p>] [--paths <paths>] [--all]",
         "Invalidate cached gate results",
+    ),
+    (
+        "daemon install-service",
+        "[--unit-dir <d>] [--bin <p>] [--repo <d>] [--print-only] [--no-systemctl]",
+        "Install the systemd user unit for ratchetd",
     ),
     (
         "tui",
@@ -849,6 +854,12 @@ mod tests {
         assert_eq!(code, ExitCode::Usage);
         assert_eq!(out, "");
         assert!(err.contains("unknown command 'no-such-command --help'"));
+        let (code, out, err) = invoke(&["daemon", "--help"]);
+        assert_eq!((code, err.as_str()), (ExitCode::Ok, ""));
+        assert!(out.contains("install-service"));
+        let (code, out, err) = invoke(&["daemon", "install-service", "--help"]);
+        assert_eq!((code, err.as_str()), (ExitCode::Ok, ""));
+        assert!(out.starts_with("Usage: ratchet daemon install-service "));
     }
 
     #[test]

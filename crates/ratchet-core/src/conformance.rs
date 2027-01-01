@@ -534,6 +534,28 @@ fn collect_replaces(val: &TomlValue, out: &mut Vec<(String, String)>) {
     }
 }
 
+fn load_parsed_bites(root: &Path) -> (bool, ParsedBites) {
+    let mut out = ParsedBites::default();
+    let files = crate::runner::list_bites_files(root).unwrap_or_default();
+    if files.is_empty() {
+        return (false, out);
+    }
+    for (label, path) in files {
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let parsed = parse_bites_toml(&text);
+        out.entries.extend(parsed.entries);
+        for prob in parsed.problems {
+            let msg = if label == BITES_REL {
+                prob
+            } else {
+                format!("{label}: {prob}")
+            };
+            out.problems.push(msg);
+        }
+    }
+    (true, out)
+}
+
 #[must_use]
 pub fn check_incidents(root: &Path) -> IncidentsReport {
     let mut findings = Vec::new();
@@ -548,8 +570,7 @@ pub fn check_incidents(root: &Path) -> IncidentsReport {
         }
     }
     paths.sort();
-    let bites_text = fs::read_to_string(root.join(BITES_REL)).unwrap_or_default();
-    let parsed_bites = parse_bites_toml(&bites_text);
+    let (_, parsed_bites) = load_parsed_bites(root);
     let held: BTreeSet<String> = parsed_bites
         .entries
         .iter()
@@ -2828,7 +2849,6 @@ fn check_bites(
     tracked: &[String],
     findings: &mut Vec<ConformanceFinding>,
 ) {
-    let bites_path = root.join(BITES_REL);
     let gate_rows: Vec<BindingGateRow> = binding.map(parse_binding_gate_rows).unwrap_or_default();
     let has_binding_gates = binding.is_some() && !gate_rows.is_empty();
     let bound_gates: Vec<(String, String)> = if has_binding_gates {
@@ -2847,7 +2867,8 @@ fn check_bites(
         Vec::new()
     };
 
-    let Ok(bites_text) = fs::read_to_string(&bites_path) else {
+    let (has_bites, parsed) = load_parsed_bites(root);
+    if !has_bites {
         if !bound_gates.is_empty() {
             findings.push(ConformanceFinding::new(
                 "bites",
@@ -2856,9 +2877,8 @@ fn check_bites(
             ));
         }
         return;
-    };
+    }
 
-    let parsed = parse_bites_toml(&bites_text);
     for prob in parsed.problems {
         findings.push(ConformanceFinding::new("bites", BITES_REL, prob));
     }
@@ -5500,5 +5520,83 @@ jobs:
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&minimal);
+    }
+
+    #[test]
+    fn conformance_loads_bites_d_only_combined_empty_and_malformed() {
+        let base_cfg = "[project]\nname = \"bd\"\nratchet_version = \"1.1.1\"\nschema_version = 1\napplication_types = [\"cli\"]\nlifecycle = \"draft\"\nmerge = \"agent\"\ndefault_branch = \"main\"\n\n[[gate]]\nname = \"lint\"\nquestion = \"lint\"\ntier = \"0\"\ncommand = \"just lint\"\n\n[[gate]]\nname = \"test\"\nquestion = \"test\"\ntier = \"1\"\ncommand = \"just test\"\n";
+        let bite_lint = "[[bite]]\ngate = \"lint\"\nname = \"l1\"\nexpect = [\"lint-err\"]\nwrite = { path = \"src/a.rs\", content = \"x\" }\n";
+        let bite_test = "[[bite]]\ngate = \"test\"\nname = \"t1\"\nexpect = [\"test-err\"]\nwrite = { path = \"src/b.rs\", content = \"y\" }\n";
+
+        let d_only = temp_dir("bites-d-only");
+        write(&d_only, "ratchet.toml", base_cfg);
+        write(&d_only, "quality/bites.d/01-lint.toml", bite_lint);
+        write(&d_only, "quality/bites.d/02-test.toml", bite_test);
+        write(&d_only, "docs/incidents/0001.md", "bite: test/t1\n");
+        let rep_d_only = run_conformance(&d_only);
+        assert!(
+            !rep_d_only
+                .findings
+                .iter()
+                .any(|f| f.rule == "bites" || f.rule == "incidents"),
+            "{:?}",
+            rep_d_only.findings
+        );
+
+        let d_main = temp_dir("bites-toml-only");
+        write(&d_main, "ratchet.toml", base_cfg);
+        write(
+            &d_main,
+            "quality/bites.toml",
+            &format!("{bite_lint}\n{bite_test}"),
+        );
+        let rep_main = run_conformance(&d_main);
+        assert!(
+            !rep_main.findings.iter().any(|f| f.rule == "bites"),
+            "{:?}",
+            rep_main.findings
+        );
+
+        let d_combo = temp_dir("bites-combined");
+        write(&d_combo, "ratchet.toml", base_cfg);
+        write(&d_combo, "quality/bites.toml", bite_lint);
+        write(&d_combo, "quality/bites.d/02-test.toml", bite_test);
+        let rep_combo = run_conformance(&d_combo);
+        assert!(
+            !rep_combo.findings.iter().any(|f| f.rule == "bites"),
+            "{:?}",
+            rep_combo.findings
+        );
+
+        let d_empty = temp_dir("bites-d-empty");
+        write(&d_empty, "ratchet.toml", base_cfg);
+        let _ = fs::create_dir_all(d_empty.join("quality/bites.d"));
+        let rep_empty = run_conformance(&d_empty);
+        assert!(
+            rep_empty
+                .findings
+                .iter()
+                .any(|f| f.rule == "bites" && f.problem.contains("missing")),
+            "{:?}",
+            rep_empty.findings
+        );
+
+        let d_bad = temp_dir("bites-d-malformed");
+        write(&d_bad, "ratchet.toml", base_cfg);
+        write(&d_bad, "quality/bites.d/01-lint.toml", bite_lint);
+        write(&d_bad, "quality/bites.d/99-bad.toml", "broken = [[\n");
+        let rep_bad = run_conformance(&d_bad);
+        assert!(
+            rep_bad
+                .findings
+                .iter()
+                .any(|f| f.rule == "bites" && f.problem.contains("quality/bites.d/99-bad.toml")),
+            "{:?}",
+            rep_bad.findings
+        );
+
+        for p in [d_only, d_main, d_combo, d_empty, d_bad] {
+            let _ = fs::remove_dir_all(&p);
+        }
     }
 }

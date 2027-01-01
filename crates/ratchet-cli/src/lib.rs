@@ -65,7 +65,7 @@ Commands:
   check-push [--json]                      Run Tier 0 and Tier 1 pre-push gates
   check-deep [--json]                      Run Tier 2 deep gates
   gate <name> [args...]                    Run a built-in zero-dependency Ratchet gate (--list, --help)
-  daemon <start|stop|status|workspace|invalidate>  Manage local ratchetd gate daemon
+  daemon <start|stop|status|workspace|invalidate|install-service>  Manage local ratchetd gate daemon
   tui [--once] [--json] [--no-ansi]        Render live gate, ceiling, cache, owed, guard TUI
   bite [--self] [--changed] [--gate <n>...] [--shard <k/n>] [--shard-check [n]] [--timing <p>] [--merge-timing <d> --out <p>] [--list] [gates...]  Run or list quality/bites.toml proofs
   merge-ready [record] [--root <d>] [--base <r>] [--head <r>] [--target <b>] [--current] [--tier1 <s>] [--deep <p|s>] [--report <p>] [--attestation <p>] [--attestation-pubkey <p>] [--require-attestation] [--json]  Check merge policy, guards, and review attestation, or record a review verdict
@@ -736,10 +736,11 @@ fn run_bite_command(
                     let _ = writeln!(stderr, "ratchet bite: --limit requires a value");
                     return ExitCode::Usage;
                 };
-                if val.parse::<f64>().is_err() {
+                let Ok(n) = val.parse::<usize>() else {
                     let _ = writeln!(stderr, "ratchet bite: invalid --limit '{val}'");
                     return ExitCode::Usage;
-                }
+                };
+                opts.limit = Some(n);
                 i += 2;
             }
             other if other.starts_with('-') => {
@@ -6413,6 +6414,7 @@ expect = "lint-error"
             &["bite", "--jobs", "0"],
             &["bite", "--limit"],
             &["bite", "--limit", "bad"],
+            &["bite", "--limit", "1.5"],
             &["bite", "--changed", "--pull-request-gates"],
             &["bite", "--shard", "1/2", "--shard-check", "2"],
             &["bite", "--unknown"],
