@@ -1242,24 +1242,21 @@ fn record_sqlite_connect_span(
     imports: &PyImports,
     spans: &mut Vec<(usize, usize)>,
 ) {
-    if let Some(after_lparen) = paren_opt
-        && let Some(end) = find_matching_delim(&code[after_lparen..], b'(', b')')
-        && let Some(first) = split_top_level_args(&code[after_lparen..after_lparen + end]).first()
-        && resolve_python_path_expr(first, bindings, imports)
-            .is_some_and(|uri| crate::locator::is_readonly_sqlite_uri(&uri))
-    {
-        spans.push((after_lparen, after_lparen + end));
-    }
+    let span = paren_opt.and_then(|after_lparen| {
+        let end = find_matching_delim(&code[after_lparen..], b'(', b')')?;
+        let first = *split_top_level_args(&code[after_lparen..after_lparen + end]).first()?;
+        let uri = resolve_python_path_expr(first, bindings, imports)?;
+        crate::locator::is_readonly_sqlite_uri(&uri).then_some((after_lparen, after_lparen + end))
+    });
+    spans.extend(span);
 }
 
 fn record_receiver_span(dot_pos: usize, code: &str, spans: &mut Vec<(usize, usize)>) {
     let recv = extract_receiver_before(code, dot_pos);
-    if !recv.is_empty() {
-        let prefix = &code[..dot_pos];
-        let trimmed_end = prefix.trim_end().len();
-        let start = trimmed_end.saturating_sub(recv.len());
-        spans.push((start, trimmed_end));
-    }
+    let trimmed_end = code[..dot_pos].trim_end().len();
+    spans.extend(
+        (!recv.is_empty()).then_some((trimmed_end.saturating_sub(recv.len()), trimmed_end)),
+    );
 }
 
 fn extract_receiver_before(code: &str, dot_pos: usize) -> &str {
