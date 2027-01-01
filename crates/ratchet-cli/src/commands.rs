@@ -1770,6 +1770,72 @@ fn run_explain_command(
     written.map_or(ExitCode::Error, |()| ExitCode::Ok)
 }
 
+fn run_render_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut root = cwd.to_path_buf();
+    let mut write_flag = false;
+    let mut check_flag = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet render: --root requires a directory");
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(val);
+                i += 2;
+            }
+            "--write" => {
+                write_flag = true;
+                i += 1;
+            }
+            "--check" => {
+                check_flag = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet render: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    if write_flag && check_flag {
+        let _ = writeln!(
+            stderr,
+            "ratchet render: pass at most one of --write or --check"
+        );
+        return ExitCode::Usage;
+    }
+    match ratchet_core::render::run_render(&root, write_flag) {
+        Ok(report) => {
+            let out_code = if json_mode {
+                crate::write_line(stdout, &report.to_json())
+            } else {
+                crate::write_text(stdout, &report.format_text())
+            };
+            if out_code != ExitCode::Ok || !report.passed {
+                ExitCode::Error
+            } else {
+                ExitCode::Ok
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet render: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
 pub(crate) fn dispatch_command(
     refs: &[&str],
     cwd: &Path,
@@ -1784,6 +1850,7 @@ pub(crate) fn dispatch_command(
         }
         ["enforce", rest @ ..] => run_enforce_command(rest, cwd, executor, stdout, stderr),
         ["restack", rest @ ..] => run_restack_command(rest, cwd, stdout, stderr),
+        ["render", rest @ ..] => run_render_command(rest, cwd, stdout, stderr),
         ["explain", rest @ ..] => run_explain_command(rest, cwd, stdout, stderr),
         ["safeguard", rest @ ..] => run_safeguard_command(rest, cwd, stdout, stderr),
         ["migrate", rest @ ..] => run_migrate_command(rest, cwd, stdout, stderr),

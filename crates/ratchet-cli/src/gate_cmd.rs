@@ -633,6 +633,7 @@ fn run_snapshots_cmd(
     let mut group = String::from(DEFAULT_SNAPSHOT_GROUP);
     let mut write_flag = false;
     let mut check_flag = false;
+    let mut digest_flag = false;
     let mut json_mode = false;
     let mut i = 0;
     while i < args.len() {
@@ -657,6 +658,10 @@ fn run_snapshots_cmd(
             }
             "--check" => {
                 check_flag = true;
+                i += 1;
+            }
+            "--digest" => {
+                digest_flag = true;
                 i += 1;
             }
             "--json" => {
@@ -685,7 +690,14 @@ fn run_snapshots_cmd(
         SnapshotMode::Check
     };
     emit_outcome(
-        &run_snapshots(&root, &SnapshotsOptions { group, mode }),
+        &run_snapshots(
+            &root,
+            &SnapshotsOptions {
+                group,
+                mode,
+                digest: digest_flag,
+            },
+        ),
         json_mode,
         stdout,
     )
@@ -1201,7 +1213,7 @@ mod tests {
         let root_str = dir.to_string_lossy().into_owned();
         let summary_file = dir.join("summary.md");
         let summary_str = summary_file.to_string_lossy().into_owned();
-        let commands: [&[&str]; 10] = [
+        let commands: [&[&str]; 11] = [
             &[
                 "ratchet-lowered",
                 "--root",
@@ -1244,6 +1256,16 @@ mod tests {
                 "--json",
             ],
             &["snapshots", "--root", &root_str, "--check"],
+            &[
+                "snapshots",
+                "--root",
+                &root_str,
+                "--group",
+                "tool-config",
+                "--digest",
+                "--write",
+                "--json",
+            ],
             &["settings", "--root", &root_str, "--write", "--json"],
             &["settings", "--root", &root_str, "--check"],
             &["hooks-install", "--root", &root_str, "--force", "--json"],

@@ -689,6 +689,46 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
+#[allow(clippy::missing_errors_doc)]
+pub fn parse_manifest_from_ratchet_config(text: &str) -> Result<Manifest, String> {
+    let cfg = ratchet_core::RatchetConfig::parse(text).map_err(|err| err.to_string())?;
+    if cfg.guards.is_empty() {
+        return Err(String::from("ratchet.toml defines no [[guard]] entries"));
+    }
+    let mut groups: Vec<Group> = cfg
+        .guards
+        .into_iter()
+        .map(|g| Group {
+            name: g.name,
+            reason: g.reason,
+            patterns: g.paths,
+            edit: if g.mode == "additive" {
+                EditRule::Append
+            } else {
+                EditRule::Deny
+            },
+            excluded: Vec::new(),
+            source: String::from(
+                "Guard paths come from ratchet.toml as committed on the default branch.",
+            ),
+        })
+        .collect();
+    groups.push(Group {
+        name: String::from(MANIFEST_GROUP),
+        reason: String::from(MANIFEST_REASON),
+        patterns: vec![String::from(ratchet_core::CONFIG_FILENAME)],
+        edit: EditRule::Append,
+        excluded: Vec::new(),
+        source: String::from(
+            "Guard paths come from ratchet.toml as committed on the default branch.",
+        ),
+    });
+    Ok(Manifest {
+        groups,
+        doors: Vec::new(),
+    })
+}
+
 #[must_use]
 pub fn manifest_grown(before: &Manifest, after_text: &str) -> Option<String> {
     let after = match parse_manifest(after_text) {
@@ -1057,5 +1097,25 @@ on = "removal"
             None
         );
         Ok(())
+    }
+
+    #[test]
+    fn parses_guard_manifest_from_ratchet_config() {
+        let ok = super::parse_manifest_from_ratchet_config(
+            "[project]\nname = \"m\"\nschema_version = 1\n[[guard]]\nname = \"ratchets\"\nmode = \"deny\"\npaths = [\"quality/**\"]\n[[guard]]\nname = \"records\"\nmode = \"additive\"\npaths = [\"docs/adr/**\"]\n",
+        );
+        assert!(ok.as_ref().is_ok_and(|m| {
+            m.groups.len() == 3
+                && m.groups[0].is_locked()
+                && m.groups[1].is_additive()
+                && m.groups[2].name == super::MANIFEST_GROUP
+        }));
+        assert!(
+            super::parse_manifest_from_ratchet_config(
+                "[project]\nname = \"empty\"\nschema_version = 1\n"
+            )
+            .is_err()
+        );
+        assert!(super::parse_manifest_from_ratchet_config("not = [valid").is_err());
     }
 }

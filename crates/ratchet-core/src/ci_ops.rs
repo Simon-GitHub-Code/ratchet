@@ -727,8 +727,10 @@ fn default_branch_candidates(root: &Path) -> Vec<String> {
 
 #[must_use]
 pub fn is_adoption(root: &Path, base: &str) -> bool {
-    let spec = format!("{base}:{BINDING_PATH}");
-    run_git(root, &["show", &spec]).is_none()
+    let binding_spec = format!("{base}:{BINDING_PATH}");
+    let config_spec = format!("{base}:{CONFIG_FILENAME}");
+    run_git(root, &["show", &binding_spec]).is_none()
+        && run_git(root, &["show", &config_spec]).is_none()
 }
 
 #[must_use]

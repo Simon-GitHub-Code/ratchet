@@ -350,6 +350,13 @@ pub fn read_committed_manifest(repo_root: &Path) -> Option<CommittedManifest> {
 }
 
 #[must_use]
+pub fn read_committed_ratchet_config(repo_root: &Path) -> Option<String> {
+    let (ref_name, _) = default_branch_and_oid(repo_root)?;
+    let spec = format!("{ref_name}:{}", crate::CONFIG_FILENAME);
+    git_output(repo_root, &["show", &spec])
+}
+
+#[must_use]
 pub fn merge_base_file(repo_root: &Path, relative: &str) -> Option<MergeBaseFile> {
     let (ref_name, _) = default_branch_and_oid(repo_root)?;
     let commit = git_output(repo_root, &["merge-base", &ref_name, "HEAD"])

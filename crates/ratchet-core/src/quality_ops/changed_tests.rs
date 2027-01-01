@@ -414,6 +414,37 @@ struct BindingSuiteRow {
     run_files: Option<String>,
 }
 
+fn load_config_suites(root: &Path) -> Vec<BindingSuiteRow> {
+    let Ok(cfg) = crate::RatchetConfig::load(&root.join(crate::CONFIG_FILENAME)) else {
+        return Vec::new();
+    };
+    cfg.suites
+        .into_iter()
+        .filter(|s| !s.name.is_empty())
+        .map(|s| {
+            let globs = if s.paths.is_empty() {
+                vec![
+                    String::from("tests/**"),
+                    String::from("src/**"),
+                    String::from("crates/**"),
+                ]
+            } else {
+                s.paths
+            };
+            let gate = s.gate.unwrap_or_else(|| s.name.clone());
+            let run_files = s
+                .run_files
+                .or_else(|| (!s.command.trim().is_empty()).then_some(s.command));
+            BindingSuiteRow {
+                name: s.name,
+                gate,
+                globs,
+                run_files,
+            }
+        })
+        .collect()
+}
+
 fn parse_binding_suites(binding: &str) -> Vec<BindingSuiteRow> {
     let rows = markdown_table_rows(&markdown_section(binding, "## Tests"));
     rows.iter()
@@ -634,8 +665,19 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
         .collect();
     let mut clashes = Vec::new();
     let binding = fs::read_to_string(root.join(BINDING_REL)).unwrap_or_default();
-    let suites = parse_binding_suites(&binding);
-    if !binding.is_empty() {
+    let cfg_suites = load_config_suites(root);
+    let using_config = !cfg_suites.is_empty();
+    let suites = if using_config {
+        cfg_suites
+    } else {
+        parse_binding_suites(&binding)
+    };
+    let suite_source = if using_config {
+        crate::CONFIG_FILENAME
+    } else {
+        BINDING_REL
+    };
+    if !suites.is_empty() {
         for path in &changed {
             let owners: Vec<&str> = suites
                 .iter()
@@ -649,6 +691,8 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
                 ));
             }
         }
+    }
+    if !binding.is_empty() {
         let rows = markdown_table_rows(&markdown_section(&binding, "## Tests"));
         for r in rows
             .iter()
@@ -671,7 +715,7 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
             changed_files: changed,
             impacted_tests: Vec::new(),
             messages: vec![format!(
-                "changed_tests: red: {BINDING_REL}: {}",
+                "changed_tests: red: {suite_source}: {}",
                 clashes.join("; ")
             )],
         };

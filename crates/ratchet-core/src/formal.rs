@@ -2642,4 +2642,20 @@ State 2: <Bump line 10>
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn reads_formal_mirrors_and_synced_from_ratchet_toml_without_binding() {
+        let dir = temp_dir("formal-single-source");
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            "[project]\nname = \"f\"\nschema_version = 1\n[[formal]]\nname = \"a\"\ntool = \"tlc\"\nspec = \"formal/a.tla\"\ncommand = \"just formal\"\nsynced = \"deadbeef\"\n[[formal]]\nname = \"b\"\ntool = \"tlc\"\nspec = \"formal/b.tla\"\ncommand = \"just formal\"\nmirrors = [\"src/state.rs\"]\n",
+        );
+        let mut findings = Vec::new();
+        let (mirrors, synced) = super::audit::parse_binding_formal_meta(&dir, &mut findings);
+        assert_eq!(findings.len(), 0);
+        assert!(mirrors.contains("formal/a.tla"));
+        assert!(mirrors.contains("src/state.rs"));
+        assert_eq!(synced.as_deref(), Some("deadbeef"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

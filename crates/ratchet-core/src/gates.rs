@@ -1,5 +1,6 @@
 mod commits;
 mod common;
+mod config_digest;
 mod flags;
 mod guard_diff;
 mod lowered;
@@ -18,6 +19,8 @@ pub(crate) use common::rust_char_literal_end;
 pub use common::{
     BINDING_PATH, GateOutcome, MANIFEST_PATH, SimpleDate, THRESHOLDS_PATH, base_commit, glob_match,
 };
+#[allow(clippy::wildcard_imports)]
+pub use config_digest::*;
 pub use flags::{FLAGS_FILE, FlagsOptions, run_flags};
 pub use guard_diff::{
     ChangeSizeOptions, GuardDiffOptions, SetCeilingsOptions, run_change_size, run_change_size_set,
@@ -27,10 +30,8 @@ pub use guard_diff::{
 pub use lowered::*;
 pub(crate) use markers::check_expires_markers;
 pub use markers::{DiffGateOptions, MARKERS, run_markers, run_suppressions};
-pub use ops::{
-    DEFAULT_SNAPSHOT_GROUP, SETTINGS_PATH, SNAPSHOTS_DIR, SettingsMode, SnapshotMode,
-    SnapshotsOptions, run_hooks_install, run_hooks_installed, run_settings, run_snapshots,
-};
+#[allow(clippy::wildcard_imports)]
+pub use ops::*;
 pub use pins::{check_workflow, run_pins};
 pub use prose::{
     CommentsRecordsOptions, GLOSSARY_FILE, comments_listed_files, run_comments, run_comments_files,
@@ -94,8 +95,8 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 15] = [
     },
     BuiltinGateInfo {
         name: "snapshots",
-        usage: "snapshots [--root <dir>] [--group <name>] (--write | --check) [--json]",
-        summary: "Capture or verify effective tool-config snapshots under quality/snapshots/",
+        usage: "snapshots [--root <dir>] [--group <name>] [--digest] (--write | --check) [--json]",
+        summary: "Capture or verify effective tool-config snapshots or canonical AST digests",
     },
     BuiltinGateInfo {
         name: "settings",

@@ -117,6 +117,29 @@ pub(super) fn parse_binding_formal_meta(
 ) -> (BTreeSet<String>, Option<String>) {
     let binding_path = root.join("docs/process/binding.md");
     let Ok(text) = fs::read_to_string(&binding_path) else {
+        if let Ok(cfg) = crate::RatchetConfig::load(&root.join(crate::CONFIG_FILENAME))
+            && !cfg.formal.is_empty()
+        {
+            let mut mirrors = BTreeSet::new();
+            let mut synced: Option<String> = None;
+            for entry in &cfg.formal {
+                if entry.mirrors.is_empty() {
+                    if !entry.spec.trim().is_empty() {
+                        mirrors.insert(entry.spec.trim().to_owned());
+                    }
+                } else {
+                    for m in &entry.mirrors {
+                        if !m.trim().is_empty() {
+                            mirrors.insert(m.trim().to_owned());
+                        }
+                    }
+                }
+                if synced.is_none() {
+                    synced.clone_from(&entry.synced);
+                }
+            }
+            return (mirrors, synced);
+        }
         push_audit(
             findings,
             "binding",

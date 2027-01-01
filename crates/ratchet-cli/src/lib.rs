@@ -60,6 +60,7 @@ Commands:
   enforce [--repo <d>] [--branch <b>] [--apply] [--dry-run] [--json]        Flip shadow mode to enforced Ratchet
   restack [--onto <ref>] [--remote <name>] [--push] [--dry-run] [--json]   Safely rebase a non-default stack branch with lease verification
   explain [<topic> | --list] [--json]      Explain a gate, guard rule, concept, or local dispute
+  render [--write|--check] [--root <d>]    Render or verify binding.md and .claude/settings.json
   safeguard [--repo <d>] [--trigger <t>] [--apply] [--json]      Materialize owed safeguards
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
@@ -5646,6 +5647,39 @@ expect = "lint-error"
             "[project]\nname = \"v\"\nschema_version = 1\n[[gate]]\nname = \"g\"\ntier = \"0\"\ncommand = \"false\"\n",
         );
         let _ = invoke_dir(&["check", "--verbose", "--no-daemon"], &repo, &sys);
+
+        assert_eq!(
+            invoke_dir(&["render", "--root"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["render", "--bad"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["render", "--write", "--check"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        let (rw_c, rw_out, _) = invoke_dir(&["render", "--write", "--json"], &repo, &sys);
+        assert_eq!(rw_c, ExitCode::Ok);
+        assert!(rw_out.contains("\"mode\":\"write\""));
+        let (chk_c, chk_out, _) = invoke_dir(
+            &["render", "--check", "--root", &repo.to_string_lossy()],
+            &repo,
+            &sys,
+        );
+        assert_eq!(chk_c, ExitCode::Ok);
+        assert!(chk_out.contains("green"));
+        let _ = fs::write(repo.join("docs/process/binding.md"), "# drift\n");
+        assert_eq!(
+            invoke_dir(&["render", "--check"], &repo, &sys).0,
+            ExitCode::Error
+        );
+        let _ = fs::remove_file(repo.join("ratchet.toml"));
+        assert_eq!(
+            invoke_dir(&["render", "--check"], &repo, &sys).0,
+            ExitCode::Error
+        );
 
         let _ = fs::remove_dir_all(&parent);
     }
