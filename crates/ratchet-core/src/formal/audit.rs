@@ -123,17 +123,17 @@ pub(super) fn parse_binding_formal_meta(
             let mut mirrors = BTreeSet::new();
             let mut synced: Option<String> = None;
             for entry in &cfg.formal {
-                if entry.mirrors.is_empty() {
-                    if !entry.spec.trim().is_empty() {
-                        mirrors.insert(entry.spec.trim().to_owned());
-                    }
+                let src: &[String] = if entry.mirrors.is_empty() {
+                    std::slice::from_ref(&entry.spec)
                 } else {
-                    for m in &entry.mirrors {
-                        if !m.trim().is_empty() {
-                            mirrors.insert(m.trim().to_owned());
-                        }
-                    }
-                }
+                    &entry.mirrors
+                };
+                mirrors.extend(
+                    src.iter()
+                        .map(|m| m.trim())
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_owned),
+                );
                 if synced.is_none() {
                     synced.clone_from(&entry.synced);
                 }

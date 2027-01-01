@@ -279,13 +279,13 @@ pub fn render_settings_for_config(cfg: &crate::RatchetConfig) -> String {
     for rule in builtin_deny_rules() {
         deny_set.insert(rule);
     }
-    for guard in &cfg.guards {
-        for p in &guard.paths {
-            if !p.starts_with("~/") {
-                deny_set.insert(edit_rule(p));
-            }
-        }
-    }
+    deny_set.extend(
+        cfg.guards
+            .iter()
+            .flat_map(|g| g.paths.iter())
+            .filter(|p| !p.starts_with("~/"))
+            .map(|p| edit_rule(p)),
+    );
     let deny: Vec<JsonValue> = deny_set.into_iter().map(JsonValue::Str).collect();
     let root = JsonValue::Object(vec![
         (

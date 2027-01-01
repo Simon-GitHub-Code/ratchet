@@ -974,18 +974,21 @@ impl RatchetConfig {
         }
         if !self.ci.is_empty() {
             let _ = writeln!(out, "\n[ci]");
-            if !self.ci.runner.is_empty() {
-                let _ = writeln!(out, "runner = {}", escape_toml_string(&self.ci.runner));
-            }
-            if let Some(shards) = self.ci.shards {
-                let _ = writeln!(out, "shards = {shards}");
-            }
-            if let Some(ref wf) = self.ci.workflow {
-                let _ = writeln!(out, "workflow = {}", escape_toml_string(wf));
-            }
-            if let Some(tm) = self.ci.timeout_minutes {
-                let _ = writeln!(out, "timeout_minutes = {tm}");
-            }
+            let _ = (!self.ci.runner.is_empty())
+                .then(|| writeln!(out, "runner = {}", escape_toml_string(&self.ci.runner)));
+            let _ = self
+                .ci
+                .shards
+                .map(|shards| writeln!(out, "shards = {shards}"));
+            let _ = self
+                .ci
+                .workflow
+                .as_ref()
+                .map(|wf| writeln!(out, "workflow = {}", escape_toml_string(wf)));
+            let _ = self
+                .ci
+                .timeout_minutes
+                .map(|tm| writeln!(out, "timeout_minutes = {tm}"));
         }
         if !self.opt_ins.is_empty() {
             let _ = writeln!(out, "\n[opt_ins]");
