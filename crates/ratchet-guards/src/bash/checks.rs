@@ -718,14 +718,18 @@ fn check_just_ci_sharded(args: &[String], justfile: &str) -> Option<String> {
             return None;
         }
         if recipe == "bite" {
-            let allowed = recipe_args
-                .iter()
-                .any(|a| matches!(a.as_str(), "--list" | "--check-plantable"));
+            let allowed = recipe_args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--list" | "--check-plantable" | "--gate" | "--only"
+                ) || a.starts_with("--gate=")
+                    || a.starts_with("--only=")
+            });
             return (!allowed).then(|| String::from("just bite"));
         }
-        if recipe == "mutation-changed" {
-            let positional = recipe_args.iter().filter(|a| !a.starts_with('-')).count();
-            return (positional != 1).then(|| String::from("just mutation-changed"));
+        if matches!(recipe, "mutation" | "mutation-changed") {
+            let has_single_file = has_single_mutation_target(recipe_args);
+            return (!has_single_file).then(|| format!("just {recipe}"));
         }
         if matches!(recipe, "diff-coverage" | "mutate-hunks")
             && has_narrow_hunk_or_file_scope(recipe_args)
@@ -742,6 +746,31 @@ fn check_just_ci_sharded(args: &[String], justfile: &str) -> Option<String> {
     None
 }
 
+fn has_single_mutation_target(args: &[String]) -> bool {
+    let mut file_filters = 0usize;
+    let mut positional = 0usize;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-f" | "--file" | "--in-file") {
+            file_filters += 1;
+            i += 2;
+        } else if a.starts_with("--file=")
+            || a.starts_with("--in-file=")
+            || (a.starts_with("-f") && a.len() > 2 && !a.starts_with("--"))
+        {
+            file_filters += 1;
+            i += 1;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            positional += 1;
+            i += 1;
+        }
+    }
+    file_filters == 1 || (file_filters == 0 && positional == 1)
+}
+
 fn check_ratchet_bite_ci_sharded(args: &[String]) -> Option<String> {
     if args.first().map(String::as_str) != Some("bite") {
         return None;
@@ -749,8 +778,9 @@ fn check_ratchet_bite_ci_sharded(args: &[String]) -> Option<String> {
     let allowed = args[1..].iter().any(|a| {
         matches!(
             a.as_str(),
-            "--list" | "--check-plantable" | "--self" | "--gate"
+            "--list" | "--check-plantable" | "--self" | "--gate" | "--only"
         ) || a.starts_with("--gate=")
+            || a.starts_with("--only=")
     });
     (!allowed).then(|| String::from("ratchet bite"))
 }
@@ -774,10 +804,11 @@ fn check_cargo_mutants_ci_sharded(head: &str, args: &[String]) -> Option<String>
     let mut i = 0;
     while i < m_args.len() {
         let a = m_args[i].as_str();
-        if matches!(a, "-f" | "--file") {
+        if matches!(a, "-f" | "--file" | "--in-file") {
             file_filters += 1;
             i += 2;
         } else if a.starts_with("--file=")
+            || a.starts_with("--in-file=")
             || (a.starts_with("-f") && a.len() > 2 && !a.starts_with("--"))
         {
             file_filters += 1;

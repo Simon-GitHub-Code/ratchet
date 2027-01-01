@@ -222,6 +222,29 @@ fn percent_decode_uri_path(raw: &str) -> String {
 }
 
 #[must_use]
+pub fn is_readonly_sqlite_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(after) = lower
+        .strip_prefix("file:")
+        .or_else(|| lower.strip_prefix("sqlite:"))
+    else {
+        return false;
+    };
+    let Some((path_part, query_and_frag)) = after.split_once('?') else {
+        return false;
+    };
+    let path_no_frag = path_part.split('#').next().unwrap_or(path_part);
+    if path_no_frag.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
+    query
+        .split('&')
+        .any(|param| matches!(param, "mode=ro" | "immutable=1"))
+}
+
+#[must_use]
 pub fn resolve_filesystem_target(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(":memory:") {
@@ -1194,5 +1217,17 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_readonly_sqlite_uris_strictly() {
+        assert!(super::is_readonly_sqlite_uri("file:/tmp/a.db?mode=ro"));
+        assert!(super::is_readonly_sqlite_uri(
+            "sqlite:/tmp/a.db?cache=shared&immutable=1#frag"
+        ));
+        assert!(!super::is_readonly_sqlite_uri("/tmp/a.db?mode=ro"));
+        assert!(!super::is_readonly_sqlite_uri("file:/tmp/a.db"));
+        assert!(!super::is_readonly_sqlite_uri("file:/tmp/../a.db?mode=ro"));
+        assert!(!super::is_readonly_sqlite_uri("file:/tmp/a.db?mode=rw"));
     }
 }

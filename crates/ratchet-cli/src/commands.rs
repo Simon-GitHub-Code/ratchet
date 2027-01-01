@@ -1624,6 +1624,67 @@ fn run_pack_command(
     }
 }
 
+fn run_restack_command(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut opts = ratchet_core::restack::RestackOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--onto" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet restack: --onto requires a ref");
+                    return ExitCode::Usage;
+                };
+                opts.onto = Some((*val).to_owned());
+                i += 2;
+            }
+            "--remote" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet restack: --remote requires a name");
+                    return ExitCode::Usage;
+                };
+                (*val).clone_into(&mut opts.remote);
+                i += 2;
+            }
+            "--push" => {
+                opts.push = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                opts.dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet restack: unknown option '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    match ratchet_core::restack::run_restack(cwd, &opts) {
+        Ok(report) => {
+            let written = if json_mode {
+                writeln!(stdout, "{}", report.to_json())
+            } else {
+                write!(stdout, "{}", report.format_text())
+            };
+            written.map_or(ExitCode::Error, |()| ExitCode::Ok)
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet restack: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
 pub(crate) fn dispatch_command(
     refs: &[&str],
     cwd: &Path,
@@ -1637,6 +1698,7 @@ pub(crate) fn dispatch_command(
             run_shadow_report_command(rest, cwd, executor, stdout, stderr)
         }
         ["enforce", rest @ ..] => run_enforce_command(rest, cwd, executor, stdout, stderr),
+        ["restack", rest @ ..] => run_restack_command(rest, cwd, stdout, stderr),
         ["safeguard", rest @ ..] => run_safeguard_command(rest, cwd, stdout, stderr),
         ["migrate", rest @ ..] => run_migrate_command(rest, cwd, stdout, stderr),
         ["pack", rest @ ..] => run_pack_command(rest, cwd, stdout, stderr),

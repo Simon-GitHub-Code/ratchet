@@ -36,6 +36,7 @@ DIRECTIVE_PATTERNS = tuple(
         r"#\s*type:\s*ignore\b",
         r"#\s*pragma:\s*no\s+(cover|branch)\b",
         r"#\s*pragma:\s*no\s+mutate\b",
+        r"ratchet:waive\b",
         r"uses:\s*[^\s#]+@([0-9a-f]{40}|<ratchet-sha>)\s+#\s*v?[0-9]",
     )
 )

@@ -9,6 +9,7 @@ mod pins;
 mod prose;
 #[cfg(test)]
 mod tests;
+mod waivers;
 
 pub use commits::{
     COMMIT_TYPES, CommitsOptions, MAX_SUBJECT_LEN, extract_subject, run_commits, subject_faults,
@@ -22,7 +23,8 @@ pub use guard_diff::{
     ChangeSizeOptions, GuardDiffOptions, SetCeilingsOptions, run_change_size, run_change_size_set,
     run_guard_diff,
 };
-pub use lowered::{LoweredOptions, run_ratchet_lowered};
+#[allow(clippy::wildcard_imports)]
+pub use lowered::*;
 pub(crate) use markers::check_expires_markers;
 pub use markers::{DiffGateOptions, MARKERS, run_markers, run_suppressions};
 pub use ops::{
@@ -34,6 +36,8 @@ pub use prose::{
     CommentsRecordsOptions, GLOSSARY_FILE, comments_listed_files, run_comments, run_comments_files,
     run_comments_records, run_prose,
 };
+#[allow(clippy::wildcard_imports)]
+pub use waivers::*;
 
 #[derive(Clone, Copy)]
 pub struct BuiltinGateInfo {
@@ -42,7 +46,7 @@ pub struct BuiltinGateInfo {
     pub summary: &'static str,
 }
 
-pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
+pub const BUILTIN_GATES: [BuiltinGateInfo; 15] = [
     BuiltinGateInfo {
         name: "commits",
         usage: "commits [--root <dir>] [--base <ref>] [--message-file <path>] [--json]",
@@ -112,5 +116,10 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 14] = [
         name: "comments",
         usage: "comments [--root <dir>] [--base <ref>] [--staged] [--changed] [--record] [--files] [--json] [paths...]",
         summary: "Fail on prose or doc comments while honoring tool directives, pins, and lister stdin",
+    },
+    BuiltinGateInfo {
+        name: "waivers",
+        usage: "waivers [--root <dir>] [--base <ref>] [--staged] [--today YYYY-MM-DD] [--json]",
+        summary: "Fail on expired, >30-day, unlinked, or malformed inline ratchet:waive tags",
     },
 ];

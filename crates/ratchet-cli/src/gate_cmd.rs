@@ -8,7 +8,7 @@ use ratchet_core::gates::{
     comments_listed_files, run_change_size, run_change_size_set, run_comments, run_comments_files,
     run_comments_records, run_commits, run_flags, run_guard_diff, run_hooks_install,
     run_hooks_installed, run_markers, run_pins, run_prose, run_ratchet_lowered, run_settings,
-    run_snapshots, run_suppressions,
+    run_snapshots, run_suppressions, run_waivers,
 };
 use ratchet_core::{ExitCode, JsonValue};
 
@@ -941,6 +941,9 @@ pub fn run_gate_command(
         ),
         ["hooks-install", rest @ ..] => run_hooks_install_cmd(rest, cwd, stdout, stderr),
         ["comments", rest @ ..] => run_comments_cmd(rest, cwd, stdin, stdout, stderr),
+        ["waivers", rest @ ..] => {
+            run_diff_gate_cmd("waivers", rest, cwd, stdout, stderr, run_waivers)
+        }
         [other, ..] => {
             let _ = writeln!(
                 stderr,
@@ -1409,6 +1412,10 @@ mod tests {
         assert_eq!(
             run_gate_command(&["pins"], &dir, &mut empty, &mut broken, &mut err),
             ExitCode::Error
+        );
+        assert_eq!(
+            invoke(&["waivers", "--root", &dir.to_string_lossy()], &dir).0,
+            ExitCode::Ok
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -25,11 +25,12 @@ const COMMENT_SKIP_GLOBS: [&str; 6] = [
     "yarn.lock",
 ];
 
-const HASH_DIRECTIVES: [&str; 12] = [
+const HASH_DIRECTIVES: [&str; 13] = [
     "noqa",
     "pragma",
     "type:",
     "glossary: allow",
+    "ratchet:waive",
     "pyright:",
     "mypy:",
     "pylint:",
@@ -40,7 +41,7 @@ const HASH_DIRECTIVES: [&str; 12] = [
     "coverage:",
 ];
 
-const SLASH_DIRECTIVES: [&str; 9] = [
+const SLASH_DIRECTIVES: [&str; 10] = [
     "eslint-disable",
     "@ts-expect-error",
     "@ts-ignore",
@@ -49,6 +50,7 @@ const SLASH_DIRECTIVES: [&str; 9] = [
     "nolint",
     "go:",
     "glossary: allow",
+    "ratchet:waive",
     "rustfmt::",
 ];
 

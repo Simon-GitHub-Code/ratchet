@@ -756,8 +756,19 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         }
     }
 
+    let shadow_mode = cfg.opt_ins.get(crate::shadow::SHADOW_MODE_OPT_IN) == Some(&true);
+    let report_passed = if shadow_mode && !all_passed {
+        let failed_count = results.iter().filter(|r| !r.passed).count();
+        ceiling_warnings.push(format!(
+            "shadow_mode: {failed_count} failing gate(s) downgraded to warnings"
+        ));
+        true
+    } else {
+        all_passed
+    };
+
     let report = DaemonCheckReport {
-        passed: all_passed && contradictions.is_empty(),
+        passed: report_passed && contradictions.is_empty(),
         total_ms: u64::try_from(check_start.elapsed().as_millis()).unwrap_or(u64::MAX),
         cache_hits: hits,
         cache_misses: misses_count,

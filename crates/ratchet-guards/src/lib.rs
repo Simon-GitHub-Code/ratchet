@@ -5,6 +5,7 @@ pub mod git_gh;
 pub mod glob;
 pub mod locator;
 pub mod manifest;
+pub mod monotonic;
 pub mod records;
 pub mod rules;
 pub mod session;
@@ -336,6 +337,61 @@ fn hit_verdict(hit: &Hit, extra: &str, override_rule: Option<&str>) -> Verdict {
     make_verdict(rule, &detail, &hit.group.source)
 }
 
+fn try_monotonic_verdict(
+    reported: &str,
+    after: Option<String>,
+    hit: &Hit,
+    ctx: &RepoGuardContext,
+) -> Option<Verdict> {
+    if matches!(
+        hit.group.name.as_str(),
+        ATTESTATION_LOCK_GROUP | HOLDOUT_LOCK_GROUP
+    ) || ctx.lands_now(&hit.canonical)
+    {
+        return None;
+    }
+    let root = find_repo_root(&hit.canonical)?;
+    let canon_root = crate::locator::canonicalize_loose(&root);
+    let rel = hit
+        .canonical
+        .strip_prefix(&canon_root)
+        .unwrap_or(&hit.canonical)
+        .to_string_lossy()
+        .into_owned();
+    let kind = crate::monotonic::classify_monotonic_path(&rel)?;
+    let Some(after_text) = after else {
+        return Some(hit_verdict(
+            hit,
+            &format!(" Semantic check cannot read what this {reported} call would write."),
+            None,
+        ));
+    };
+    let Some(before) = merge_base_file(&root, &rel).and_then(|m| m.text) else {
+        return Some(hit_verdict(
+            hit,
+            " Semantic check found no merge base with the default branch to compare against.",
+            None,
+        ));
+    };
+    Some(
+        match crate::monotonic::check_monotonic_with_kind(kind, &before, &after_text) {
+            Ok(summary) => Verdict::new(
+                Decision::Allow,
+                "monotonic-tighten",
+                format!(
+                    "[ratchet:monotonic-tighten] Auto-allowed strictly tightening edit on {rel}: {summary}"
+                ),
+                None,
+            ),
+            Err(why) => hit_verdict(
+                hit,
+                &format!(" Semantic check rejected loosening: {why}."),
+                None,
+            ),
+        },
+    )
+}
+
 fn evaluate_edit_hit(
     reported: &str,
     after: Option<String>,
@@ -362,7 +418,10 @@ fn evaluate_edit_hit(
         return None;
     }
     if hit.group.is_locked() || !hit.group.is_additive() {
-        return Some(hit_verdict(hit, "", None));
+        return Some(
+            try_monotonic_verdict(reported, after, hit, ctx)
+                .unwrap_or_else(|| hit_verdict(hit, "", None)),
+        );
     }
     let (Some(root), Some(after_text)) = (find_repo_root(&hit.canonical), after) else {
         return Some(hit_verdict(
@@ -934,23 +993,35 @@ pub fn run_hook(
                 Ok(val) => evaluate_pre_tool(val, fallback_cwd, plugin_root),
                 Err(err) => Some(make_verdict("unreadable", &err.to_string(), "")),
             };
+            let log_cwd = parsed.as_ref().map_or_else(
+                |_| fallback_cwd.to_path_buf(),
+                |val| extract_root(val, fallback_cwd),
+            );
+            let repo_root = find_repo_root(&log_cwd);
+            let shadow_mode = verdict.as_ref().is_some_and(|v| {
+                matches!(v.decision, Decision::Deny | Decision::Ask)
+                    && repo_root
+                        .as_deref()
+                        .is_some_and(ratchet_core::shadow::is_shadow_mode_enabled)
+            });
             if let Some(ref v) = verdict {
-                let log_cwd = parsed.as_ref().map_or_else(
-                    |_| fallback_cwd.to_path_buf(),
-                    |val| extract_root(val, fallback_cwd),
-                );
                 let tool_name = parsed.as_ref().ok().and_then(|val| {
                     val.get("toolCall")
                         .and_then(|c| c.get("name"))
                         .or_else(|| val.get("tool_name"))
                         .and_then(JsonValue::as_str)
                 });
-                if let Some(dirs) = find_repo_root(&log_cwd).and_then(|r| git_dirs(&r)) {
+                if let Some(dirs) = repo_root.as_deref().and_then(git_dirs) {
                     let branch =
                         read_head(&dirs.git_dir).and_then(|h| h.branch().map(String::from));
+                    let logged_decision = if shadow_mode {
+                        "shadow-warn"
+                    } else {
+                        v.decision.as_str()
+                    };
                     let _ = append_event(
                         &dirs.common_dir.join(LOG_NAME),
-                        v.decision.as_str(),
+                        logged_decision,
                         tool_name,
                         &v.rule,
                         &v.message,
@@ -958,7 +1029,22 @@ pub fn run_hook(
                     );
                 }
             }
-            render_pre_tool(verdict.as_ref(), effective_format)
+            if shadow_mode {
+                let shadow_verdict = verdict.as_ref().map(|v| {
+                    Verdict::new(
+                        Decision::Allow,
+                        format!("shadow:{}", v.rule),
+                        format!("[ratchet:shadow-warn] {}", v.message),
+                        v.next_step.clone(),
+                    )
+                });
+                let emitted = (effective_format == RuntimeFormat::V2)
+                    .then_some(shadow_verdict)
+                    .flatten();
+                render_pre_tool(emitted.as_ref(), effective_format)
+            } else {
+                render_pre_tool(verdict.as_ref(), effective_format)
+            }
         }
         HookEvent::PostToolUse => {
             if let Ok(val) = &parsed {
@@ -2354,6 +2440,135 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
                 &repo,
             ),
             ""
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn monotonic_tightening_and_shadow_mode_behave_safely() {
+        let (base, repo) = adopted_repo("monotonic-shadow");
+        let _ = fs::write(
+            repo.join("guards/manifest.toml"),
+            "[[group]]\nname = \"ratchets\"\nreason = \"Thresholds only rise.\"\nedit = \"deny\"\npaths = [\"quality/**\"]\n",
+        );
+        let _ = fs::write(
+            repo.join("quality/mutation-register.toml"),
+            "[[survivor]]\nidentity = \"stale\"\n[[survivor]]\nidentity = \"keep\"\n",
+        );
+        let _ = fs::write(
+            repo.join("quality/bites.toml"),
+            "setup = [\"true\"]\n[[bite]]\ngate = \"lint\"\nname = \"b1\"\n",
+        );
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "seed monotonic files"]);
+        run_git(&repo, &["switch", "-q", "-c", "feat/tighten"]);
+        let cwd_str = repo.to_string_lossy();
+
+        let tighten = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"quality/thresholds.toml\",\"old_string\":\"min = 100\",\"new_string\":\"min = 105\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let tighten_out = run_hook(HookEvent::PreToolUse, &tighten, RuntimeFormat::V2, &repo);
+        assert!(tighten_out.contains("\"decision\":\"allow\""));
+        assert!(tighten_out.contains("monotonic-tighten"));
+
+        let prune_register = format!(
+            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"quality/mutation-register.toml\",\"content\":\"[[survivor]]\\nidentity = \\\"keep\\\"\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        let prune_out = run_hook(
+            HookEvent::PreToolUse,
+            &prune_register,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(prune_out.contains("\"permissionDecision\":\"allow\""));
+
+        let weaken_bite = format!(
+            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"quality/bites.toml\",\"content\":\"setup = [\\\"true\\\"]\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &weaken_bite,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let unreadable_edit = format!(
+            "{{\"tool_name\":\"Edit\",\"tool_input\":{{\"file_path\":\"quality/thresholds.toml\",\"old_string\":\"missing\",\"new_string\":\"105\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &unreadable_edit,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let new_file = format!(
+            "{{\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":\"quality/new/thresholds.toml\",\"content\":\"min = 1\\n\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &new_file,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
+        );
+
+        let event_log =
+            fs::read_to_string(repo.join(".git").join(super::LOG_NAME)).unwrap_or_default();
+        assert!(event_log.contains("monotonic-tighten"));
+
+        let _ = fs::write(
+            repo.join("ratchet.toml"),
+            "[project]\nname = \"s\"\nschema_version = 1\n[opt_ins]\nshadow_mode = true\n",
+        );
+        let force_push = format!(
+            "{{\"tool_name\":\"Bash\",\"tool_input\":{{\"command\":\"git push --force origin main\"}},\"cwd\":\"{cwd_str}\"}}"
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &force_push,
+                RuntimeFormat::Claude,
+                &repo
+            ),
+            ""
+        );
+        assert_eq!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &force_push,
+                RuntimeFormat::Antigravity,
+                &repo
+            ),
+            "{\"decision\":\"ask\"}"
+        );
+        let v2_shadow = run_hook(HookEvent::PreToolUse, &force_push, RuntimeFormat::V2, &repo);
+        assert!(v2_shadow.contains("\"decision\":\"allow\""));
+        assert!(v2_shadow.contains("[ratchet:shadow-warn]"));
+
+        let shadow_log =
+            fs::read_to_string(repo.join(".git").join(super::LOG_NAME)).unwrap_or_default();
+        assert!(shadow_log.contains("shadow-warn"));
+
+        run_git(&repo, &["switch", "-q", "main"]);
+        let _ = fs::remove_file(repo.join("ratchet.toml"));
+        assert!(
+            run_hook(
+                HookEvent::PreToolUse,
+                &tighten,
+                RuntimeFormat::Claude,
+                &repo
+            )
+            .contains("\"permissionDecision\":\"deny\"")
         );
 
         let _ = fs::remove_dir_all(&base);

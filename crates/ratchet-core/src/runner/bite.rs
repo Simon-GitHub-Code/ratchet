@@ -1661,6 +1661,21 @@ pub fn run_self_bites() -> BiteReport {
         detail: String::from(if shadow_bit { "bites" } else { "did not bite" }),
     });
 
+    let waivers_dir = sandbox.join("waivers");
+    let _ = fs::create_dir_all(&waivers_dir);
+    let _ = fs::write(
+        waivers_dir.join("sample.rs"),
+        "// ratchet:waive lint expires: 2020-01-01 (#1) -- expired self-bite\n",
+    );
+    let waivers_out = crate::gates::run_waivers(&waivers_dir, &DiffGateOptions::default());
+    outcomes.push(BiteOutcome {
+        gate: String::from("waivers"),
+        name: String::from("expired waiver tag"),
+        fault_kind: String::from("self"),
+        passed: !waivers_out.passed,
+        detail: String::from(["bites", "did not bite"][usize::from(waivers_out.passed)]),
+    });
+
     let _ = fs::remove_dir_all(&sandbox);
     let passed = outcomes.iter().all(|o| o.passed);
     BiteReport { passed, outcomes }

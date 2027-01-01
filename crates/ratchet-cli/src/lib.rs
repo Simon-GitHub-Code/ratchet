@@ -58,6 +58,7 @@ Commands:
   adopt [--repo <d>] [--pack <id>] [--shadow] [--apply] [--force] [--json]  Adopt Instant Floor or Shadow Mode
   shadow-report [--repo <d>] [--since-commits <n>] [--eval] [--json]        Aggregate local shadow-mode report
   enforce [--repo <d>] [--branch <b>] [--apply] [--dry-run] [--json]        Flip shadow mode to enforced Ratchet
+  restack [--onto <ref>] [--remote <name>] [--push] [--dry-run] [--json]   Safely rebase a non-default stack branch with lease verification
   safeguard [--repo <d>] [--trigger <t>] [--apply] [--json]      Materialize owed safeguards
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
@@ -685,13 +686,23 @@ fn run_bite_command(
                 opts.list_only = true;
                 i += 1;
             }
-            "--gate" => {
+            "--gate" | "--only" => {
+                let flag = args[i];
                 let Some(val) = args.get(i + 1) else {
-                    let _ = writeln!(stderr, "ratchet bite: --gate requires a value");
+                    let _ = writeln!(stderr, "ratchet bite: {flag} requires a value");
                     return ExitCode::Usage;
                 };
                 opts.gates.push((*val).to_owned());
                 i += 2;
+            }
+            arg if arg.starts_with("--only=") => {
+                let val = arg.strip_prefix("--only=").unwrap_or_default();
+                if val.is_empty() {
+                    let _ = writeln!(stderr, "ratchet bite: --only requires a value");
+                    return ExitCode::Usage;
+                }
+                opts.gates.push(val.to_owned());
+                i += 1;
             }
             "--shard" => {
                 let Some(val) = args.get(i + 1) else {
@@ -5467,6 +5478,81 @@ expect = "lint-error"
         assert!(lines[1].contains("\"status\":\"failed\""));
         assert!(lines[1].contains("\"exit\":1"));
         assert!(lines[1].contains("\"at\":\""));
+
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn restack_cli_and_bite_only_flag_work() {
+        let parent = temp_workspace("restack-cli");
+        let repo = parent.join("repo");
+        let _ = fs::create_dir_all(&repo);
+        let run_git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok);
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        let _ = fs::write(repo.join("a.txt"), "1\n");
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        run_git(&["switch", "-q", "-c", "feat/x"]);
+        let _ = fs::write(repo.join("b.txt"), "2\n");
+        run_git(&["add", "b.txt"]);
+        run_git(&["commit", "-q", "-m", "feat"]);
+
+        let sys = SystemExecutor;
+        assert_eq!(
+            invoke_dir(&["restack", "--onto"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["restack", "--remote"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["restack", "--bad"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        let (dry_c, dry_out, _) = invoke_dir(
+            &[
+                "restack",
+                "--onto",
+                "main",
+                "--remote",
+                "origin",
+                "--dry-run",
+                "--json",
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(dry_c, ExitCode::Ok);
+        assert!(dry_out.contains("\"dry_run\":true"));
+        let (ok_c, ok_out, _) = invoke_dir(&["restack", "--onto", "main"], &repo, &sys);
+        assert_eq!(ok_c, ExitCode::Ok);
+        assert!(ok_out.contains("restacked"));
+        let (err_c, _, _) = invoke_dir(&["restack", "--push"], &repo, &sys);
+        assert_eq!(err_c, ExitCode::Error);
+
+        assert_eq!(
+            invoke_dir(&["bite", "--only"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["bite", "--only="], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        let _ = invoke_dir(&["bite", "--list", "--only", "lint"], &repo, &sys);
+        let _ = invoke_dir(&["bite", "--list", "--only=lint"], &repo, &sys);
 
         let _ = fs::remove_dir_all(&parent);
     }

@@ -2373,4 +2373,40 @@ command = "echo ran > '{}'"
         assert!(query_status(&dir.join(".ratchet/s.sock")).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn daemon_check_honors_shadow_mode_opt_in() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("shadow-mode");
+        write_file(
+            &dir,
+            "ratchet.toml",
+            "[project]\nname = \"sd\"\nschema_version = 1\n[opt_ins]\nshadow_mode = true\n[[gate]]\nname = \"fail-t0\"\ntier = \"0\"\ncommand = \"exit 1\"\n",
+        );
+        let sock = dir.join(".ratchet/shadow.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            debounce_ms: 20,
+            watch: false,
+        })?;
+        let rep = check_via_daemon(
+            &sock,
+            &DaemonCheckRequest {
+                tiers: vec![String::from("0")],
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(rep.is_ok_and(|r| {
+            r.passed
+                && !r.results[0].passed
+                && r.ceiling_warnings
+                    .iter()
+                    .any(|w| w.contains("shadow_mode:"))
+        }));
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
