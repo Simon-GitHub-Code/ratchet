@@ -641,34 +641,56 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
             )
         })
         .collect();
-    let workers = daemon_worker_count();
-    let stream_lock = Mutex::new(stream);
-    let out_map: Mutex<BTreeMap<usize, DaemonSlotOutcome>> = Mutex::new(BTreeMap::new());
-    let _ = run_phased_dag(&schedule, workers, fail_fast, &|idx| {
-        let item = &slots[idx];
-        let (res, warn, contradiction) = run_single_daemon_slot(
-            item,
-            &repo_root,
-            &cfg,
-            &changed,
-            verdict_shadow,
-            stream_events,
-            &stream_lock,
-            state_arc,
-        );
-        let passed = res.passed && contradiction.is_none();
-        let mut guard = out_map
-            .lock()
+    let mut ordered_results = BTreeMap::new();
+    if !verdict_shadow && slots.iter().all(|s| s.cached.is_some()) {
+        for item in &slots {
+            if let Some(ref cached) = item.cached {
+                let (over_ceiling, warn) =
+                    compute_ceiling_warning(&cfg, &item.gate, cached.duration_ms);
+                let res = DaemonGateResult {
+                    name: item.gate.name.clone(),
+                    tier: item.gate.tier.clone(),
+                    command: item.gate.command.clone(),
+                    passed: cached.passed,
+                    exit_code: cached.exit_code,
+                    duration_ms: 0,
+                    over_ceiling,
+                    cache_hit: true,
+                    narrowed: false,
+                    stdout: cached.stdout.clone(),
+                    stderr: cached.stderr.clone(),
+                };
+                ordered_results.insert(item.idx, (res, warn, None));
+            }
+        }
+    } else {
+        let workers = daemon_worker_count();
+        let stream_lock = Mutex::new(&mut *stream);
+        let out_map: Mutex<BTreeMap<usize, DaemonSlotOutcome>> = Mutex::new(BTreeMap::new());
+        let _ = run_phased_dag(&schedule, workers, fail_fast, &|idx| {
+            let item = &slots[idx];
+            let (res, warn, contradiction) = run_single_daemon_slot(
+                item,
+                &repo_root,
+                &cfg,
+                &changed,
+                verdict_shadow,
+                stream_events,
+                &stream_lock,
+                state_arc,
+            );
+            let passed = res.passed && contradiction.is_none();
+            let mut guard = out_map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(idx, (res, warn, contradiction));
+            passed
+        });
+        ordered_results = out_map
+            .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(idx, (res, warn, contradiction));
-        passed
-    });
-    let ordered_results = out_map
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let stream = stream_lock
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = stream_lock;
+    }
     let mut contradictions = Vec::new();
     let mut results = Vec::with_capacity(ordered_results.len());
     let mut ceiling_warnings = Vec::new();
@@ -692,15 +714,6 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         if !gate_res.passed {
             all_passed = false;
         }
-        emit_gate_run_telemetry(
-            &repo_root,
-            &cfg.project.name,
-            &gate_res.name,
-            &gate_res.tier,
-            gate_res.passed,
-            gate_res.duration_ms,
-            gate_res.cache_hit,
-        );
         *tier_totals.entry(gate_res.tier.clone()).or_insert(0) += gate_res.duration_ms;
         if stream_events {
             let done_line = JsonValue::Object(vec![
@@ -752,6 +765,17 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         contradictions,
     };
     write_json_line(stream, &report.to_json());
+    for gate_res in &report.results {
+        emit_gate_run_telemetry(
+            &repo_root,
+            &cfg.project.name,
+            &gate_res.name,
+            &gate_res.tier,
+            gate_res.passed,
+            gate_res.duration_ms,
+            gate_res.cache_hit,
+        );
+    }
     let mut s = lock_state(state_arc);
     s.disk_cache.cache_hits = s.disk_cache.cache_hits.saturating_add(hits);
     s.disk_cache.cache_misses = s.disk_cache.cache_misses.saturating_add(misses_count);

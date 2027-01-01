@@ -186,19 +186,20 @@ fn try_check_via_daemon_with(
     spawner: DaemonSpawner<'_>,
 ) -> Option<(ExitCode, DaemonCheckReport)> {
     let sock = socket_override.map_or_else(|| default_socket_path(cwd), Path::to_path_buf);
-    if ping(&sock).is_err() {
-        if !auto_start {
+    let mut on_chunk = |gate_name: &str, kind: &str, line: &str| {
+        let _ = writeln!(stdout, "[{gate_name}:{kind}] {line}");
+        let _ = stdout.flush();
+    };
+    let report = if let Ok(rep) = check_via_daemon(&sock, req, &mut on_chunk) {
+        rep
+    } else {
+        if !auto_start || ping(&sock).is_ok() {
             return None;
         }
         if spawner(cwd, &sock, DEFAULT_POLL_MS, true).is_err() {
             return None;
         }
-    }
-    let Ok(report) = check_via_daemon(&sock, req, &mut |gate_name, kind, line| {
-        let _ = writeln!(stdout, "[{gate_name}:{kind}] {line}");
-        let _ = stdout.flush();
-    }) else {
-        return None;
+        check_via_daemon(&sock, req, &mut on_chunk).ok()?
     };
     let out_status = if json_mode {
         write_line(stdout, &report.to_json())
