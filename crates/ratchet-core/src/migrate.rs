@@ -17,6 +17,7 @@ pub struct MigrationReport {
     pub guards_count: usize,
     pub thresholds_count: usize,
     pub bites_count: usize,
+    pub bites_split_files: usize,
     pub written_path: Option<PathBuf>,
 }
 
@@ -499,8 +500,10 @@ fn parse_binding_suites(binding: &str, gates: &[GateConfig]) -> Vec<SuiteConfig>
             name: name.to_owned(),
             off_ci: tier == "off-ci",
             tier,
-            command: run_files,
+            command: run_files.clone(),
             paths,
+            gate: (!gate_name.is_empty()).then(|| gate_name.to_owned()),
+            run_files: Some(run_files),
         });
     }
     suites
@@ -523,8 +526,10 @@ fn parse_binding_formal(binding: &str) -> Vec<FormalConfig> {
         .map(|(idx, spec)| FormalConfig {
             name: format!("formal-{}", idx + 1),
             tool: String::from("formal"),
+            mirrors: vec![spec.clone()],
             spec,
             command: String::from("just formal"),
+            synced: None,
         })
         .collect()
 }
@@ -691,17 +696,63 @@ fn read_file_text(path: &Path) -> Result<String, ConfigError> {
     fs::read_to_string(path).map_err(io_to_config_err)
 }
 
-fn count_bites(root: &Path) -> Result<usize, ConfigError> {
+fn split_bites_by_gate(root: &Path, apply: bool) -> Result<(usize, usize), ConfigError> {
     let bites_path = root.join("quality/bites.toml");
     if !bites_path.is_file() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let text = read_file_text(&bites_path)?;
     let parsed = parse_toml(&text).map_err(ConfigError::Parse)?;
-    Ok(parsed
+    let items = parsed
         .get("bite")
         .and_then(TomlValue::as_array)
-        .map_or(0, <[TomlValue]>::len))
+        .unwrap_or(&[]);
+    let mut by_gate: BTreeMap<String, Vec<&TomlValue>> = BTreeMap::new();
+    for item in items {
+        let gate = item
+            .as_table()
+            .and_then(|t| t.get("gate"))
+            .and_then(TomlValue::as_str)
+            .unwrap_or("misc");
+        let safe: String = gate
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let key = if safe.is_empty() {
+            String::from("misc")
+        } else {
+            safe
+        };
+        by_gate.entry(key).or_default().push(item);
+    }
+    let files_count = by_gate.len();
+    if apply && files_count > 0 {
+        let out_dir = root.join("quality/bites.d");
+        fs::create_dir_all(&out_dir).map_err(io_to_config_err)?;
+        for (gate, entries) in by_gate {
+            let mut body = String::new();
+            for tbl in entries.iter().filter_map(|e| e.as_table()) {
+                body.push_str("[[bite]]\n");
+                let mut keys: Vec<&String> = tbl.keys().collect();
+                keys.sort();
+                for k in keys {
+                    body.push_str(&crate::toml::format_toml_key(k));
+                    body.push_str(" = ");
+                    body.push_str(&crate::toml::format_toml_value(&tbl[k]));
+                    body.push('\n');
+                }
+                body.push('\n');
+            }
+            fs::write(out_dir.join(format!("{gate}.toml")), body).map_err(io_to_config_err)?;
+        }
+    }
+    Ok((items.len(), files_count))
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -711,6 +762,29 @@ pub fn migrate_directory(
     output: Option<&Path>,
 ) -> Result<MigrationReport, ConfigError> {
     let binding_path = from_dir.join("docs/process/binding.md");
+    let config_path = from_dir.join(crate::config::CONFIG_FILENAME);
+    if !binding_path.is_file() && config_path.is_file() {
+        let config = RatchetConfig::load(&config_path)?;
+        let toml = config.to_toml();
+        let (bites_count, bites_split_files) = split_bites_by_gate(from_dir, apply)?;
+        let written_path = if apply {
+            let dest = output.map_or_else(|| config_path.clone(), Path::to_path_buf);
+            fs::write(&dest, &toml).map_err(io_to_config_err)?;
+            Some(dest)
+        } else {
+            None
+        };
+        return Ok(MigrationReport {
+            gates_count: config.gates.len(),
+            guards_count: config.guards.len(),
+            thresholds_count: config.ceilings.thresholds.len(),
+            bites_count,
+            bites_split_files,
+            config,
+            toml,
+            written_path,
+        });
+    }
     let binding = read_file_text(&binding_path)?;
     let just_path = from_dir.join("justfile");
     let (recipes, vars) = if just_path.is_file() {
@@ -741,7 +815,7 @@ pub fn migrate_directory(
         Vec::new()
     };
 
-    let bites_count = count_bites(from_dir)?;
+    let (bites_count, bites_split_files) = split_bites_by_gate(from_dir, apply)?;
 
     let config = RatchetConfig {
         project,
@@ -751,6 +825,7 @@ pub fn migrate_directory(
         guards,
         suites,
         formal,
+        ci: crate::config::CiConfig::default(),
         opt_ins: BTreeMap::new(),
         companions: BTreeMap::new(),
         review_attestation: crate::config::ReviewAttestationConfig::default(),
@@ -775,6 +850,7 @@ pub fn migrate_directory(
         guards_count: config.guards.len(),
         thresholds_count,
         bites_count,
+        bites_split_files,
         config,
         toml,
         written_path,
@@ -1229,6 +1305,46 @@ write = { path = "src/bad.txt", content = "bad" }
             by_name.get("check-only-comment").map(String::as_str),
             Some("just check-only-comment")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_bites_by_gate_and_migrates_idempotently_without_binding() {
+        let dir = temp_fixture("idempotent-split");
+        write_morpheus_fixture(&dir);
+        let _ = fs::write(
+            dir.join("quality/bites.toml"),
+            "[[bite]]\ngate = \"lint\"\nname = \"bad-lint\"\nexpect = \"err\"\n\n[[bite]]\ngate = \"unit/core\"\nname = \"bad-test\"\nexpect = \"fail\"\n\n[[bite]]\ngate = \"\"\nname = \"empty-gate\"\nexpect = \"err\"\n",
+        );
+        let first = migrate_directory(&dir, true, None);
+        assert!(first.as_ref().is_ok_and(|r| {
+            r.bites_count == 3 && r.bites_split_files == 3 && dir.join("ratchet.toml").is_file()
+        }));
+        let lint_frag = dir.join("quality/bites.d/lint.toml");
+        let unit_frag = dir.join("quality/bites.d/unit-core.toml");
+        assert!(lint_frag.is_file());
+        assert!(unit_frag.is_file());
+        let first_toml = fs::read_to_string(dir.join("ratchet.toml")).unwrap_or_default();
+        let first_lint = fs::read_to_string(&lint_frag).unwrap_or_default();
+
+        let _ = fs::remove_file(dir.join("docs/process/binding.md"));
+        let _ = fs::remove_file(dir.join("guards/manifest.toml"));
+        let _ = fs::remove_file(dir.join("quality/thresholds.toml"));
+        let second = migrate_directory(&dir, true, None);
+        assert!(second.as_ref().is_ok_and(|r| r.toml == first_toml));
+        assert_eq!(
+            fs::read_to_string(&lint_frag).unwrap_or_default(),
+            first_lint
+        );
+
+        let dry = migrate_directory(&dir, false, None);
+        assert!(dry.as_ref().is_ok_and(|r| r.written_path.is_none()));
+
+        let rendered = crate::render::run_render(&dir, true);
+        assert!(rendered.as_ref().is_ok_and(|r| r.passed));
+        let checked = crate::render::run_render(&dir, false);
+        assert!(checked.as_ref().is_ok_and(|r| r.passed));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

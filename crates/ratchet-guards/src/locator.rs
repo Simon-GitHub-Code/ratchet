@@ -6,13 +6,13 @@ use std::path::{Component, Path, PathBuf};
 
 use ratchet_core::git::{
     HeadState, default_branch_and_oid, default_branch_names, find_repo_root, git_dirs, git_output,
-    read_committed_manifest, read_head,
+    read_committed_manifest, read_committed_ratchet_config, read_head,
 };
 
 use crate::glob::glob_match;
 use crate::manifest::{
     Group, HOLDOUT_LOCK_PATH, Manifest, Scope, attestation_lock_manifest, git_state_manifest,
-    parse_holdout_lock, parse_manifest,
+    parse_holdout_lock, parse_manifest, parse_manifest_from_ratchet_config,
 };
 
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -810,13 +810,19 @@ fn load_holdout_lock(root: &Path) -> Option<Manifest> {
 }
 
 fn load_manifest(root: &Path) -> Option<Manifest> {
-    let committed = read_committed_manifest(root)?;
-    let parsed = parse_manifest(&committed.text).ok()?;
-    Some(if committed.gone {
-        parsed.as_gone()
-    } else {
-        parsed
-    })
+    if let Some(committed) = read_committed_manifest(root) {
+        if !committed.gone {
+            return parse_manifest(&committed.text).ok();
+        }
+        if let Some(cfg_text) = read_committed_ratchet_config(root)
+            && let Ok(manifest) = parse_manifest_from_ratchet_config(&cfg_text)
+        {
+            return Some(manifest);
+        }
+        return parse_manifest(&committed.text).ok().map(|m| m.as_gone());
+    }
+    let cfg_text = read_committed_ratchet_config(root)?;
+    parse_manifest_from_ratchet_config(&cfg_text).ok()
 }
 
 fn match_manifest<'a>(
@@ -1090,6 +1096,25 @@ mod tests {
         run_git(&plain_repo, &["add", "."]);
         run_git(&plain_repo, &["commit", "-q", "-m", "init"]);
         assert!(ctx.checkout_manifest(&plain_repo).is_none());
+
+        let _ = fs::write(
+            plain_repo.join("ratchet.toml"),
+            "[project]\nname = \"single\"\nschema_version = 1\n[[guard]]\nname = \"ratchets\"\nmode = \"deny\"\npaths = [\"quality/**\"]\n",
+        );
+        run_git(&plain_repo, &["add", "ratchet.toml"]);
+        run_git(&plain_repo, &["commit", "-q", "-m", "single source"]);
+        assert!(ctx.checkout_manifest(&plain_repo).is_some());
+
+        let _ = fs::write(
+            repo.join("ratchet.toml"),
+            "[project]\nname = \"migrated\"\nschema_version = 1\n[[guard]]\nname = \"ratchets\"\nmode = \"deny\"\npaths = [\"quality/**\"]\n",
+        );
+        run_git(&repo, &["add", "ratchet.toml"]);
+        run_git(
+            &repo,
+            &["commit", "-q", "-m", "migrate guards to ratchet.toml"],
+        );
+        assert!(ctx.checkout_manifest(&repo).is_some());
         assert_eq!(
             ctx.merging_rule("merge-pr", &plain_repo),
             "merge-pr-unadopted"

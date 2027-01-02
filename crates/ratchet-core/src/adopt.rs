@@ -678,6 +678,26 @@ pub fn adopt_instant_floor(
     let (detected_packs, selected) =
         select_pack(repo_dir, registry_dir, options.pack_id.as_deref())?;
     let gates = instant_floor_gates(selected.as_ref());
+    let default_suites: Vec<crate::config::SuiteConfig> = gates
+        .iter()
+        .find(|g| g.name == "unit")
+        .map(|g| crate::config::SuiteConfig {
+            name: String::from("unit"),
+            tier: g.tier.clone(),
+            command: g.command.clone(),
+            off_ci: false,
+            paths: vec![
+                String::from("tests/**"),
+                String::from("src/**"),
+                String::from("crates/**"),
+                String::from("**/*_test.*"),
+                String::from("**/test_*.*"),
+            ],
+            gate: Some(String::from("unit")),
+            run_files: None,
+        })
+        .into_iter()
+        .collect();
     let config = RatchetConfig {
         project: ProjectConfig {
             name: infer_project_name(repo_dir),
@@ -699,8 +719,9 @@ pub fn adopt_instant_floor(
             ..CeilingsConfig::default()
         },
         guards: core_guards(),
-        suites: Vec::new(),
+        suites: default_suites,
         formal: Vec::new(),
+        ci: crate::config::CiConfig::default(),
         opt_ins: std::collections::BTreeMap::new(),
         companions: std::collections::BTreeMap::new(),
         review_attestation: crate::config::ReviewAttestationConfig::default(),
@@ -1577,5 +1598,56 @@ target_glob = "migrations/**"
         let _ = fs::remove_dir_all(file_as_dir.parent().unwrap_or(Path::new("/tmp")));
         let _ = fs::remove_dir_all(&ro_repo);
         Ok(())
+    }
+
+    #[test]
+    fn adopt_apply_enables_changed_tests_without_binding_md() {
+        let repo = temp_dir("adopt-changed-tests");
+        let reg = temp_dir("adopt-changed-tests-reg");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&repo)
+            .status();
+        assert!(status.is_ok_and(|s| s.success()));
+        let _ = fs::write(repo.join("src_a.py"), "x = 1\n");
+        let _ = fs::create_dir_all(repo.join("tests"));
+        let _ = fs::write(repo.join("tests/test_a.py"), "def test_ok(): pass\n");
+        let run_git = |args: &[&str]| {
+            let s = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .status();
+            assert!(s.is_ok_and(|st| st.success()));
+        };
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let adopted = adopt_instant_floor(
+            &repo,
+            &reg,
+            &AdoptOptions {
+                apply: true,
+                force: false,
+                pack_id: None,
+            },
+        );
+        assert!(adopted.is_ok());
+        assert!(!repo.join("docs/process/binding.md").exists());
+        let _ = fs::write(repo.join("tests/test_a.py"), "def test_ok(): assert True\n");
+        let ct = crate::quality_ops::run_changed_tests(
+            &repo,
+            &crate::quality_ops::ChangedTestsOptions {
+                base: Some(String::from("HEAD")),
+                list_only: true,
+                ..crate::quality_ops::ChangedTestsOptions::default()
+            },
+        );
+        assert!(ct.ok);
+        assert!(ct.impacted_tests.iter().any(|p| p == "tests/test_a.py"));
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&reg);
     }
 }

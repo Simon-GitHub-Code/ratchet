@@ -1045,6 +1045,7 @@ fn snapshots_settings_and_hooks_gates_cover_write_check_and_failures() {
             &SnapshotsOptions {
                 group: String::from("tool-config"),
                 mode: SnapshotMode::Check,
+                digest: false,
             }
         )
         .passed
@@ -1065,6 +1066,7 @@ fn snapshots_settings_and_hooks_gates_cover_write_check_and_failures() {
             &SnapshotsOptions {
                 group: String::from("tool-config"),
                 mode: SnapshotMode::Write,
+                digest: false,
             }
         )
         .passed
@@ -1075,6 +1077,7 @@ fn snapshots_settings_and_hooks_gates_cover_write_check_and_failures() {
             &SnapshotsOptions {
                 group: String::from("tool-config"),
                 mode: SnapshotMode::Check,
+                digest: false,
             }
         )
         .passed
@@ -1087,6 +1090,7 @@ fn snapshots_settings_and_hooks_gates_cover_write_check_and_failures() {
         &SnapshotsOptions {
             group: String::from("tool-config"),
             mode: SnapshotMode::Check,
+            digest: false,
         },
     );
     assert!(!snap_bad.passed);
@@ -1099,6 +1103,7 @@ fn snapshots_settings_and_hooks_gates_cover_write_check_and_failures() {
             &SnapshotsOptions {
                 group: String::from("tool-config"),
                 mode: SnapshotMode::Write,
+                digest: false,
             }
         )
         .passed
@@ -1375,6 +1380,7 @@ fn edge_cases_for_snapshots_settings_and_hooks() {
             &SnapshotsOptions {
                 group: String::from("missing"),
                 mode: SnapshotMode::Write,
+                digest: false,
             }
         )
         .passed
@@ -1385,6 +1391,7 @@ fn edge_cases_for_snapshots_settings_and_hooks() {
             &SnapshotsOptions {
                 group: String::from("tool-config"),
                 mode: SnapshotMode::Check,
+                digest: false,
             }
         )
         .passed
@@ -1395,6 +1402,7 @@ fn edge_cases_for_snapshots_settings_and_hooks() {
             &SnapshotsOptions {
                 group: String::from("tool-config"),
                 mode: SnapshotMode::Write,
+                digest: false,
             }
         )
         .passed
@@ -1410,6 +1418,7 @@ fn edge_cases_for_snapshots_settings_and_hooks() {
             &SnapshotsOptions {
                 group: String::from("tool-config"),
                 mode: SnapshotMode::Write,
+                digest: false,
             }
         )
         .passed
@@ -1422,6 +1431,7 @@ fn edge_cases_for_snapshots_settings_and_hooks() {
             &SnapshotsOptions {
                 group: String::from("tool-config"),
                 mode: SnapshotMode::Write,
+                digest: false,
             }
         )
         .passed
@@ -1429,6 +1439,138 @@ fn edge_cases_for_snapshots_settings_and_hooks() {
     let _ = fs::remove_dir_all(dir.join(".claude"));
     write_file(&dir, ".claude", "blocking file");
     assert!(!run_settings(&dir, SettingsMode::Write).passed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_digests_replace_snapshots_and_detect_single_option_drift() {
+    let dir = temp_repo("cfg-digests");
+    init_repo(&dir);
+    write_file(
+        &dir,
+        "ratchet.toml",
+        "[project]\nname = \"dg\"\nschema_version = 1\n[[guard]]\nname = \"tool-config\"\nmode = \"deny\"\npaths = [\"tool.toml\", \"sub.json\"]\n",
+    );
+    write_file(&dir, "tool.toml", "strict = true\nmax = 10\n");
+    write_file(&dir, "sub.json", "{\"a\":1,\"b\":2}\n");
+    commit_all(&dir, "chore: add configs");
+
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("missing"),
+                mode: SnapshotMode::Write,
+                digest: true,
+            }
+        )
+        .passed
+    );
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Check,
+                digest: true,
+            }
+        )
+        .passed
+    );
+    assert!(
+        run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Write,
+                digest: true,
+            }
+        )
+        .passed
+    );
+    assert!(dir.join(super::CONFIG_DIGESTS_PATH).is_file());
+    assert!(
+        run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Check,
+                digest: false,
+            }
+        )
+        .passed
+    );
+    write_file(&dir, "tool.toml", "strict = true\nmax = 11\n");
+    let bad = run_snapshots(
+        &dir,
+        &SnapshotsOptions {
+            group: String::from("tool-config"),
+            mode: SnapshotMode::Check,
+            digest: false,
+        },
+    );
+    assert!(!bad.passed);
+    assert!(bad.format_text().contains("digest mismatch"));
+
+    write_file(&dir, "quality/config-digests.toml", "broken = [\n");
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Check,
+                digest: true,
+            }
+        )
+        .passed
+    );
+    write_file(
+        &dir,
+        "quality/config-digests.toml",
+        "version = 1\n\n[digests]\n\"stale.toml\" = \"sha256:abc\"\n",
+    );
+    let stale = run_snapshots(
+        &dir,
+        &SnapshotsOptions {
+            group: String::from("tool-config"),
+            mode: SnapshotMode::Check,
+            digest: true,
+        },
+    );
+    assert!(!stale.passed);
+    assert!(stale.format_text().contains("missing digest"));
+    assert!(stale.format_text().contains("stale digest"));
+
+    let _ = fs::remove_file(dir.join("quality/config-digests.toml"));
+    write_file(&dir, "quality/config-digests.toml", "blocking\n");
+    let _ = fs::remove_file(dir.join("quality/config-digests.toml"));
+    let _ = fs::create_dir_all(dir.join("quality/config-digests.toml"));
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Write,
+                digest: true,
+            }
+        )
+        .passed
+    );
+    let _ = fs::remove_dir_all(dir.join("quality/config-digests.toml"));
+    let _ = fs::remove_dir_all(dir.join("quality"));
+    write_file(&dir, "quality", "blocking");
+    assert!(
+        !run_snapshots(
+            &dir,
+            &SnapshotsOptions {
+                group: String::from("tool-config"),
+                mode: SnapshotMode::Write,
+                digest: true,
+            }
+        )
+        .passed
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

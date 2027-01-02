@@ -2535,6 +2535,7 @@ jobs:
             &crate::gates::SnapshotsOptions {
                 group: String::from("guards"),
                 mode: crate::gates::SnapshotMode::Write,
+                digest: false,
             },
         );
         write(

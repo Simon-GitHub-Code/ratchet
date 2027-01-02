@@ -238,6 +238,11 @@ pub const ENTRIES: &[Entry] = &[
         "Explain a built-in gate, guard rule, concept, or local dispute",
     ),
     (
+        "render",
+        "[--write|--check] [--root <d>] [--json]",
+        "Render or verify docs/process/binding.md and .claude/settings.json from ratchet.toml",
+    ),
+    (
         "safeguard",
         "[--repo <d>] [--registry <d>] [--pack <id>] [--trigger <t>] [--apply] [--json]",
         "Materialize owed safeguards",

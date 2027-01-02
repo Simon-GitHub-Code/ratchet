@@ -33,6 +33,7 @@ pub enum SnapshotMode {
 pub struct SnapshotsOptions {
     pub group: String,
     pub mode: SnapshotMode,
+    pub digest: bool,
 }
 
 fn find_group_in_toml(path: &Path, array_key: &str, group: &str) -> Option<Vec<String>> {
@@ -54,7 +55,7 @@ fn find_group_in_toml(path: &Path, array_key: &str, group: &str) -> Option<Vec<S
         })
 }
 
-fn snapshot_group_patterns(root: &Path, group: &str) -> Option<Vec<String>> {
+pub(super) fn snapshot_group_patterns(root: &Path, group: &str) -> Option<Vec<String>> {
     find_group_in_toml(&root.join(MANIFEST_PATH), "group", group)
         .or_else(|| find_group_in_toml(&root.join(CONFIG_FILENAME), "guard", group))
 }
@@ -91,6 +92,15 @@ fn expected_snapshots(root: &Path, group: &str) -> Option<BTreeMap<String, Strin
 
 #[must_use]
 pub fn run_snapshots(root: &Path, options: &SnapshotsOptions) -> GateOutcome {
+    let use_digest = options.digest
+        || (options.mode == SnapshotMode::Check
+            && root
+                .join(super::config_digest::CONFIG_DIGESTS_PATH)
+                .is_file()
+            && !root.join(SNAPSHOTS_DIR).is_dir());
+    if use_digest {
+        return super::config_digest::run_config_digests(root, &options.group, options.mode);
+    }
     let Some(wanted) = expected_snapshots(root, &options.group) else {
         let gate = match options.mode {
             SnapshotMode::Write => "snapshots",
@@ -261,6 +271,35 @@ fn builtin_deny_rules() -> Vec<String> {
     let mut rules: Vec<String> = TAMPER_PATHS.iter().map(|p| edit_rule(p)).collect();
     rules.extend(COMMAND_DENIES.iter().map(|&s| String::from(s)));
     rules
+}
+
+#[must_use]
+pub fn render_settings_for_config(cfg: &crate::RatchetConfig) -> String {
+    let mut deny_set = BTreeSet::new();
+    for rule in builtin_deny_rules() {
+        deny_set.insert(rule);
+    }
+    deny_set.extend(
+        cfg.guards
+            .iter()
+            .flat_map(|g| g.paths.iter())
+            .filter(|p| !p.starts_with("~/"))
+            .map(|p| edit_rule(p)),
+    );
+    let deny: Vec<JsonValue> = deny_set.into_iter().map(JsonValue::Str).collect();
+    let root = JsonValue::Object(vec![
+        (
+            String::from("$schema"),
+            JsonValue::Str(String::from(SETTINGS_SCHEMA)),
+        ),
+        (
+            String::from("permissions"),
+            JsonValue::Object(vec![(String::from("deny"), JsonValue::Array(deny))]),
+        ),
+    ]);
+    let mut rendered = format_json_pretty(&root, 0);
+    rendered.push('\n');
+    rendered
 }
 
 fn collect_guard_paths_from_toml(path: &Path, array_key: &str) -> Option<BTreeSet<String>> {

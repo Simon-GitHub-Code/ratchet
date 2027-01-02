@@ -21,6 +21,7 @@ pub mod owed;
 pub mod packs;
 pub mod pipeline;
 pub mod quality_ops;
+pub mod render;
 pub mod restack;
 pub mod runner;
 pub mod shadow;

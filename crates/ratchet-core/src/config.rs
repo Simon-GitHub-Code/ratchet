@@ -11,14 +11,16 @@ use crate::toml::{
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const CONFIG_FILENAME: &str = "ratchet.toml";
 
-const ALLOWED_TOP_KEYS: [&str; 10] = [
+const ALLOWED_TOP_KEYS: [&str; 12] = [
     "project",
     "architecture",
     "gate",
     "ceilings",
+    "thresholds",
     "guard",
     "suite",
     "formal",
+    "ci",
     "opt_ins",
     "companions",
     "review_attestation",
@@ -127,6 +129,8 @@ pub struct SuiteConfig {
     pub command: String,
     pub off_ci: bool,
     pub paths: Vec<String>,
+    pub gate: Option<String>,
+    pub run_files: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +139,26 @@ pub struct FormalConfig {
     pub tool: String,
     pub spec: String,
     pub command: String,
+    pub mirrors: Vec<String>,
+    pub synced: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiConfig {
+    pub runner: String,
+    pub shards: Option<u32>,
+    pub workflow: Option<String>,
+    pub timeout_minutes: Option<u64>,
+}
+
+impl CiConfig {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.runner.is_empty()
+            && self.shards.is_none()
+            && self.workflow.is_none()
+            && self.timeout_minutes.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -153,6 +177,7 @@ pub struct RatchetConfig {
     pub guards: Vec<GuardConfig>,
     pub suites: Vec<SuiteConfig>,
     pub formal: Vec<FormalConfig>,
+    pub ci: CiConfig,
     pub opt_ins: BTreeMap<String, bool>,
     pub companions: BTreeMap<String, TomlValue>,
     pub review_attestation: ReviewAttestationConfig,
@@ -428,6 +453,8 @@ fn parse_suites(root: &BTreeMap<String, TomlValue>, errors: &mut Vec<String>) ->
             command: read_opt_string(tbl, "command", &ctx, errors).unwrap_or_default(),
             off_ci,
             paths: read_opt_string_list(tbl, "paths", &ctx, errors),
+            gate: read_opt_string(tbl, "gate", &ctx, errors),
+            run_files: read_opt_string(tbl, "run_files", &ctx, errors),
         });
     }
     suites
@@ -453,9 +480,59 @@ fn parse_formal(root: &BTreeMap<String, TomlValue>, errors: &mut Vec<String>) ->
             tool: read_opt_string(tbl, "tool", &ctx, errors).unwrap_or_default(),
             spec: read_opt_string(tbl, "spec", &ctx, errors).unwrap_or_default(),
             command: read_opt_string(tbl, "command", &ctx, errors).unwrap_or_default(),
+            mirrors: read_opt_string_list(tbl, "mirrors", &ctx, errors),
+            synced: read_opt_string(tbl, "synced", &ctx, errors),
         });
     }
     items_out
+}
+
+fn parse_ci(root: &BTreeMap<String, TomlValue>, errors: &mut Vec<String>) -> CiConfig {
+    let mut cfg = CiConfig::default();
+    let Some(val) = root.get("ci") else {
+        return cfg;
+    };
+    let Some(tbl) = val.as_table() else {
+        errors.push(String::from("[ci] must be a table"));
+        return cfg;
+    };
+    cfg.runner = read_opt_string(tbl, "runner", "ci", errors).unwrap_or_default();
+    cfg.shards = read_opt_u64(tbl, "shards", "ci", errors).and_then(|v| u32::try_from(v).ok());
+    cfg.workflow = read_opt_string(tbl, "workflow", "ci", errors);
+    cfg.timeout_minutes = read_opt_u64(tbl, "timeout_minutes", "ci", errors);
+    cfg
+}
+
+fn merge_top_thresholds(
+    root: &BTreeMap<String, TomlValue>,
+    ceilings: &mut CeilingsConfig,
+    errors: &mut Vec<String>,
+) {
+    let Some(val) = root.get("thresholds") else {
+        return;
+    };
+    let Some(tbl) = val.as_table() else {
+        errors.push(String::from("[thresholds] must be a table"));
+        return;
+    };
+    for (k, v) in tbl {
+        if let Some(num) = v.as_f64() {
+            ceilings.thresholds.entry(k.clone()).or_insert(num);
+        } else if let Some(sub) = v.as_table() {
+            for (sk, sv) in sub {
+                if let Some(num) = sv.as_f64() {
+                    ceilings
+                        .thresholds
+                        .entry(format!("{k}.{sk}"))
+                        .or_insert(num);
+                } else {
+                    errors.push(format!("thresholds.{k}.{sk} must be a number"));
+                }
+            }
+        } else {
+            errors.push(format!("thresholds.{k} must be a number or table"));
+        }
+    }
 }
 
 fn parse_opt_ins(
@@ -536,14 +613,17 @@ impl RatchetConfig {
                 errors.push(format!("unknown top-level key '{key}'"));
             }
         }
+        let mut ceilings = parse_ceilings(&root, &mut errors);
+        merge_top_thresholds(&root, &mut ceilings, &mut errors);
         let cfg = Self {
             project: parse_project(&root, &mut errors),
             architecture: parse_architecture(&root, &mut errors),
             gates: parse_gates(&root, &mut errors),
-            ceilings: parse_ceilings(&root, &mut errors),
+            ceilings,
             guards: parse_guards(&root, &mut errors),
             suites: parse_suites(&root, &mut errors),
             formal: parse_formal(&root, &mut errors),
+            ci: parse_ci(&root, &mut errors),
             opt_ins: parse_opt_ins(&root, &mut errors),
             companions: parse_companions(&root, &mut errors),
             review_attestation: parse_review_attestation(&root, &mut errors),
@@ -872,6 +952,12 @@ impl RatchetConfig {
             let _ = writeln!(out, "command = {}", escape_toml_string(&suite.command));
             let _ = writeln!(out, "off_ci = {}", suite.off_ci);
             let _ = writeln!(out, "paths = {}", format_string_array(&suite.paths));
+            if let Some(ref gate) = suite.gate {
+                let _ = writeln!(out, "gate = {}", escape_toml_string(gate));
+            }
+            if let Some(ref run_files) = suite.run_files {
+                let _ = writeln!(out, "run_files = {}", escape_toml_string(run_files));
+            }
         }
         for formal in &self.formal {
             let _ = writeln!(out, "\n[[formal]]");
@@ -879,6 +965,30 @@ impl RatchetConfig {
             let _ = writeln!(out, "tool = {}", escape_toml_string(&formal.tool));
             let _ = writeln!(out, "spec = {}", escape_toml_string(&formal.spec));
             let _ = writeln!(out, "command = {}", escape_toml_string(&formal.command));
+            if !formal.mirrors.is_empty() {
+                let _ = writeln!(out, "mirrors = {}", format_string_array(&formal.mirrors));
+            }
+            if let Some(ref synced) = formal.synced {
+                let _ = writeln!(out, "synced = {}", escape_toml_string(synced));
+            }
+        }
+        if !self.ci.is_empty() {
+            let _ = writeln!(out, "\n[ci]");
+            let _ = (!self.ci.runner.is_empty())
+                .then(|| writeln!(out, "runner = {}", escape_toml_string(&self.ci.runner)));
+            let _ = self
+                .ci
+                .shards
+                .map(|shards| writeln!(out, "shards = {shards}"));
+            let _ = self
+                .ci
+                .workflow
+                .as_ref()
+                .map(|wf| writeln!(out, "workflow = {}", escape_toml_string(wf)));
+            let _ = self
+                .ci
+                .timeout_minutes
+                .map(|tm| writeln!(out, "timeout_minutes = {tm}"));
         }
         if !self.opt_ins.is_empty() {
             let _ = writeln!(out, "\n[opt_ins]");
@@ -1364,5 +1474,29 @@ attestation_dir = "/tmp/attestations"
         assert!(RatchetConfig::parse(self_dep).is_err());
         let unknown_dep = "[project]\nname = \"x\"\nschema_version = 1\n[[gate]]\nname = \"a\"\ntier = \"0\"\ncommand = \"true\"\ndepends_on = [\"missing\"]\n";
         assert!(RatchetConfig::parse(unknown_dep).is_err());
+
+        let extended = "[project]\nname = \"e\"\nschema_version = 1\n[[suite]]\nname = \"unit\"\ntier = \"1\"\ncommand = \"cargo test\"\npaths = [\"tests/**\"]\ngate = \"unit\"\nrun_files = \"cargo test --test\"\n[[formal]]\nname = \"fsm\"\ntool = \"tlc\"\nspec = \"formal/m.tla\"\ncommand = \"just formal\"\nmirrors = [\"src/state.rs\"]\nsynced = \"abc123\"\n[ci]\nrunner = \"ubuntu-latest\"\nshards = 4\nworkflow = \".github/workflows/ci.yml\"\ntimeout_minutes = 20\n[thresholds]\ncoverage = 100.0\n[thresholds.branch]\nmin = 95.0\n";
+        let ext_cfg = RatchetConfig::parse(extended);
+        assert!(ext_cfg.is_ok());
+        let rendered = ext_cfg.as_ref().map_or_default(RatchetConfig::to_toml);
+        assert!(rendered.contains("gate = \"unit\""));
+        assert!(rendered.contains("run_files = \"cargo test --test\""));
+        assert!(rendered.contains("mirrors = [\"src/state.rs\"]"));
+        assert!(rendered.contains("synced = \"abc123\""));
+        assert!(rendered.contains("[ci]"));
+        assert!(rendered.contains("shards = 4"));
+        assert!(rendered.contains("timeout_minutes = 20"));
+        assert!(rendered.contains("coverage = 100.0"));
+        assert!(rendered.contains("\"branch.min\" = 95.0"));
+        assert_eq!(RatchetConfig::parse(&rendered), ext_cfg);
+
+        for bad in [
+            "ci = 1\n[project]\nname = \"a\"\nschema_version = 1\n",
+            "thresholds = 1\n[project]\nname = \"a\"\nschema_version = 1\n",
+            "[project]\nname = \"a\"\nschema_version = 1\n[thresholds]\nx = \"bad\"\n",
+            "[project]\nname = \"a\"\nschema_version = 1\n[thresholds.sub]\nx = \"bad\"\n",
+        ] {
+            assert!(RatchetConfig::parse(bad).is_err(), "expected err for {bad}");
+        }
     }
 }

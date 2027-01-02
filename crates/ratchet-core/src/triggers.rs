@@ -1352,7 +1352,11 @@ const DEFAULT_TRIGGER_DEFS: [(&str, &[&str], Option<&str>); 22] = [
     ),
     ("doc-example", &["docs/examples/**/*.md"], None),
     ("flag", &["flags.toml"], Some(r"^\[\[flag\]\]")),
-    ("layer", &[BINDING_REL], Some(r"^\| [a-zA-Z0-9_-]+ \| `")),
+    (
+        "layer",
+        &[BINDING_REL, crate::CONFIG_FILENAME],
+        Some(r"^\| [a-zA-Z0-9_-]+ \| `|^\[\[architecture\.part\]\]"),
+    ),
     (
         "formal-model",
         &["formal/**/*.tla", "formal/**/*.als", "formal/**/*.lean"],
