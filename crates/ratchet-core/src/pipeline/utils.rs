@@ -1472,9 +1472,9 @@ assert b"CommandComplete" in send_commit("COMMIT:IDEM:k1")
             let st_t = Arc::clone(&state);
             let srv = thread::spawn(move || {
                 for _ in 0..2 {
-                    if let Ok((s, _)) = listener.accept() {
-                        handle_control_client(s, &st_t);
-                    }
+                    let _ = listener
+                        .accept()
+                        .map(|(s, _)| handle_control_client(s, &st_t));
                 }
             });
             let ok = TcpStream::connect(&addr).is_ok_and(|mut s| {
