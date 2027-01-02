@@ -1411,9 +1411,7 @@ fn extract_serde_attr_refs(
         {
             let trimmed = inner[k + 2].text.trim_matches('"');
             let sym = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
-            if !sym.is_empty() {
-                root_refs.insert(sym.to_owned());
-            }
+            root_refs.extend((!sym.is_empty()).then(|| sym.to_owned()));
             k += 3;
             continue;
         }

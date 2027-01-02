@@ -744,18 +744,23 @@ fn check_conditional_brace_assert(
             let (then_body, end_byte) = extract_brace_span(body, toks[open_tok].start);
             let close_tok = skip_balanced(&toks, open_tok, TokKind::OpenBrace, TokKind::CloseBrace);
             let has_else = toks.get(close_tok).is_some_and(|t| t.text == "else");
-            if !has_else && body_assertion_strength(then_body, "", helpers).0 {
-                let outside = format!("{}\n{}", &body[..abs_if], &body[end_byte..]);
-                if !body_assertion_strength(&outside, "", helpers).0 {
-                    let ln = base_line + (toks[i].line as usize).saturating_sub(1);
-                    bf.push(TautologyFinding::new(
-                        label,
-                        ln,
-                        KIND_VACUOUS_CONDITION,
-                        fn_name,
-                        "unguarded conditional contains test's only assertions without else",
-                    ));
-                }
+            if !has_else
+                && body_assertion_strength(then_body, "", helpers).0
+                && !body_assertion_strength(
+                    &format!("{}\n{}", &body[..abs_if], &body[end_byte..]),
+                    "",
+                    helpers,
+                )
+                .0
+            {
+                let ln = base_line + (toks[i].line as usize).saturating_sub(1);
+                bf.push(TautologyFinding::new(
+                    label,
+                    ln,
+                    KIND_VACUOUS_CONDITION,
+                    fn_name,
+                    "unguarded conditional contains test's only assertions without else",
+                ));
             }
             i = close_tok;
             continue;
