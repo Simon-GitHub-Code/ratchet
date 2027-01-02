@@ -154,9 +154,26 @@ pub fn scan_proof_text(text: &str, allowed_axioms: &[String]) -> Vec<String> {
     findings
 }
 
+fn is_trivial_lean_alias(cleaned: &str) -> bool {
+    let t = cleaned.trim();
+    if !(t.starts_with("theorem ") || t.starts_with("lemma ")) {
+        return false;
+    }
+    let Some((_, rhs)) = t.split_once(":=") else {
+        return false;
+    };
+    let body = rhs.trim();
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        && !matches!(body, "rfl" | "by" | "sorry" | "admit" | "native_decide")
+}
+
 pub(super) fn scan_lean_audit_escapes(rel_path: &str, text: &str) -> Vec<(UnknownReason, String)> {
     let mut findings = Vec::new();
     for (line_no, cleaned) in strip_proof_comments(text) {
+        let trimmed = cleaned.trim();
         for word in split_ident_words(&cleaned) {
             if word == "axiom" {
                 findings.push((
@@ -165,7 +182,10 @@ pub(super) fn scan_lean_audit_escapes(rel_path: &str, text: &str) -> Vec<(Unknow
                         "{rel_path}:{line_no}: forbidden custom 'axiom' declaration in Lean source"
                     ),
                 ));
-            } else if matches!(word, "sorry" | "admit" | "native_decide") {
+            } else if matches!(
+                word,
+                "sorry" | "admit" | "native_decide" | "of_decide_eq_true"
+            ) {
                 findings.push((
                     UnknownReason::ForbiddenAxiom,
                     format!(
@@ -173,6 +193,19 @@ pub(super) fn scan_lean_audit_escapes(rel_path: &str, text: &str) -> Vec<(Unknow
                     ),
                 ));
             }
+        }
+        if let Some((_, rhs)) = trimmed.split_once(":=")
+            && matches!(rhs.trim(), "rfl" | "by rfl")
+        {
+            findings.push((
+                UnknownReason::EmptyProperties,
+                format!("{rel_path}:{line_no}: tautological Lean proof using 'rfl'"),
+            ));
+        } else if is_trivial_lean_alias(trimmed) {
+            findings.push((
+                UnknownReason::EmptyProperties,
+                format!("{rel_path}:{line_no}: trivial Lean theorem alias"),
+            ));
         }
     }
     findings

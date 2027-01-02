@@ -1148,6 +1148,115 @@ pub(super) fn split_top_level_args(inner: &str) -> Vec<String> {
     args
 }
 
+#[derive(Default)]
+struct PyAntiVacuityState {
+    conditional_obs: usize,
+    unguarded_if_line: usize,
+    in_except_indent: Option<usize>,
+    in_if_indent: Option<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_py_test_findings(
+    label: &str,
+    fn_name: &str,
+    def_line: usize,
+    obs: usize,
+    mock: usize,
+    av: &PyAntiVacuityState,
+    fn_findings: &mut Vec<TautologyFinding>,
+) {
+    let has_skip = fn_findings.iter().any(|f| f.kind == KIND_EARLY_RETURN_SKIP);
+    if obs == 0 && mock > 0 {
+        fn_findings.push(TautologyFinding::new(
+            label,
+            def_line,
+            KIND_MOCK_ONLY,
+            fn_name,
+            "test only asserts mock calls with no observable state or output assertion",
+        ));
+    } else if obs == 0 && mock == 0 && !has_skip {
+        fn_findings.push(TautologyFinding::new(
+            label,
+            def_line,
+            KIND_ZERO_ASSERTION,
+            fn_name,
+            "test has zero assertions",
+        ));
+    } else if obs > 0 && av.conditional_obs == obs && av.unguarded_if_line > 0 {
+        fn_findings.push(TautologyFinding::new(
+            label,
+            av.unguarded_if_line,
+            KIND_VACUOUS_CONDITION,
+            fn_name,
+            "unguarded if block contains test's only assertions without else",
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_python_anti_vacuity_line(
+    label: &str,
+    fn_name: &str,
+    fn_indent: usize,
+    line_no: usize,
+    indent: usize,
+    bt: &str,
+    state: &mut PyAntiVacuityState,
+    fn_findings: &mut Vec<TautologyFinding>,
+) {
+    if let Some(ex_ind) = state.in_except_indent {
+        if indent > ex_ind && bt == "pass" {
+            fn_findings.push(TautologyFinding::new(
+                label,
+                line_no,
+                KIND_SILENT_CATCH,
+                fn_name,
+                "silent except pass in test",
+            ));
+        }
+        if indent <= ex_ind {
+            state.in_except_indent = None;
+        }
+    }
+    if let Some(if_ind) = state.in_if_indent
+        && indent <= if_ind
+    {
+        state.in_if_indent = None;
+    }
+    if bt.starts_with("except") && bt.ends_with(':') {
+        state.in_except_indent = Some(indent);
+    } else if bt.starts_with("else:") {
+        state.unguarded_if_line = 0;
+        state.in_if_indent = None;
+    } else if bt.starts_with("if ") && bt.ends_with(':') && indent <= fn_indent + 4 {
+        state.in_if_indent = Some(indent);
+        state.unguarded_if_line = line_no;
+    }
+    if bt.contains("time.sleep(") {
+        fn_findings.push(TautologyFinding::new(
+            label,
+            line_no,
+            KIND_SLEEP_IN_TEST,
+            fn_name,
+            "sleep call inside test introduces flakiness",
+        ));
+    }
+    if let Some(rhs) = bt.strip_prefix("_ =")
+        && [".verify(", ".check(", "verify(", "check("]
+            .iter()
+            .any(|n| rhs.contains(n))
+    {
+        fn_findings.push(TautologyFinding::new(
+            label,
+            line_no,
+            KIND_DISCARDED_VERDICT,
+            fn_name,
+            "discarded verdict or check result via '_ ='",
+        ));
+    }
+}
+
 #[must_use]
 pub fn check_python_tautologies(
     label: &str,
@@ -1214,12 +1323,24 @@ pub fn check_python_tautologies(
             end += 1;
         }
         let (mut obs, mut mock, mut saw_assert) = (0usize, 0usize, false);
+        let mut av = PyAntiVacuityState::default();
         for (off, &raw) in lines[i + 1..end].iter().enumerate() {
             let line_no = i + 2 + off;
+            let indent = raw.len() - raw.trim_start().len();
             let bt = raw.trim();
             if bt.is_empty() || bt.starts_with('#') {
                 continue;
             }
+            scan_python_anti_vacuity_line(
+                label,
+                fn_name,
+                fn_indent,
+                line_no,
+                indent,
+                bt,
+                &mut av,
+                &mut fn_findings,
+            );
             if !saw_assert
                 && raw.len() - raw.trim_start().len() <= fn_indent + 4
                 && (bt == "return" || bt.starts_with("return "))
@@ -1255,6 +1376,9 @@ pub fn check_python_tautologies(
             } else if let Some(expr) = bt.strip_prefix("assert ") {
                 saw_assert = true;
                 obs += 1;
+                if av.in_if_indent.is_some() {
+                    av.conditional_obs += 1;
+                }
                 let t = expr.trim();
                 let is_const = matches!(t, "True" | "1" | "not False");
                 let is_self = ["==", "<=", ">=", " is "].iter().any(|op| {
@@ -1297,24 +1421,7 @@ pub fn check_python_tautologies(
                 }
             }
         }
-        let has_skip = fn_findings.iter().any(|f| f.kind == KIND_EARLY_RETURN_SKIP);
-        if obs == 0 && mock > 0 {
-            fn_findings.push(TautologyFinding::new(
-                label,
-                i + 1,
-                KIND_MOCK_ONLY,
-                fn_name,
-                "test only asserts mock calls with no observable state or output assertion",
-            ));
-        } else if obs == 0 && mock == 0 && !has_skip {
-            fn_findings.push(TautologyFinding::new(
-                label,
-                i + 1,
-                KIND_ZERO_ASSERTION,
-                fn_name,
-                "test has zero assertions",
-            ));
-        }
+        finalize_py_test_findings(label, fn_name, i + 1, obs, mock, &av, &mut fn_findings);
         findings.extend(fn_findings);
         i = end;
     }

@@ -1385,6 +1385,66 @@ fn collect_reach_from_doc_dir(
     Ok(out)
 }
 
+fn extract_serde_attr_refs(
+    tokens: &[Token<'_>],
+    open_bracket: usize,
+    root_refs: &mut BTreeSet<String>,
+) {
+    let close = skip_balanced(
+        tokens,
+        open_bracket,
+        TokKind::OpenBracket,
+        TokKind::CloseBracket,
+    );
+    let inner = inner_span(tokens, open_bracket, close, TokKind::CloseBracket);
+    if inner.first().is_none_or(|t| t.text != "serde") {
+        return;
+    }
+    let mut k = 0usize;
+    while k + 2 < inner.len() {
+        if matches!(
+            inner[k].text,
+            "default" | "deserialize_with" | "serialize_with" | "with"
+        ) && inner[k + 1].text == "="
+            && inner[k + 2].kind == TokKind::Literal
+            && inner[k + 2].text.starts_with('"')
+        {
+            let trimmed = inner[k + 2].text.trim_matches('"');
+            let sym = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
+            if !sym.is_empty() {
+                root_refs.insert(sym.to_owned());
+            }
+            k += 3;
+            continue;
+        }
+        k += 1;
+    }
+}
+
+fn is_codec_trait_impl(tokens: &[Token<'_>], impl_idx: usize) -> Option<usize> {
+    let mut j = impl_idx + 1;
+    let mut saw_codec = false;
+    while j < tokens.len() && tokens[j].kind != TokKind::OpenBrace {
+        if tokens[j].kind == TokKind::Semi {
+            return None;
+        }
+        if matches!(
+            tokens[j].text,
+            "Serialize" | "Deserialize" | "Encode" | "Decode"
+        ) {
+            saw_codec = true;
+        }
+        if tokens[j].text == "for" && saw_codec {
+            while j < tokens.len() && tokens[j].kind != TokKind::OpenBrace {
+                j += 1;
+            }
+            return (j < tokens.len()).then_some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
 fn collect_rust_call_graph_from_src(
     src: &str,
     is_entry_root: bool,
@@ -1395,6 +1455,24 @@ fn collect_rust_call_graph_from_src(
     let tokens = strip_rust_cfg_test_tokens(&raw_tokens);
     let mut i = 0usize;
     while i < tokens.len() {
+        if tokens[i].kind == TokKind::OpenBracket && i > 0 && tokens[i - 1].text == "#" {
+            extract_serde_attr_refs(&tokens, i, root_refs);
+            i = skip_balanced(&tokens, i, TokKind::OpenBracket, TokKind::CloseBracket);
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident
+            && tokens[i].text == "impl"
+            && let Some(open) = is_codec_trait_impl(&tokens, i)
+        {
+            let close = skip_balanced(&tokens, open, TokKind::OpenBrace, TokKind::CloseBrace);
+            for tok in inner_span(&tokens, open, close, TokKind::CloseBrace) {
+                if tok.kind == TokKind::Ident {
+                    root_refs.insert(tok.text.to_owned());
+                }
+            }
+            i = close;
+            continue;
+        }
         if tokens[i].kind == TokKind::Ident
             && tokens[i].text == "fn"
             && let Some(name_tok) = tokens.get(i + 1)
@@ -1424,6 +1502,34 @@ fn collect_rust_call_graph_from_src(
                 i = close;
                 continue;
             }
+        }
+        if tokens[i].kind == TokKind::Ident
+            && tokens[i].text == "macro_rules"
+            && tokens.get(i + 1).is_some_and(|t| t.text == "!")
+            && let Some(open_pos) =
+                (i + 2..tokens.len()).find(|&k| tokens[k].kind == TokKind::OpenBrace)
+        {
+            i = skip_balanced(&tokens, open_pos, TokKind::OpenBrace, TokKind::CloseBrace);
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident
+            && tokens.get(i + 1).is_some_and(|t| t.text == "!")
+            && let Some(open) = tokens.get(i + 2)
+            && let Some(close_kind) = match open.kind {
+                TokKind::OpenParen => Some(TokKind::CloseParen),
+                TokKind::OpenBrace => Some(TokKind::CloseBrace),
+                TokKind::OpenBracket => Some(TokKind::CloseBracket),
+                _ => None,
+            }
+        {
+            let close = skip_balanced(&tokens, i + 2, open.kind, close_kind);
+            for tok in inner_span(&tokens, i + 2, close, close_kind) {
+                if tok.kind == TokKind::Ident {
+                    root_refs.insert(tok.text.to_owned());
+                }
+            }
+            i = close;
+            continue;
         }
         if is_entry_root && tokens[i].kind == TokKind::Ident {
             root_refs.insert(tokens[i].text.to_owned());
@@ -2374,5 +2480,62 @@ mod tests {
         assert_eq!(targets_unrestricted.len(), 4);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reachability_marks_serde_codec_impls_and_macro_delegations() {
+        let src = r#"
+#[derive(Deserialize)]
+struct Cfg {
+    #[serde(default = "mod_a::default_port", deserialize_with = "parse_port")]
+    port: u16,
+}
+
+impl Serialize for Cfg {
+    fn serialize(&self) { encode_inner(self); }
+}
+
+impl sqlx::Encode for Cfg {
+    fn encode_by_ref(&self) { write_wire(self); }
+}
+
+delegate_store!(delegated_get, delegated_put);
+delegate_braced! { braced_sym }
+delegate_bracketed![bracketed_sym];
+macro_rules! ignored_macro { () => { hidden_macro_sym } }
+not_a_macro_delim! x;
+trait Ignored;
+impl Ignored for Cfg;
+"#;
+        let mut root_refs = BTreeSet::new();
+        let mut callees = std::collections::BTreeMap::new();
+        super::collect_rust_call_graph_from_src(src, false, &mut root_refs, &mut callees);
+        for expected in [
+            "default_port",
+            "parse_port",
+            "encode_inner",
+            "write_wire",
+            "delegated_get",
+            "delegated_put",
+            "braced_sym",
+            "bracketed_sym",
+        ] {
+            assert!(
+                root_refs.contains(expected),
+                "missing {expected} in {root_refs:?}"
+            );
+        }
+        assert!(!root_refs.contains("hidden_macro_sym"));
+        let mut roots_only = BTreeSet::new();
+        let impl_no_brace = "impl Serialize for Cfg";
+        let toks =
+            crate::quality_ops::lex_source(crate::quality_ops::SourceLang::Rust, impl_no_brace);
+        assert!(super::is_codec_trait_impl(&toks, 0).is_none());
+        let serde_other = crate::quality_ops::lex_source(
+            crate::quality_ops::SourceLang::Rust,
+            "#[allow(dead_code)]",
+        );
+        super::extract_serde_attr_refs(&serde_other, 1, &mut roots_only);
+        assert_eq!(roots_only.len(), 0);
     }
 }

@@ -1915,6 +1915,8 @@ pub fn run_self_bites() -> BiteReport {
         detail: String::from(["bites", "did not bite"][usize::from(cov_rep.ok)]),
     });
 
+    run_r32_self_bites(&sandbox, &mut outcomes);
+
     let _ = fs::remove_dir_all(&sandbox);
     let passed = outcomes.iter().all(|o| o.passed);
     BiteReport {
@@ -1922,6 +1924,91 @@ pub fn run_self_bites() -> BiteReport {
         outcomes,
         contradictions: Vec::new(),
     }
+}
+
+fn run_r32_self_bites(sandbox: &Path, outcomes: &mut Vec<BiteOutcome>) {
+    let av_rs = "#[test]\nfn zero_a() { let _x = 1; }\n\
+#[test]\nfn cond_a() { if let Some(v) = Some(1) { assert_eq!(v, 1); } }\n\
+#[test]\nfn bare_e() { let r: Result<i32, &str> = Err(\"e\"); assert!(r.is_err()); }\n\
+#[test]\nfn sleep_a() { std::thread::sleep(std::time::Duration::from_millis(1)); assert_eq!(1, 1); }\n\
+#[test]\nfn disc_a() { let _ = verify_ok(); assert_eq!(1, 2); }\n";
+    let ts_sample = "test('sc', () => { try { work(); } catch (e) {} expect(1).toBe(2); });\n";
+    let av_f = crate::quality_ops::antitautology_ext::check_brace_tautologies_upgraded(
+        "tests/av.rs",
+        av_rs,
+        &[],
+    );
+    let ts_findings = crate::quality_ops::antitautology_ext::check_brace_tautologies_upgraded(
+        "tests/av.test.ts",
+        ts_sample,
+        &[],
+    );
+    let av_bit = av_f
+        .iter()
+        .any(|f| f.kind == crate::quality_ops::KIND_ZERO_ASSERTION)
+        && av_f
+            .iter()
+            .any(|f| f.kind == crate::quality_ops::KIND_VACUOUS_CONDITION)
+        && av_f
+            .iter()
+            .any(|f| f.kind == crate::quality_ops::KIND_WEAK_ASSERTION)
+        && av_f
+            .iter()
+            .any(|f| f.kind == crate::quality_ops::KIND_SLEEP_IN_TEST)
+        && av_f
+            .iter()
+            .any(|f| f.kind == crate::quality_ops::KIND_DISCARDED_VERDICT)
+        && ts_findings
+            .iter()
+            .any(|f| f.kind == crate::quality_ops::KIND_SILENT_CATCH);
+    outcomes.push(BiteOutcome {
+        gate: String::from("anti-vacuity"),
+        name: String::from("vacuous tests across kinds"),
+        fault_kind: String::from("self"),
+        passed: av_bit,
+        detail: String::from(["did not bite", "bites"][usize::from(av_bit)]),
+    });
+
+    let fa_dir = sandbox.join("formal-honesty");
+    let _ = fs::create_dir_all(fa_dir.join("formal/lean"));
+    let _ = fs::create_dir_all(fa_dir.join("symbolic/src"));
+    let _ = fs::create_dir_all(fa_dir.join("fuzz/fuzz_targets"));
+    let _ = fs::write(
+        fa_dir.join("formal/lean/T.lean"),
+        "theorem bad : 1 = 1 := rfl\ntheorem bad_witness : 1 = 1 := by rfl\n",
+    );
+    let _ = fs::write(
+        fa_dir.join("symbolic/src/lib.rs"),
+        "#[kani::requires(x > 0)]\nfn f(x: u8) -> u8 { x }\n\
+#[kani::proof_for_contract(f)]\nfn p() { let _ = f(1); kani::cover!(true, \"ok\"); }\n",
+    );
+    let _ = fs::write(
+        fa_dir.join("fuzz/fuzz_targets/ft.rs"),
+        "fuzz_target!(|data: &[u8]| { let _ = data; });\n",
+    );
+    let _ = fs::write(
+        fa_dir.join("formal/manifest.toml"),
+        "[[lean_proof]]\nname = \"t\"\nroot = \"formal/lean/T.lean\"\nsources = [\"formal/lean/T.lean\"]\ntheorems = [\"bad\", \"bad_witness\"]\nwitness_theorems = [\"bad_witness\"]\n",
+    );
+    let fa_rep = crate::formal::run_formal_audit(
+        &fa_dir,
+        &crate::formal::AuditOptions::default(),
+        &SystemExecutor,
+    );
+    let fa_bit = !fa_rep.passed
+        && fa_rep.findings.iter().any(|f| f.check == "lean-escape")
+        && fa_rep
+            .findings
+            .iter()
+            .any(|f| f.check == "kani-one-sided-contract")
+        && fa_rep.findings.iter().any(|f| f.check == "fuzz-panic-only");
+    outcomes.push(BiteOutcome {
+        gate: String::from("formal-audit-honesty"),
+        name: String::from("lean rfl, one-sided kani, panic-only fuzz"),
+        fault_kind: String::from("self"),
+        passed: fa_bit,
+        detail: String::from(["did not bite", "bites"][usize::from(fa_bit)]),
+    });
 }
 
 pub(super) fn format_bite_output_tail(combined: &str) -> String {

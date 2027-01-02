@@ -2428,6 +2428,20 @@ pub fn alpha(x: i32, y: i32) -> i32 {
                 .contains("hotspot-complexity: green:")
         );
 
+        let with_heavy_cfg_test = format!(
+            "{base_fn}\n#[cfg(test)]\nmod tests {{\n    fn heavy(a: i32, b: i32) -> i32 {{\n        if a > 0 {{\n            if b > 0 {{ if a > b {{ 1 }} else {{ 2 }} }} else {{ 3 }}\n        }} else {{ if b < 0 {{ 4 }} else {{ 5 }} }}\n    }}\n}}\n"
+        );
+        let _ = fs::write(dir.join("src/a.rs"), with_heavy_cfg_test);
+        let hot_cfg_test = evaluate_hotspot_complexity(
+            &dir,
+            &HotspotOptions {
+                base: Some(String::from("HEAD")),
+                files: vec![String::from("src/a.rs")],
+                ..HotspotOptions::default()
+            },
+        );
+        assert!(hot_cfg_test.ok, "{:?}", hot_cfg_test.findings);
+
         let _ = fs::write(dir.join("src/b.rs"), base_fn.replace("alpha", "beta"));
         let _ = fs::write(dir.join("tests/t.rs"), base_fn);
         let clone_red = evaluate_diff_clones(
