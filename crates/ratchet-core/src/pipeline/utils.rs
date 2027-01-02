@@ -831,11 +831,41 @@ fn write_http_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str) 
     let _ = stream.flush();
 }
 
+fn content_length_end(data: &[u8]) -> Option<usize> {
+    let pos = data.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&data[..pos]);
+    let cl = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    Some(pos + 4 + cl)
+}
+
+fn read_http_request(stream: &mut TcpStream) -> String {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut needed = None::<usize>;
+    while let Ok(n) = stream.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        needed = needed.or_else(|| content_length_end(&data));
+        if needed.is_some_and(|want| data.len() >= want) || data.len() >= 8192 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
 fn handle_control_client(mut stream: TcpStream, state: &Arc<Mutex<FaultProxyState>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let raw = String::from_utf8_lossy(&buf[..n]);
+    let raw = read_http_request(&mut stream);
     let first_line = raw.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -1428,6 +1458,43 @@ assert b"CommandComplete" in send_commit("COMMIT:IDEM:k1")
             code == Ok(0)
                 && non_idem_commits.load(Ordering::SeqCst) == 2
                 && idem_commits.load(Ordering::SeqCst) == 1
+        }));
+    }
+
+    #[test]
+    fn fault_proxy_control_reads_fragmented_http_body() {
+        assert!(TcpListener::bind("127.0.0.1:0").is_ok_and(|listener| {
+            let addr = listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            let state = Arc::new(Mutex::new(FaultProxyState::default()));
+            let st_t = Arc::clone(&state);
+            let srv = thread::spawn(move || {
+                for _ in 0..2 {
+                    if let Ok((s, _)) = listener.accept() {
+                        handle_control_client(s, &st_t);
+                    }
+                }
+            });
+            let ok = TcpStream::connect(&addr).is_ok_and(|mut s| {
+                let body = "{\"mode\":\"drop\"}";
+                let head = format!(
+                    "POST /mode HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(20));
+                let _ = s.write_all(body.as_bytes());
+                let _ = s.flush();
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                resp.contains("\"mode\":\"drop\"")
+            });
+            let _ = TcpStream::connect(&addr).map(|s| s.shutdown(Shutdown::Both));
+            let _ = srv.join();
+            ok
         }));
     }
 }
