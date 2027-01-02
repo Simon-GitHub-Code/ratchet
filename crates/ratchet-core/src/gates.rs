@@ -1,6 +1,7 @@
 mod commits;
 mod common;
 mod config_digest;
+mod diff_ratchet;
 mod flags;
 mod guard_diff;
 mod lowered;
@@ -21,6 +22,8 @@ pub use common::{
 };
 #[allow(clippy::wildcard_imports)]
 pub use config_digest::*;
+#[allow(clippy::wildcard_imports)]
+pub use diff_ratchet::*;
 pub use flags::{FLAGS_FILE, FlagsOptions, run_flags};
 pub use guard_diff::{
     ChangeSizeOptions, GuardDiffOptions, SetCeilingsOptions, run_change_size, run_change_size_set,
@@ -47,7 +50,7 @@ pub struct BuiltinGateInfo {
     pub summary: &'static str,
 }
 
-pub const BUILTIN_GATES: [BuiltinGateInfo; 15] = [
+pub const BUILTIN_GATES: [BuiltinGateInfo; 16] = [
     BuiltinGateInfo {
         name: "commits",
         usage: "commits [--root <dir>] [--base <ref>] [--message-file <path>] [--json]",
@@ -122,5 +125,10 @@ pub const BUILTIN_GATES: [BuiltinGateInfo; 15] = [
         name: "waivers",
         usage: "waivers [--root <dir>] [--base <ref>] [--staged] [--today YYYY-MM-DD] [--json]",
         summary: "Fail on expired, >30-day, unlinked, or malformed inline ratchet:waive tags",
+    },
+    BuiltinGateInfo {
+        name: "diff-ratchet",
+        usage: "diff-ratchet [--root <dir>] --base <ref> [--head <ref>] [--shadow] [--enforce-rule <id>...] [--base-json <p> --head-json <p>] [--cmd <analyzer>] [--json]",
+        summary: "Compare HEAD analyzer findings on BASE and HEAD with move-aware credit preservation",
     },
 ];

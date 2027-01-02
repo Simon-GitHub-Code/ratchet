@@ -768,14 +768,14 @@ fn pipe_tcp(
                 return;
             }
         } else {
-            let _ = dst.write_all(&buf[..n]);
-            lock_proxy(state).forwarded_bytes += n as u64;
             if enforce_limit
                 && cfg.mode == FaultMode::PostCommitDrop
                 && contains_subslice(&buf[..n], cfg.trigger_pattern.as_bytes())
             {
                 armed.store(true, Ordering::Release);
             }
+            let _ = dst.write_all(&buf[..n]);
+            lock_proxy(state).forwarded_bytes += n as u64;
         }
     }
     let _ = dst.shutdown(Shutdown::Write);

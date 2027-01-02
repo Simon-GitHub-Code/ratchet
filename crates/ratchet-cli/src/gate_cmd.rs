@@ -899,6 +899,98 @@ fn run_comments_cmd(
 }
 
 #[must_use]
+fn run_diff_ratchet_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if maybe_gate_help("diff-ratchet", args, stdout) {
+        return ExitCode::Ok;
+    }
+    let mut root = cwd.to_path_buf();
+    let mut opts = ratchet_core::gates::DiffRatchetOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--root" => {
+                let Some(v) = take_val(args, i, "--root", "diff-ratchet", stderr) else {
+                    return ExitCode::Usage;
+                };
+                root = PathBuf::from(v);
+                i += 2;
+            }
+            "--base" => {
+                let Some(v) = take_val(args, i, "--base", "diff-ratchet", stderr) else {
+                    return ExitCode::Usage;
+                };
+                v.clone_into(&mut opts.base);
+                i += 2;
+            }
+            "--head" => {
+                let Some(v) = take_val(args, i, "--head", "diff-ratchet", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.head = Some(v.to_owned());
+                i += 2;
+            }
+            "--cmd" => {
+                let Some(v) = take_val(args, i, "--cmd", "diff-ratchet", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.cmd = Some(v.to_owned());
+                i += 2;
+            }
+            "--base-json" => {
+                let Some(v) = take_val(args, i, "--base-json", "diff-ratchet", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.base_json = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--head-json" => {
+                let Some(v) = take_val(args, i, "--head-json", "diff-ratchet", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.head_json = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--enforce-rule" => {
+                let Some(v) = take_val(args, i, "--enforce-rule", "diff-ratchet", stderr) else {
+                    return ExitCode::Usage;
+                };
+                opts.enforce_rules.push(v.to_owned());
+                i += 2;
+            }
+            "--shadow" => {
+                opts.shadow = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet gate diff-ratchet: unknown flag '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let rep = ratchet_core::gates::run_diff_ratchet(&root, &opts);
+    let rendered = if json_mode {
+        format!("{}\n", rep.to_json())
+    } else {
+        rep.format_text()
+    };
+    let _ = write!(stdout, "{rendered}");
+    match rep.exit_code {
+        0 => ExitCode::Ok,
+        1 => ExitCode::Error,
+        _ => ExitCode::Usage,
+    }
+}
+
 pub fn run_gate_command(
     args: &[&str],
     cwd: &Path,
@@ -956,6 +1048,7 @@ pub fn run_gate_command(
         ["waivers", rest @ ..] => {
             run_diff_gate_cmd("waivers", rest, cwd, stdout, stderr, run_waivers)
         }
+        ["diff-ratchet", rest @ ..] => run_diff_ratchet_cmd(rest, cwd, stdout, stderr),
         [other, ..] => {
             let _ = writeln!(
                 stderr,
@@ -1439,6 +1532,71 @@ mod tests {
             invoke(&["waivers", "--root", &dir.to_string_lossy()], &dir).0,
             ExitCode::Ok
         );
+        let _ = fs::write(dir.join("dr_b.json"), "[]\n");
+        let _ = fs::write(
+            dir.join("dr_h.json"),
+            "[{\"rule\":\"r1\",\"file\":\"a.rs\",\"definition\":\"f\",\"line\":1}]\n",
+        );
+        let root_s = dir.to_string_lossy().into_owned();
+        assert_eq!(invoke(&["diff-ratchet", "--help"], &dir).0, ExitCode::Ok);
+        assert_eq!(
+            invoke(
+                &[
+                    "diff-ratchet",
+                    "--root",
+                    &root_s,
+                    "--base",
+                    "HEAD",
+                    "--base-json",
+                    "dr_b.json",
+                    "--head-json",
+                    "dr_h.json",
+                    "--shadow",
+                    "--json",
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &[
+                    "diff-ratchet",
+                    "--root",
+                    &root_s,
+                    "--base-json",
+                    "dr_b.json",
+                    "--head-json",
+                    "dr_h.json",
+                    "--enforce-rule",
+                    "r1",
+                ],
+                &dir
+            )
+            .0,
+            ExitCode::Error
+        );
+        assert_eq!(
+            invoke(&["diff-ratchet", "--root", &root_s], &dir).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(&["diff-ratchet", "--head", "HEAD", "--cmd", "true"], &dir).0,
+            ExitCode::Usage
+        );
+        for bad in [
+            &["diff-ratchet", "--root"][..],
+            &["diff-ratchet", "--base"][..],
+            &["diff-ratchet", "--head"][..],
+            &["diff-ratchet", "--cmd"][..],
+            &["diff-ratchet", "--base-json"][..],
+            &["diff-ratchet", "--head-json"][..],
+            &["diff-ratchet", "--enforce-rule"][..],
+            &["diff-ratchet", "--bogus"][..],
+        ] {
+            assert_eq!(invoke(bad, &dir).0, ExitCode::Usage);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
