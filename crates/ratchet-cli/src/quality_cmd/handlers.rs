@@ -340,8 +340,16 @@ fn run_changed_tests_cmd(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let mut cur = ArgCursor::new(args, "changed-tests");
-    let (mut root_arg, mut base, mut suites, mut include_tier1, mut list_only, mut json) =
-        (None, None, Vec::new(), false, false, false);
+    let (
+        mut root_arg,
+        mut base,
+        mut suites,
+        mut include_tier1,
+        mut list_only,
+        mut check_coverage,
+        mut max_unmapped,
+        mut json,
+    ) = (None, None, Vec::new(), false, false, false, None, false);
     while let Some(arg) = cur.next() {
         let res: Result<(), String> = match arg {
             "--include-tier1" => {
@@ -352,6 +360,15 @@ fn run_changed_tests_cmd(
                 list_only = true;
                 Ok(())
             }
+            "--check-coverage" => {
+                check_coverage = true;
+                Ok(())
+            }
+            "--max-unmapped" => cur.val("--max-unmapped").and_then(|v| {
+                v.parse::<usize>()
+                    .map(|n| max_unmapped = Some(n))
+                    .map_err(|_| format!("invalid --max-unmapped '{v}'"))
+            }),
             "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
             "--base" => cur.val("--base").map(|v| base = Some(v.to_owned())),
             "--json" => {
@@ -375,6 +392,8 @@ fn run_changed_tests_cmd(
             suites,
             include_tier1,
             list_only,
+            check_coverage,
+            max_unmapped,
         },
     );
     emit_result(

@@ -2,6 +2,7 @@ pub mod adopt;
 pub mod application_types;
 pub mod attest;
 pub mod ci_ops;
+pub mod ci_plan;
 pub mod config;
 pub mod conformance;
 pub mod crypto;

@@ -1432,6 +1432,9 @@ mod tests {
                     "all",
                     "--include-tier1",
                     "--list",
+                    "--check-coverage",
+                    "--max-unmapped",
+                    "99",
                     "--root",
                     &root_s,
                     "--base",
@@ -1442,6 +1445,15 @@ mod tests {
             )
             .0,
             ExitCode::Ok
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &["quality", "changed-tests", "--max-unmapped", "nope"],
+                ""
+            )
+            .0,
+            ExitCode::Usage
         );
         assert_eq!(
             invoke(&cwd, &["quality", "changed-tests", "--bad"], "").0,

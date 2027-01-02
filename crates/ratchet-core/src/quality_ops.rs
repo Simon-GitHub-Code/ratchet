@@ -3974,6 +3974,8 @@ def test_self_var():
                 suites: vec![String::from("all")],
                 include_tier1: true,
                 list_only: false,
+                check_coverage: false,
+                max_unmapped: None,
             },
         );
         assert!(exec_rep.ok, "{:?}", exec_rep.messages);
