@@ -166,6 +166,16 @@ pub const ENTRIES: &[Entry] = &[
         "--boot <cmd> --ready <url> [--timeout <secs>] [--graceful <secs>] [--signal-after <secs>] [--listens <spec>] [--env <k=v>...] [--refuses <name[=val]>...] [--root <dir>] [-- <cmd...>]",
         "Boot a service in its own process group, wait for readiness, run probe, and tear down cleanly",
     ),
+    (
+        "ci plan",
+        "[--root <d>] [--base <r>] [--head <r>] [--target-seconds <n>] [--max-shards <n>] [--mutation-max-shards <n>] [--bite-max-shards <n>] [--json]",
+        "Emit dynamic CI scope flags and work-unit-sized shard matrices",
+    ),
+    (
+        "ci schedule-gate",
+        "--sha <sha> [--runs <path>] [--json]",
+        "Skip unchanged green scheduled SHAs, fail fast on red, and emit prev_good_sha",
+    ),
     ("next", "", "Recommend the single next repository action"),
     (
         "audit",
@@ -419,7 +429,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "quality changed-tests",
-        "[suites...|all] [--base <r>] [--include-tier1] [--list] [--root <d>] [--json]",
+        "[suites...|all] [--base <r>] [--include-tier1] [--list] [--check-coverage] [--max-unmapped <n>] [--root <d>] [--json]",
         "Run or list the tests a change touches across binding Suites",
     ),
     (

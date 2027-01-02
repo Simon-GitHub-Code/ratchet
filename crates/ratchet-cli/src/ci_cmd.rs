@@ -1449,6 +1449,178 @@ fn run_gate_cache_cmd(
     map_exit(code)
 }
 
+fn run_plan_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut root = cwd.to_path_buf();
+    let mut opts = ratchet_core::ci_plan::CiPlanOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_opt(args[i]);
+        let parse_u64 = |val: &str, name: &str, err: &mut dyn Write| -> Result<u64, ExitCode> {
+            val.parse::<u64>().map_err(|_| {
+                let _ = writeln!(err, "ratchet ci plan: invalid {name} '{val}'");
+                ExitCode::Usage
+            })
+        };
+        let parse_usize = |val: &str, name: &str, err: &mut dyn Write| -> Result<usize, ExitCode> {
+            val.parse::<usize>().map_err(|_| {
+                let _ = writeln!(err, "ratchet ci plan: invalid {name} '{val}'");
+                ExitCode::Usage
+            })
+        };
+        match flag {
+            "--root" => match take_opt(args, &mut i, inline, "--root", "plan", stderr) {
+                Ok(v) => root = PathBuf::from(v),
+                Err(c) => return c,
+            },
+            "--base" => match take_opt(args, &mut i, inline, "--base", "plan", stderr) {
+                Ok(v) => opts.base = Some(v.to_owned()),
+                Err(c) => return c,
+            },
+            "--head" => match take_opt(args, &mut i, inline, "--head", "plan", stderr) {
+                Ok(v) => opts.head = Some(v.to_owned()),
+                Err(c) => return c,
+            },
+            "--target-seconds" => {
+                match take_opt(args, &mut i, inline, "--target-seconds", "plan", stderr)
+                    .and_then(|v| parse_u64(v, "--target-seconds", stderr))
+                {
+                    Ok(n) => opts.target_seconds = n,
+                    Err(c) => return c,
+                }
+            }
+            "--max-shards" => {
+                match take_opt(args, &mut i, inline, "--max-shards", "plan", stderr)
+                    .and_then(|v| parse_usize(v, "--max-shards", stderr))
+                {
+                    Ok(n) => opts.max_shards = n,
+                    Err(c) => return c,
+                }
+            }
+            "--mutation-max-shards" => {
+                match take_opt(
+                    args,
+                    &mut i,
+                    inline,
+                    "--mutation-max-shards",
+                    "plan",
+                    stderr,
+                )
+                .and_then(|v| parse_usize(v, "--mutation-max-shards", stderr))
+                {
+                    Ok(n) => opts.mutation_max_shards = n,
+                    Err(c) => return c,
+                }
+            }
+            "--bite-max-shards" => {
+                match take_opt(args, &mut i, inline, "--bite-max-shards", "plan", stderr)
+                    .and_then(|v| parse_usize(v, "--bite-max-shards", stderr))
+                {
+                    Ok(n) => opts.bite_max_shards = n,
+                    Err(c) => return c,
+                }
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet ci plan: unexpected argument '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let report = ratchet_core::ci_plan::plan_ci(&root, &opts);
+    let rendered = if json_mode {
+        report.to_json()
+    } else {
+        report.format_text()
+    };
+    let _ = writeln!(stdout, "{rendered}");
+    ExitCode::Ok
+}
+
+fn run_schedule_gate_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut sha: Option<String> = None;
+    let mut runs_path: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_opt(args[i]);
+        match flag {
+            "--sha" => match take_opt(args, &mut i, inline, "--sha", "schedule-gate", stderr) {
+                Ok(v) => sha = Some(v.to_owned()),
+                Err(c) => return c,
+            },
+            "--runs" => match take_opt(args, &mut i, inline, "--runs", "schedule-gate", stderr) {
+                Ok(v) => runs_path = Some(cwd.join(v)),
+                Err(c) => return c,
+            },
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "ratchet ci schedule-gate: unexpected argument '{other}'"
+                );
+                return ExitCode::Usage;
+            }
+        }
+    }
+    let Some(target_sha) = sha else {
+        let _ = writeln!(stderr, "ratchet ci schedule-gate: --sha is required");
+        return ExitCode::Usage;
+    };
+    let raw = if let Some(path) = runs_path {
+        match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                let _ = writeln!(stderr, "ratchet ci schedule-gate: {err}");
+                return ExitCode::Error;
+            }
+        }
+    } else {
+        let mut buf = String::new();
+        let _ = stdin.read_to_string(&mut buf);
+        buf
+    };
+    match ratchet_core::ci_plan::evaluate_schedule_gate(&target_sha, &raw) {
+        Ok(report) => {
+            let out = if json_mode {
+                report.to_json()
+            } else {
+                report.format_text()
+            };
+            let _ = write!(stdout, "{out}");
+            if json_mode {
+                let _ = writeln!(stdout);
+            }
+            if report.fail_fast {
+                ExitCode::Error
+            } else {
+                ExitCode::Ok
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet ci schedule-gate: {err}");
+            ExitCode::Error
+        }
+    }
+}
+
 pub fn run_ci_command(
     args: &[&str],
     cwd: &Path,
@@ -1470,6 +1642,8 @@ pub fn run_ci_command(
         ["report", rest @ ..] => run_report_cmd(rest, cwd, stdout, stderr),
         ["red-gates", rest @ ..] => run_red_gates_cmd(rest, stdout, stderr),
         ["changed", rest @ ..] => run_changed_cmd(rest, cwd, stdout, stderr),
+        ["plan", rest @ ..] => run_plan_cmd(rest, cwd, stdout, stderr),
+        ["schedule-gate", rest @ ..] => run_schedule_gate_cmd(rest, cwd, stdin, stdout, stderr),
         ["with-service", rest @ ..] => run_with_service_cmd(rest, cwd, stderr),
         [other, ..] => {
             let _ = writeln!(
@@ -2482,6 +2656,83 @@ mod tests {
             .0,
             ExitCode::Ok
         );
+
+        let (pl_c, pl_out, _) = run_ci(
+            &[
+                "plan",
+                "--root",
+                &d_s,
+                "--base",
+                "HEAD",
+                "--head",
+                "HEAD",
+                "--target-seconds",
+                "60",
+                "--max-shards",
+                "8",
+                "--mutation-max-shards",
+                "4",
+                "--bite-max-shards",
+                "4",
+                "--json",
+            ],
+            &dir,
+            "",
+        );
+        assert_eq!(pl_c, ExitCode::Ok);
+        assert!(pl_out.contains("\"docs_only\""));
+        assert_eq!(run_ci(&["plan", "--root", &d_s], &dir, "").0, ExitCode::Ok);
+        for bad in [
+            &["plan", "--root"][..],
+            &["plan", "--base"],
+            &["plan", "--head"],
+            &["plan", "--target-seconds", "bad"],
+            &["plan", "--max-shards", "bad"],
+            &["plan", "--mutation-max-shards", "bad"],
+            &["plan", "--bite-max-shards", "bad"],
+            &["plan", "--bad"],
+        ] {
+            assert_eq!(run_ci(bad, &dir, "").0, ExitCode::Usage, "{bad:?}");
+        }
+
+        let runs_json = r#"[{"databaseId":1,"headSha":"oksha","status":"completed","conclusion":"success"},{"databaseId":2,"headSha":"badsha","status":"completed","conclusion":"failure"}]"#;
+        let runs_file = dir.join("runs.json");
+        write_ok(&runs_file, runs_json);
+        let (sg_ok, sg_out, _) = run_ci(
+            &["schedule-gate", "--sha", "oksha", "--json"],
+            &dir,
+            runs_json,
+        );
+        assert_eq!(sg_ok, ExitCode::Ok);
+        assert!(sg_out.contains("\"action\":\"skip\""));
+        let (gate_fail_code, _, _) = run_ci(
+            &["schedule-gate", "--sha", "badsha", "--runs", "runs.json"],
+            &dir,
+            "",
+        );
+        assert_eq!(gate_fail_code, ExitCode::Error);
+        assert_eq!(
+            run_ci(
+                &["schedule-gate", "--sha", "x", "--runs", "missing.json"],
+                &dir,
+                ""
+            )
+            .0,
+            ExitCode::Error
+        );
+        assert_eq!(
+            run_ci(&["schedule-gate", "--sha", "x"], &dir, "not-json").0,
+            ExitCode::Error
+        );
+        for bad in [
+            &["schedule-gate"][..],
+            &["schedule-gate", "--sha"],
+            &["schedule-gate", "--runs"],
+            &["schedule-gate", "--bad"],
+        ] {
+            assert_eq!(run_ci(bad, &dir, "").0, ExitCode::Usage, "{bad:?}");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

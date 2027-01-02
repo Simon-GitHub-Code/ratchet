@@ -1676,6 +1676,55 @@ pub fn run_self_bites() -> BiteReport {
         detail: String::from(["bites", "did not bite"][usize::from(waivers_out.passed)]),
     });
 
+    let docs_plan = crate::ci_plan::plan_ci(
+        &sandbox,
+        &crate::ci_plan::CiPlanOptions {
+            changed_override: Some(vec![String::from("docs/guide.md")]),
+            ..crate::ci_plan::CiPlanOptions::default()
+        },
+    );
+    let code_plan = crate::ci_plan::plan_ci(
+        &sandbox,
+        &crate::ci_plan::CiPlanOptions {
+            changed_override: Some(vec![String::from("crates/a/src/lib.rs")]),
+            ..crate::ci_plan::CiPlanOptions::default()
+        },
+    );
+    let ci_plan_bit = docs_plan.docs_only
+        && !docs_plan.scopes.run_rust
+        && !docs_plan.mutation.run
+        && code_plan.scopes.run_rust
+        && code_plan.mutation.run;
+    outcomes.push(BiteOutcome {
+        gate: String::from("ci-plan"),
+        name: String::from("scope-skip on docs vs rust"),
+        fault_kind: String::from("self"),
+        passed: ci_plan_bit,
+        detail: String::from(["did not bite", "bites"][usize::from(ci_plan_bit)]),
+    });
+
+    let cov_dir = sandbox.join("unmapped-cov");
+    let _ = fs::create_dir_all(cov_dir.join("tests"));
+    let _ = fs::write(cov_dir.join("tests/test_orphan.py"), "def test_o(): pass\n");
+    self_bite_git_init(&cov_dir);
+    let cov_rep = crate::quality_ops::run_changed_tests(
+        &cov_dir,
+        &crate::quality_ops::ChangedTestsOptions {
+            base: Some(String::from("HEAD")),
+            list_only: true,
+            check_coverage: true,
+            max_unmapped: Some(0),
+            ..crate::quality_ops::ChangedTestsOptions::default()
+        },
+    );
+    outcomes.push(BiteOutcome {
+        gate: String::from("changed-tests-coverage"),
+        name: String::from("unmapped test ceiling"),
+        fault_kind: String::from("self"),
+        passed: !cov_rep.ok,
+        detail: String::from(["bites", "did not bite"][usize::from(cov_rep.ok)]),
+    });
+
     let _ = fs::remove_dir_all(&sandbox);
     let passed = outcomes.iter().all(|o| o.passed);
     BiteReport { passed, outcomes }

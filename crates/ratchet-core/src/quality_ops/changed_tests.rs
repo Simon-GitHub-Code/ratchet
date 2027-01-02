@@ -16,6 +16,8 @@ pub struct ChangedTestsOptions {
     pub suites: Vec<String>,
     pub include_tier1: bool,
     pub list_only: bool,
+    pub check_coverage: bool,
+    pub max_unmapped: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,7 @@ pub struct ChangedTestsReport {
     pub base: Option<String>,
     pub changed_files: Vec<String>,
     pub impacted_tests: Vec<String>,
+    pub unmapped_tests: Vec<String>,
     pub messages: Vec<String>,
 }
 
@@ -36,6 +39,9 @@ impl ChangedTestsReport {
         }
         for t in &self.impacted_tests {
             let _ = writeln!(out, "{t}");
+        }
+        for u in &self.unmapped_tests {
+            let _ = writeln!(out, "unmapped: {u}");
         }
         out
     }
@@ -58,10 +64,50 @@ impl ChangedTestsReport {
                 String::from("impacted_tests"),
                 json_strings(&self.impacted_tests),
             ),
+            (
+                String::from("unmapped_tests"),
+                json_strings(&self.unmapped_tests),
+            ),
             (String::from("messages"), json_strings(&self.messages)),
         ])
         .to_json()
     }
+}
+
+#[must_use]
+pub fn find_unmapped_tests(root: &Path, all_files: &[String]) -> Vec<String> {
+    let all_tests: BTreeSet<String> = all_files
+        .iter()
+        .filter(|p| is_test_file_heuristic(p))
+        .cloned()
+        .collect();
+    if all_tests.is_empty() {
+        return Vec::new();
+    }
+    let product_files: Vec<String> = all_files
+        .iter()
+        .filter(|p| {
+            SOURCE_SUFFIXES.iter().any(|ext| p.ends_with(ext)) && !is_test_file_heuristic(p)
+        })
+        .cloned()
+        .collect();
+    let mut reachable: BTreeSet<String> =
+        map_changed_files_to_tests(root, &product_files, all_files)
+            .into_iter()
+            .collect();
+    let cfg_suites = load_config_suites(root);
+    let binding = fs::read_to_string(root.join(BINDING_REL)).unwrap_or_default();
+    let suites = if cfg_suites.is_empty() {
+        parse_binding_suites(&binding)
+    } else {
+        cfg_suites
+    };
+    for test_path in &all_tests {
+        if suites.iter().any(|s| matches_any_glob(test_path, &s.globs)) {
+            reachable.insert(test_path.clone());
+        }
+    }
+    all_tests.difference(&reachable).cloned().collect()
 }
 
 fn is_test_file_heuristic(path: &str) -> bool {
@@ -654,6 +700,7 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
             base: None,
             changed_files: Vec::new(),
             impacted_tests: Vec::new(),
+            unmapped_tests: Vec::new(),
             messages: vec![String::from(
                 "changed_tests: green: there is no commit to compare the tree with; nothing is run",
             )],
@@ -714,28 +761,44 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
             base: Some(base_ref),
             changed_files: changed,
             impacted_tests: Vec::new(),
+            unmapped_tests: Vec::new(),
             messages: vec![format!(
                 "changed_tests: red: {suite_source}: {}",
                 clashes.join("; ")
             )],
         };
     }
+    let unmapped_tests = if options.check_coverage {
+        find_unmapped_tests(root, &all_files)
+    } else {
+        Vec::new()
+    };
+    let coverage_over = options
+        .max_unmapped
+        .is_some_and(|max| options.check_coverage && unmapped_tests.len() > max);
     if options.list_only || suites.is_empty() {
         let impacted_vec: Vec<String> = impacted.into_iter().collect();
-        let msg = if impacted_vec.is_empty() {
+        let mut messages = vec![if impacted_vec.is_empty() {
             String::from("changed_tests: green: no impacted test files found")
         } else {
             format!(
                 "changed_tests: green: {} impacted test file(s)",
                 impacted_vec.len()
             )
-        };
+        }];
+        if coverage_over && let Some(max) = options.max_unmapped {
+            messages.push(format!(
+                "changed_tests: red: {} unmapped test file(s) exceed ceiling --max-unmapped {max}",
+                unmapped_tests.len()
+            ));
+        }
         return ChangedTestsReport {
-            ok: true,
+            ok: !coverage_over,
             base: Some(base_ref),
             changed_files: changed,
             impacted_tests: impacted_vec,
-            messages: vec![msg],
+            unmapped_tests,
+            messages,
         };
     }
 
@@ -747,6 +810,7 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
                 base: Some(base_ref),
                 changed_files: changed,
                 impacted_tests: Vec::new(),
+                unmapped_tests,
                 messages: vec![msg],
             };
         }
@@ -798,11 +862,19 @@ pub fn run_changed_tests(root: &Path, options: &ChangedTestsOptions) -> ChangedT
             "changed_tests: red: {ran_suites} suite(s) ran with failures"
         ));
     }
+    if coverage_over && let Some(max) = options.max_unmapped {
+        all_ok = false;
+        messages.push(format!(
+            "changed_tests: red: {} unmapped test file(s) exceed ceiling --max-unmapped {max}",
+            unmapped_tests.len()
+        ));
+    }
     ChangedTestsReport {
         ok: all_ok,
         base: Some(base_ref),
         changed_files: changed,
         impacted_tests: impacted_vec,
+        unmapped_tests,
         messages,
     }
 }
