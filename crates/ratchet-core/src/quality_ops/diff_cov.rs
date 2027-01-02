@@ -25,7 +25,7 @@ fn is_rust_try_column(clean_line: &str, col_1based: usize) -> bool {
         .any(|k| bytes.get(k) == Some(&b'?'))
 }
 
-fn line_has_only_rust_try_branch(clean_line: &str) -> bool {
+pub(super) fn line_has_only_rust_try_branch(clean_line: &str) -> bool {
     let t = clean_line.trim();
     t.contains('?')
         && !t.contains("&&")

@@ -251,7 +251,10 @@ fn violation_from_json(v: &JsonValue) -> Option<RustdocViolation> {
     })
 }
 
-fn read_quality_section(root: &Path, section: &str) -> Option<BTreeMap<String, TomlValue>> {
+pub(super) fn read_quality_section(
+    root: &Path,
+    section: &str,
+) -> Option<BTreeMap<String, TomlValue>> {
     for rel in ["ratchet.toml", THRESHOLDS_REL] {
         if let Some(tbl) = fs::read_to_string(root.join(rel))
             .ok()
