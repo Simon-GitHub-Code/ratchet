@@ -878,7 +878,7 @@ State 2: <Bump line 10>
         );
         let _ = fs::write(
             dir.join("formal/lean/Verified.lean"),
-            "/- nested /- sorry -/ block -/\nnamespace Demo\ntheorem add_ok : 1 = 1 := rfl\ntheorem add_ok_non_vacuous_witness : 1 = 1 := rfl\nend Demo\n",
+            "/- nested /- sorry -/ block -/\nnamespace Demo\ntheorem add_ok (n : Nat) : n + 0 = n := by induction n with | zero => simp | succ k ih => simp [ih]\ntheorem add_ok_non_vacuous_witness (n : Nat) : n + 0 = n := by induction n with | zero => simp | succ k ih => simp [ih]\nend Demo\n",
         );
         let _ = fs::write(
             dir.join(MODEL_BITES_PATH),
@@ -2656,6 +2656,50 @@ State 2: <Bump line 10>
         assert!(mirrors.contains("formal/a.tla"));
         assert!(mirrors.contains("src/state.rs"));
         assert_eq!(synced.as_deref(), Some("deadbeef"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_audit_flags_lean_tautologies_one_sided_kani_and_panic_only_fuzz() {
+        let escapes = super::lean::scan_lean_audit_escapes(
+            "T.lean",
+            "theorem a : 1 = 1 := rfl\n\
+theorem b : 1 = 1 := by rfl\n\
+theorem c : 1 = 1 := of_decide_eq_true (by decide)\n\
+theorem d : 1 = 1 := other_thm\n\
+theorem e : Nat := 1\n\
+theorem sig_only : Nat\n",
+        );
+        assert!(escapes.iter().any(|(_, m)| m.contains("'rfl'")));
+        assert!(escapes.iter().any(|(_, m)| m.contains("of_decide_eq_true")));
+        assert!(
+            escapes
+                .iter()
+                .any(|(_, m)| m.contains("trivial Lean theorem alias"))
+        );
+
+        let dir = temp_dir("fuzz-audit");
+        let _ = fs::create_dir_all(dir.join("fuzz/fuzz_targets"));
+        let bad = dir.join("fuzz/fuzz_targets/bad.rs");
+        let good = dir.join("fuzz/fuzz_targets/good.rs");
+        let _ = fs::write(&bad, "fuzz_target!(|data: &[u8]| { let _ = data; });\n");
+        let _ = fs::write(
+            &good,
+            "fuzz_target!(|data: &[u8]| { assert!(!data.is_empty()); });\n",
+        );
+        let mut findings = Vec::new();
+        let missing = dir.join("fuzz/fuzz_targets/missing.rs");
+        super::audit::audit_fuzz_targets(
+            &dir,
+            &[
+                bad,
+                good,
+                missing,
+                PathBuf::from("fuzz/fuzz_targets/bad.rs"),
+            ],
+            &mut findings,
+        );
+        assert!(findings.iter().any(|f| f.check == "fuzz-panic-only"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

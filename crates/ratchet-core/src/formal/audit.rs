@@ -1125,7 +1125,21 @@ fn check_kani_harness_body(
     if let Some(target_fn) = contract_target {
         let needle = format!("fn{target_fn}(");
         let has_ensures = compact_all.contains("#[kani::ensures(") && compact_all.contains(&needle);
-        if !has_ensures && !has_assert {
+        let has_requires =
+            compact_all.contains("#[kani::requires(") && compact_all.contains(&needle);
+        let trivial_ensures = compact_all.contains("#[kani::ensures(|_|true)]")
+            || compact_all.contains("#[kani::ensures(true)]")
+            || compact_all.contains("*res==*res");
+        if trivial_ensures || (has_requires && !has_ensures) {
+            push_audit(
+                findings,
+                "kani-one-sided-contract",
+                UnknownReason::EmptyProperties,
+                format!(
+                    "{rel}: #[kani::proof_for_contract({target_fn})] '{fn_name}' uses a one-sided or trivial contract"
+                ),
+            );
+        } else if !has_ensures && !has_assert {
             push_audit(
                 findings,
                 "kani-postcondition",
@@ -1200,6 +1214,58 @@ pub(super) fn audit_kani_targets(
     for (rel, full) in targets {
         if let Ok(raw) = fs::read_to_string(&full) {
             audit_kani_file(&rel, &raw, findings);
+        }
+    }
+}
+
+pub(super) fn audit_fuzz_targets(
+    root: &Path,
+    explicit_paths: &[PathBuf],
+    findings: &mut Vec<AuditFinding>,
+) {
+    const INV_MARKERS: &[&str] = &[
+        "assert!(",
+        "assert_eq!(",
+        "assert_ne!(",
+        "debug_assert!(",
+        "prop_assert!(",
+        "check_invariant",
+        "verify_",
+    ];
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    if explicit_paths.is_empty() {
+        walk_rs_files(root, &root.join("fuzz/fuzz_targets"), &mut targets);
+    } else {
+        for p in explicit_paths {
+            let full = if p.is_absolute() {
+                p.clone()
+            } else {
+                root.join(p)
+            };
+            if full.is_file() {
+                let rel = full
+                    .strip_prefix(root)
+                    .unwrap_or(&full)
+                    .to_string_lossy()
+                    .into_owned();
+                targets.push((normalize_rel(&rel), full));
+            }
+        }
+    }
+    for (rel, raw) in targets
+        .into_iter()
+        .filter_map(|(rel, full)| fs::read_to_string(&full).ok().map(|r| (rel, r)))
+    {
+        let cleaned = strip_rust_comments_and_strings(&raw);
+        if cleaned.contains("fuzz_target!") && !INV_MARKERS.iter().any(|m| cleaned.contains(m)) {
+            push_audit(
+                findings,
+                "fuzz-panic-only",
+                UnknownReason::EmptyProperties,
+                format!(
+                    "{rel}: fuzz_target! checks only for panics with zero invariant assertions"
+                ),
+            );
         }
     }
 }
@@ -1386,6 +1452,7 @@ pub fn run_formal_audit(
         audit_synced_git_ancestry(root, sha, &binding_mirrors, executor, &mut findings);
     }
     audit_kani_targets(root, &manifest.models, &options.paths, &mut findings);
+    audit_fuzz_targets(root, &options.paths, &mut findings);
     build_audit_report(manifest.models.len(), findings)
 }
 

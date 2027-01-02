@@ -16,6 +16,9 @@ use super::{
 
 pub const KIND_VACUOUS_CONDITION: &str = "vacuous-condition";
 pub const KIND_WEAK_ASSERTION: &str = "weak-assertion";
+pub const KIND_SLEEP_IN_TEST: &str = "sleep-in-test";
+pub const KIND_SILENT_CATCH: &str = "silent-catch";
+pub const KIND_DISCARDED_VERDICT: &str = "discarded-verdict";
 
 fn lang_for_label(label: &str) -> SourceLang {
     SourceLang::from_path(label).unwrap_or(SourceLang::TsJs)
@@ -627,6 +630,145 @@ fn discover_tests_in_clean(clean: &str) -> Vec<DiscoveredTest> {
     out
 }
 
+fn check_anti_vacuity_patterns(
+    label: &str,
+    fn_name: &str,
+    base_line: usize,
+    body: &str,
+    lang: SourceLang,
+    bf: &mut Vec<TautologyFinding>,
+) {
+    let sleep_needles: &[&str] = match lang {
+        SourceLang::Rust => &[
+            "thread::sleep(",
+            "std::thread::sleep(",
+            "tokio::time::sleep(",
+        ],
+        SourceLang::Go => &["time.Sleep("],
+        SourceLang::TsJs | SourceLang::Python => &["setTimeout(", "time.sleep("],
+    };
+    let discard_needles: &[&str] = &[
+        ".verify(",
+        ".check(",
+        ".is_ok()",
+        ".is_err()",
+        "verify_",
+        "check_",
+        "run_audit(",
+        "run_formal_",
+        "assert_",
+    ];
+    for (off, raw) in body.lines().enumerate() {
+        let bt = raw.trim();
+        let ln = base_line + off;
+        if sleep_needles.iter().any(|n| bt.contains(n)) {
+            bf.push(TautologyFinding::new(
+                label,
+                ln,
+                KIND_SLEEP_IN_TEST,
+                fn_name,
+                "sleep call inside test introduces flakiness",
+            ));
+        }
+        if lang == SourceLang::Rust
+            && let Some(rhs) = bt.strip_prefix("let _ =")
+            && discard_needles.iter().any(|n| rhs.contains(n))
+        {
+            bf.push(TautologyFinding::new(
+                label,
+                ln,
+                KIND_DISCARDED_VERDICT,
+                fn_name,
+                "discarded verdict or check result via 'let _ ='",
+            ));
+        }
+        if lang == SourceLang::Go
+            && let Some(rhs) = bt.strip_prefix("_ =")
+            && [".verify(", ".check(", "verify(", "check("]
+                .iter()
+                .any(|n| rhs.contains(n))
+        {
+            bf.push(TautologyFinding::new(
+                label,
+                ln,
+                KIND_DISCARDED_VERDICT,
+                fn_name,
+                "discarded verdict or check result via '_ ='",
+            ));
+        }
+    }
+    let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if matches!(lang, SourceLang::TsJs)
+        && (compact.contains("catch{}") || compact.contains(")catch{}"))
+        || lang == SourceLang::Go && compact.contains("iferr!=nil{}")
+    {
+        bf.push(TautologyFinding::new(
+            label,
+            base_line,
+            KIND_SILENT_CATCH,
+            fn_name,
+            "silent empty catch or error branch in test",
+        ));
+    }
+    if matches!(lang, SourceLang::TsJs)
+        && let Some(idx) = compact.find("catch(")
+        && let Some(close) = compact[idx + 6..].find(')')
+        && compact[idx + 6 + close + 1..].starts_with("{}")
+    {
+        bf.push(TautologyFinding::new(
+            label,
+            base_line,
+            KIND_SILENT_CATCH,
+            fn_name,
+            "silent empty catch block in test",
+        ));
+    }
+}
+
+fn check_conditional_brace_assert(
+    label: &str,
+    fn_name: &str,
+    base_line: usize,
+    body: &str,
+    lang: SourceLang,
+    helpers: &BTreeSet<String>,
+    bf: &mut Vec<TautologyFinding>,
+) {
+    let toks = lex_source(lang, body);
+    let mut i = 0usize;
+    while i < toks.len() {
+        if toks[i].text == "if"
+            && let Some(open_tok) = find_if_branch_open_brace(&toks, i)
+        {
+            let abs_if = toks[i].start;
+            let (then_body, end_byte) = extract_brace_span(body, toks[open_tok].start);
+            let close_tok = skip_balanced(&toks, open_tok, TokKind::OpenBrace, TokKind::CloseBrace);
+            let has_else = toks.get(close_tok).is_some_and(|t| t.text == "else");
+            if !has_else
+                && body_assertion_strength(then_body, "", helpers).0
+                && !body_assertion_strength(
+                    &format!("{}\n{}", &body[..abs_if], &body[end_byte..]),
+                    "",
+                    helpers,
+                )
+                .0
+            {
+                let ln = base_line + (toks[i].line as usize).saturating_sub(1);
+                bf.push(TautologyFinding::new(
+                    label,
+                    ln,
+                    KIND_VACUOUS_CONDITION,
+                    fn_name,
+                    "unguarded conditional contains test's only assertions without else",
+                ));
+            }
+            i = close_tok;
+            continue;
+        }
+        i += 1;
+    }
+}
+
 #[must_use]
 pub fn check_brace_tautologies_upgraded(
     label: &str,
@@ -652,6 +794,7 @@ pub fn check_brace_tautologies_upgraded(
             ));
         }
         check_early_return_and_self_cmp(label, &test.name, test.base_line, body, &helpers, &mut bf);
+        check_anti_vacuity_patterns(label, &test.name, test.base_line, body, lang, &mut bf);
         if lang == SourceLang::Rust {
             check_rust_vacuity_tokens(
                 label,
@@ -659,6 +802,16 @@ pub fn check_brace_tautologies_upgraded(
                 test.base_line,
                 body,
                 signature_returns_result(&test.sig),
+                &helpers,
+                &mut bf,
+            );
+        } else {
+            check_conditional_brace_assert(
+                label,
+                &test.name,
+                test.base_line,
+                body,
+                lang,
                 &helpers,
                 &mut bf,
             );
@@ -1585,5 +1738,61 @@ fn t6() {
             &mut flush_findings,
         );
         assert_eq!(flush_findings.len(), 1);
+    }
+
+    #[test]
+    fn catches_sleep_silent_catch_discarded_verdict_and_conditional_asserts() {
+        let ts_bad = "\
+test('sc1', () => { try { a(); } catch {} setTimeout(() => {}, 10); expect(1).toBe(2); });\n\
+test('sc2', () => { try { a(); } catch (err) {} expect(1).toBe(2); });\n\
+test('cond', () => { if (ok) { expect(a).toBe(1); } });\n";
+        let ts_f = check_brace_tautologies_upgraded("tests/av.test.ts", ts_bad, &[]);
+        assert!(ts_f.iter().any(|f| f.kind == KIND_SILENT_CATCH));
+        assert!(ts_f.iter().any(|f| f.kind == KIND_SLEEP_IN_TEST));
+        assert!(ts_f.iter().any(|f| f.kind == KIND_VACUOUS_CONDITION));
+
+        let go_bad = "\
+func TestGoAv(t *testing.T) {\n\
+    time.Sleep(1)\n\
+    _ = verify(x)\n\
+    if err != nil {}\n\
+    if cond {\n\
+        t.Fatal(\"bad\")\n\
+    }\n\
+}\n";
+        let go_f = check_brace_tautologies_upgraded("tests/av_test.go", go_bad, &[]);
+        assert!(go_f.iter().any(|f| f.kind == KIND_SLEEP_IN_TEST));
+        assert!(go_f.iter().any(|f| f.kind == KIND_DISCARDED_VERDICT));
+        assert!(go_f.iter().any(|f| f.kind == KIND_SILENT_CATCH));
+        assert!(go_f.iter().any(|f| f.kind == KIND_VACUOUS_CONDITION));
+
+        let py_bad = r"def test_py_av():
+    time.sleep(0.1)
+    _ = check(x)
+    try:
+        work()
+    except Exception:
+        pass
+    if ready:
+        assert val == 1
+def test_py_guarded():
+    if ready:
+        assert val == 1
+    else:
+        assert val == 2
+";
+        let py_f = crate::quality_ops::check_python_tautologies("tests/test_av.py", py_bad, &[]);
+        assert!(py_f.iter().any(|f| f.kind == KIND_SLEEP_IN_TEST));
+        assert!(py_f.iter().any(|f| f.kind == KIND_DISCARDED_VERDICT));
+        assert!(py_f.iter().any(|f| f.kind == KIND_SILENT_CATCH));
+        assert!(
+            py_f.iter()
+                .any(|f| f.test_name == "test_py_av" && f.kind == KIND_VACUOUS_CONDITION)
+        );
+        assert!(
+            !py_f
+                .iter()
+                .any(|f| f.test_name == "test_py_guarded" && f.kind == KIND_VACUOUS_CONDITION)
+        );
     }
 }

@@ -49,7 +49,10 @@ mod coverage;
 mod mutation;
 mod security_checks;
 
-pub use antitautology_ext::{KIND_VACUOUS_CONDITION, KIND_WEAK_ASSERTION};
+pub use antitautology_ext::{
+    KIND_DISCARDED_VERDICT, KIND_SILENT_CATCH, KIND_SLEEP_IN_TEST, KIND_VACUOUS_CONDITION,
+    KIND_WEAK_ASSERTION,
+};
 pub use diff_cov::{
     DiffCoverageOptions, DiffCoverageReport, evaluate_diff_coverage, parse_llvm_cov_json,
 };
