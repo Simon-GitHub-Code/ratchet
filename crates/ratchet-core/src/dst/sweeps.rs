@@ -6,10 +6,8 @@ pub fn edge_cut_sweep_points(total_bytes: usize) -> Vec<usize> {
         return (0..=total_bytes).collect();
     }
     let step = (total_bytes / 16).max(1);
-    let mut pts: Vec<usize> = (0..total_bytes).step_by(step).collect();
-    if pts.last().copied() != Some(total_bytes) {
-        pts.push(total_bytes);
-    }
+    let mut pts: Vec<usize> = (0..=total_bytes).step_by(step).collect();
+    pts.extend((pts.last().copied() != Some(total_bytes)).then_some(total_bytes));
     pts
 }
 
