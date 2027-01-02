@@ -23,7 +23,7 @@ pub const ENTRIES: &[Entry] = &[
     ("check-deep", CHECK_FLAGS, "Run the Tier 2 deep gates"),
     (
         "bite",
-        "[--self] [--changed] [--gate <n>...] [--root <d>] [--jobs <n>] [--limit <n>] [--shard <k/n>] [--shard-check [n]] [--check-plantable] [--pull-request-gates] [--timing <p>] [--merge-timing <d> --out <p>] [--list] [gates...]",
+        "[--self] [--changed] [--only-changed] [--base <ref>] [--verdict-shadow] [--no-cache] [--cache-dir <d>] [--gate <n>...] [--root <d>] [--jobs <n>] [--limit <n>] [--shard <k/n>] [--shard-check [n]] [--check-plantable] [--pull-request-gates] [--timing <p>] [--merge-timing <d> --out <p>] [--list] [gates...]",
         "Run or list the quality/bites.toml proofs that each gate bites on its planted fault",
     ),
     (

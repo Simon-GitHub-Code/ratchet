@@ -1030,6 +1030,7 @@ pub(super) fn apply_fault(sandbox: &Path, fault: &BiteFault) -> Result<(), Strin
             }
             Ok(())
         }
+        BiteFault::Fixture(_) => Ok(()),
     }
 }
 

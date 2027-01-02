@@ -692,6 +692,34 @@ fn run_bite_command(
                 opts.check_plantable = true;
                 i += 1;
             }
+            "--only-changed" => {
+                opts.only_changed = true;
+                i += 1;
+            }
+            "--verdict-shadow" => {
+                opts.verdict_shadow = true;
+                i += 1;
+            }
+            "--no-cache" => {
+                opts.no_cache = true;
+                i += 1;
+            }
+            "--base" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: --base requires a ref");
+                    return ExitCode::Usage;
+                };
+                opts.base = Some((*val).to_owned());
+                i += 2;
+            }
+            "--cache-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    let _ = writeln!(stderr, "ratchet bite: --cache-dir requires a path");
+                    return ExitCode::Usage;
+                };
+                opts.cache_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
             "--list" => {
                 opts.list_only = true;
                 i += 1;
@@ -870,7 +898,9 @@ fn run_bite_command(
             } else {
                 let _ = write_text(stdout, &report.format_text());
             }
-            if report.passed {
+            if !report.contradictions.is_empty() {
+                ExitCode::Usage
+            } else if report.passed {
                 ExitCode::Ok
             } else {
                 ExitCode::Error
@@ -5682,5 +5712,72 @@ expect = "lint-error"
         );
 
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn bite_cli_supports_fixture_flags_and_exits_2_on_shadow_contradiction() {
+        let repo = temp_workspace("bite-shadow-cli");
+        let cache = temp_workspace("bite-shadow-cache");
+        let sys = SystemExecutor;
+        assert_eq!(
+            invoke_dir(&["bite", "--base"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["bite", "--cache-dir"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        let _ = fs::create_dir_all(repo.join("quality/bites.d/fx"));
+        let _ = fs::write(repo.join("quality/bites.d/fx/a.txt"), "BAD\n");
+        let cfg_text = "[project]\nname = \"bs\"\nschema_version = 1\n[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"exit 0\"\n";
+        let _ = fs::write(repo.join("ratchet.toml"), cfg_text);
+        let _ = fs::write(
+            repo.join("quality/bites.d/01.toml"),
+            "[[bite]]\ngate = \"lint\"\nname = \"fx\"\nmode = \"fixture\"\nfixture = \"quality/bites.d/fx\"\nexpect = [\"BAD_DIAG\"]\n",
+        );
+        let cache_str = cache.to_string_lossy().into_owned();
+        let (no_c, _, _) = invoke_dir(
+            &[
+                "bite",
+                "--no-cache",
+                "--cache-dir",
+                &cache_str,
+                "--only-changed",
+                "--base",
+                "HEAD",
+            ],
+            &repo,
+            &sys,
+        );
+        assert_eq!(no_c, ExitCode::Ok);
+
+        let cfg = ratchet_core::RatchetConfig::parse(cfg_text).unwrap_or_default();
+        let bites = ratchet_core::runner::load_bites(&repo).unwrap_or_default();
+        let key = ratchet_core::runner::compute_bite_verdict_key(&repo, &cfg.gates[0], &bites[0]);
+        let store = ratchet_core::verdict_cache::VerdictStore::with_max_bytes(cache.clone(), None);
+        assert!(
+            store.record_pass(&ratchet_core::verdict_cache::VerdictRecord {
+                schema_version: ratchet_core::verdict_cache::VERDICT_SCHEMA_VERSION,
+                key,
+                gate_id: String::from("bite:lint/fx"),
+                command: String::from("exit 0"),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+                recorded_at_secs: ratchet_core::verdict_cache::now_epoch_secs(),
+            })
+        );
+        let (shadow_c, shadow_out, _) = invoke_dir(
+            &["bite", "--verdict-shadow", "--cache-dir", &cache_str],
+            &repo,
+            &sys,
+        );
+        assert_eq!(shadow_c, ExitCode::Usage);
+        assert!(shadow_out.contains("CONTRADICTION:"));
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&cache);
     }
 }

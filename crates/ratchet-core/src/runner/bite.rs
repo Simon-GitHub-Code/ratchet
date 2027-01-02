@@ -17,6 +17,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+pub use super::bite_cache::compute_bite_verdict_key;
 use super::bite_sandbox::{
     acquire_bite_slot, compute_root_slot_stamp, make_temp_sandbox, plant_bite_fault,
     prepare_bite_sandbox, prune_dead_origin_bite_slots, run_bite_setup,
@@ -24,6 +25,13 @@ use super::bite_sandbox::{
 use super::merge::{mr_git, mr_git_show};
 use super::ops::bite_expect_hygiene_violation;
 use super::{CommandExecutor, SystemExecutor};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BiteMode {
+    #[default]
+    Live,
+    Fixture,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BiteFault {
@@ -33,6 +41,7 @@ pub enum BiteFault {
     JsonPointer(Vec<(String, String, JsonValue)>),
     Remove(Vec<String>),
     Patch(String),
+    Fixture(String),
 }
 
 impl BiteFault {
@@ -45,6 +54,7 @@ impl BiteFault {
             Self::JsonPointer(_) => "json_pointer",
             Self::Remove(_) => "remove",
             Self::Patch(_) => "patch",
+            Self::Fixture(_) => "fixture",
         }
     }
 }
@@ -54,6 +64,8 @@ impl BiteFault {
 pub struct BiteSpec {
     pub gate: String,
     pub name: String,
+    pub mode: BiteMode,
+    pub fixture: Option<String>,
     pub expect: Vec<String>,
     pub forbid: Vec<String>,
     pub args: Vec<String>,
@@ -84,6 +96,7 @@ pub struct BiteOutcome {
 pub struct BiteReport {
     pub passed: bool,
     pub outcomes: Vec<BiteOutcome>,
+    pub contradictions: Vec<String>,
 }
 
 impl BiteReport {
@@ -97,6 +110,9 @@ impl BiteReport {
                 "[{status}] {} :: {} ({}) - {}",
                 item.gate, item.name, item.fault_kind, item.detail
             );
+        }
+        for c in &self.contradictions {
+            let _ = writeln!(out, "{c}");
         }
         let summary = if self.passed { "ok" } else { "failed" };
         let _ = writeln!(
@@ -457,8 +473,33 @@ fn parse_bites_manifest_text(label: &str, text: &str, out: &mut BitesConfig) -> 
             .and_then(TomlValue::as_str)
             .unwrap_or("")
             .to_owned();
-        let Some(fault) = parse_bite_fault(tbl) else {
-            return Err(format!("bite '{name}' is missing a valid fault"));
+        let mode = match tbl.get("mode").and_then(TomlValue::as_str) {
+            None | Some("live") => BiteMode::Live,
+            Some("fixture") => BiteMode::Fixture,
+            Some(other) => {
+                return Err(format!(
+                    "bite '{name}' has invalid mode '{other}' (expected 'live' or 'fixture')"
+                ));
+            }
+        };
+        let fixture = tbl
+            .get("fixture")
+            .and_then(TomlValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let fault = if mode == BiteMode::Fixture {
+            let Some(fix) = fixture.clone() else {
+                return Err(format!(
+                    "bite '{name}' with mode = 'fixture' requires a non-empty 'fixture' path"
+                ));
+            };
+            BiteFault::Fixture(fix)
+        } else {
+            let Some(fault) = parse_bite_fault(tbl) else {
+                return Err(format!("bite '{name}' is missing a valid fault"));
+            };
+            fault
         };
         let stage = tbl
             .get("stage")
@@ -478,6 +519,8 @@ fn parse_bites_manifest_text(label: &str, text: &str, out: &mut BitesConfig) -> 
         out.bites.push(BiteSpec {
             gate,
             name,
+            mode,
+            fixture,
             expect: parse_bite_expect(tbl),
             forbid: tbl
                 .get("forbid")
@@ -604,6 +647,7 @@ pub(super) fn fault_scrub_scope(fault: &BiteFault) -> (Vec<String>, bool) {
         BiteFault::JsonPointer(edits) => edits.iter().map(|(p, _, _)| p.as_str()).collect(),
         BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
         BiteFault::Patch(_) => return (Vec::new(), true),
+        BiteFault::Fixture(_) => return (Vec::new(), false),
     };
     let mutated: Vec<String> = raw
         .into_iter()
@@ -776,6 +820,11 @@ pub struct BiteOptions {
     pub gates: Vec<String>,
     pub list_only: bool,
     pub changed: bool,
+    pub only_changed: bool,
+    pub base: Option<String>,
+    pub verdict_shadow: bool,
+    pub no_cache: bool,
+    pub cache_dir: Option<PathBuf>,
     pub pull_request_gates: bool,
     pub shard: Option<(usize, usize)>,
     pub shard_check: Option<usize>,
@@ -924,7 +973,11 @@ pub fn merge_bite_timings(source_dir: &Path, out: &Path) -> Result<String, Strin
     ))
 }
 
-fn collect_changed_paths(root: &Path, executor: &dyn CommandExecutor) -> Vec<String> {
+fn collect_changed_paths(
+    root: &Path,
+    base: Option<&str>,
+    executor: &dyn CommandExecutor,
+) -> Vec<String> {
     let diff = executor.run_program("git", &["diff", "--name-only", "HEAD"], root);
     let untracked =
         executor.run_program("git", &["ls-files", "--others", "--exclude-standard"], root);
@@ -936,10 +989,13 @@ fn collect_changed_paths(root: &Path, executor: &dyn CommandExecutor) -> Vec<Str
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect();
-    if paths.is_empty()
-        && let Some(base) = crate::ci_ops::base_commit(root, None)
-    {
-        let range = format!("{base}...HEAD");
+    if let Some(base_ref) = base.map(str::to_owned).or_else(|| {
+        paths
+            .is_empty()
+            .then(|| crate::ci_ops::base_commit(root, None))
+            .flatten()
+    }) {
+        let range = format!("{base_ref}...HEAD");
         let branch_diff = executor.run_program("git", &["diff", "--name-only", &range], root);
         paths.extend(
             branch_diff
@@ -978,6 +1034,7 @@ pub(super) fn bite_target_paths(fault: &BiteFault) -> Vec<&str> {
         BiteFault::JsonPointer(edits) => edits.iter().map(|(p, _, _)| p.as_str()).collect(),
         BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
         BiteFault::Patch(patch) => vec![patch.as_str()],
+        BiteFault::Fixture(fixture) => vec![fixture.as_str()],
     }
 }
 
@@ -993,13 +1050,26 @@ fn arg_matches_changed_path(arg: &str, changed: &str) -> bool {
                 .is_some_and(|rest| rest.starts_with('/')))
 }
 
-fn bite_matches_changed_path(bite: &BiteSpec, gate: Option<&GateConfig>, changed: &str) -> bool {
+fn bite_matches_changed_path(
+    bite: &BiteSpec,
+    gate: Option<&GateConfig>,
+    root: &Path,
+    changed: &str,
+) -> bool {
     let norm = changed.trim_start_matches("./");
-    gate.is_some_and(|g| g.paths.iter().any(|pat| glob_matches(pat, norm)))
-        || bite.reads.iter().any(|pat| glob_matches(pat, norm))
+    gate.is_some_and(|g| {
+        g.paths.iter().any(|pat| glob_matches(pat, norm))
+            || super::bite_cache::gate_impl_paths(g, root)
+                .iter()
+                .any(|p| p == norm || glob_matches(p, norm))
+    }) || bite.reads.iter().any(|pat| glob_matches(pat, norm))
         || bite_target_paths(&bite.fault).into_iter().any(|target| {
-            let norm_target = target.trim_start_matches("./");
-            norm_target == norm || glob_matches(norm_target, norm)
+            let norm_target = target.trim_start_matches("./").trim_end_matches('/');
+            norm_target == norm
+                || glob_matches(norm_target, norm)
+                || norm
+                    .strip_prefix(norm_target)
+                    .is_some_and(|rest| rest.starts_with('/'))
         })
         || bite
             .args
@@ -1007,9 +1077,11 @@ fn bite_matches_changed_path(bite: &BiteSpec, gate: Option<&GateConfig>, changed
             .any(|arg| arg_matches_changed_path(arg, norm))
 }
 
-pub(super) fn load_base_bites_from_git(root: &Path) -> Option<BitesConfig> {
+pub(super) fn load_base_bites_from_git_ref(root: &Path, base: Option<&str>) -> Option<BitesConfig> {
     git_dirs(root)?;
-    let base_sha = crate::ci_ops::base_commit(root, None)?;
+    let base_sha = base
+        .map(str::to_owned)
+        .or_else(|| crate::ci_ops::base_commit(root, None))?;
     let mut cfg = BitesConfig::default();
     let mut base_sources: Vec<String> = Vec::new();
     if mr_git_show(root, &base_sha, "quality/bites.toml").is_some() {
@@ -1041,14 +1113,20 @@ pub(super) fn load_base_bites_from_git(root: &Path) -> Option<BitesConfig> {
     Some(cfg)
 }
 
+#[cfg(test)]
+pub(super) fn load_base_bites_from_git(root: &Path) -> Option<BitesConfig> {
+    load_base_bites_from_git_ref(root, None)
+}
+
 fn partition_changed_bites(
     config: &RatchetConfig,
     setup: &[String],
     bites: Vec<BiteSpec>,
     root: &Path,
+    base: Option<&str>,
     executor: &dyn CommandExecutor,
 ) -> (Vec<BiteSpec>, Vec<BiteSpec>) {
-    let changed_paths = collect_changed_paths(root, executor);
+    let changed_paths = collect_changed_paths(root, base, executor);
     if changed_paths.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -1061,7 +1139,7 @@ fn partition_changed_bites(
     let gate_map: BTreeMap<&str, &GateConfig> =
         config.gates.iter().map(|g| (g.name.as_str(), g)).collect();
     if changed_paths.iter().any(|p| is_bite_manifest_path(p)) {
-        let Some(base_cfg) = load_base_bites_from_git(root) else {
+        let Some(base_cfg) = load_base_bites_from_git_ref(root, base) else {
             return (bites, Vec::new());
         };
         if base_cfg.setup != setup {
@@ -1079,7 +1157,7 @@ fn partition_changed_bites(
             let modified_in_manifest = !base_bites.contains(&bite);
             let matched_code = non_manifest_paths
                 .iter()
-                .any(|p| bite_matches_changed_path(&bite, gate, p));
+                .any(|p| bite_matches_changed_path(&bite, gate, root, p));
             if modified_in_manifest || matched_code {
                 full_run.push(bite);
             } else {
@@ -1094,7 +1172,7 @@ fn partition_changed_bites(
             let gate = gate_map.get(bite.gate.as_str()).copied();
             changed_paths
                 .iter()
-                .any(|path| bite_matches_changed_path(bite, gate, path))
+                .any(|path| bite_matches_changed_path(bite, gate, root, path))
         })
         .collect();
     (full_run, Vec::new())
@@ -1107,7 +1185,7 @@ pub(super) fn filter_changed_bites(
     root: &Path,
     executor: &dyn CommandExecutor,
 ) -> Vec<BiteSpec> {
-    partition_changed_bites(config, &[], bites, root, executor).0
+    partition_changed_bites(config, &[], bites, root, None, executor).0
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -1137,6 +1215,7 @@ struct BiteRunRecord {
     cpu_secs: f64,
     exit_code: i32,
     silent_if_passed: bool,
+    contradiction: Option<String>,
 }
 
 fn run_plantable_bite_in_slot(
@@ -1222,17 +1301,24 @@ fn run_gate_bite_in_slot(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::struct_excessive_bools)]
+struct BiteExecCtx<'a> {
+    setup: &'a [String],
+    root: &'a Path,
+    root_stamp: &'a str,
+    check_plantable: bool,
+    silent_if_passed: bool,
+    verdict_store: &'a crate::verdict_cache::VerdictStore,
+    verdict_shadow: bool,
+    no_cache: bool,
+}
+
 fn execute_single_bite(
     idx: usize,
     slot: usize,
     bite: &BiteSpec,
     gate: Option<&GateConfig>,
-    setup: &[String],
-    root: &Path,
-    root_stamp: &str,
-    check_plantable: bool,
-    silent_if_passed: bool,
+    ctx: &BiteExecCtx<'_>,
     executor: &dyn CommandExecutor,
 ) -> BiteRunRecord {
     if let Some(violation) = bite_expect_hygiene_violation(bite) {
@@ -1249,22 +1335,99 @@ fn execute_single_bite(
             cpu_secs: 0.0,
             exit_code: 1,
             silent_if_passed: false,
+            contradiction: None,
         };
     }
-    let lease = acquire_bite_slot(root, slot);
+    if ctx.check_plantable && bite.mode == BiteMode::Fixture {
+        let fix = bite.fixture.as_deref().unwrap_or("");
+        let exists = ctx.root.join(fix).exists();
+        let detail = if exists {
+            String::from("plantable")
+        } else {
+            format!("missing fixture path '{fix}'")
+        };
+        return BiteRunRecord {
+            idx,
+            outcome: BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed: exists,
+                detail,
+            },
+            dur_ms: 0,
+            cpu_secs: 0.0,
+            exit_code: i32::from(!exists),
+            silent_if_passed: ctx.silent_if_passed,
+            contradiction: None,
+        };
+    }
+    let verdict_key_and_cache = (!ctx.check_plantable).then_some(gate).flatten().map(|g| {
+        let key = super::bite_cache::compute_bite_verdict_key(ctx.root, g, bite);
+        let cached = (!ctx.no_cache)
+            .then(|| ctx.verdict_store.get(&key))
+            .flatten();
+        (g, key, cached)
+    });
+    if let Some((_, _, Some(_))) = &verdict_key_and_cache
+        && !ctx.verdict_shadow
+    {
+        return BiteRunRecord {
+            idx,
+            outcome: BiteOutcome {
+                gate: bite.gate.clone(),
+                name: bite.name.clone(),
+                fault_kind: String::from(bite.fault.kind()),
+                passed: true,
+                detail: String::from("cached bit"),
+            },
+            dur_ms: 0,
+            cpu_secs: 0.0,
+            exit_code: 0,
+            silent_if_passed: ctx.silent_if_passed,
+            contradiction: None,
+        };
+    }
+    if !ctx.check_plantable
+        && bite.mode == BiteMode::Fixture
+        && let Some((g, key, cached)) = verdict_key_and_cache.as_ref()
+    {
+        let (mut outcome, dur_ms, cpu_secs, exit_code) =
+            super::bite_cache::run_fixture_bite(bite, g, ctx.root, executor);
+        let contradiction = super::bite_cache::record_or_verify_bite_verdict(
+            ctx.verdict_store,
+            key,
+            g,
+            bite,
+            cached.as_ref(),
+            &mut outcome,
+            dur_ms,
+            ctx.no_cache,
+        );
+        return BiteRunRecord {
+            idx,
+            outcome,
+            dur_ms,
+            cpu_secs,
+            exit_code,
+            silent_if_passed: ctx.silent_if_passed,
+            contradiction,
+        };
+    }
+    let lease = acquire_bite_slot(ctx.root, slot);
     let sandbox = &lease.path;
     let (cargo_target, persistent_target) =
-        resolve_bite_cargo_target(root, sandbox, slot, lease.ephemeral);
-    let (outcome, dur_ms, cpu_secs, exit_code) = if check_plantable {
-        run_plantable_bite_in_slot(bite, root, sandbox, root_stamp)
-    } else if let Some(gate) = gate {
+        resolve_bite_cargo_target(ctx.root, sandbox, slot, lease.ephemeral);
+    let (mut outcome, dur_ms, cpu_secs, exit_code) = if ctx.check_plantable {
+        run_plantable_bite_in_slot(bite, ctx.root, sandbox, ctx.root_stamp)
+    } else if let Some(g) = gate {
         run_gate_bite_in_slot(
             bite,
-            gate,
-            setup,
-            root,
+            g,
+            ctx.setup,
+            ctx.root,
             sandbox,
-            root_stamp,
+            ctx.root_stamp,
             &cargo_target,
             executor,
         )
@@ -1282,17 +1445,30 @@ fn execute_single_bite(
             1,
         )
     };
-    if !check_plantable && (persistent_target || cargo_target.is_dir()) {
+    if !ctx.check_plantable && (persistent_target || cargo_target.is_dir()) {
         scrub_cargo_target_artifacts_in_sandbox(&cargo_target, Some(sandbox), &bite.fault);
     }
     drop(lease);
+    let contradiction = verdict_key_and_cache.as_ref().and_then(|(g, key, cached)| {
+        super::bite_cache::record_or_verify_bite_verdict(
+            ctx.verdict_store,
+            key,
+            g,
+            bite,
+            cached.as_ref(),
+            &mut outcome,
+            dur_ms,
+            ctx.no_cache,
+        )
+    });
     BiteRunRecord {
         idx,
         outcome,
         dur_ms,
         cpu_secs,
         exit_code,
-        silent_if_passed,
+        silent_if_passed: ctx.silent_if_passed,
+        contradiction,
     }
 }
 
@@ -1322,8 +1498,15 @@ pub fn run_bites_with_options(
         .filter(|b| !scope_to_pr_tiers || pr_gates.contains(b.gate.as_str()))
         .collect();
     let mut unchanged_plantable = Vec::new();
-    if opts.changed {
-        let (full, plant_only) = partition_changed_bites(config, &setup, filtered, root, executor);
+    if opts.changed || opts.only_changed {
+        let (full, plant_only) = partition_changed_bites(
+            config,
+            &setup,
+            filtered,
+            root,
+            opts.base.as_deref(),
+            executor,
+        );
         filtered = full;
         unchanged_plantable = plant_only;
     }
@@ -1359,9 +1542,13 @@ pub fn run_bites_with_options(
         return Ok(BiteReport {
             passed: true,
             outcomes,
+            contradictions: Vec::new(),
         });
     }
     let root_stamp = compute_root_slot_stamp(root);
+    let effective_no_cache =
+        opts.no_cache || (opts.cache_dir.is_none() && !executor.supports_parallel());
+    let verdict_store = super::bite_cache::open_bite_verdict_store(opts.cache_dir.as_deref());
     let gate_map: BTreeMap<&str, &GateConfig> =
         config.gates.iter().map(|g| (g.name.as_str(), g)).collect();
     let workers = if executor.supports_parallel() {
@@ -1389,6 +1576,7 @@ pub fn run_bites_with_options(
         let pool_size = workers.min(parallel_items.len());
         let (tx, rx) = mpsc::channel();
         let stamp_ref = root_stamp.as_str();
+        let store_ref = &verdict_store;
         std::thread::scope(|s| {
             for slot in 0..pool_size {
                 let tx_w = tx.clone();
@@ -1404,18 +1592,17 @@ pub fn run_bites_with_options(
                             break;
                         };
                         let gate = gate_map_ref.get(bite.gate.as_str()).copied();
-                        let rec = execute_single_bite(
-                            idx,
-                            slot,
-                            bite,
-                            gate,
-                            setup_ref,
+                        let ctx = BiteExecCtx {
+                            setup: setup_ref,
                             root,
-                            stamp_ref,
-                            plant_mode,
-                            silent_pass,
-                            &sys,
-                        );
+                            root_stamp: stamp_ref,
+                            check_plantable: plant_mode,
+                            silent_if_passed: silent_pass,
+                            verdict_store: store_ref,
+                            verdict_shadow: opts.verdict_shadow,
+                            no_cache: effective_no_cache,
+                        };
+                        let rec = execute_single_bite(idx, slot, bite, gate, &ctx, &sys);
                         let _ = tx_w.send(rec);
                     }
                 });
@@ -1428,39 +1615,41 @@ pub fn run_bites_with_options(
     } else {
         for &(idx, bite, plant_mode, silent_pass) in &parallel_items {
             let gate = gate_map.get(bite.gate.as_str()).copied();
-            records.push(execute_single_bite(
-                idx,
-                0,
-                bite,
-                gate,
-                &setup,
+            let ctx = BiteExecCtx {
+                setup: &setup,
                 root,
-                &root_stamp,
-                plant_mode,
-                silent_pass,
-                executor,
-            ));
+                root_stamp: &root_stamp,
+                check_plantable: plant_mode,
+                silent_if_passed: silent_pass,
+                verdict_store: &verdict_store,
+                verdict_shadow: opts.verdict_shadow,
+                no_cache: effective_no_cache,
+            };
+            records.push(execute_single_bite(idx, 0, bite, gate, &ctx, executor));
         }
     }
     for &(idx, bite, plant_mode, silent_pass) in &alone_items {
         let gate = gate_map.get(bite.gate.as_str()).copied();
-        records.push(execute_single_bite(
-            idx,
-            0,
-            bite,
-            gate,
-            &setup,
+        let ctx = BiteExecCtx {
+            setup: &setup,
             root,
-            &root_stamp,
-            plant_mode,
-            silent_pass,
-            executor,
-        ));
+            root_stamp: &root_stamp,
+            check_plantable: plant_mode,
+            silent_if_passed: silent_pass,
+            verdict_store: &verdict_store,
+            verdict_shadow: opts.verdict_shadow,
+            no_cache: effective_no_cache,
+        };
+        records.push(execute_single_bite(idx, 0, bite, gate, &ctx, executor));
     }
     records.sort_by_key(|r| r.idx);
     let mut outcomes = Vec::with_capacity(records.len());
+    let mut contradictions = Vec::new();
     let mut all_passed = true;
     for rec in records {
+        if let Some(msg) = rec.contradiction {
+            contradictions.push(msg);
+        }
         if rec.silent_if_passed && rec.outcome.passed {
             continue;
         }
@@ -1509,8 +1698,9 @@ pub fn run_bites_with_options(
         outcomes.push(rec.outcome);
     }
     Ok(BiteReport {
-        passed: all_passed,
+        passed: all_passed && contradictions.is_empty(),
         outcomes,
+        contradictions,
     })
 }
 
@@ -1727,7 +1917,11 @@ pub fn run_self_bites() -> BiteReport {
 
     let _ = fs::remove_dir_all(&sandbox);
     let passed = outcomes.iter().all(|o| o.passed);
-    BiteReport { passed, outcomes }
+    BiteReport {
+        passed,
+        outcomes,
+        contradictions: Vec::new(),
+    }
 }
 
 pub(super) fn format_bite_output_tail(combined: &str) -> String {
