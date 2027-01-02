@@ -730,6 +730,22 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+const MAX_CONTROL_BYTES: usize = 8192;
+
+fn rolling_trigger_hit(tail: &mut Vec<u8>, chunk: &[u8], pattern: &[u8]) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    let mut window = Vec::with_capacity(tail.len() + chunk.len());
+    window.extend_from_slice(tail);
+    window.extend_from_slice(chunk);
+    let keep = pattern.len().saturating_sub(1);
+    let start = window.len().saturating_sub(keep);
+    tail.clear();
+    tail.extend_from_slice(&window[start..]);
+    contains_subslice(&window, pattern)
+}
+
 fn pipe_tcp(
     mut src: TcpStream,
     mut dst: TcpStream,
@@ -739,6 +755,7 @@ fn pipe_tcp(
     armed: &Arc<AtomicBool>,
 ) {
     let mut buf = [0u8; 4096];
+    let mut tail = Vec::new();
     let mut sent = 0usize;
     while let Ok(n) = src.read(&mut buf) {
         if n == 0 {
@@ -770,7 +787,7 @@ fn pipe_tcp(
         } else {
             if enforce_limit
                 && cfg.mode == FaultMode::PostCommitDrop
-                && contains_subslice(&buf[..n], cfg.trigger_pattern.as_bytes())
+                && rolling_trigger_hit(&mut tail, &buf[..n], cfg.trigger_pattern.as_bytes())
             {
                 armed.store(true, Ordering::Release);
             }
@@ -843,10 +860,10 @@ fn content_length_end(data: &[u8]) -> Option<usize> {
                 .flatten()
         })
         .unwrap_or(0);
-    Some(pos + 4 + cl)
+    pos.checked_add(4)?.checked_add(cl)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> String {
+fn read_http_request(stream: &mut TcpStream) -> Result<String, &'static str> {
     let mut data = Vec::new();
     let mut buf = [0u8; 4096];
     let mut needed = None::<usize>;
@@ -855,17 +872,34 @@ fn read_http_request(stream: &mut TcpStream) -> String {
             break;
         }
         data.extend_from_slice(&buf[..n]);
+        if data.len() > MAX_CONTROL_BYTES {
+            return Err("control request exceeds 8192 bytes");
+        }
         needed = needed.or_else(|| content_length_end(&data));
-        if needed.is_some_and(|want| data.len() >= want) || data.len() >= 8192 {
+        if needed.is_some_and(|want| want > MAX_CONTROL_BYTES) {
+            return Err("control request exceeds 8192 bytes");
+        }
+        if needed.is_some_and(|want| data.len() >= want) {
             break;
         }
     }
-    String::from_utf8_lossy(&data).into_owned()
+    Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
 fn handle_control_client(mut stream: TcpStream, state: &Arc<Mutex<FaultProxyState>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let raw = read_http_request(&mut stream);
+    let raw = match read_http_request(&mut stream) {
+        Ok(r) => r,
+        Err(msg) => {
+            let err_json = JsonValue::Object(vec![(
+                String::from("error"),
+                JsonValue::Str(msg.to_owned()),
+            )])
+            .to_json();
+            write_http_json(&mut stream, 413, "Payload Too Large", &err_json);
+            return;
+        }
+    };
     let first_line = raw.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -1494,6 +1528,101 @@ assert b"CommandComplete" in send_commit("COMMIT:IDEM:k1")
             });
             let _ = TcpStream::connect(&addr).map(|s| s.shutdown(Shutdown::Both));
             let _ = srv.join();
+            ok
+        }));
+    }
+
+    #[test]
+    fn fault_proxy_hardens_content_length_413_and_split_trigger() {
+        assert_eq!(
+            content_length_end(
+                b"POST /mode HTTP/1.1\r\nContent-Length: 99999999999999999999999999999\r\n\r\n"
+            ),
+            Some(
+                b"POST /mode HTTP/1.1\r\nContent-Length: 99999999999999999999999999999\r\n\r\n"
+                    .len()
+            )
+        );
+        let max_hdr = format!(
+            "POST /mode HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            usize::MAX
+        );
+        assert_eq!(content_length_end(max_hdr.as_bytes()), None);
+
+        let mut tail = Vec::new();
+        assert!(!rolling_trigger_hit(&mut tail, b"hello", b""));
+        assert!(!rolling_trigger_hit(&mut tail, b"COM", b"COMMIT"));
+        assert!(rolling_trigger_hit(&mut tail, b"MIT:NONIDEM", b"COMMIT"));
+
+        assert!(TcpListener::bind("127.0.0.1:0").is_ok_and(|listener| {
+            let addr = listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            let state = Arc::new(Mutex::new(FaultProxyState::default()));
+            let st_t = Arc::clone(&state);
+            let srv = thread::spawn(move || {
+                for _ in 0..2 {
+                    let _ = listener
+                        .accept()
+                        .map(|(s, _)| handle_control_client(s, &st_t));
+                }
+            });
+            let ok_cl = TcpStream::connect(&addr).is_ok_and(|mut s| {
+                let _ = s.write_all(b"POST /mode HTTP/1.1\r\nContent-Length: 9000\r\n\r\n");
+                let _ = s.flush();
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                resp.contains("413 Payload Too Large")
+            });
+            let ok_raw = TcpStream::connect(&addr).is_ok_and(|mut s| {
+                let big = vec![b'a'; MAX_CONTROL_BYTES + 16];
+                let _ = s.write_all(&big);
+                let _ = s.flush();
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                resp.contains("413 Payload Too Large")
+            });
+            let _ = srv.join();
+            ok_cl && ok_raw
+        }));
+
+        assert!(TcpListener::bind("127.0.0.1:0").is_ok_and(|up_l| {
+            let up_addr = up_l.local_addr().map(|a| a.to_string()).unwrap_or_default();
+            let up_t = thread::spawn(move || {
+                let _ = up_l.accept().map(|(mut s, _)| {
+                    let mut buf = [0u8; 64];
+                    let _ = s.read(&mut buf);
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"CommandComplete\n");
+                });
+            });
+            let mut st = FaultProxyState::default();
+            let _ = st.update_from_json("{\"mode\":\"post_commit_drop\"}");
+            let state = Arc::new(Mutex::new(st));
+            let ok = TcpListener::bind("127.0.0.1:0").is_ok_and(|px_l| {
+                let px_addr = px_l.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                let st_t = Arc::clone(&state);
+                let px_t = thread::spawn(move || {
+                    let _ = px_l
+                        .accept()
+                        .map(|(cli, _)| handle_tunnel_client(cli, &up_addr, &st_t));
+                });
+                let got_drop = TcpStream::connect(&px_addr).is_ok_and(|mut s| {
+                    let _ = s.write_all(b"COM");
+                    let _ = s.flush();
+                    thread::sleep(Duration::from_millis(10));
+                    let _ = s.write_all(b"MIT:NONIDEM");
+                    let _ = s.flush();
+                    let mut resp = Vec::new();
+                    let _ = s.read_to_end(&mut resp);
+                    resp.is_empty()
+                });
+                let _ = px_t.join();
+                got_drop && lock_proxy(&state).dropped == 1
+            });
+            let _ = up_t.join();
             ok
         }));
     }
