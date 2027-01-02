@@ -59,6 +59,7 @@ Commands:
   shadow-report [--repo <d>] [--since-commits <n>] [--eval] [--json]        Aggregate local shadow-mode report
   enforce [--repo <d>] [--branch <b>] [--apply] [--dry-run] [--json]        Flip shadow mode to enforced Ratchet
   restack [--onto <ref>] [--remote <name>] [--push] [--dry-run] [--json]   Safely rebase a non-default stack branch with lease verification
+  explain [<topic> | --list] [--json]      Explain a gate, guard rule, concept, or local dispute
   safeguard [--repo <d>] [--trigger <t>] [--apply] [--json]      Materialize owed safeguards
   migrate [--apply] [--from <d>] [--output <p>]  Migrate legacy files to ratchet.toml
   pack <list|verify|detect|sign> [...]     Manage and verify Signed Stack Packs
@@ -250,6 +251,7 @@ struct CheckCliArgs {
     recipes: Option<Vec<String>>,
     fail_fast: bool,
     json_mode: bool,
+    verbose: bool,
     verdict_shadow: bool,
     daemon_mode: DaemonMode,
     socket_override: Option<PathBuf>,
@@ -318,6 +320,7 @@ fn parse_check_args(
     let mut recipes: Option<Vec<String>> = None;
     let mut fail_fast = false;
     let mut json_mode = false;
+    let mut verbose = false;
     let mut verdict_shadow = false;
     let mut daemon_mode = default_daemon_mode(daemon_cli::daemon_auto_enabled());
     let mut socket_override: Option<PathBuf> = None;
@@ -454,6 +457,10 @@ fn parse_check_args(
                 json_mode = true;
                 i += 1;
             }
+            "--verbose" | "-v" => {
+                verbose = true;
+                i += 1;
+            }
             "--verdict-shadow" => {
                 verdict_shadow = true;
                 i += 1;
@@ -487,6 +494,7 @@ fn parse_check_args(
         recipes,
         fail_fast,
         json_mode,
+        verbose,
         verdict_shadow,
         daemon_mode,
         socket_override,
@@ -602,6 +610,7 @@ fn run_check_command(
                 verdict_shadow: cli.verdict_shadow,
             },
             cli.json_mode,
+            cli.verbose,
             cli.socket_override.as_deref(),
             cli.daemon_mode == DaemonMode::AutoStart,
             stdout,
@@ -634,7 +643,7 @@ fn run_check_command(
     let out_status = if cli.json_mode {
         write_line(stdout, &report.to_json())
     } else {
-        write_text(stdout, &report.format_text())
+        write_text(stdout, &report.format_text_with_verbose(cli.verbose))
     };
     if out_status != ExitCode::Ok || !report.passed {
         ExitCode::Error
@@ -1434,7 +1443,28 @@ fn dispatch_core_command(
             write_line(stdout, &format!("ratchet {VERSION} ({TARGET})"))
         }
         ["version", "--json"] => write_line(stdout, &version_json()),
-        ["self-check"] => emit_self_check(ratchet_guards::self_check(), stdout, stderr),
+        ["self-check"] => {
+            let budget = ratchet_core::docs_budget::check_docs_budget(cwd);
+            for v in &budget.violations {
+                let _ = writeln!(stderr, "ratchet: {v}");
+            }
+            emit_self_check(
+                ratchet_guards::self_check() && budget.passed,
+                stdout,
+                stderr,
+            )
+        }
+        ["self-check", "--root", dir] => {
+            let budget = ratchet_core::docs_budget::check_docs_budget(Path::new(dir));
+            for v in &budget.violations {
+                let _ = writeln!(stderr, "ratchet: {v}");
+            }
+            emit_self_check(
+                ratchet_guards::self_check() && budget.passed,
+                stdout,
+                stderr,
+            )
+        }
         ["hook", rest @ ..] => run_hook_command(rest, cwd, stdin, stdout, stderr),
         ["check", rest @ ..] => run_check_command(rest, &["0", "1"], cwd, executor, stdout, stderr),
         ["check-push", rest @ ..] => {
@@ -5553,6 +5583,69 @@ expect = "lint-error"
         );
         let _ = invoke_dir(&["bite", "--list", "--only", "lint"], &repo, &sys);
         let _ = invoke_dir(&["bite", "--list", "--only=lint"], &repo, &sys);
+
+        let (exp_list_c, exp_list_out, _) = invoke_dir(&["explain", "--list"], &repo, &sys);
+        assert_eq!(exp_list_c, ExitCode::Ok);
+        assert!(exp_list_out.contains("tiers"));
+        let (exp_lj_c, exp_lj_out, _) = invoke_dir(&["explain", "--list", "--json"], &repo, &sys);
+        assert_eq!(exp_lj_c, ExitCode::Ok);
+        assert!(exp_lj_out.contains("\"kind\":\"rule\""));
+        let (exp_gate_c, exp_gate_out, _) =
+            invoke_dir(&["explain", "ratchet-lowered", "--json"], &repo, &sys);
+        assert_eq!(exp_gate_c, ExitCode::Ok);
+        assert!(exp_gate_out.contains("\"kind\":\"gate\""));
+        let (exp_rule_c, exp_rule_out, _) = invoke_dir(&["explain", "force-push"], &repo, &sys);
+        assert_eq!(exp_rule_c, ExitCode::Ok);
+        assert!(exp_rule_out.contains("force-push (rule)"));
+        let (rule_json_code, rule_json_out, _) =
+            invoke_dir(&["explain", "force-push", "--json"], &repo, &sys);
+        assert_eq!(rule_json_code, ExitCode::Ok);
+        assert!(rule_json_out.contains("\"id\":\"force-push\""));
+        assert_eq!(
+            invoke_dir(&["explain", "tiers"], &repo, &sys).0,
+            ExitCode::Ok
+        );
+        assert_eq!(invoke_dir(&["explain"], &repo, &sys).0, ExitCode::Usage);
+        assert_eq!(
+            invoke_dir(&["explain", "a", "b"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["explain", "--bad"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["explain", "no-such-topic-xyz"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["self-check", "--root"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["self-check", "--bad"], &repo, &sys).0,
+            ExitCode::Usage
+        );
+        let _ = fs::create_dir_all(repo.join("quality"));
+        let _ = fs::write(repo.join("AGENTS.md"), "# ok\n");
+        let _ = fs::write(
+            repo.join("quality/docs-budget.tsv"),
+            "path\tmax_bytes\tno_file_line_citations\nAGENTS.md\t2\ttrue\n",
+        );
+        let (sc_bad, _, _) = invoke_dir(&["self-check"], &repo, &sys);
+        assert_eq!(sc_bad, ExitCode::Error);
+        let (sc_fail, _, sc_err) = invoke_dir(
+            &["self-check", "--root", &repo.to_string_lossy()],
+            &repo,
+            &sys,
+        );
+        assert_eq!(sc_fail, ExitCode::Error);
+        assert!(sc_err.contains("exceeds budget"));
+        let _ = fs::write(
+            repo.join("ratchet.toml"),
+            "[project]\nname = \"v\"\nschema_version = 1\n[[gate]]\nname = \"g\"\ntier = \"0\"\ncommand = \"false\"\n",
+        );
+        let _ = invoke_dir(&["check", "--verbose", "--no-daemon"], &repo, &sys);
 
         let _ = fs::remove_dir_all(&parent);
     }

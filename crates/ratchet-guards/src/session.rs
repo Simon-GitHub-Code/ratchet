@@ -225,6 +225,49 @@ fn next_step_note(root: &Path) -> String {
 }
 
 #[must_use]
+pub fn is_readonly_subagent_payload(payload: &JsonValue) -> bool {
+    const READONLY_ROLES: [&str; 11] = [
+        "research",
+        "explore",
+        "explorer",
+        "reader",
+        "search",
+        "read-only",
+        "readonly",
+        "plan",
+        "planner",
+        "audit",
+        "inspector",
+    ];
+    let checks_obj = |obj: &JsonValue| -> bool {
+        if obj.get("read_only").and_then(JsonValue::as_bool) == Some(true)
+            || obj.get("readOnly").and_then(JsonValue::as_bool) == Some(true)
+        {
+            return true;
+        }
+        for key in [
+            "agent_type",
+            "subagent_type",
+            "subagentType",
+            "type",
+            "role",
+            "mode",
+        ] {
+            if let Some(val) = obj.get(key).and_then(JsonValue::as_str) {
+                let lower = val.to_ascii_lowercase();
+                if READONLY_ROLES.iter().any(|r| lower.contains(r)) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    checks_obj(payload)
+        || payload.get("subagent").is_some_and(checks_obj)
+        || payload.get("agent").is_some_and(checks_obj)
+}
+
+#[must_use]
 pub fn session_message_for(
     cwd: &Path,
     plugin_root: Option<&Path>,
@@ -470,5 +513,37 @@ mod tests {
         let _ = fs::remove_dir_all(&vcache);
         let _ = fs::remove_dir_all(&plugin_dir);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_readonly_subagent_payloads() {
+        let ro =
+            ratchet_core::parse_json(r#"{"subagent_type":"research","prompt":"read code"}"#).ok();
+        assert!(ro.as_ref().is_some_and(super::is_readonly_subagent_payload));
+        let ro_nested = ratchet_core::parse_json(r#"{"agent":{"type":"Explore"}}"#).ok();
+        assert!(
+            ro_nested
+                .as_ref()
+                .is_some_and(super::is_readonly_subagent_payload)
+        );
+        let ro_desc = ratchet_core::parse_json(r#"{"role":"Read-Only Auditor"}"#).ok();
+        assert!(
+            ro_desc
+                .as_ref()
+                .is_some_and(super::is_readonly_subagent_payload)
+        );
+        let ro_bool = ratchet_core::parse_json(r#"{"read_only":true}"#).ok();
+        assert!(
+            ro_bool
+                .as_ref()
+                .is_some_and(super::is_readonly_subagent_payload)
+        );
+        let writer =
+            ratchet_core::parse_json(r#"{"subagent_type":"self","role":"Implementer"}"#).ok();
+        assert!(
+            writer
+                .as_ref()
+                .is_some_and(|p| !super::is_readonly_subagent_payload(p))
+        );
     }
 }

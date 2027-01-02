@@ -1072,7 +1072,15 @@ pub fn run_hook(
                 |v| extract_root(v, fallback_cwd),
             );
             let subagent = matches!(event, HookEvent::SubagentStart);
-            let banner = session_message_for(&cwd, plugin_root.as_deref(), subagent);
+            let skip_readonly = subagent
+                && parsed
+                    .as_ref()
+                    .is_ok_and(crate::session::is_readonly_subagent_payload);
+            let banner = if skip_readonly {
+                None
+            } else {
+                session_message_for(&cwd, plugin_root.as_deref(), subagent)
+            };
             match effective_format {
                 RuntimeFormat::V2 => Verdict::new(
                     Decision::Allow,
@@ -2571,6 +2579,34 @@ paths = ["tests/contracts/**", "tests/ground-truth/**"]
             .contains("\"permissionDecision\":\"deny\"")
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn subagent_start_skips_banner_for_readonly_subagents() {
+        let (base, repo) = adopted_repo("subagent-ro");
+        let cwd_str = repo.to_string_lossy();
+        let ro_payload = format!(
+            "{{\"subagent_type\":\"research\",\"role\":\"Auditor\",\"cwd\":\"{cwd_str}\"}}"
+        );
+        let ro_out = run_hook(
+            HookEvent::SubagentStart,
+            &ro_payload,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert_eq!(ro_out, "");
+
+        let writer_payload = format!(
+            "{{\"subagent_type\":\"self\",\"role\":\"Implementer\",\"cwd\":\"{cwd_str}\"}}"
+        );
+        let writer_out = run_hook(
+            HookEvent::SubagentStart,
+            &writer_payload,
+            RuntimeFormat::Claude,
+            &repo,
+        );
+        assert!(writer_out.contains("additionalContext"));
         let _ = fs::remove_dir_all(&base);
     }
 }

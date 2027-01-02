@@ -404,6 +404,7 @@ fn gate_from_pack(pg: &PackGate, name_override: Option<&str>) -> GateConfig {
         paths: pg.paths.clone(),
         tool: pg.tool.clone(),
         resource_lock: None,
+        depends_on: Vec::new(),
     }
 }
 
@@ -450,6 +451,7 @@ fn fallback_gate(name: &str) -> GateConfig {
         paths: Vec::new(),
         tool: String::from("unassigned"),
         resource_lock: None,
+        depends_on: Vec::new(),
     }
 }
 

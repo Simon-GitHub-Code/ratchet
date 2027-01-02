@@ -98,6 +98,7 @@ pub struct GateConfig {
     pub paths: Vec<String>,
     pub tool: String,
     pub resource_lock: Option<String>,
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -344,6 +345,7 @@ fn parse_gates(root: &BTreeMap<String, TomlValue>, errors: &mut Vec<String>) -> 
             resource_lock: read_opt_string(tbl, "resource_lock", &ctx, errors)
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            depends_on: read_opt_string_list(tbl, "depends_on", &ctx, errors),
         });
     }
     gates
@@ -642,6 +644,16 @@ impl RatchetConfig {
                 errors.push(format!("gate '{}' must define a command", gate.name));
             }
         }
+        for gate in &self.gates {
+            for dep in &gate.depends_on {
+                if dep == &gate.name || !gate_names.contains(dep) {
+                    errors.push(format!(
+                        "gate '{}' has invalid depends_on reference '{dep}'",
+                        gate.name
+                    ));
+                }
+            }
+        }
     }
 
     fn validate_ceilings(&self, errors: &mut Vec<String>) {
@@ -791,6 +803,13 @@ impl RatchetConfig {
             }
             if !gate.tool.is_empty() {
                 let _ = writeln!(out, "tool = {}", escape_toml_string(&gate.tool));
+            }
+            if !gate.depends_on.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "depends_on = {}",
+                    format_string_array(&gate.depends_on)
+                );
             }
         }
     }
@@ -1326,12 +1345,24 @@ attestation_dir = "/tmp/attestations"
 
     #[test]
     fn parses_optional_gate_resource_lock() {
-        let src = "[project]\nname = \"lk\"\nschema_version = 1\n[[gate]]\nname = \"c\"\ntier = \"0\"\ncommand = \"cargo check\"\nresource_lock = \"cargo\"\n[[gate]]\nname = \"b\"\ntier = \"0\"\ncommand = \"echo ok\"\n";
+        let src = "[project]\nname = \"lk\"\nschema_version = 1\n[[gate]]\nname = \"c\"\ntier = \"0\"\ncommand = \"cargo check\"\nresource_lock = \"cargo\"\n[[gate]]\nname = \"b\"\ntier = \"0\"\ncommand = \"echo ok\"\ndepends_on = [\"c\"]\n";
         let cfg = RatchetConfig::parse(src);
         assert!(cfg.as_ref().is_ok_and(|c| {
             c.gates.len() == 2
                 && c.gates[0].resource_lock.as_deref() == Some("cargo")
                 && c.gates[1].resource_lock.is_none()
+                && c.gates[1].depends_on == vec![String::from("c")]
         }));
+        let parsed = cfg.ok();
+        assert!(parsed.is_some());
+        assert!(
+            parsed
+                .as_ref()
+                .is_some_and(|p| p.to_toml().contains("depends_on = [\"c\"]"))
+        );
+        let self_dep = "[project]\nname = \"x\"\nschema_version = 1\n[[gate]]\nname = \"a\"\ntier = \"0\"\ncommand = \"true\"\ndepends_on = [\"a\"]\n";
+        assert!(RatchetConfig::parse(self_dep).is_err());
+        let unknown_dep = "[project]\nname = \"x\"\nschema_version = 1\n[[gate]]\nname = \"a\"\ntier = \"0\"\ncommand = \"true\"\ndepends_on = [\"missing\"]\n";
+        assert!(RatchetConfig::parse(unknown_dep).is_err());
     }
 }

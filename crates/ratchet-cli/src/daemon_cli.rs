@@ -152,11 +152,18 @@ pub fn collect_dirty_changed_paths(root: &Path) -> Vec<String> {
     paths
 }
 
+#[derive(Clone, Copy)]
+struct DaemonPrintOpts {
+    json: bool,
+    verbose: bool,
+}
+
 #[must_use]
 pub fn try_check_via_daemon(
     cwd: &Path,
     req: &DaemonCheckRequest,
     json_mode: bool,
+    verbose: bool,
     socket_override: Option<&Path>,
     auto_start: bool,
     stdout: &mut dyn Write,
@@ -164,7 +171,10 @@ pub fn try_check_via_daemon(
     try_check_via_daemon_with(
         cwd,
         req,
-        json_mode,
+        DaemonPrintOpts {
+            json: json_mode,
+            verbose,
+        },
         socket_override,
         auto_start,
         stdout,
@@ -177,7 +187,7 @@ type DaemonSpawner<'a> = &'a dyn Fn(&Path, &Path, u64, bool) -> Result<(), Daemo
 fn try_check_via_daemon_with(
     cwd: &Path,
     req: &DaemonCheckRequest,
-    json_mode: bool,
+    opts: DaemonPrintOpts,
     socket_override: Option<&Path>,
     auto_start: bool,
     stdout: &mut dyn Write,
@@ -199,10 +209,10 @@ fn try_check_via_daemon_with(
         }
         check_via_daemon(&sock, req, &mut on_chunk).ok()?
     };
-    let out_status = if json_mode {
+    let out_status = if opts.json {
         write_line(stdout, &report.to_json())
     } else {
-        write_text(stdout, &report.format_text())
+        write_text(stdout, &report.format_text_with_verbose(opts.verbose))
     };
     let code = if out_status != ExitCode::Ok {
         ExitCode::Error
@@ -878,8 +888,8 @@ mod tests {
     };
 
     use super::{
-        DaemonCheckRequest, build_spawn_command, run_daemon_start_with, try_check_via_daemon_with,
-        wait_for_daemon_ready,
+        DaemonCheckRequest, DaemonPrintOpts, build_spawn_command, run_daemon_start_with,
+        try_check_via_daemon_with, wait_for_daemon_ready,
     };
 
     #[test]
@@ -951,7 +961,10 @@ mod tests {
                 stream: false,
                 ..DaemonCheckRequest::default()
             },
-            true,
+            DaemonPrintOpts {
+                json: true,
+                verbose: false,
+            },
             Some(&sock),
             true,
             &mut chk_out,
@@ -990,7 +1003,10 @@ mod tests {
                 stream: false,
                 ..DaemonCheckRequest::default()
             },
-            true,
+            DaemonPrintOpts {
+                json: true,
+                verbose: false,
+            },
             Some(&sock),
             false,
             &mut chk_out,
@@ -1007,7 +1023,10 @@ mod tests {
                 verdict_shadow: true,
                 ..DaemonCheckRequest::default()
             },
-            true,
+            DaemonPrintOpts {
+                json: true,
+                verbose: false,
+            },
             Some(&sock),
             false,
             &mut chk_out,
@@ -1023,7 +1042,10 @@ mod tests {
                 stream: false,
                 ..DaemonCheckRequest::default()
             },
-            true,
+            DaemonPrintOpts {
+                json: true,
+                verbose: false,
+            },
             Some(&sock),
             false,
             &mut chk_out,
@@ -1062,7 +1084,10 @@ mod tests {
                 stream: false,
                 ..DaemonCheckRequest::default()
             },
-            true,
+            DaemonPrintOpts {
+                json: true,
+                verbose: false,
+            },
             Some(&sock),
             true,
             &mut fallback_out,
@@ -1084,7 +1109,10 @@ mod tests {
                 stream: false,
                 ..DaemonCheckRequest::default()
             },
-            true,
+            DaemonPrintOpts {
+                json: true,
+                verbose: false,
+            },
             Some(&sock),
             false,
             &mut fallback_out,

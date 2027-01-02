@@ -270,6 +270,70 @@ fn rule_spec(rule: &str) -> RuleSpec {
     }
 }
 
+pub const RULE_NAMES: [&str; 41] = [
+    "attestation-lock",
+    "holdout-lock",
+    "guard-path-default",
+    "guard-path-locked",
+    "guard-path-write",
+    "guard-path-unseen-switch",
+    "no-verify",
+    "queue-final-check",
+    "skip-hooks",
+    "hooks-path",
+    "force-push",
+    "push-main",
+    "reset-main",
+    "default-ref",
+    "pr-title",
+    "amend-pushed",
+    "rewrite-history",
+    "merge-pr",
+    "merge-pr-unadopted",
+    "merge-pr-no-job",
+    "merge-default",
+    "merge-default-no-job",
+    "merge-default-unadopted",
+    "sync-default",
+    "sync-default-unadopted",
+    "unread-query",
+    "unresolved-directory",
+    "branch-protection",
+    "repo-settings",
+    "labels",
+    "agent-ready-label",
+    "workflow-runs",
+    "nested-settings",
+    "plugin-removal",
+    "workflow-write",
+    "instructions-write",
+    "ci-sharded-local",
+    "shell-syntax",
+    "unreadable-patch",
+    "ticket-edit-unreadable",
+    "unreadable",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleExplanation {
+    pub rule: &'static str,
+    pub decision: Decision,
+    pub because: &'static str,
+    pub way_out: &'static str,
+}
+
+#[must_use]
+pub fn explain_rule(rule: &str) -> Option<RuleExplanation> {
+    let &known = RULE_NAMES.iter().find(|&&name| name == rule)?;
+    let spec = rule_spec(known);
+    Some(RuleExplanation {
+        rule: known,
+        decision: spec.decision,
+        because: spec.because,
+        way_out: spec.way_out,
+    })
+}
+
 #[must_use]
 pub fn make_verdict(rule: &str, detail: &str, source: &str) -> Verdict {
     let spec = rule_spec(rule);
@@ -401,5 +465,16 @@ mod tests {
             strictest(vec![deny, ask]).map(|v| v.rule),
             Some(String::from("no-verify"))
         );
+    }
+
+    #[test]
+    fn explains_every_known_rule_and_rejects_unknown() {
+        for rule in super::RULE_NAMES {
+            let exp = super::explain_rule(rule);
+            assert!(exp.is_some(), "missing explanation for rule {rule}");
+            let info = exp.as_ref().map(|e| (&e.rule, &e.because, &e.way_out));
+            assert!(info.is_some_and(|(r, b, w)| *r == rule && !b.is_empty() && !w.is_empty()));
+        }
+        assert!(super::explain_rule("no-such-rule").is_none());
     }
 }

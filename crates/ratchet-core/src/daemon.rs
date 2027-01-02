@@ -104,6 +104,7 @@ pub struct DaemonGateResult {
     pub over_ceiling: bool,
     pub cache_hit: bool,
     pub narrowed: bool,
+    pub blocked_by: Option<String>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -111,7 +112,7 @@ pub struct DaemonGateResult {
 impl DaemonGateResult {
     #[must_use]
     pub fn to_json_value(&self) -> JsonValue {
-        JsonValue::Object(vec![
+        let mut fields = vec![
             (String::from("name"), JsonValue::Str(self.name.clone())),
             (String::from("tier"), JsonValue::Str(self.tier.clone())),
             (
@@ -135,7 +136,11 @@ impl DaemonGateResult {
             (String::from("narrowed"), JsonValue::Bool(self.narrowed)),
             (String::from("stdout"), JsonValue::Str(self.stdout.clone())),
             (String::from("stderr"), JsonValue::Str(self.stderr.clone())),
-        ])
+        ];
+        if let Some(ref upstream) = self.blocked_by {
+            fields.push((String::from("blocked_by"), JsonValue::Str(upstream.clone())));
+        }
+        JsonValue::Object(fields)
     }
 
     #[must_use]
@@ -153,6 +158,10 @@ impl DaemonGateResult {
                 .get("narrowed")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
+            blocked_by: val
+                .get("blocked_by")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
             stdout: val
                 .get("stdout")
                 .and_then(JsonValue::as_str)
@@ -269,8 +278,21 @@ impl DaemonCheckReport {
 
     #[must_use]
     pub fn format_text(&self) -> String {
+        self.format_text_with_verbose(false)
+    }
+
+    #[must_use]
+    pub fn format_text_with_verbose(&self, verbose: bool) -> String {
         let mut out = String::new();
         for res in &self.results {
+            if let Some(ref upstream) = res.blocked_by {
+                let _ = writeln!(
+                    out,
+                    "[BLOCKED] tier {} {} (blocked_by: {upstream})",
+                    res.tier, res.name
+                );
+                continue;
+            }
             let status = if res.passed { "PASS" } else { "FAIL" };
             let tag = if res.cache_hit {
                 " [cached]"
@@ -284,8 +306,17 @@ impl DaemonCheckReport {
                 "[{status}] tier {} {} ({}ms){tag}",
                 res.tier, res.name, res.duration_ms
             );
-            if !res.passed && !res.stderr.trim().is_empty() {
-                let _ = writeln!(out, "  {}", res.stderr.trim());
+            if !res.passed {
+                let card = crate::failure_card::extract_failure_card(
+                    &res.name,
+                    &res.command,
+                    &res.stdout,
+                    &res.stderr,
+                );
+                out.push_str(&card.format_5_lines());
+                if verbose && !res.stderr.trim().is_empty() {
+                    let _ = writeln!(out, "  stderr: {}", res.stderr.trim());
+                }
             }
         }
         for warn in &self.ceiling_warnings {
@@ -2119,6 +2150,7 @@ command = "echo ran > '{}'"
                 over_ceiling: false,
                 cache_hit: false,
                 narrowed: true,
+                blocked_by: None,
                 stdout: String::new(),
                 stderr: String::new(),
             }],
@@ -2126,6 +2158,92 @@ command = "echo ran > '{}'"
             contradictions: Vec::new(),
         };
         assert!(narrowed_rep.format_text().contains("[narrowed]"));
+
+        let blocked_rep = super::DaemonCheckReport {
+            passed: false,
+            total_ms: 5,
+            cache_hits: 0,
+            cache_misses: 1,
+            results: vec![
+                super::DaemonGateResult {
+                    name: String::from("clippy"),
+                    tier: String::from("0"),
+                    command: String::from("cargo clippy"),
+                    passed: false,
+                    exit_code: 1,
+                    duration_ms: 5,
+                    over_ceiling: false,
+                    cache_hit: false,
+                    narrowed: false,
+                    blocked_by: None,
+                    stdout: String::new(),
+                    stderr: String::from("error[E0308]: bad\n  --> src/lib.rs:9:1\n"),
+                },
+                super::DaemonGateResult {
+                    name: String::from("lint"),
+                    tier: String::from("0"),
+                    command: String::from("cat .ratchet/tier0-rust.ok"),
+                    passed: false,
+                    exit_code: 0,
+                    duration_ms: 0,
+                    over_ceiling: false,
+                    cache_hit: false,
+                    narrowed: false,
+                    blocked_by: Some(String::from("clippy")),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            ],
+            ceiling_warnings: Vec::new(),
+            contradictions: Vec::new(),
+        };
+        let rt = super::DaemonCheckReport::from_json_value(&blocked_rep.to_json_value());
+        assert_eq!(
+            rt.as_ref()
+                .and_then(|r| r.results.get(1))
+                .and_then(|g| g.blocked_by.as_deref()),
+            Some("clippy")
+        );
+        let dtxt = blocked_rep.format_text();
+        assert!(dtxt.contains("  gate: clippy"));
+        assert!(dtxt.contains("[BLOCKED] tier 0 lint (blocked_by: clippy)"));
+        assert!(!dtxt.contains("  stderr:"));
+        assert!(
+            blocked_rep
+                .format_text_with_verbose(true)
+                .contains("  stderr:")
+        );
+
+        let dep_dir = temp_repo("daemon-blocked-by");
+        let dep_sock = dep_dir.join(".ratchet/ratchetd.sock");
+        let _ = fs::write(
+            dep_dir.join("ratchet.toml"),
+            "[project]\nname = \"dep\"\nschema_version = 1\n[[gate]]\nname = \"clippy\"\ntier = \"0\"\ncommand = \"false\"\n[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"echo ok\"\ndepends_on = [\"clippy\"]\n",
+        );
+        let dep_handle = start_daemon_background(DaemonConfig {
+            repo_root: dep_dir.clone(),
+            socket_path: dep_sock.clone(),
+            poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
+            watch: false,
+        })?;
+        let dep_rep = check_via_daemon(
+            &dep_sock,
+            &DaemonCheckRequest {
+                tiers: vec![String::from("0")],
+                stream: false,
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(dep_rep.as_ref().is_ok_and(|r| {
+            !r.passed
+                && r.results
+                    .iter()
+                    .any(|g| g.name == "lint" && g.blocked_by.as_deref() == Some("clippy"))
+        }));
+        dep_handle.stop();
+        let _ = fs::remove_dir_all(&dep_dir);
 
         let recheck = check_via_daemon(
             &sock,

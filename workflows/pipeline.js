@@ -34,7 +34,54 @@ const ROOT = typeof ARGS.root === 'string' && ARGS.root ? ARGS.root : ''
 const RATCHET_BIN_ARG = typeof ARGS.ratchetBin === 'string' && ARGS.ratchetBin ? ARGS.ratchetBin : ''
 const MAX_FIX_ITERATIONS = 2
 const MAX_CI_FIX_ATTEMPTS = 2
-const YOUNG_FIX_ROUNDS = 1
+const MAX_REVIEW_ROUNDS = 3
+const FAST_LANE_MAX_LOC = 200
+const HIGH_RISK_PATH_PATTERNS = [
+  /^hooks\//,
+  /^ratchet\.toml$/,
+  /^\.ratchet\//,
+  /^quality\//,
+  /^workflows\//,
+  /^adapters\//,
+  /^formal\//,
+  /^migrations?\//,
+  /^schemas?\//,
+  /^domain\//,
+  /(?:^|\/)(?:auth|security|crypto|rbac|policy|permissions?)(?:\/|\.|$)/i,
+  /\.(?:tla|lean|sql|proto|avsc)$/i,
+]
+function isHighRiskPath(filePath) {
+  const norm = String(filePath || '').trim().replace(/^\.\//, '')
+  if (!norm) return false
+  return HIGH_RISK_PATH_PATTERNS.some(re => re.test(norm))
+}
+function selectPipelineLane(input) {
+  const ctx = input && typeof input === 'object' ? input : {}
+  const reasons = []
+  const files = Array.isArray(ctx.files) ? ctx.files.filter(Boolean).map(String) : []
+  const guardEdits = Array.isArray(ctx.guardEdits) ? ctx.guardEdits.filter(Boolean) : []
+  const parts = Array.isArray(ctx.partsTouched) ? ctx.partsTouched.filter(Boolean) : []
+  const locDelta = Number.isFinite(ctx.locDelta) ? Number(ctx.locDelta) : 0
+  if (ctx.forceLane === 'full') reasons.push('explicit full lane requested')
+  if (ctx.critic === true) reasons.push('preflight requires critic')
+  if (ctx.touchesUI === true) reasons.push('touches UI')
+  if (ctx.hasFormal === true) reasons.push('touches formal artifacts')
+  if (ctx.hasSchema === true) reasons.push('touches schema or migrations')
+  if (ctx.hasDomain === true) reasons.push('touches domain model')
+  if (ctx.hasGuardEdits === true || guardEdits.length > 0) reasons.push('declares guard edits')
+  if (parts.length > 1) reasons.push(`touches ${parts.length} parts`)
+  if (locDelta > FAST_LANE_MAX_LOC) reasons.push(`locDelta ${locDelta} exceeds ${FAST_LANE_MAX_LOC}`)
+  const risky = files.filter(isHighRiskPath)
+  if (risky.length > 0) reasons.push(`high-risk path(s): ${risky.join(', ')}`)
+  return {
+    lane: reasons.length > 0 ? 'full' : 'fast',
+    reasons,
+    maxReviewRounds: MAX_REVIEW_ROUNDS,
+  }
+}
+function shouldContinueReviewLoop(reviewRoundsRun, review) {
+  return reviewRoundsRun < MAX_REVIEW_ROUNDS && fixableByReview(review)
+}
 const REJUDGE = ARGS.rejudge && typeof ARGS.rejudge === 'object' ? ARGS.rejudge : null
 const CI_FIX = ARGS.ciFix && typeof ARGS.ciFix === 'object' ? ARGS.ciFix : null
 const SETTLED = REJUDGE && REJUDGE.settled && typeof REJUDGE.settled === 'object' ? REJUDGE.settled : null
@@ -3029,57 +3076,90 @@ if (!SLUG || !BRANCH) throw new Error(`preflight returned ok without a slug and 
 log(`Preflight green: ticket ${preflight.number || REF} "${preflight.title}" on branch ${BRANCH}`)
 STAGES.preflight = preflight
 saveCheckpoint('preflight', STAGES, checkpointState())
+const PIPELINE_LANE = selectPipelineLane({
+  critic: CRITIC,
+  files: Array.isArray(ARGS.files) ? ARGS.files : (Array.isArray(preflight.files) ? preflight.files : []),
+  guardEdits: Array.isArray(ARGS.guardEdits) ? ARGS.guardEdits : [],
+  partsTouched: Array.isArray(ARGS.partsTouched) ? ARGS.partsTouched : (Array.isArray(preflight.partsTouched) ? preflight.partsTouched : []),
+  locDelta: typeof ARGS.locDelta === 'number' ? ARGS.locDelta : Number(preflight.locDelta || 0),
+  touchesUI: ARGS.touchesUI === true || preflight.touchesUI === true,
+  hasFormal: ARGS.hasFormal === true || preflight.hasFormal === true,
+  hasSchema: ARGS.hasSchema === true || preflight.hasSchema === true,
+  hasDomain: ARGS.hasDomain === true || preflight.hasDomain === true,
+  hasGuardEdits: ARGS.hasGuardEdits === true || preflight.hasGuardEdits === true,
+  forceLane: typeof ARGS.lane === 'string' ? ARGS.lane : '',
+})
+log(`Pipeline lane: ${PIPELINE_LANE.lane}` + (PIPELINE_LANE.reasons.length ? ` (${PIPELINE_LANE.reasons.join('; ')})` : ' (bounded low-risk diff)'))
 
-phase('Spec')
 let written = STAGES.spec && typeof STAGES.spec === 'object' ? STAGES.spec : null
-if (written) {
-  log(`Resuming from checkpoint: skipping Spec (${written.slug})`)
-} else {
-  log(`Spec: ${REF} on branch ${BRANCH}`)
-  written = must(await callAgent(specPrompt(), { label: 'spec', phase: 'Spec', schema: SPEC_SCHEMA }), 'spec')
-  log(`Spec ${written.slug}: ${written.testFiles.length} test file(s), layers ${written.layersTouched.join(', ')}` +
-    (written.failingForRightReason ? '' : ' -- WARNING: tests not failing for the right reason') +
-    (written.openQuestions.length ? `, ${written.openQuestions.length} open question(s)` : ''))
-}
-const writtenStop = specStop(written)
-if (writtenStop) {
-  saveCheckpoint('blocked-spec', STAGES, checkpointState())
-  return writtenStop
-}
-STAGES.spec = written
-saveCheckpoint('spec', STAGES, checkpointState())
-
-phase('Ticket check')
 let spec = STAGES.settledSpec && typeof STAGES.settledSpec === 'object' ? STAGES.settledSpec : null
 let check = STAGES.ticketCheck && typeof STAGES.ticketCheck === 'object' ? STAGES.ticketCheck : null
-if (spec && check) {
-  log('Resuming from checkpoint: skipping Ticket check')
-  NAMED_GATES = namedGatesOf([...NAMED_GATES, ...(Array.isArray(spec.namedGates) ? spec.namedGates : [])])
-} else {
-  const firstCheck = must(
-    await callAgent(ticketCheckPrompt(written), { label: 'ticket-check', phase: 'Ticket check', schema: TICKET_CHECK_SCHEMA }),
-    'ticket check',
-  )
-  const found = gaps(firstCheck)
-  if (found.length) log(`Ticket check: ${found.length} gap(s); the spec role amends spec.md once`)
-  spec = found.length
-    ? must(await callAgent(specPrompt(found), { label: 'spec-amend', phase: 'Ticket check', schema: SPEC_SCHEMA }), 'spec amend')
-    : written
-  const amendStop = found.length ? specStop(spec) : null
-  if (amendStop) {
-    saveCheckpoint('blocked-amend', STAGES, checkpointState())
-    return amendStop
+if (PIPELINE_LANE.lane === 'fast') {
+  spec = spec || {
+    slug: SLUG,
+    specPath: '',
+    testFiles: [],
+    layersTouched: [],
+    openQuestions: [],
+    assumptions: [],
+    guardEdits: [],
+    dependencies: [],
+    failingForRightReason: true,
+    failures: [],
+    touchesUI: false,
+    programDesign: null,
   }
-  NAMED_GATES = namedGatesOf([...NAMED_GATES, ...(Array.isArray(spec.namedGates) ? spec.namedGates : [])])
-  check = found.length
-    ? must(
-      await callAgent(ticketCheckPrompt(spec), { label: 'ticket-recheck', phase: 'Ticket check', schema: TICKET_CHECK_SCHEMA }),
-      'ticket recheck',
+  check = check || { promises: [], inputCases: [] }
+  log('Fast lane: skipping Spec and Ticket check; running Implement, deterministic gates + hunk mutation, and bounded Review')
+} else {
+  phase('Spec')
+  if (written) {
+    log(`Resuming from checkpoint: skipping Spec (${written.slug})`)
+  } else {
+    log(`Spec: ${REF} on branch ${BRANCH}`)
+    written = must(await callAgent(specPrompt(), { label: 'spec', phase: 'Spec', schema: SPEC_SCHEMA }), 'spec')
+    log(`Spec ${written.slug}: ${written.testFiles.length} test file(s), layers ${written.layersTouched.join(', ')}` +
+      (written.failingForRightReason ? '' : ' -- WARNING: tests not failing for the right reason') +
+      (written.openQuestions.length ? `, ${written.openQuestions.length} open question(s)` : ''))
+  }
+  const writtenStop = specStop(written)
+  if (writtenStop) {
+    saveCheckpoint('blocked-spec', STAGES, checkpointState())
+    return writtenStop
+  }
+  STAGES.spec = written
+  saveCheckpoint('spec', STAGES, checkpointState())
+
+  phase('Ticket check')
+  if (spec && check) {
+    log('Resuming from checkpoint: skipping Ticket check')
+    NAMED_GATES = namedGatesOf([...NAMED_GATES, ...(Array.isArray(spec.namedGates) ? spec.namedGates : [])])
+  } else {
+    const firstCheck = must(
+      await callAgent(ticketCheckPrompt(written), { label: 'ticket-check', phase: 'Ticket check', schema: TICKET_CHECK_SCHEMA }),
+      'ticket check',
     )
-    : firstCheck
-  STAGES.settledSpec = spec
-  STAGES.ticketCheck = check
-  saveCheckpoint('ticket-check', STAGES, checkpointState())
+    const found = gaps(firstCheck)
+    if (found.length) log(`Ticket check: ${found.length} gap(s); the spec role amends spec.md once`)
+    spec = found.length
+      ? must(await callAgent(specPrompt(found), { label: 'spec-amend', phase: 'Ticket check', schema: SPEC_SCHEMA }), 'spec amend')
+      : written
+    const amendStop = found.length ? specStop(spec) : null
+    if (amendStop) {
+      saveCheckpoint('blocked-amend', STAGES, checkpointState())
+      return amendStop
+    }
+    NAMED_GATES = namedGatesOf([...NAMED_GATES, ...(Array.isArray(spec.namedGates) ? spec.namedGates : [])])
+    check = found.length
+      ? must(
+        await callAgent(ticketCheckPrompt(spec), { label: 'ticket-recheck', phase: 'Ticket check', schema: TICKET_CHECK_SCHEMA }),
+        'ticket recheck',
+      )
+      : firstCheck
+    STAGES.settledSpec = spec
+    STAGES.ticketCheck = check
+    saveCheckpoint('ticket-check', STAGES, checkpointState())
+  }
 }
 const plannedGuardEdits = (spec.guardEdits || []).filter(e => e && e.path)
 if (plannedGuardEdits.length) log(`Spec declared ${plannedGuardEdits.length} guard edit(s); PR will route to merge: owner`)
@@ -3218,8 +3298,11 @@ let impl = STAGES.implement && typeof STAGES.implement === 'object' ? STAGES.imp
 if (impl) {
   log('Resuming from checkpoint: skipping Implement')
 } else {
+  const fastLaneNote = PIPELINE_LANE.lane === 'fast'
+    ? '\n\nFast lane: run deterministic gates plus hunk-level mutation testing on the changed lines only.'
+    : ''
   impl = must(
-    await callAgent(implementPrompt(spec, kept.map(k => k.question), assumedByRun) + holdoutImplementNote(holdout), { label: 'implement', phase: 'Implement', schema: BUILD_SCHEMA }),
+    await callAgent(implementPrompt(spec, kept.map(k => k.question), assumedByRun) + holdoutImplementNote(holdout) + fastLaneNote, { label: 'implement', phase: 'Implement', schema: BUILD_SCHEMA }),
     'implement',
   )
 }
@@ -3394,16 +3477,18 @@ function reviewStop(after, result) {
   return halted && { ...halted, reviewIssues: reviewIssues(result), checkOutput: result.checkOutput }
 }
 
-if (!CRITIC && fixableByReview(review)) {
+let reviewRoundsRun = 1
+while (!CRITIC && shouldContinueReviewLoop(reviewRoundsRun, review)) {
   iterations += 1
   REVIEW_ROUNDS.push({ round: iterations - 1, findings: blocking(review.issues) })
-  const stop = await fixRound(review.issues, [], iterations, YOUNG_FIX_ROUNDS)
+  const stop = await fixRound(review.issues, [], iterations, MAX_REVIEW_ROUNDS)
   if (stop) return stop
   phase('Review')
   review = readReview(must(await callAgent(reviewPrompt(spec, false, settled, recordedOutputs, lastVisualVerification), { label: `review-${iterations}`, phase: 'Review', schema: REVIEW_SCHEMA }), `review-${iterations}`))
   const reReviewHalt = reviewStop(`review-${iterations}`, review)
   if (reReviewHalt) return reReviewHalt
-  log(`Re-review after the one fix pass: ${review.verdict}`)
+  reviewRoundsRun += 1
+  log(`Re-review round ${reviewRoundsRun}: ${review.verdict}`)
 }
 const builderOutput = lastCheckOutput
 lastCheckOutput = review.checkOutput
@@ -3437,6 +3522,8 @@ const visualGap = missingVisualVerification(spec.touchesUI, lastVisualVerificati
 if (visualGap) forcedReasons.push(visualGap)
 const holdoutGap = holdoutFailureReason(holdoutVerify)
 if (holdoutGap) forcedReasons.push(holdoutGap)
+const fastLaneRisky = PIPELINE_LANE.lane === 'fast' ? filesChanged.filter(isHighRiskPath) : []
+if (fastLaneRisky.length) forcedReasons.push(`fast lane touched high-risk path(s) requiring full lane: ${fastLaneRisky.join(', ')}`)
 const verdict = forcedReasons.length ? 'request_changes' : review.verdict
 if (verdict !== review.verdict) log(`Verdict forced to request_changes: ${forcedReasons.join('; ')}`)
 else if (forcedReasons.length) log(`Reviewer and script agree on request_changes: ${forcedReasons.join('; ')}`)
@@ -3445,6 +3532,9 @@ saveCheckpoint('done', { ...STAGES, review }, checkpointState({ verdict, filesCh
 return {
   slug: SLUG,
   ref: REF,
+  lane: PIPELINE_LANE.lane,
+  laneReasons: PIPELINE_LANE.reasons,
+  maxReviewRounds: MAX_REVIEW_ROUNDS,
   verdict,
   verdictForcedBy: forcedReasons,
   iterations,
