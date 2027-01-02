@@ -31,13 +31,15 @@ fn collect_tree_digests(base: &Path, dir: &Path, prefix: &str, out: &mut Vec<(St
         }
         if path.is_dir() {
             collect_tree_digests(base, &path, prefix, out);
-        } else if let Ok(bytes) = fs::read(&path) {
-            let rel = path
-                .strip_prefix(base)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((format!("{prefix}:{rel}"), sha256_hex(&bytes)));
+        } else {
+            out.extend(fs::read(&path).ok().map(|bytes| {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (format!("{prefix}:{rel}"), sha256_hex(&bytes))
+            }));
         }
     }
 }
