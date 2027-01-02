@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use ratchet_core::git::{
     MAIN_BRANCHES, default_branch_and_oid, default_branch_names, find_repo_root, git_dirs,
@@ -915,23 +915,18 @@ fn check_git_apply<F>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn check_git_command<F>(
-    words: &[String],
-    io: GitIoContext<'_>,
-    cwd: &Path,
-    ctx: &RepoGuardContext,
-    active_branch: Option<&str>,
-    home_set: bool,
-    verdicts: &mut Vec<Verdict>,
-    check_targets_fn: F,
-) where
-    F: Fn(&[String], &Path, bool, bool, &str, &mut Vec<Verdict>),
-{
+struct ParsedGitCommand {
+    eff_cwd: PathBuf,
+    configs: Vec<String>,
+    subcommand: String,
+    sub_args: Vec<String>,
+}
+
+fn parse_git_command(words: &[String], cwd: &Path) -> ParsedGitCommand {
     let mut eff_cwd = cwd.to_path_buf();
-    let mut configs: Vec<String> = Vec::new();
+    let mut configs = Vec::new();
     let mut subcommand = String::new();
-    let mut sub_args: Vec<String> = Vec::new();
+    let mut sub_args = Vec::new();
     let mut i = 1;
     while i < words.len() {
         let w = words[i].as_str();
@@ -968,11 +963,19 @@ pub fn check_git_command<F>(
             i += 1;
         }
     }
+    ParsedGitCommand {
+        eff_cwd,
+        configs,
+        subcommand,
+        sub_args,
+    }
+}
 
+fn check_git_configs(configs: &[String], home_set: bool, verdicts: &mut Vec<Verdict>) {
     if home_set {
         verdicts.push(make_verdict("hooks-path", "git with HOME set", ""));
     }
-    for cfg in &configs {
+    for cfg in configs {
         let key = cfg.split('=').next().unwrap_or("");
         if key.eq_ignore_ascii_case("core.hookspath") {
             verdicts.push(make_verdict("hooks-path", "git -c core.hooksPath", ""));
@@ -980,18 +983,372 @@ pub fn check_git_command<F>(
             verdicts.push(make_verdict("default-ref", &format!("git -c {key}"), ""));
         }
     }
+}
 
-    if subcommand.is_empty() {
+fn check_git_commit_like(
+    subcommand: &str,
+    sub_args: &[String],
+    eff_cwd: &Path,
+    ctx: &RepoGuardContext,
+    on_default: bool,
+    verdicts: &mut Vec<Verdict>,
+) {
+    if matches!(subcommand, "commit" | "am") && sub_args.iter().any(|a| a == "-n") {
+        verdicts.push(make_verdict(
+            "no-verify",
+            &format!("git {subcommand} -n"),
+            "",
+        ));
+    }
+    if subcommand == "commit" && sub_args.iter().any(|a| a == "--amend") && head_is_pushed(eff_cwd)
+    {
+        verdicts.push(make_verdict(
+            "amend-pushed",
+            "git commit --amend on a pushed HEAD",
+            "",
+        ));
+    }
+    if let Some(branch) = awaiting_final(eff_cwd) {
+        verdicts.push(make_verdict(
+            "queue-final-check",
+            &format!("git {subcommand} on `{branch}`"),
+            "",
+        ));
+    }
+    if matches!(subcommand, "am" | "cherry-pick") {
+        let resumes = sub_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--abort" | "--continue" | "--quit" | "--skip"));
+        if !resumes && on_default {
+            let rule = ctx.merging_rule("merge-default", eff_cwd);
+            verdicts.push(make_verdict(
+                rule,
+                &format!("git {subcommand} {}", sub_args.join(" ")),
+                "",
+            ));
+        }
+    }
+}
+
+fn check_git_merge(
+    sub_args: &[String],
+    eff_cwd: &Path,
+    ctx: &RepoGuardContext,
+    default_names: &[String],
+    on_default: bool,
+    verdicts: &mut Vec<Verdict>,
+) {
+    let (resumes, operands) = git_merge_operands(sub_args);
+    if !resumes && on_default {
+        let is_tracking_sync = !operands.is_empty()
+            && operands.iter().all(|op| {
+                let stripped = op.strip_prefix("refs/remotes/").unwrap_or(op.as_str());
+                default_names
+                    .iter()
+                    .any(|d| stripped == format!("origin/{d}"))
+            });
+        if !is_tracking_sync {
+            let rule = ctx.merging_rule("merge-default", eff_cwd);
+            verdicts.push(make_verdict(
+                rule,
+                &format!("git merge {}", sub_args.join(" ")),
+                "",
+            ));
+        }
+    }
+}
+
+fn check_git_push(
+    sub_args: &[String],
+    eff_cwd: &Path,
+    ctx: &RepoGuardContext,
+    active_branch: Option<&str>,
+    default_names: &[String],
+    on_default: bool,
+    verdicts: &mut Vec<Verdict>,
+) {
+    let hard_force = sub_args.iter().any(|a| {
+        matches!(a.as_str(), "-f" | "--force" | "--mirror") || (a.starts_with('+') && a.len() > 1)
+    });
+    let lease_force = sub_args.iter().any(|a| {
+        a == "--force-with-lease"
+            || a.starts_with("--force-with-lease=")
+            || a == "--force-if-includes"
+    });
+    let operands: Vec<&str> = sub_args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let refspecs = if operands.len() > 1 {
+        &operands[1..]
+    } else {
+        &[]
+    };
+    let pushes_default = sub_args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--all" | "--branches"))
+        || refspecs.iter().any(|spec| {
+            let dst = spec
+                .trim_start_matches('+')
+                .rsplit(':')
+                .next()
+                .unwrap_or("");
+            let clean = dst.strip_prefix("refs/heads/").unwrap_or(dst);
+            default_names.iter().any(|d| d == clean)
+        })
+        || (refspecs.is_empty() && on_default);
+    if hard_force
+        || (lease_force && !lease_push_allowed(eff_cwd, ctx, active_branch, pushes_default))
+    {
+        verdicts.push(make_verdict(
+            "force-push",
+            &format!("git push {}", sub_args.join(" ")),
+            "",
+        ));
+    }
+    if pushes_default {
+        verdicts.push(make_verdict(
+            "push-main",
+            &format!("git push {}", sub_args.join(" ")),
+            "",
+        ));
+    }
+}
+
+fn check_git_branch_and_refs(
+    subcommand: &str,
+    sub_args: &[String],
+    default_names: &[String],
+    on_default: bool,
+    verdicts: &mut Vec<Verdict>,
+) {
+    let hit = if subcommand == "branch" {
+        let destructive_flag = sub_args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-D" | "-d" | "--delete" | "-f" | "--force" | "-m" | "-M"
+            )
+        });
+        let names_default = sub_args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .any(|name| default_names.iter().any(|d| d == name));
+        destructive_flag && names_default
+    } else if subcommand == "update-ref" {
+        let stdin_flag = sub_args.iter().any(|a| a == "--stdin");
+        let no_deref = sub_args.iter().any(|a| a == "--no-deref");
+        let first_op = sub_args
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .map_or("", String::as_str);
+        stdin_flag
+            || (first_op == "HEAD" && !no_deref && on_default)
+            || (!first_op.is_empty() && protects_ref(first_op, default_names))
+    } else if subcommand == "symbolic-ref" {
+        let delete_flag = sub_args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-d" | "--delete"));
+        let ops: Vec<&str> = sub_args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        (delete_flag || ops.len() > 1)
+            && ops
+                .first()
+                .is_some_and(|&target_ref| protects_ref(target_ref, default_names))
+    } else {
+        let ops: Vec<&str> = sub_args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        let refspecs = if ops.len() > 1 { &ops[1..] } else { &[] };
+        refspecs.iter().any(|spec| {
+            spec.trim_start_matches('+')
+                .split_once(':')
+                .is_some_and(|(_, dst)| !dst.is_empty() && protects_ref(dst, default_names))
+        })
+    };
+    if hit {
+        verdicts.push(make_verdict(
+            "default-ref",
+            &format!("git {subcommand} {}", sub_args.join(" ")),
+            "",
+        ));
+    }
+}
+
+fn check_git_rebase_and_remote(
+    subcommand: &str,
+    sub_args: &[String],
+    default_names: &[String],
+    on_default: bool,
+    verdicts: &mut Vec<Verdict>,
+) {
+    let hit = if subcommand == "rebase" {
+        let target = git_rebase_target(sub_args);
+        let moves_head = target.as_deref().is_none_or(|t| matches!(t, "HEAD" | "@"));
+        let hits_protected = target
+            .as_deref()
+            .is_some_and(|t| protects_ref(t, default_names));
+        hits_protected || (moves_head && on_default)
+    } else if subcommand == "remote" {
+        let ops: Vec<&str> = sub_args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        let verb = ops.first().copied().unwrap_or("");
+        let rewrites = matches!(
+            verb,
+            "rename" | "remove" | "rm" | "set-url" | "set-head" | "set-branches"
+        );
+        let adds_origin = verb == "add" && ops.get(1).copied() == Some("origin");
+        let redirects = verb == "add"
+            && sub_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-m" | "--master" | "--mirror"));
+        rewrites || adds_origin || redirects
+    } else {
+        matches!(
+            sub_args.first().map(String::as_str),
+            Some("expire" | "delete")
+        )
+    };
+    if hit {
+        verdicts.push(make_verdict(
+            "default-ref",
+            &format!("git {subcommand} {}", sub_args.join(" ")),
+            "",
+        ));
+    }
+}
+
+fn check_git_discard<F>(
+    subcommand: &str,
+    sub_args: &[String],
+    eff_cwd: &Path,
+    verdicts: &mut Vec<Verdict>,
+    check_targets_fn: &F,
+) where
+    F: Fn(&[String], &Path, bool, bool, &str, &mut Vec<Verdict>),
+{
+    if subcommand == "checkout" {
+        let (has_pathspec_file, empty_after_dd, source_rev, targets) =
+            extract_checkout_args(sub_args, eff_cwd);
+        if has_pathspec_file {
+            check_targets_fn(
+                &[String::from(".")],
+                eff_cwd,
+                true,
+                true,
+                "git checkout",
+                verdicts,
+            );
+        } else if empty_after_dd {
+            verdicts.push(make_verdict("guard-path-write", "git checkout --", ""));
+        } else if !targets.is_empty() {
+            check_git_discard_targets(
+                "checkout",
+                source_rev.as_deref(),
+                &targets,
+                eff_cwd,
+                verdicts,
+                check_targets_fn,
+            );
+        }
         return;
     }
+    let (has_pathspec_file, source_rev, targets) = extract_restore_targets(sub_args);
+    if has_pathspec_file {
+        check_targets_fn(
+            &[String::from(".")],
+            eff_cwd,
+            true,
+            true,
+            "git restore",
+            verdicts,
+        );
+    } else {
+        check_git_discard_targets(
+            "restore",
+            source_rev.as_deref(),
+            &targets,
+            eff_cwd,
+            verdicts,
+            check_targets_fn,
+        );
+    }
+}
 
-    let default_names = find_repo_root(&eff_cwd).map_or_else(
+fn check_git_config(sub_args: &[String], verdicts: &mut Vec<Verdict>) {
+    let edits = sub_args
+        .iter()
+        .any(|a| a == "-e" || (a.starts_with("--ed") && "--edit".starts_with(a)));
+    let reads = !edits
+        && (sub_args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "-l" | "--list"
+            )
+        }) || sub_args.iter().filter(|a| !a.starts_with('-')).count() == 1);
+    if reads {
+        return;
+    }
+    let mut had_hooks = false;
+    if sub_args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("core.hookspath"))
+    {
+        verdicts.push(make_verdict("hooks-path", "git config core.hooksPath", ""));
+        had_hooks = true;
+    }
+    if edits && !had_hooks {
+        verdicts.push(make_verdict("default-ref", "git config --edit", ""));
+    } else if let Some(key) = sub_args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .find(|k| is_trusted_git_key(k))
+    {
+        verdicts.push(make_verdict(
+            "default-ref",
+            &format!("git config {key}"),
+            "",
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_git_command<F>(
+    words: &[String],
+    io: GitIoContext<'_>,
+    cwd: &Path,
+    ctx: &RepoGuardContext,
+    active_branch: Option<&str>,
+    home_set: bool,
+    verdicts: &mut Vec<Verdict>,
+    check_targets_fn: F,
+) where
+    F: Fn(&[String], &Path, bool, bool, &str, &mut Vec<Verdict>),
+{
+    let parsed = parse_git_command(words, cwd);
+    check_git_configs(&parsed.configs, home_set, verdicts);
+    if parsed.subcommand.is_empty() {
+        return;
+    }
+    let eff_cwd = &parsed.eff_cwd;
+    let subcommand = parsed.subcommand.as_str();
+    let sub_args = &parsed.sub_args;
+
+    let default_names = find_repo_root(eff_cwd).map_or_else(
         || MAIN_BRANCHES.iter().map(|s| String::from(*s)).collect(),
         |root| default_branch_names(&root),
     );
-    let on_default = ctx.on_default_branch_with_branch(&eff_cwd, active_branch);
+    let on_default = ctx.on_default_branch_with_branch(eff_cwd, active_branch);
 
-    for arg in &sub_args {
+    for arg in sub_args {
         if arg == "--no-verify" || (arg.starts_with("--no-veri") && "--no-verify".starts_with(arg))
         {
             verdicts.push(make_verdict(
@@ -1002,11 +1359,11 @@ pub fn check_git_command<F>(
         }
     }
 
-    let outputs = extract_git_outputs(&subcommand, &sub_args);
+    let outputs = extract_git_outputs(subcommand, sub_args);
     if !outputs.is_empty() {
         check_targets_fn(
             &outputs,
-            &eff_cwd,
+            eff_cwd,
             false,
             false,
             &format!("git {subcommand}"),
@@ -1014,293 +1371,38 @@ pub fn check_git_command<F>(
         );
     }
 
-    match subcommand.as_str() {
-        "commit" => {
-            if sub_args.iter().any(|a| a == "-n") {
-                verdicts.push(make_verdict("no-verify", "git commit -n", ""));
-            }
-            if sub_args.iter().any(|a| a == "--amend") && head_is_pushed(&eff_cwd) {
-                verdicts.push(make_verdict(
-                    "amend-pushed",
-                    "git commit --amend on a pushed HEAD",
-                    "",
-                ));
-            }
-            if let Some(branch) = awaiting_final(&eff_cwd) {
-                verdicts.push(make_verdict(
-                    "queue-final-check",
-                    &format!("git commit on `{branch}`"),
-                    "",
-                ));
-            }
+    match subcommand {
+        "commit" | "am" | "cherry-pick" | "revert" => {
+            check_git_commit_like(subcommand, sub_args, eff_cwd, ctx, on_default, verdicts);
         }
-        "am" => {
-            if sub_args.iter().any(|a| a == "-n") {
-                verdicts.push(make_verdict("no-verify", "git am -n", ""));
-            }
-            if let Some(branch) = awaiting_final(&eff_cwd) {
-                verdicts.push(make_verdict(
-                    "queue-final-check",
-                    &format!("git am on `{branch}`"),
-                    "",
-                ));
-            }
-            let resumes = sub_args
-                .iter()
-                .any(|a| matches!(a.as_str(), "--abort" | "--continue" | "--quit" | "--skip"));
-            if !resumes && on_default {
-                let rule = ctx.merging_rule("merge-default", &eff_cwd);
-                verdicts.push(make_verdict(
-                    rule,
-                    &format!("git am {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "cherry-pick" => {
-            if let Some(branch) = awaiting_final(&eff_cwd) {
-                verdicts.push(make_verdict(
-                    "queue-final-check",
-                    &format!("git cherry-pick on `{branch}`"),
-                    "",
-                ));
-            }
-            let resumes = sub_args
-                .iter()
-                .any(|a| matches!(a.as_str(), "--abort" | "--continue" | "--quit" | "--skip"));
-            if !resumes && on_default {
-                let rule = ctx.merging_rule("merge-default", &eff_cwd);
-                verdicts.push(make_verdict(
-                    rule,
-                    &format!("git cherry-pick {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "revert" => {
-            if let Some(branch) = awaiting_final(&eff_cwd) {
-                verdicts.push(make_verdict(
-                    "queue-final-check",
-                    &format!("git revert on `{branch}`"),
-                    "",
-                ));
-            }
-        }
-        "merge" => {
-            let (resumes, operands) = git_merge_operands(&sub_args);
-            if !resumes && on_default {
-                let is_tracking_sync = !operands.is_empty()
-                    && operands.iter().all(|op| {
-                        let stripped = op.strip_prefix("refs/remotes/").unwrap_or(op.as_str());
-                        default_names
-                            .iter()
-                            .any(|d| stripped == format!("origin/{d}"))
-                    });
-                if !is_tracking_sync {
-                    let rule = ctx.merging_rule("merge-default", &eff_cwd);
-                    verdicts.push(make_verdict(
-                        rule,
-                        &format!("git merge {}", sub_args.join(" ")),
-                        "",
-                    ));
-                }
-            }
-        }
-        "read-tree" => {
-            if on_default {
-                let rule = ctx.merging_rule("merge-default", &eff_cwd);
-                verdicts.push(make_verdict(
-                    rule,
-                    &format!("git read-tree {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "commit-tree" => {
+        "merge" => check_git_merge(sub_args, eff_cwd, ctx, &default_names, on_default, verdicts),
+        "read-tree" if on_default => {
+            let rule = ctx.merging_rule("merge-default", eff_cwd);
             verdicts.push(make_verdict(
-                "no-verify",
-                "git commit-tree writes a commit no hook sees",
+                rule,
+                &format!("git read-tree {}", sub_args.join(" ")),
                 "",
             ));
         }
-        "push" => {
-            let hard_force = sub_args.iter().any(|a| {
-                matches!(a.as_str(), "-f" | "--force" | "--mirror")
-                    || (a.starts_with('+') && a.len() > 1)
-            });
-            let lease_force = sub_args.iter().any(|a| {
-                a == "--force-with-lease"
-                    || a.starts_with("--force-with-lease=")
-                    || a == "--force-if-includes"
-            });
-            let operands: Vec<&str> = sub_args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
-            let refspecs = if operands.len() > 1 {
-                &operands[1..]
-            } else {
-                &[]
-            };
-            let pushes_default = sub_args
-                .iter()
-                .any(|a| matches!(a.as_str(), "--all" | "--branches"))
-                || refspecs.iter().any(|spec| {
-                    let dst = spec
-                        .trim_start_matches('+')
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or("");
-                    let clean = dst.strip_prefix("refs/heads/").unwrap_or(dst);
-                    default_names.iter().any(|d| d == clean)
-                })
-                || (refspecs.is_empty() && on_default);
-            if hard_force
-                || (lease_force
-                    && !lease_push_allowed(&eff_cwd, ctx, active_branch, pushes_default))
-            {
-                verdicts.push(make_verdict(
-                    "force-push",
-                    &format!("git push {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-            if pushes_default {
-                verdicts.push(make_verdict(
-                    "push-main",
-                    &format!("git push {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
+        "commit-tree" => verdicts.push(make_verdict(
+            "no-verify",
+            "git commit-tree writes a commit no hook sees",
+            "",
+        )),
+        "push" => check_git_push(
+            sub_args,
+            eff_cwd,
+            ctx,
+            active_branch,
+            &default_names,
+            on_default,
+            verdicts,
+        ),
+        "branch" | "update-ref" | "symbolic-ref" | "fetch" => {
+            check_git_branch_and_refs(subcommand, sub_args, &default_names, on_default, verdicts);
         }
-        "branch" => {
-            let destructive_flag = sub_args.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "-D" | "-d" | "--delete" | "-f" | "--force" | "-m" | "-M"
-                )
-            });
-            let names_default = sub_args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .any(|name| default_names.iter().any(|d| d == name));
-            if destructive_flag && names_default {
-                verdicts.push(make_verdict(
-                    "default-ref",
-                    &format!("git branch {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "update-ref" => {
-            let stdin_flag = sub_args.iter().any(|a| a == "--stdin");
-            let no_deref = sub_args.iter().any(|a| a == "--no-deref");
-            let first_op = sub_args
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .map_or("", String::as_str);
-            if stdin_flag
-                || (first_op == "HEAD" && !no_deref && on_default)
-                || (!first_op.is_empty() && protects_ref(first_op, &default_names))
-            {
-                verdicts.push(make_verdict(
-                    "default-ref",
-                    &format!("git update-ref {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "symbolic-ref" => {
-            let delete_flag = sub_args
-                .iter()
-                .any(|a| matches!(a.as_str(), "-d" | "--delete"));
-            let ops: Vec<&str> = sub_args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
-            let writes = delete_flag || ops.len() > 1;
-            if writes
-                && let Some(&target_ref) = ops.first()
-                && protects_ref(target_ref, &default_names)
-            {
-                verdicts.push(make_verdict(
-                    "default-ref",
-                    &format!("git symbolic-ref {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "fetch" => {
-            let ops: Vec<&str> = sub_args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
-            let refspecs = if ops.len() > 1 { &ops[1..] } else { &[] };
-            let writes_protected = refspecs.iter().any(|spec| {
-                spec.trim_start_matches('+')
-                    .split_once(':')
-                    .is_some_and(|(_, dst)| !dst.is_empty() && protects_ref(dst, &default_names))
-            });
-            if writes_protected {
-                verdicts.push(make_verdict(
-                    "default-ref",
-                    &format!("git fetch {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "rebase" => {
-            let target = git_rebase_target(&sub_args);
-            let moves_head = target.as_deref().is_none_or(|t| matches!(t, "HEAD" | "@"));
-            let hits_protected = target
-                .as_deref()
-                .is_some_and(|t| protects_ref(t, &default_names));
-            if hits_protected || (moves_head && on_default) {
-                verdicts.push(make_verdict(
-                    "default-ref",
-                    &format!("git rebase {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "remote" => {
-            let ops: Vec<&str> = sub_args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
-            let verb = ops.first().copied().unwrap_or("");
-            let rewrites = matches!(
-                verb,
-                "rename" | "remove" | "rm" | "set-url" | "set-head" | "set-branches"
-            );
-            let adds_origin = verb == "add" && ops.get(1).copied() == Some("origin");
-            let redirects = verb == "add"
-                && sub_args
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "-m" | "--master" | "--mirror"));
-            if rewrites || adds_origin || redirects {
-                verdicts.push(make_verdict(
-                    "default-ref",
-                    &format!("git remote {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
-        }
-        "reflog" => {
-            if matches!(
-                sub_args.first().map(String::as_str),
-                Some("expire" | "delete")
-            ) {
-                verdicts.push(make_verdict(
-                    "default-ref",
-                    &format!("git reflog {}", sub_args.join(" ")),
-                    "",
-                ));
-            }
+        "rebase" | "remote" | "reflog" => {
+            check_git_rebase_and_remote(subcommand, sub_args, &default_names, on_default, verdicts);
         }
         "replace" | "fast-import" | "send-pack" | "receive-pack" => {
             verdicts.push(make_verdict(
@@ -1309,61 +1411,15 @@ pub fn check_git_command<F>(
                 "",
             ));
         }
-        "reset" => {
-            if git_reset_moves_head(&sub_args) && on_default {
-                verdicts.push(make_verdict(
-                    "reset-main",
-                    &format!("git reset {} on main", sub_args.join(" ")),
-                    "",
-                ));
-            }
+        "reset" if git_reset_moves_head(sub_args) && on_default => {
+            verdicts.push(make_verdict(
+                "reset-main",
+                &format!("git reset {} on main", sub_args.join(" ")),
+                "",
+            ));
         }
-        "checkout" => {
-            let (has_pathspec_file, empty_after_dd, source_rev, targets) =
-                extract_checkout_args(&sub_args, &eff_cwd);
-            if has_pathspec_file {
-                check_targets_fn(
-                    &[String::from(".")],
-                    &eff_cwd,
-                    true,
-                    true,
-                    "git checkout",
-                    verdicts,
-                );
-            } else if empty_after_dd {
-                verdicts.push(make_verdict("guard-path-write", "git checkout --", ""));
-            } else if !targets.is_empty() {
-                check_git_discard_targets(
-                    "checkout",
-                    source_rev.as_deref(),
-                    &targets,
-                    &eff_cwd,
-                    verdicts,
-                    &check_targets_fn,
-                );
-            }
-        }
-        "restore" => {
-            let (has_pathspec_file, source_rev, targets) = extract_restore_targets(&sub_args);
-            if has_pathspec_file {
-                check_targets_fn(
-                    &[String::from(".")],
-                    &eff_cwd,
-                    true,
-                    true,
-                    "git restore",
-                    verdicts,
-                );
-            } else {
-                check_git_discard_targets(
-                    "restore",
-                    source_rev.as_deref(),
-                    &targets,
-                    &eff_cwd,
-                    verdicts,
-                    &check_targets_fn,
-                );
-            }
+        "checkout" | "restore" => {
+            check_git_discard(subcommand, sub_args, eff_cwd, verdicts, &check_targets_fn);
         }
         "rm" | "mv" => {
             let targets: Vec<String> = sub_args
@@ -1373,7 +1429,7 @@ pub fn check_git_command<F>(
                 .collect();
             check_targets_fn(
                 &targets,
-                &eff_cwd,
+                eff_cwd,
                 true,
                 true,
                 &format!("git {subcommand}"),
@@ -1393,44 +1449,8 @@ pub fn check_git_command<F>(
                 ));
             }
         }
-        "config" => {
-            let edits = sub_args
-                .iter()
-                .any(|a| a == "-e" || (a.starts_with("--ed") && "--edit".starts_with(a)));
-            let reads = !edits
-                && (sub_args.iter().any(|a| {
-                    matches!(
-                        a.as_str(),
-                        "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "-l" | "--list"
-                    )
-                }) || sub_args.iter().filter(|a| !a.starts_with('-')).count() == 1);
-            if !reads {
-                let mut had_hooks = false;
-                if sub_args
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case("core.hookspath"))
-                {
-                    verdicts.push(make_verdict("hooks-path", "git config core.hooksPath", ""));
-                    had_hooks = true;
-                }
-                if edits && !had_hooks {
-                    verdicts.push(make_verdict("default-ref", "git config --edit", ""));
-                } else if let Some(key) = sub_args
-                    .iter()
-                    .filter(|a| !a.starts_with('-'))
-                    .find(|k| is_trusted_git_key(k))
-                {
-                    verdicts.push(make_verdict(
-                        "default-ref",
-                        &format!("git config {key}"),
-                        "",
-                    ));
-                }
-            }
-        }
-        "apply" => {
-            check_git_apply(&sub_args, io, &eff_cwd, verdicts, &check_targets_fn);
-        }
+        "config" => check_git_config(sub_args, verdicts),
+        "apply" => check_git_apply(sub_args, io, eff_cwd, verdicts, &check_targets_fn),
         _ => {}
     }
 }
