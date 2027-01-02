@@ -1082,6 +1082,221 @@ pub fn format_detect_json(matches: &[DetectionMatch]) -> String {
     .to_json()
 }
 
+fn pack_gate(name: &str, question: &str, command: &str, paths: &[&str]) -> PackGate {
+    PackGate {
+        name: String::from(name),
+        question: String::from(question),
+        tier: String::from("off-ci"),
+        command: String::from(command),
+        timeout_seconds: Some(120),
+        shards: None,
+        paths: paths.iter().map(|s| (*s).to_owned()).collect(),
+        tool: String::from("ratchet"),
+    }
+}
+
+#[must_use]
+pub fn verification_class_gates(pack_id: &str) -> Vec<PackGate> {
+    let mut gates = vec![
+        pack_gate(
+            "hazards",
+            "Does every STPA UCA row link to a live symbol, boundary test, and concrete bite?",
+            "ratchet quality hazards",
+            &["docs/safety/stpa.md", "quality/bites*.toml"],
+        ),
+        pack_gate(
+            "eval-falsify",
+            "Do eval suites enforce noop == 0.0, oracle == 1.0, and benchmark liveness?",
+            "ratchet quality eval-falsify",
+            &["evals/**"],
+        ),
+        pack_gate(
+            "clean-room-oracle",
+            "Are stdlib-only reference oracles guard-protected and passing?",
+            "ratchet quality clean-room-oracle",
+            &["quality/oracles.toml", "specs/**"],
+        ),
+        pack_gate(
+            "query-amplification",
+            "Does Q(10N) SQL query count stay within constant bounds of Q(N)?",
+            "ratchet quality query-amplification",
+            &["migrations/**"],
+        ),
+    ];
+    if pack_id == "rust-cargo" {
+        gates.extend([
+            pack_gate(
+                "crate-disjoint",
+                "Do safety-monitor crates share zero dependencies with monitored crates?",
+                "ratchet quality crate-disjoint",
+                &["Cargo.toml", "crates/**/Cargo.toml"],
+            ),
+            pack_gate(
+                "rust-purity",
+                "Do pure domain/kernel crates compile cleanly for wasm32-unknown-unknown?",
+                "ratchet quality rust-purity",
+                &["crates/**/*.rs", "Cargo.toml"],
+            ),
+            pack_gate(
+                "kernel-anchors",
+                "Does every declared kernel anchor exist across Kernel, Reference, and Test?",
+                "ratchet quality kernel-anchors",
+                &["quality/kernel-anchors.toml", "crates/**/*.rs"],
+            ),
+            pack_gate(
+                "reachability",
+                "Does every pub fn in domain crates reach a non-test entrypoint?",
+                "ratchet quality reachability",
+                &["crates/**/*.rs"],
+            ),
+            pack_gate(
+                "rust-encapsulation",
+                "Do validated try_new/parse types forbid pub fields and unchecked Deserialize?",
+                "ratchet quality rust-encapsulation",
+                &["crates/**/*.rs"],
+            ),
+        ]);
+    }
+    gates
+}
+
+#[must_use]
+pub fn verification_class_triggers(pack_id: &str) -> Vec<PackTrigger> {
+    let common = vec![
+        String::from("hazards"),
+        String::from("eval-falsify"),
+        String::from("clean-room-oracle"),
+        String::from("query-amplification"),
+    ];
+    if pack_id == "rust-cargo" {
+        let mut all = vec![
+            String::from("crate-disjoint"),
+            String::from("rust-purity"),
+            String::from("kernel-anchors"),
+            String::from("reachability"),
+            String::from("rust-encapsulation"),
+        ];
+        all.extend(common);
+        vec![PackTrigger {
+            application_type: String::from("high-assurance"),
+            globs: vec![
+                String::from("crates/**/*.rs"),
+                String::from("docs/safety/**"),
+                String::from("evals/**"),
+                String::from("quality/**"),
+            ],
+            gates: all,
+        }]
+    } else {
+        let src_glob = match pack_id {
+            "python-uv" => "src/**/*.py",
+            "ts-pnpm" => "src/**/*.ts",
+            _ => "**/*.go",
+        };
+        vec![PackTrigger {
+            application_type: String::from("high-assurance"),
+            globs: vec![
+                String::from(src_glob),
+                String::from("docs/safety/**"),
+                String::from("evals/**"),
+                String::from("quality/**"),
+            ],
+            gates: common,
+        }]
+    }
+}
+
+pub fn apply_verification_triggers(pack: &mut StackPack) {
+    let existing_gates: BTreeSet<String> = pack.gates.iter().map(|g| g.name.clone()).collect();
+    pack.gates.extend(
+        verification_class_gates(&pack.pack.id)
+            .into_iter()
+            .filter(|g| !existing_gates.contains(&g.name)),
+    );
+    let existing_triggers: BTreeSet<String> = pack
+        .triggers
+        .iter()
+        .map(|t| t.application_type.clone())
+        .collect();
+    pack.triggers.extend(
+        verification_class_triggers(&pack.pack.id)
+            .into_iter()
+            .filter(|t| !existing_triggers.contains(&t.application_type)),
+    );
+}
+
+fn toml_str_list(items: &[String]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|s| JsonValue::Str(s.clone()).to_json())
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+#[must_use]
+pub fn format_pack_toml(pack: &StackPack) -> String {
+    use std::fmt::Write as _;
+    let q = |s: &str| JsonValue::Str(s.to_owned()).to_json();
+    let mut out = String::new();
+    let _ = writeln!(out, "[pack]");
+    let _ = writeln!(out, "id = {}", q(&pack.pack.id));
+    let _ = writeln!(out, "version = {}", q(&pack.pack.version));
+    let _ = writeln!(out, "schema_version = {}", pack.pack.schema_version);
+    let _ = writeln!(out, "description = {}", q(&pack.pack.description));
+    let _ = writeln!(
+        out,
+        "detect_files = {}",
+        toml_str_list(&pack.pack.detect_files)
+    );
+    let _ = writeln!(
+        out,
+        "detect_lockfiles = {}",
+        toml_str_list(&pack.pack.detect_lockfiles)
+    );
+    let _ = writeln!(out, "cache_keys = {}", toml_str_list(&pack.pack.cache_keys));
+    let _ = writeln!(
+        out,
+        "junit_flags = {}",
+        toml_str_list(&pack.pack.junit_flags)
+    );
+    let _ = writeln!(out, "assets = {}", toml_str_list(&pack.pack.assets));
+    for g in &pack.gates {
+        let _ = writeln!(out, "\n[[gate]]");
+        let _ = writeln!(out, "name = {}", q(&g.name));
+        let _ = writeln!(out, "question = {}", q(&g.question));
+        let _ = writeln!(out, "tier = {}", q(&g.tier));
+        let _ = writeln!(out, "command = {}", q(&g.command));
+        let _ = g
+            .timeout_seconds
+            .map(|t| writeln!(out, "timeout_seconds = {t}"));
+        let _ = g.shards.map(|s| writeln!(out, "shards = {s}"));
+        let _ = writeln!(out, "paths = {}", toml_str_list(&g.paths));
+        let _ = writeln!(out, "tool = {}", q(&g.tool));
+    }
+    for t in &pack.triggers {
+        let _ = writeln!(out, "\n[[trigger]]");
+        let _ = writeln!(out, "application_type = {}", q(&t.application_type));
+        let _ = writeln!(out, "globs = {}", toml_str_list(&t.globs));
+        let _ = writeln!(out, "gates = {}", toml_str_list(&t.gates));
+    }
+    for b in &pack.bites {
+        let _ = writeln!(out, "\n[[bite]]");
+        let _ = writeln!(out, "gate = {}", q(&b.gate));
+        let _ = writeln!(out, "name = {}", q(&b.name));
+        let _ = writeln!(out, "proof = {}", q(&b.proof));
+        let _ = writeln!(out, "expect = {}", q(&b.expect));
+        let _ = writeln!(out, "fault_kind = {}", q(&b.fault_kind));
+        let _ = writeln!(out, "target_glob = {}", q(&b.target_glob));
+    }
+    let _ = writeln!(out, "\n[helpers]");
+    let _ = writeln!(out, "formal = {}", q(&pack.helpers.formal));
+    let _ = writeln!(out, "browser = {}", q(&pack.helpers.browser));
+    let _ = writeln!(out, "anti_tautology = {}", q(&pack.helpers.anti_tautology));
+    let _ = writeln!(out, "metrics = {}", q(&pack.helpers.metrics));
+    let _ = writeln!(out, "cargo_profile = {}", q(&pack.helpers.cargo_profile));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1092,9 +1307,10 @@ mod tests {
 
     use super::{
         DEFAULT_KEY_ID, PACK_FILENAME, PackError, REGISTRY_FILENAME, REGISTRY_PUBKEY_FILENAME,
-        SIGNATURE_FILENAME, detect_packs, format_detect_json, format_list_json,
-        load_verified_registry, parse_pack_toml, parse_pubkey_file, parse_registry_json,
-        parse_seed_input, parse_signature_json, sign_pack, update_registry, verify_pack,
+        SIGNATURE_FILENAME, apply_verification_triggers, detect_packs, format_detect_json,
+        format_list_json, format_pack_toml, load_verified_registry, parse_pack_toml,
+        parse_pubkey_file, parse_registry_json, parse_seed_input, parse_signature_json, sign_pack,
+        update_registry, verify_pack,
     };
 
     const TEST_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
@@ -1554,5 +1770,41 @@ tool = "checker"
         let none = detect_packs(&unlisted, &reg, None).unwrap_or_default();
         assert_eq!(none.len(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verification_class_triggers_augment_all_four_packs_and_verify_signed() {
+        let reg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+        let (_, packs) = load_verified_registry(&reg, None).unwrap_or_default();
+        let seed = test_seed();
+        let pubkey = ed25519_public_key(&seed);
+        let tmp = temp_dir("verify-triggers");
+        for vp in packs {
+            let mut augmented = vp.manifest.clone();
+            apply_verification_triggers(&mut augmented);
+            let trig = augmented
+                .triggers
+                .iter()
+                .find(|t| t.application_type == "high-assurance");
+            let expected_len = if augmented.pack.id == "rust-cargo" {
+                9
+            } else {
+                4
+            };
+            assert_eq!(trig.map(|t| t.gates.len()), Some(expected_len));
+            let pack_dir = tmp.join(&augmented.pack.id);
+            write_file(
+                &pack_dir.join(PACK_FILENAME),
+                format_pack_toml(&augmented).as_bytes(),
+            );
+            for asset in &augmented.pack.assets {
+                let bytes = fs::read(vp.pack_dir.join(asset)).unwrap_or_default();
+                write_file(&pack_dir.join(asset), &bytes);
+            }
+            assert!(sign_pack(&pack_dir, &seed, "test-key").is_ok());
+            let verified = verify_pack(&pack_dir, &pubkey);
+            assert!(verified.is_ok(), "{}: {:?}", augmented.pack.id, verified);
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

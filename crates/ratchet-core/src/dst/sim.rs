@@ -393,7 +393,8 @@ impl DstReport {
         let status = if self.passed { "pass" } else { "fail" };
         let _ = writeln!(
             out,
-            "ratchet dst: {status} (scenarios={}, total_seeds={})",
+            "ratchet dst: {status} (verdict={}, scenarios={}, total_seeds={})",
+            self.verdict.status_str(),
             self.outcomes.len(),
             self.total_seeds
         );

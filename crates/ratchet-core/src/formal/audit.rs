@@ -587,7 +587,12 @@ fn lean_declares_theorem(cleaned_text: &str, full_or_short: &str) -> bool {
     false
 }
 
-fn audit_lean_model(root: &Path, model: &ModelEntry, findings: &mut Vec<AuditFinding>) {
+fn audit_lean_model(
+    root: &Path,
+    model: &ModelEntry,
+    model_bites: &[ModelBite],
+    findings: &mut Vec<AuditFinding>,
+) {
     let sources: Vec<String> = if model.sources.is_empty() {
         vec![model.spec.clone()]
     } else {
@@ -668,6 +673,17 @@ fn audit_lean_model(root: &Path, model: &ModelEntry, findings: &mut Vec<AuditFin
             UnknownReason::UnverifiedModel,
             format!(
                 "model '{}' aeneas_output '{aeneas_out}' must be listed in sources",
+                model.name
+            ),
+        );
+    }
+    if matching_bites_for_model(model, model_bites).is_empty() {
+        push_audit(
+            findings,
+            "model-bites",
+            UnknownReason::EmptyProperties,
+            format!(
+                "formal/model-bites.toml: model '{}' has no fail-first mechanism witness",
                 model.name
             ),
         );
@@ -1420,7 +1436,20 @@ pub fn run_formal_audit(
     };
     let model_bites = load_audit_model_bites(root, &manifest.models, &mut findings);
     let (has_qbites, quality_bites) = load_quality_formal_bites(root, &mut findings);
-    let (binding_mirrors, synced_sha) = parse_binding_formal_meta(root, &mut findings);
+    let binding_mirror_hashes = fs::read_to_string(root.join("docs/process/binding.md"))
+        .map(|t| super::mirror_hash::parse_binding_mirror_hashes(&t))
+        .unwrap_or_default();
+    let (binding_mirrors, synced_sha) = if binding_mirror_hashes.is_empty() {
+        parse_binding_formal_meta(root, &mut findings)
+    } else {
+        (
+            binding_mirror_hashes
+                .iter()
+                .map(|(p, _, _)| p.clone())
+                .collect(),
+            None,
+        )
+    };
 
     for model in &manifest.models {
         match model.backend {
@@ -1432,7 +1461,7 @@ pub fn run_formal_audit(
             }
             FormalBackend::Lean | FormalBackend::Aeneas => {
                 if !model.sources.is_empty() || is_lean_extension(&model.spec) {
-                    audit_lean_model(root, model, &mut findings);
+                    audit_lean_model(root, model, &model_bites, &mut findings);
                 }
             }
             FormalBackend::Kani | FormalBackend::Dst => {}
@@ -1448,7 +1477,9 @@ pub fn run_formal_audit(
     );
     audit_orphan_formal_files(root, &declared_files, &mut findings);
     audit_mirror_parity(&declared_mirrors, &binding_mirrors, &mut findings);
-    if let Some(sha) = &synced_sha {
+    if !binding_mirror_hashes.is_empty() {
+        super::mirror_hash::audit_mirror_ast_hashes(root, &binding_mirror_hashes, &mut findings);
+    } else if let Some(sha) = &synced_sha {
         audit_synced_git_ancestry(root, sha, &binding_mirrors, executor, &mut findings);
     }
     audit_kani_targets(root, &manifest.models, &options.paths, &mut findings);
@@ -1468,6 +1499,8 @@ fn load_audit_model_bites(
                 | FormalBackend::Quint
                 | FormalBackend::Bounded
                 | FormalBackend::Stateful
+                | FormalBackend::Lean
+                | FormalBackend::Aeneas
         )
     });
     let bites_path = root.join(MODEL_BITES_PATH);

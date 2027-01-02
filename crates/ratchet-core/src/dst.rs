@@ -4,6 +4,7 @@ use std::fmt::{self, Write as _};
 mod campaign;
 mod reach;
 mod sim;
+mod sweeps;
 
 pub use campaign::{
     RepoDstConfig, TargetDstOptions, TargetDstReport, load_repo_dst_config, parse_seed_spec,
@@ -15,6 +16,8 @@ pub use sim::{
     ScenarioOutcome, TraceStep, VirtualClock, VirtualTimer, run_dst_suite, run_scenario,
     write_failing_trace,
 };
+#[allow(clippy::wildcard_imports)]
+pub use sweeps::*;
 
 pub const DEFAULT_SEED_ENV: &str = "RATCHET_DST_SEED";
 pub const DEFAULT_SWARM_MASK_ENV: &str = "RATCHET_DST_SWARM_MASK";
