@@ -436,3 +436,44 @@ pub fn run_ratchet_lowered(root: &Path, options: &LoweredOptions) -> GateOutcome
     }
     outcome
 }
+
+/// Validate that a proposed thresholds TOML edit strictly tightens or preserves every metric.
+///
+/// # Errors
+///
+/// Returns an error message when either TOML document fails to parse or any floor drops,
+/// ceiling rises, key is removed, boolean flips from `true` to `false`, or value type changes.
+pub fn check_thresholds_monotonic_tightening(before: &str, after: &str) -> Result<String, String> {
+    let before_flat =
+        flatten_toml(before).map_err(|err| format!("base thresholds parse error: {err}"))?;
+    let after_flat =
+        flatten_toml(after).map_err(|err| format!("proposed thresholds parse error: {err}"))?;
+    let loosenings = find_loosenings(
+        THRESHOLDS_PATH,
+        THRESHOLDS_PATH,
+        &before_flat,
+        &after_flat,
+        &FileLineage::default(),
+    );
+    if !loosenings.is_empty() {
+        let msgs: Vec<String> = loosenings.into_iter().map(|l| l.message).collect();
+        return Err(msgs.join("; "));
+    }
+    let tightened = after_flat
+        .iter()
+        .filter(|(k, v)| match (before_flat.get(*k), **v) {
+            (Some(MetricValue::Num(o)), MetricValue::Num(n)) => {
+                if k.starts_with(CEILINGS_PREFIX) {
+                    n < *o
+                } else {
+                    n > *o
+                }
+            }
+            (Some(MetricValue::Bool(false)), MetricValue::Bool(true)) | (None, _) => true,
+            _ => false,
+        })
+        .count();
+    Ok(format!(
+        "thresholds preserved or tightened ({tightened} key(s) tightened or added)"
+    ))
+}

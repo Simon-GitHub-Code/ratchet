@@ -228,6 +228,11 @@ pub const ENTRIES: &[Entry] = &[
         "Flip shadow mode to enforced Ratchet",
     ),
     (
+        "restack",
+        "[--onto <ref>] [--remote <name>] [--push] [--dry-run] [--json]",
+        "Safely rebase a non-default stack branch with lease verification",
+    ),
+    (
         "safeguard",
         "[--repo <d>] [--registry <d>] [--pack <id>] [--trigger <t>] [--apply] [--json]",
         "Materialize owed safeguards",

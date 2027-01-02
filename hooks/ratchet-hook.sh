@@ -5,8 +5,16 @@ event="${1:-}"
 if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
   plugin_root="$CLAUDE_PLUGIN_ROOT"
 else
-  script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-  plugin_root="$(dirname -- "$script_dir")"
+  case "$0" in
+    /*)
+      script_dir="${0%/*}"
+      plugin_root="${script_dir%/*}"
+      ;;
+    *)
+      script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+      plugin_root="$(dirname -- "$script_dir")"
+      ;;
+  esac
 fi
 export RATCHET_PLUGIN_ROOT="$plugin_root"
 
@@ -32,6 +40,11 @@ if [ -f "$plugin_root/.claude-plugin/plugin.json" ]; then
   done < "$plugin_root/.claude-plugin/plugin.json"
 fi
 
+cache_root="${RATCHET_BIN_CACHE_DIR:-${HOME:+${HOME}/.ratchet/bin}}"
+if [ "$event" != "--resolve" ] && [ -n "$cache_root" ] && [ -n "$ver" ] && [ -x "${cache_root}/${ver}/current" ]; then
+  exec "${cache_root}/${ver}/current" hook "$@"
+fi
+
 os_arch="$(uname -sm 2>/dev/null || printf unknown)"
 target=""
 case "$os_arch" in
@@ -41,7 +54,6 @@ case "$os_arch" in
   "Darwin x86_64"|"Darwin amd64") target="macos-x86_64" ;;
 esac
 
-cache_root="${RATCHET_BIN_CACHE_DIR:-${HOME:+${HOME}/.ratchet/bin}}"
 cache_bin=""
 if [ -n "$cache_root" ] && [ -n "$ver" ] && [ -n "$target" ]; then
   cache_bin="${cache_root}/${ver}/${target}/ratchet"
@@ -51,10 +63,17 @@ bin=""
 fallback_bin=""
 if [ -n "$cache_bin" ] && [ -f "$cache_bin" ] && [ -x "$cache_bin" ]; then
   bin="$cache_bin"
+  if [ -n "$ver" ] && [ -n "$target" ] && [ ! -e "${cache_root}/${ver}/current" ]; then
+    ln -sf "${target}/ratchet" "${cache_root}/${ver}/current" 2>/dev/null || true
+  fi
 else
   found="$(command -v ratchet 2>/dev/null || true)"
   if [ -n "$found" ] && [ -f "$found" ] && [ -x "$found" ]; then
-    found_ver="$("$found" --version 2>/dev/null | awk '{print $2}' 2>/dev/null || true)"
+    found_out="$("$found" --version 2>/dev/null || true)"
+    found_ver="${found_out#* }"
+    found_ver="${found_ver%% *}"
+    found_ver="${found_ver%%
+*}"
     if [ -z "$ver" ] || [ "$found_ver" = "$ver" ]; then
       bin="$found"
     else
@@ -131,6 +150,9 @@ stage_into_cache() {
   mkdir -p "$(dirname -- "$cache_bin")"
   tmp_install="${cache_bin}.tmp.$$"
   if cp "$src_file" "$tmp_install" && chmod 0755 "$tmp_install" && mv -f "$tmp_install" "$cache_bin"; then
+    if [ -n "$ver" ] && [ -n "$target" ]; then
+      ln -sf "${target}/ratchet" "${cache_root}/${ver}/current" 2>/dev/null || true
+    fi
     bin="$cache_bin"
     return 0
   fi

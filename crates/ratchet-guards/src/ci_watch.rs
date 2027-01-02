@@ -644,6 +644,37 @@ fn extract_edited_path(payload: &JsonValue, cwd: &Path) -> Option<String> {
     (!norm.is_empty() && !norm.starts_with('/')).then_some(norm)
 }
 
+fn is_readonly_post_command(command: &str) -> bool {
+    const READONLY_HEADS: [&str; 11] = [
+        "ls", "rg", "grep", "cat", "head", "tail", "wc", "pwd", "echo", "true", "false",
+    ];
+    const READONLY_GIT: [&str; 6] = ["status", "diff", "log", "show", "branch", "rev-parse"];
+    if command.contains(['|', '&', ';', '>', '<', '$', '`', '\n']) {
+        return false;
+    }
+    let mut parts = command.split_whitespace();
+    let Some(first) = parts.next() else {
+        return true;
+    };
+    let head = base_name(first);
+    if READONLY_HEADS.contains(&head) {
+        return true;
+    }
+    if head == "git" {
+        while let Some(tok) = parts.next() {
+            if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                let _ = parts.next();
+                continue;
+            }
+            if !tok.starts_with('-') {
+                return READONLY_GIT.contains(&tok);
+            }
+        }
+        return false;
+    }
+    false
+}
+
 fn handle_post_tool_with(payload: &JsonValue, cwd: &Path, now: u64, runner: &CmdRunner) {
     if let Some(edited) = extract_edited_path(payload, cwd) {
         let _ = ratchet_core::daemon::send_edit_notify(cwd, &[edited]);
@@ -652,6 +683,9 @@ fn handle_post_tool_with(payload: &JsonValue, cwd: &Path, now: u64, runner: &Cmd
     let Some((command, cmd_cwd)) = extract_post_command(payload, cwd) else {
         return;
     };
+    if is_readonly_post_command(&command) {
+        return;
+    }
     let Some(action) = detect_action(&command, &cmd_cwd) else {
         return;
     };
@@ -1770,5 +1804,48 @@ mod tests {
         handle_post_tool_with(&edit_payload, &repo, 1, &|_, _, _| None);
         let _ = handle.map(ratchet_core::daemon::DaemonHandle::stop);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn readonly_post_command_filter_skips_safe_commands_only() {
+        assert!(super::is_readonly_post_command(""));
+        assert!(super::is_readonly_post_command("ls -la"));
+        assert!(super::is_readonly_post_command("rg pattern crates/"));
+        assert!(super::is_readonly_post_command("cat README.md"));
+        assert!(super::is_readonly_post_command("git status"));
+        assert!(super::is_readonly_post_command("git -C repo diff --stat"));
+        assert!(super::is_readonly_post_command("git --no-pager status"));
+        assert!(!super::is_readonly_post_command("git push origin feat"));
+        assert!(!super::is_readonly_post_command("git -C repo"));
+        assert!(!super::is_readonly_post_command("ls | git push"));
+        assert!(!super::is_readonly_post_command("gh pr create --title x"));
+        let ls_payload = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("Bash")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("command"),
+                    JsonValue::Str(String::from("ls -la")),
+                )]),
+            ),
+        ]);
+        handle_post_tool_with(&ls_payload, Path::new("."), 1, &|_, _, _| None);
+        let build_payload = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("Bash")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("command"),
+                    JsonValue::Str(String::from("cargo build")),
+                )]),
+            ),
+        ]);
+        handle_post_tool_with(&build_payload, Path::new("."), 1, &|_, _, _| None);
     }
 }

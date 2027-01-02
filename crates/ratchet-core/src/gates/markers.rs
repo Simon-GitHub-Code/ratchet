@@ -583,8 +583,13 @@ pub(crate) fn check_expires_markers(
 #[must_use]
 pub fn run_markers(root: &Path, options: &DiffGateOptions) -> GateOutcome {
     let base = base_commit(root, options.base.as_deref());
-    let expires_problems =
+    let mut expires_problems =
         check_expires_markers(root, base.as_deref(), options.staged, options.today);
+    expires_problems.extend(super::waivers::check_waivers(
+        root,
+        options.staged,
+        options.today,
+    ));
     let Some(base_rev) = base else {
         if !expires_problems.is_empty() {
             return GateOutcome::report("markers", expires_problems, None);

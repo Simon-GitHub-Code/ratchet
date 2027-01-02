@@ -342,8 +342,19 @@ pub fn run_gates(
         }
     }
 
+    let shadow_mode = config.opt_ins.get(crate::shadow::SHADOW_MODE_OPT_IN) == Some(&true);
+    let report_passed = if shadow_mode && !all_passed {
+        let failed_count = results.iter().filter(|r| !r.passed).count();
+        ceiling_warnings.push(format!(
+            "shadow_mode: {failed_count} failing gate(s) downgraded to warnings"
+        ));
+        true
+    } else {
+        all_passed
+    };
+
     CheckReport {
-        passed: all_passed,
+        passed: report_passed,
         total_ms,
         results,
         ceiling_warnings,
@@ -5017,6 +5028,28 @@ paths = ["src/**"]
         assert!(!report.passed);
         assert_eq!(report.results.len(), 2);
         assert!(!t1_marker.exists());
+
+        let shadow_cfg = RatchetConfig::parse(
+            "[project]\nname = \"sh\"\nschema_version = 1\n[opt_ins]\nshadow_mode = true\n[[gate]]\nname = \"t0-fail\"\ntier = \"0\"\ncommand = \"exit 1\"\n",
+        )
+        .unwrap_or_default();
+        let shadow_rep = run_gates(
+            &shadow_cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![String::from("0")],
+                ..CheckFilter::default()
+            },
+            &SystemExecutor,
+        );
+        assert!(shadow_rep.passed);
+        assert!(!shadow_rep.results[0].passed);
+        assert!(
+            shadow_rep
+                .ceiling_warnings
+                .iter()
+                .any(|w| w.contains("shadow_mode:"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -165,7 +165,8 @@ fn consume_writer_flag_value(
         parsed.flags.push(format!("{arg}={val}"));
         return true;
     }
-    matches!(head, "sed" | "perl" | "ruby") && matches!(arg, "-e" | "-f")
+    matches!(head, "sed" | "perl" | "ruby")
+        && matches!(arg, "-e" | "-f" | "--expression" | "--file")
 }
 
 fn parse_writer_args(head: &str, args: &[String]) -> ParsedWriterArgs {
@@ -283,14 +284,20 @@ pub(super) fn extract_writer_targets(head: &str, args: &[String]) -> (Vec<String
     match head {
         "tee" | "sponge" => (parsed.operands, Vec::new()),
         "chmod" | "chown" | "chgrp" => {
+            let has_ref = parsed
+                .flags
+                .iter()
+                .any(|f| f == "--reference" || f.starts_with("--reference="));
+            let skip = usize::from(!has_ref && parsed.operands.len() > 1);
+            let targets = parsed.operands[skip..].to_vec();
             let recursive = parsed
                 .flags
                 .iter()
                 .any(|f| f == "-R" || (f.starts_with("--rec") && "--recursive".starts_with(f)));
             if recursive {
-                (Vec::new(), parsed.operands)
+                (Vec::new(), targets)
             } else {
-                (parsed.operands, Vec::new())
+                (targets, Vec::new())
             }
         }
         "cp" | "install" | "ln" | "rsync" => {
@@ -303,7 +310,13 @@ pub(super) fn extract_writer_targets(head: &str, args: &[String]) -> (Vec<String
                 f == "-i" || f == "--in-place" || (f.starts_with("-i") && !f.starts_with("--"))
             });
             if in_place {
-                (parsed.operands, Vec::new())
+                let has_script_flag = parsed.flags.iter().any(|f| {
+                    matches!(f.as_str(), "-e" | "-f" | "--expression" | "--file")
+                        || f.starts_with("-e")
+                        || f.starts_with("-f")
+                });
+                let skip = usize::from(!has_script_flag && parsed.operands.len() > 1);
+                (parsed.operands[skip..].to_vec(), Vec::new())
             } else {
                 (Vec::new(), Vec::new())
             }

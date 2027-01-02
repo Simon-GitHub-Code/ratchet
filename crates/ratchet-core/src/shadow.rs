@@ -1718,6 +1718,14 @@ pub fn enforce_shadow(
     })
 }
 
+#[must_use]
+pub fn is_shadow_mode_enabled(root: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(root.join(CONFIG_FILENAME)) else {
+        return false;
+    };
+    RatchetConfig::parse(&text).is_ok_and(|cfg| cfg.opt_ins.get(SHADOW_MODE_OPT_IN) == Some(&true))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -2361,5 +2369,24 @@ def giant(a, b, c, d, e, f):
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn is_shadow_mode_enabled_reads_opt_ins_fail_closed() {
+        let dir = temp_dir("shadow-enabled");
+        assert!(!super::is_shadow_mode_enabled(&dir));
+        let _ = fs::write(dir.join(CONFIG_FILENAME), "bad = [");
+        assert!(!super::is_shadow_mode_enabled(&dir));
+        let _ = fs::write(
+            dir.join(CONFIG_FILENAME),
+            "[project]\nname = \"x\"\nschema_version = 1\n[opt_ins]\nshadow_mode = false\n",
+        );
+        assert!(!super::is_shadow_mode_enabled(&dir));
+        let _ = fs::write(
+            dir.join(CONFIG_FILENAME),
+            "[project]\nname = \"x\"\nschema_version = 1\n[opt_ins]\nshadow_mode = true\n",
+        );
+        assert!(super::is_shadow_mode_enabled(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

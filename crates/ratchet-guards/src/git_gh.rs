@@ -160,18 +160,48 @@ fn lease_push_allowed(
     let diff_data = ctx.checkout_manifest(eff_cwd).and_then(|(root, manifest)| {
         let (default_ref, _) = default_branch_and_oid(&root)?;
         let base = git_output(&root, &["merge-base", &default_ref, "HEAD"])?;
-        let range = format!("{}..HEAD", base.trim());
+        let base_oid = base.trim().to_owned();
+        let head_oid = git_output(&root, &["rev-parse", "HEAD"])?.trim().to_owned();
+        if head_oid == base_oid {
+            return None;
+        }
+        let range = format!("{base_oid}..HEAD");
         let diff_args = ["diff", "--name-only", "--no-renames", "-z", &range];
         let out = git_output(&root, &diff_args)?;
-        Some((manifest, out))
+        Some((root, manifest, base_oid, out))
     });
-    let Some((manifest, diff)) = diff_data else {
+    let Some((root, manifest, base_oid, diff)) = diff_data else {
         return false;
     };
-    !diff
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .any(|path| manifest.group_of(path, Scope::Repository).is_some())
+    let guard_ok = diff.split('\0').filter(|p| !p.is_empty()).all(|path| {
+        if manifest.group_of(path, Scope::Repository).is_none() {
+            return true;
+        }
+        if !crate::monotonic::is_monotonic_path(path) {
+            return false;
+        }
+        let base_spec = format!("{base_oid}:{path}");
+        let head_spec = format!("HEAD:{path}");
+        let (Some(before), Some(after)) = (
+            git_output(&root, &["show", &base_spec]),
+            git_output(&root, &["show", &head_spec]),
+        ) else {
+            return false;
+        };
+        crate::monotonic::check_monotonic_edit(path, &before, &after).is_some_and(|res| res.is_ok())
+    });
+    if guard_ok && let Some(dirs) = git_dirs(&root) {
+        let branch = read_head(&dirs.git_dir).and_then(|h| h.branch().map(String::from));
+        let _ = crate::events::append_event(
+            &dirs.common_dir.join(crate::events::LOG_NAME),
+            "allow",
+            Some("Bash"),
+            "lease-push-allowed",
+            "permitted --force-with-lease on unmerged non-default branch after ancestor and monotonic checks",
+            branch.as_deref(),
+        );
+    }
+    guard_ok
 }
 
 fn extract_git_outputs(subcommand: &str, sub_args: &[String]) -> Vec<String> {
@@ -2081,7 +2111,23 @@ mod tests {
 
         let _ = fs::write(repo.join("quality/thresholds.toml"), "line = 100\n# x\n");
         run_git(&repo, &["add", "quality/thresholds.toml"]);
-        run_git(&repo, &["commit", "-q", "-m", "touch guard"]);
+        run_git(&repo, &["commit", "-q", "-m", "tighten guard"]);
+        assert_eq!(
+            check_bash(
+                "git push --force-with-lease origin feat/clean",
+                &repo,
+                &feat_ctx
+            )
+            .len(),
+            0
+        );
+        let guard_log =
+            fs::read_to_string(repo.join(".git").join(crate::events::LOG_NAME)).unwrap_or_default();
+        assert!(guard_log.contains("lease-push-allowed"));
+
+        let _ = fs::write(repo.join("quality/thresholds.toml"), "line = 90\n");
+        run_git(&repo, &["add", "quality/thresholds.toml"]);
+        run_git(&repo, &["commit", "-q", "-m", "loosen guard"]);
         assert!(
             check_bash(
                 "git push --force-with-lease origin feat/clean",
@@ -2091,6 +2137,46 @@ mod tests {
             .iter()
             .any(|v| v.rule == "force-push")
         );
+
+        run_git(&repo, &["switch", "-q", "-c", "feat/empty", "main"]);
+        assert!(
+            check_bash(
+                "git push --force-with-lease origin feat/empty",
+                &repo,
+                &feat_ctx
+            )
+            .iter()
+            .any(|v| v.rule == "force-push")
+        );
+        run_git(&repo, &["switch", "-q", "feat/clean"]);
+
+        let _ = fs::write(repo.join("quality/other.txt"), "x\n");
+        run_git(&repo, &["add", "quality/other.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "touch non-monotonic guard"]);
+        assert!(
+            check_bash(
+                "git push --force-with-lease origin feat/clean",
+                &repo,
+                &feat_ctx
+            )
+            .iter()
+            .any(|v| v.rule == "force-push")
+        );
+        run_git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+
+        let _ = fs::remove_file(repo.join("quality/thresholds.toml"));
+        run_git(&repo, &["add", "-A", "quality/thresholds.toml"]);
+        run_git(&repo, &["commit", "-q", "-m", "delete thresholds"]);
+        assert!(
+            check_bash(
+                "git push --force-with-lease origin feat/clean",
+                &repo,
+                &feat_ctx
+            )
+            .iter()
+            .any(|v| v.rule == "force-push")
+        );
+        run_git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
 
         let starts_dir = repo.join(".git/ratchet-feature-starts");
         let _ = fs::create_dir_all(&starts_dir);

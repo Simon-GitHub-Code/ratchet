@@ -240,7 +240,7 @@ fn scan_quoted_literal(code: &str, start: usize) -> (String, usize, bool) {
     (lit.text, lit.next, lit.closed)
 }
 
-fn extract_string_literals_ex(code: &str) -> (Vec<String>, bool) {
+fn extract_string_literals_spanned(code: &str) -> (Vec<(String, usize, usize)>, bool) {
     let bytes = code.as_bytes();
     let mut out = Vec::new();
     let mut opaque = false;
@@ -251,18 +251,24 @@ fn extract_string_literals_ex(code: &str) -> (Vec<String>, bool) {
             let ch = code[i + 1..].chars().next().unwrap_or('\0');
             i += 1 + ch.len_utf8();
         } else if q == b'\'' || q == b'"' || q == b'`' {
+            let start = i;
             let raw = is_raw_quote_prefix(code, i);
             let lit = scan_quoted_literal_ex(code, i, raw);
             opaque |= lit.opaque_escape;
             i = lit.next;
             if !lit.text.is_empty() {
-                out.push(lit.text);
+                out.push((lit.text, start, i));
             }
         } else {
             i += 1;
         }
     }
     (out, opaque)
+}
+
+fn extract_string_literals_ex(code: &str) -> (Vec<String>, bool) {
+    let (spanned, opaque) = extract_string_literals_spanned(code);
+    (spanned.into_iter().map(|(s, _, _)| s).collect(), opaque)
 }
 
 fn extract_string_literals(code: &str) -> Vec<String> {
@@ -1216,8 +1222,41 @@ struct PythonMutations {
     written: Vec<String>,
     removed: Vec<String>,
     root_removed: Vec<String>,
+    readonly_spans: Vec<(usize, usize)>,
     unresolved_write: bool,
     unresolved_remove: bool,
+}
+
+fn record_call_span(paren_opt: Option<usize>, code: &str, spans: &mut Vec<(usize, usize)>) {
+    if let Some(after_lparen) = paren_opt
+        && let Some(end) = find_matching_delim(&code[after_lparen..], b'(', b')')
+    {
+        spans.push((after_lparen, after_lparen + end));
+    }
+}
+
+fn record_sqlite_connect_span(
+    paren_opt: Option<usize>,
+    code: &str,
+    bindings: &HashMap<String, Option<String>>,
+    imports: &PyImports,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    let span = paren_opt.and_then(|after_lparen| {
+        let end = find_matching_delim(&code[after_lparen..], b'(', b')')?;
+        let first = *split_top_level_args(&code[after_lparen..after_lparen + end]).first()?;
+        let uri = resolve_python_path_expr(first, bindings, imports)?;
+        crate::locator::is_readonly_sqlite_uri(&uri).then_some((after_lparen, after_lparen + end))
+    });
+    spans.extend(span);
+}
+
+fn record_receiver_span(dot_pos: usize, code: &str, spans: &mut Vec<(usize, usize)>) {
+    let recv = extract_receiver_before(code, dot_pos);
+    let trimmed_end = code[..dot_pos].trim_end().len();
+    spans.extend(
+        (!recv.is_empty()).then_some((trimmed_end.saturating_sub(recv.len()), trimmed_end)),
+    );
 }
 
 fn extract_receiver_before(code: &str, dot_pos: usize) -> &str {
@@ -1377,6 +1416,8 @@ fn handle_plain_open(
         } else {
             out.unresolved_write = true;
         }
+    } else {
+        out.readonly_spans.push((after_lparen, after_lparen + end));
     }
 }
 
@@ -1675,8 +1716,11 @@ fn handle_object_method(
         "symlink_to",
         "hardlink_to",
     ];
+    const READONLY_METHODS: [&str; 4] = ["read_text", "read_bytes", "exists", "is_file"];
     if method == "open" {
         handle_object_open(dot_pos, paren_opt, code, imports, bindings, out);
+    } else if READONLY_METHODS.contains(&method) {
+        record_receiver_span(dot_pos, code, &mut out.readonly_spans);
     } else if WRITE_METHODS.contains(&method) {
         let recv = extract_receiver_before(code, dot_pos);
         record_py_target(
@@ -1734,6 +1778,30 @@ fn analyze_python_tokens(
         let prev_is_dot = i > 0 && tokens[i - 1].tok == PyTok::Dot;
         if !prev_is_dot
             && let PyTok::Ident(obj) = tokens[i].tok
+            && tokens.get(i + 1).map(|t| t.tok) == Some(PyTok::Dot)
+            && let Some(PyTok::Ident(attr)) = tokens.get(i + 2).map(|t| t.tok)
+        {
+            let paren_opt = tokens
+                .get(i + 3)
+                .filter(|t| t.tok == PyTok::Open(b'('))
+                .map(|t| t.end);
+            let is_ro_mod_call = (obj == "re"
+                && matches!(attr, "compile" | "search" | "match" | "findall" | "sub"))
+                || (matches!(obj, "json" | "tomllib") && attr == "loads");
+            if obj == "sqlite3" && attr == "connect" {
+                record_sqlite_connect_span(
+                    paren_opt,
+                    code,
+                    bindings,
+                    imports,
+                    &mut out.readonly_spans,
+                );
+            } else if is_ro_mod_call {
+                record_call_span(paren_opt, code, &mut out.readonly_spans);
+            }
+        }
+        if !prev_is_dot
+            && let PyTok::Ident(obj) = tokens[i].tok
             && let Some(canon_mod) = imports.resolve_module(obj)
         {
             if tokens.get(i + 1).map(|t| t.tok) == Some(PyTok::Dot)
@@ -1785,6 +1853,8 @@ fn analyze_python_tokens(
                 );
             } else if name == "open" {
                 handle_plain_open(paren_opt, code, bindings, imports, out);
+            } else if matches!(name, "print" | "len" | "isinstance") {
+                record_call_span(paren_opt, code, &mut out.readonly_spans);
             }
         }
         i += 1;
@@ -1827,7 +1897,17 @@ fn check_python_program(
     }
 
     if mutations.unresolved_write || mutations.unresolved_remove {
-        let (literals, has_opaque_escape) = extract_string_literals_ex(code);
+        let (spanned_literals, has_opaque_escape) = extract_string_literals_spanned(code);
+        let literals: Vec<String> = spanned_literals
+            .into_iter()
+            .filter(|&(_, s, e)| {
+                !mutations
+                    .readonly_spans
+                    .iter()
+                    .any(|&(rs, re)| s >= rs && e <= re)
+            })
+            .map(|(lit, _, _)| lit)
+            .collect();
         check_targets(
             &literals,
             &state.cwd,
@@ -3171,6 +3251,62 @@ mod tests {
             super::writers::extract_writer_targets("patch", &[]),
             (Vec::new(), vec![String::from(".")])
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn allows_readonly_python_sinks_sed_chmod_and_scoped_repros() {
+        let (base, repo) = setup_repo("ro-sinks");
+        let _ = fs::create_dir_all(repo.join(".github/workflows"));
+        let _ = fs::write(repo.join(".github/workflows/ci.yml"), "name: ci\n");
+        let _ = fs::write(
+            repo.join("justfile"),
+            "tier1_sharded := \"bite mutation mutation-changed\"\ncheck-push:\n    @echo ok\n",
+        );
+        run_git(&repo, &["add", ".github/workflows/ci.yml", "justfile"]);
+        run_git(&repo, &["commit", "-q", "-m", "add forge files"]);
+        let ctx = RepoGuardContext::new(&repo, None);
+
+        for allowed in [
+            "python3 -c 'import sqlite3; sqlite3.connect(\"file:quality/data.db?mode=ro\", uri=True); print(\"AGENTS.md\"); open(dyn, \"w\")'",
+            "python3 -c 'import re, json, tomllib; print(len(\"quality/thresholds.toml\")); re.search(\"AGENTS.md\", \"x\"); json.loads(\"{\\\"a\\\":\\\"guards/manifest.toml\\\"}\"); tomllib.loads(\"x=\\\"AGENTS.md\\\"\"); open(dyn, \"w\")'",
+            "python3 -c 'from pathlib import Path; Path(\"AGENTS.md\").read_text(); open(dyn, \"w\")'",
+            "python3 -c 'open(\"AGENTS.md\", \"r\"); open(dyn, \"w\")'",
+            "sed -i 's/AGENTS.md/bar/' src/a.txt",
+            "chmod 644 src/a.txt",
+            "just bite --only lint",
+            "just bite --only=lint",
+            "just mutation src/a.rs",
+            "just mutation --verbose src/a.rs",
+            "just mutation-changed -f src/a.rs",
+            "just mutation-changed --in-file=src/a.rs",
+            "ratchet bite --only lint",
+            "ratchet bite --only=lint",
+            "cargo mutants --in-file src/a.rs",
+            "cargo mutants --in-file=src/a.rs",
+        ] {
+            let verdicts = super::check_bash_with_bypass(allowed, &repo, &ctx, false);
+            assert_eq!(
+                verdicts.len(),
+                0,
+                "expected allow for `{allowed}`, got {verdicts:?}"
+            );
+        }
+
+        for denied in [
+            "just mutation",
+            "just mutation-changed -f src/a.rs -f src/b.rs",
+            "cargo mutants --in-file src/a.rs --in-file=src/b.rs",
+            "python3 -c 'import os; print(os.remove(\"guards/manifest.toml\"))'",
+            "python3 -c 'import re; re.sub(\"x\", \"y\", open(\"guards/manifest.toml\", \"w\").write(\"z\"))'",
+        ] {
+            let verdicts = super::check_bash_with_bypass(denied, &repo, &ctx, false);
+            assert!(
+                !verdicts.is_empty(),
+                "expected deny for `{denied}`, got empty verdicts"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
