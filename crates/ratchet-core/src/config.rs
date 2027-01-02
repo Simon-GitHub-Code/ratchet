@@ -97,6 +97,7 @@ pub struct GateConfig {
     pub shards: Option<u32>,
     pub paths: Vec<String>,
     pub tool: String,
+    pub resource_lock: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -340,6 +341,9 @@ fn parse_gates(root: &BTreeMap<String, TomlValue>, errors: &mut Vec<String>) -> 
             shards,
             paths: read_opt_string_list(tbl, "paths", &ctx, errors),
             tool: read_opt_string(tbl, "tool", &ctx, errors).unwrap_or_default(),
+            resource_lock: read_opt_string(tbl, "resource_lock", &ctx, errors)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
         });
     }
     gates
@@ -1318,5 +1322,16 @@ attestation_dir = "/tmp/attestations"
         assert!(!glob_matches("a/?/c", "a/xy/c"));
         assert!(glob_matches("docs/adr/**", "docs/adr/0001.md"));
         assert!(!glob_matches("docs/adr/**", "src/main.rs"));
+    }
+
+    #[test]
+    fn parses_optional_gate_resource_lock() {
+        let src = "[project]\nname = \"lk\"\nschema_version = 1\n[[gate]]\nname = \"c\"\ntier = \"0\"\ncommand = \"cargo check\"\nresource_lock = \"cargo\"\n[[gate]]\nname = \"b\"\ntier = \"0\"\ncommand = \"echo ok\"\n";
+        let cfg = RatchetConfig::parse(src);
+        assert!(cfg.as_ref().is_ok_and(|c| {
+            c.gates.len() == 2
+                && c.gates[0].resource_lock.as_deref() == Some("cargo")
+                && c.gates[1].resource_lock.is_none()
+        }));
     }
 }

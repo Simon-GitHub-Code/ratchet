@@ -16,15 +16,17 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use super::scheduler::{ScheduledSlot, run_phased_dag, schedule_slot};
+use super::watch::{DebounceState, spawn_watch_coordinator};
 use super::{
     CacheDiskLock, CachedGateEntry, CachedGateSummary, DaemonCacheDisk, DaemonCheckReport,
     DaemonCheckRequest, DaemonConfig, DaemonError, DaemonGateResult, DaemonStatus,
-    cache_path_for_repo, daemon_command_cache_key, execute_gate_streaming,
+    cache_path_for_repo, daemon_command_cache_key, default_socket_path,
     execute_planned_gate_streaming, pid_path_for_socket, plan_dirty_command,
 };
 
@@ -208,6 +210,16 @@ pub fn execute_program_streaming(
     cwd: &Path,
     on_chunk: &mut dyn FnMut(&str, &str),
 ) -> CommandOutput {
+    execute_program_streaming_cancelable(program, args, cwd, None, on_chunk).0
+}
+
+pub(super) fn execute_program_streaming_cancelable(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    cancel_gen: Option<(&AtomicU64, u64)>,
+    on_chunk: &mut dyn FnMut(&str, &str),
+) -> (CommandOutput, bool) {
     let start = Instant::now();
     let spawn = Command::new(program)
         .args(args)
@@ -216,12 +228,15 @@ pub fn execute_program_streaming(
         .stderr(Stdio::piped())
         .spawn();
     let Ok(mut child) = spawn else {
-        return CommandOutput {
-            exit_code: 127,
-            stdout: String::new(),
-            stderr: format!("failed to spawn {program}"),
-            duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-        };
+        return (
+            CommandOutput {
+                exit_code: 127,
+                stdout: String::new(),
+                stderr: format!("failed to spawn {program}"),
+                duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+            false,
+        );
     };
     let (tx, rx) = mpsc::channel::<(&'static str, String)>();
     let out_handle = child.stdout.take().map(|pipe| {
@@ -243,26 +258,45 @@ pub fn execute_program_streaming(
     drop(tx);
     let mut stdout_buf = String::new();
     let mut stderr_buf = String::new();
-    for (stream_name, line) in rx {
-        on_chunk(stream_name, &line);
-        if stream_name == "stdout" {
-            stdout_buf.push_str(&line);
-            stdout_buf.push('\n');
-        } else {
-            stderr_buf.push_str(&line);
-            stderr_buf.push('\n');
+    let mut cancelled = false;
+    loop {
+        if let Some((gen_counter, expected_gen)) = cancel_gen
+            && gen_counter.load(Ordering::SeqCst) != expected_gen
+        {
+            cancelled = true;
+            let _ = child.kill();
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok((stream_name, line)) => {
+                on_chunk(stream_name, &line);
+                if stream_name == "stdout" {
+                    stdout_buf.push_str(&line);
+                    stdout_buf.push('\n');
+                } else {
+                    stderr_buf.push_str(&line);
+                    stderr_buf.push('\n');
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let _ = out_handle.map(JoinHandle::join);
-    let _ = err_handle.map(JoinHandle::join);
+    if !cancelled {
+        let _ = out_handle.map(JoinHandle::join);
+        let _ = err_handle.map(JoinHandle::join);
+    }
     let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    CommandOutput {
-        exit_code,
-        stdout: stdout_buf,
-        stderr: stderr_buf,
-        duration_ms,
-    }
+    (
+        CommandOutput {
+            exit_code,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+            duration_ms,
+        },
+        cancelled,
+    )
 }
 
 pub(super) fn resolve_daemon_worker_count(
@@ -358,130 +392,121 @@ struct PlannedDaemonSlot {
     cached: Option<VerdictRecord>,
 }
 
+fn persist_daemon_gate_outcome(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    item: &PlannedDaemonSlot,
+    out: &CommandOutput,
+    passed: bool,
+) {
+    let mut s = lock_state(state_arc);
+    s.verdict_keys
+        .insert(item.gate.name.clone(), item.verdict_key.clone());
+    if passed {
+        let vrec = VerdictRecord {
+            schema_version: VERDICT_SCHEMA_VERSION,
+            key: item.verdict_key.clone(),
+            gate_id: item.gate.name.clone(),
+            command: item.gate.command.clone(),
+            passed: true,
+            exit_code: 0,
+            duration_ms: out.duration_ms,
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+            recorded_at_secs: now_epoch_secs(),
+        };
+        let _ = s.verdict_store.record_pass(&vrec);
+        let entry = CachedGateEntry {
+            gate_name: item.gate.name.clone(),
+            tier: item.gate.tier.clone(),
+            command: item.gate.command.clone(),
+            command_hash: item.cmd_hash.clone(),
+            input_fingerprint: item.input_fp.clone(),
+            passed: true,
+            exit_code: 0,
+            duration_ms: out.duration_ms,
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+        };
+        s.disk_cache.record_entry(entry);
+    } else {
+        let _ = s.verdict_store.revoke(&item.verdict_key);
+        s.disk_cache.remove_gate(&item.gate.name);
+    }
+    s.persist_disk_cache();
+}
+
+type DaemonSlotOutcome = (DaemonGateResult, Option<String>, Option<String>);
+
 #[allow(clippy::too_many_arguments)]
-fn run_uncached_daemon_gates(
-    misses: &[PlannedDaemonSlot],
+fn run_single_daemon_slot(
+    item: &PlannedDaemonSlot,
     repo_root: &Path,
     cfg: &RatchetConfig,
     changed: &[String],
-    fail_fast: bool,
+    verdict_shadow: bool,
     stream_events: bool,
-    stream: &mut UnixStream,
+    stream_lock: &Mutex<&mut UnixStream>,
     state_arc: &Arc<Mutex<DaemonState>>,
-) -> Vec<(usize, DaemonGateResult, Option<String>)> {
-    if misses.is_empty() {
-        return Vec::new();
-    }
-    let workers = daemon_worker_count().min(misses.len()).max(1);
-    let next_pos = AtomicUsize::new(0);
-    let stop_flag = AtomicBool::new(false);
-    let stream_lock = Mutex::new(stream);
-    let out_lock: Mutex<Vec<(usize, DaemonGateResult, Option<String>)>> =
-        Mutex::new(Vec::with_capacity(misses.len()));
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let next_ref = &next_pos;
-            let stop_ref = &stop_flag;
-            let misses_ref = misses;
-            let stream_ref = &stream_lock;
-            let out_ref = &out_lock;
-            scope.spawn(move || {
-                loop {
-                    if fail_fast && stop_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = misses_ref.get(pos) else {
-                        break;
-                    };
-                    let gate_name = item.gate.name.clone();
-                    let plan = plan_dirty_command(&item.gate.command, repo_root, changed);
-                    let narrowed = plan.is_narrowed();
-                    let out = execute_planned_gate_streaming(
-                        plan,
-                        &item.gate.command,
-                        repo_root,
-                        &mut |kind, line| {
-                            if stream_events && let Ok(mut guard) = stream_ref.lock() {
-                                let chunk = JsonValue::Object(vec![
-                                    (String::from("event"), JsonValue::Str(String::from("chunk"))),
-                                    (String::from("gate"), JsonValue::Str(gate_name.clone())),
-                                    (String::from("stream"), JsonValue::Str(kind.to_owned())),
-                                    (String::from("line"), JsonValue::Str(line.to_owned())),
-                                ])
-                                .to_json();
-                                write_json_line(*guard, &chunk);
-                            }
-                        },
-                    );
-                    let passed = out.exit_code == 0;
-                    if !passed && fail_fast {
-                        stop_ref.store(true, Ordering::Relaxed);
-                    }
-                    let (over_ceiling, warn) =
-                        compute_ceiling_warning(cfg, &item.gate, out.duration_ms);
-                    if !narrowed {
-                        let mut s = lock_state(state_arc);
-                        s.verdict_keys
-                            .insert(item.gate.name.clone(), item.verdict_key.clone());
-                        if passed {
-                            let vrec = VerdictRecord {
-                                schema_version: VERDICT_SCHEMA_VERSION,
-                                key: item.verdict_key.clone(),
-                                gate_id: item.gate.name.clone(),
-                                command: item.gate.command.clone(),
-                                passed: true,
-                                exit_code: 0,
-                                duration_ms: out.duration_ms,
-                                stdout: out.stdout.clone(),
-                                stderr: out.stderr.clone(),
-                                recorded_at_secs: now_epoch_secs(),
-                            };
-                            let _ = s.verdict_store.record_pass(&vrec);
-                            let entry = CachedGateEntry {
-                                gate_name: item.gate.name.clone(),
-                                tier: item.gate.tier.clone(),
-                                command: item.gate.command.clone(),
-                                command_hash: item.cmd_hash.clone(),
-                                input_fingerprint: item.input_fp.clone(),
-                                passed: true,
-                                exit_code: 0,
-                                duration_ms: out.duration_ms,
-                                stdout: out.stdout.clone(),
-                                stderr: out.stderr.clone(),
-                            };
-                            s.disk_cache.record_entry(entry);
-                        } else {
-                            let _ = s.verdict_store.revoke(&item.verdict_key);
-                            s.disk_cache.remove_gate(&item.gate.name);
-                        }
-                        s.persist_disk_cache();
-                    }
-                    let res = DaemonGateResult {
-                        name: item.gate.name.clone(),
-                        tier: item.gate.tier.clone(),
-                        command: item.gate.command.clone(),
-                        passed,
-                        exit_code: out.exit_code,
-                        duration_ms: out.duration_ms,
-                        over_ceiling,
-                        cache_hit: false,
-                        stdout: out.stdout,
-                        stderr: out.stderr,
-                    };
-                    let _ = out_ref
-                        .lock()
-                        .map(|mut vec_guard| vec_guard.push((item.idx, res, warn)));
-                }
-            });
+) -> DaemonSlotOutcome {
+    if let Some(ref cached) = item.cached {
+        if verdict_shadow {
+            return run_shadow_daemon_hit(item, cached, repo_root, cfg, changed, state_arc);
         }
-    });
-    out_lock.into_inner().unwrap_or_default()
+        let (over_ceiling, warn) = compute_ceiling_warning(cfg, &item.gate, cached.duration_ms);
+        let res = DaemonGateResult {
+            name: item.gate.name.clone(),
+            tier: item.gate.tier.clone(),
+            command: item.gate.command.clone(),
+            passed: cached.passed,
+            exit_code: cached.exit_code,
+            duration_ms: 0,
+            over_ceiling,
+            cache_hit: true,
+            narrowed: false,
+            stdout: cached.stdout.clone(),
+            stderr: cached.stderr.clone(),
+        };
+        return (res, warn, None);
+    }
+    let gate_name = item.gate.name.clone();
+    let plan = plan_dirty_command(&item.gate.command, repo_root, changed);
+    let narrowed = plan.is_narrowed();
+    let out =
+        execute_planned_gate_streaming(plan, &item.gate.command, repo_root, &mut |kind, line| {
+            if stream_events && let Ok(mut guard) = stream_lock.lock() {
+                let chunk = JsonValue::Object(vec![
+                    (String::from("event"), JsonValue::Str(String::from("chunk"))),
+                    (String::from("gate"), JsonValue::Str(gate_name.clone())),
+                    (String::from("stream"), JsonValue::Str(kind.to_owned())),
+                    (String::from("line"), JsonValue::Str(line.to_owned())),
+                ])
+                .to_json();
+                write_json_line(*guard, &chunk);
+            }
+        });
+    let passed = out.exit_code == 0;
+    let (over_ceiling, warn) = compute_ceiling_warning(cfg, &item.gate, out.duration_ms);
+    if !narrowed {
+        persist_daemon_gate_outcome(state_arc, item, &out, passed);
+    }
+    let res = DaemonGateResult {
+        name: item.gate.name.clone(),
+        tier: item.gate.tier.clone(),
+        command: item.gate.command.clone(),
+        passed,
+        exit_code: out.exit_code,
+        duration_ms: out.duration_ms,
+        over_ceiling,
+        cache_hit: false,
+        narrowed,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    };
+    (res, warn, None)
 }
 
 fn run_shadow_daemon_hit(
-    slot: PlannedDaemonSlot,
+    slot: &PlannedDaemonSlot,
     cached: &VerdictRecord,
     repo_root: &Path,
     cfg: &RatchetConfig,
@@ -489,6 +514,7 @@ fn run_shadow_daemon_hit(
     state_arc: &Arc<Mutex<DaemonState>>,
 ) -> (DaemonGateResult, Option<String>, Option<String>) {
     let plan = plan_dirty_command(&slot.gate.command, repo_root, changed);
+    let narrowed = plan.is_narrowed();
     let out = execute_planned_gate_streaming(plan, &slot.gate.command, repo_root, &mut noop_stream);
     let outcome = {
         let mut s = lock_state(state_arc);
@@ -501,14 +527,15 @@ fn run_shadow_daemon_hit(
     };
     let (over_ceiling, warn) = compute_ceiling_warning(cfg, &slot.gate, out.duration_ms);
     let res = DaemonGateResult {
-        name: slot.gate.name,
-        tier: slot.gate.tier,
-        command: slot.gate.command,
+        name: slot.gate.name.clone(),
+        tier: slot.gate.tier.clone(),
+        command: slot.gate.command.clone(),
         passed: !outcome.contradiction && out.exit_code == 0,
         exit_code: out.exit_code,
         duration_ms: out.duration_ms,
         over_ceiling,
         cache_hit: !outcome.contradiction,
+        narrowed,
         stdout: out.stdout,
         stderr: out.stderr,
     };
@@ -529,6 +556,8 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         .map(str::to_owned);
     let selected_names = extract_string_array(req.get("gates"));
     let changed = extract_string_array(req.get("changed"));
+    let first_list = extract_string_array(req.get("first"));
+    let serial_list = extract_string_array(req.get("serial"));
     let fail_fast = req
         .get("fail_fast")
         .and_then(JsonValue::as_bool)
@@ -599,54 +628,71 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
     };
 
     let check_start = Instant::now();
-    let mut ordered_results: BTreeMap<usize, (DaemonGateResult, Option<String>)> = BTreeMap::new();
-    let mut contradictions = Vec::new();
-    let mut misses = Vec::new();
-    for slot in slots {
-        if let Some(cached) = slot.cached.clone() {
-            if verdict_shadow {
-                let idx = slot.idx;
-                let (res, warn, contradiction) =
-                    run_shadow_daemon_hit(slot, &cached, &repo_root, &cfg, &changed, state_arc);
-                if let Some(msg) = contradiction {
-                    contradictions.push(msg);
-                }
-                ordered_results.insert(idx, (res, warn));
-            } else {
-                let (over_ceiling, warn) =
-                    compute_ceiling_warning(&cfg, &slot.gate, cached.duration_ms);
-                let res = DaemonGateResult {
-                    name: slot.gate.name,
-                    tier: slot.gate.tier,
-                    command: slot.gate.command,
-                    passed: cached.passed,
-                    exit_code: cached.exit_code,
-                    duration_ms: 0,
-                    over_ceiling,
-                    cache_hit: true,
-                    stdout: cached.stdout,
-                    stderr: cached.stderr,
-                };
-                ordered_results.insert(slot.idx, (res, warn));
-            }
-        } else {
-            misses.push(slot);
+    let first_set: BTreeSet<&str> = first_list.iter().map(String::as_str).collect();
+    let serial_set: BTreeSet<&str> = serial_list.iter().map(String::as_str).collect();
+    let schedule: Vec<ScheduledSlot> = slots
+        .iter()
+        .map(|slot| {
+            schedule_slot(
+                slot.idx,
+                &slot.gate,
+                first_set.contains(slot.gate.name.as_str()),
+                serial_set.contains(slot.gate.name.as_str()),
+            )
+        })
+        .collect();
+    let mut ordered_results = BTreeMap::new();
+    if !verdict_shadow && slots.iter().all(|s| s.cached.is_some()) {
+        for (item, cached) in slots
+            .iter()
+            .filter_map(|s| s.cached.as_ref().map(|c| (s, c)))
+        {
+            let (over_ceiling, warn) =
+                compute_ceiling_warning(&cfg, &item.gate, cached.duration_ms);
+            let res = DaemonGateResult {
+                name: item.gate.name.clone(),
+                tier: item.gate.tier.clone(),
+                command: item.gate.command.clone(),
+                passed: cached.passed,
+                exit_code: cached.exit_code,
+                duration_ms: 0,
+                over_ceiling,
+                cache_hit: true,
+                narrowed: false,
+                stdout: cached.stdout.clone(),
+                stderr: cached.stderr.clone(),
+            };
+            ordered_results.insert(item.idx, (res, warn, None));
         }
+    } else {
+        let workers = daemon_worker_count();
+        let stream_lock = Mutex::new(&mut *stream);
+        let out_map: Mutex<BTreeMap<usize, DaemonSlotOutcome>> = Mutex::new(BTreeMap::new());
+        let _ = run_phased_dag(&schedule, workers, fail_fast, &|idx| {
+            let item = &slots[idx];
+            let (res, warn, contradiction) = run_single_daemon_slot(
+                item,
+                &repo_root,
+                &cfg,
+                &changed,
+                verdict_shadow,
+                stream_events,
+                &stream_lock,
+                state_arc,
+            );
+            let passed = res.passed && contradiction.is_none();
+            let mut guard = out_map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(idx, (res, warn, contradiction));
+            passed
+        });
+        ordered_results = out_map
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = stream_lock;
     }
-
-    for (idx, res, warn) in run_uncached_daemon_gates(
-        &misses,
-        &repo_root,
-        &cfg,
-        &changed,
-        fail_fast,
-        stream_events,
-        stream,
-        state_arc,
-    ) {
-        ordered_results.insert(idx, (res, warn));
-    }
-
+    let mut contradictions = Vec::new();
     let mut results = Vec::with_capacity(ordered_results.len());
     let mut ceiling_warnings = Vec::new();
     let mut tier_totals: BTreeMap<String, u64> = BTreeMap::new();
@@ -654,7 +700,10 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
     let mut misses_count = 0u64;
     let mut all_passed = true;
 
-    for (_idx, (gate_res, warn)) in ordered_results {
+    for (_idx, (gate_res, warn, contradiction)) in ordered_results {
+        if let Some(msg) = contradiction {
+            contradictions.push(msg);
+        }
         if gate_res.cache_hit {
             hits = hits.saturating_add(1);
         } else {
@@ -666,15 +715,6 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         if !gate_res.passed {
             all_passed = false;
         }
-        emit_gate_run_telemetry(
-            &repo_root,
-            &cfg.project.name,
-            &gate_res.name,
-            &gate_res.tier,
-            gate_res.passed,
-            gate_res.duration_ms,
-            gate_res.cache_hit,
-        );
         *tier_totals.entry(gate_res.tier.clone()).or_insert(0) += gate_res.duration_ms;
         if stream_events {
             let done_line = JsonValue::Object(vec![
@@ -716,13 +756,6 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         }
     }
 
-    {
-        let mut s = lock_state(state_arc);
-        s.disk_cache.cache_hits = s.disk_cache.cache_hits.saturating_add(hits);
-        s.disk_cache.cache_misses = s.disk_cache.cache_misses.saturating_add(misses_count);
-        s.persist_disk_cache();
-    }
-
     let report = DaemonCheckReport {
         passed: all_passed && contradictions.is_empty(),
         total_ms: u64::try_from(check_start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -733,6 +766,21 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         contradictions,
     };
     write_json_line(stream, &report.to_json());
+    for gate_res in &report.results {
+        emit_gate_run_telemetry(
+            &repo_root,
+            &cfg.project.name,
+            &gate_res.name,
+            &gate_res.tier,
+            gate_res.passed,
+            gate_res.duration_ms,
+            gate_res.cache_hit,
+        );
+    }
+    let mut s = lock_state(state_arc);
+    s.disk_cache.cache_hits = s.disk_cache.cache_hits.saturating_add(hits);
+    s.disk_cache.cache_misses = s.disk_cache.cache_misses.saturating_add(misses_count);
+    s.persist_disk_cache();
 }
 
 fn handle_invalidate_cmd(
@@ -821,7 +869,10 @@ fn handle_workspace_cmd(
 fn handle_client(
     mut stream: UnixStream,
     state_arc: &Arc<Mutex<DaemonState>>,
+    started_at: &Instant,
+    debounce: &DebounceState,
     running: &Arc<AtomicBool>,
+    socket_path: &Path,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut line = String::new();
@@ -843,9 +894,7 @@ fn handle_client(
     };
     match cmd {
         "ping" => {
-            let uptime_ms = state_arc.lock().ok().map_or(0, |s| {
-                u64::try_from(s.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-            });
+            let uptime_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             let resp = JsonValue::Object(vec![
                 (String::from("ok"), JsonValue::Bool(true)),
                 (String::from("event"), JsonValue::Str(String::from("pong"))),
@@ -854,6 +903,20 @@ fn handle_client(
                     JsonValue::U64(u64::from(std::process::id())),
                 ),
                 (String::from("uptime_ms"), JsonValue::U64(uptime_ms)),
+            ])
+            .to_json();
+            write_json_line(&mut stream, &resp);
+        }
+        "notify" => {
+            let paths = extract_string_array(req.get("paths"));
+            let generation = debounce.record_edits(&paths);
+            let resp = JsonValue::Object(vec![
+                (String::from("ok"), JsonValue::Bool(true)),
+                (
+                    String::from("event"),
+                    JsonValue::Str(String::from("notified")),
+                ),
+                (String::from("generation"), JsonValue::U64(generation)),
             ])
             .to_json();
             write_json_line(&mut stream, &resp);
@@ -867,6 +930,7 @@ fn handle_client(
         "check" => handle_check_cmd(&req, state_arc, &mut stream),
         "shutdown" => {
             running.store(false, Ordering::SeqCst);
+            debounce.cancel_and_wake();
             let resp = JsonValue::Object(vec![
                 (String::from("ok"), JsonValue::Bool(true)),
                 (
@@ -876,6 +940,7 @@ fn handle_client(
             ])
             .to_json();
             write_json_line(&mut stream, &resp);
+            wake_listener(socket_path);
         }
         other => {
             write_json_line(
@@ -924,10 +989,24 @@ pub(super) fn diff_snapshots(
     changed
 }
 
+#[cfg(test)]
 pub(super) fn prewarm_affected_gates(
     state_arc: &Arc<Mutex<DaemonState>>,
     changed_paths: &[String],
 ) {
+    let generation = AtomicU64::new(0);
+    prewarm_affected_gates_for_gen(state_arc, changed_paths, &generation, 0);
+}
+
+pub(super) fn prewarm_affected_gates_for_gen(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    changed_paths: &[String],
+    gen_counter: &AtomicU64,
+    expected_gen: u64,
+) {
+    if gen_counter.load(Ordering::SeqCst) != expected_gen {
+        return;
+    }
     let (project_name, plan): (String, Vec<(PathBuf, GateConfig, String, String)>) = {
         let mut state = lock_state(state_arc);
         state.sync_disk_cache();
@@ -944,7 +1023,11 @@ pub(super) fn prewarm_affected_gates(
         let graph = state.graph.clone();
         let mut to_run = Vec::new();
         for gate in &cfg.gates {
-            if gate.tier != "0" {
+            let is_scoped_t1 = gate.tier == "1"
+                && !changed_paths.is_empty()
+                && !gate.paths.is_empty()
+                && affected.contains(&gate.name);
+            if gate.tier != "0" && !is_scoped_t1 {
                 if affected.contains(&gate.name)
                     || (changed_paths.is_empty() && is_git_state_gate(gate))
                 {
@@ -976,109 +1059,71 @@ pub(super) fn prewarm_affected_gates(
     if plan.is_empty() {
         return;
     }
-    let workers = daemon_worker_count().min(plan.len()).max(1);
-    let next_idx = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let next_ref = &next_idx;
-            let plan_ref = &plan;
-            let proj_ref = &project_name;
-            scope.spawn(move || {
-                loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some((repo_root, gate, input_fp, cmd_hash)) = plan_ref.get(idx) else {
-                        break;
-                    };
-                    let out = execute_gate_streaming(&gate.command, repo_root, &mut noop_stream);
-                    let passed = out.exit_code == 0;
-                    emit_gate_run_telemetry(
-                        repo_root,
-                        proj_ref,
-                        &gate.name,
-                        &gate.tier,
-                        passed,
-                        out.duration_ms,
-                        false,
-                    );
-                    let vkey = daemon_verdict_key(gate, input_fp, cmd_hash);
-                    let entry = CachedGateEntry {
-                        gate_name: gate.name.clone(),
-                        tier: gate.tier.clone(),
-                        command: gate.command.clone(),
-                        command_hash: cmd_hash.clone(),
-                        input_fingerprint: input_fp.clone(),
-                        passed,
-                        exit_code: out.exit_code,
-                        duration_ms: out.duration_ms,
-                        stdout: out.stdout.clone(),
-                        stderr: out.stderr.clone(),
-                    };
-                    let mut s = lock_state(state_arc);
-                    s.verdict_keys.insert(gate.name.clone(), vkey.clone());
-                    if passed {
-                        let vrec = VerdictRecord {
-                            schema_version: VERDICT_SCHEMA_VERSION,
-                            key: vkey,
-                            gate_id: gate.name.clone(),
-                            command: gate.command.clone(),
-                            passed: true,
-                            exit_code: 0,
-                            duration_ms: out.duration_ms,
-                            stdout: out.stdout,
-                            stderr: out.stderr,
-                            recorded_at_secs: now_epoch_secs(),
-                        };
-                        let _ = s.verdict_store.record_pass(&vrec);
-                    } else {
-                        let _ = s.verdict_store.revoke(&vkey);
-                    }
-                    s.disk_cache.record_entry(entry);
-                    s.disk_cache.prewarmed = s.disk_cache.prewarmed.saturating_add(1);
-                    s.persist_disk_cache();
-                }
-            });
+    let schedule: Vec<ScheduledSlot> = plan
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, gate, _, _))| schedule_slot(idx, gate, false, false))
+        .collect();
+    let workers = daemon_worker_count();
+    let _ = run_phased_dag(&schedule, workers, false, &|idx| {
+        let (repo_root, gate, input_fp, cmd_hash) = &plan[idx];
+        let (out, cancelled) = execute_program_streaming_cancelable(
+            "bash",
+            &["-euo", "pipefail", "-c", &gate.command],
+            repo_root,
+            Some((gen_counter, expected_gen)),
+            &mut noop_stream,
+        );
+        if cancelled || gen_counter.load(Ordering::SeqCst) != expected_gen {
+            return false;
         }
+        let passed = out.exit_code == 0;
+        emit_gate_run_telemetry(
+            repo_root,
+            &project_name,
+            &gate.name,
+            &gate.tier,
+            passed,
+            out.duration_ms,
+            false,
+        );
+        let vkey = daemon_verdict_key(gate, input_fp, cmd_hash);
+        let entry = CachedGateEntry {
+            gate_name: gate.name.clone(),
+            tier: gate.tier.clone(),
+            command: gate.command.clone(),
+            command_hash: cmd_hash.clone(),
+            input_fingerprint: input_fp.clone(),
+            passed,
+            exit_code: out.exit_code,
+            duration_ms: out.duration_ms,
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+        };
+        let mut s = lock_state(state_arc);
+        s.verdict_keys.insert(gate.name.clone(), vkey.clone());
+        if passed {
+            let vrec = VerdictRecord {
+                schema_version: VERDICT_SCHEMA_VERSION,
+                key: vkey,
+                gate_id: gate.name.clone(),
+                command: gate.command.clone(),
+                passed: true,
+                exit_code: 0,
+                duration_ms: out.duration_ms,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                recorded_at_secs: now_epoch_secs(),
+            };
+            let _ = s.verdict_store.record_pass(&vrec);
+        } else {
+            let _ = s.verdict_store.revoke(&vkey);
+        }
+        s.disk_cache.record_entry(entry);
+        s.disk_cache.prewarmed = s.disk_cache.prewarmed.saturating_add(1);
+        s.persist_disk_cache();
+        passed
     });
-}
-
-pub(super) fn next_idle_wait_ms(current_wait_ms: u64, base_poll_ms: u64) -> u64 {
-    let max_wait = base_poll_ms.saturating_mul(8).max(4_000);
-    current_wait_ms.saturating_mul(2).min(max_wait)
-}
-
-fn spawn_watcher(
-    repo_root: PathBuf,
-    poll_ms: u64,
-    state_arc: Arc<Mutex<DaemonState>>,
-    running: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let (mut prev_files, mut prev_git) = snapshot_tree(&repo_root);
-        let step_ms = 100u64;
-        let mut wait_ms = poll_ms;
-        while running.load(Ordering::SeqCst) {
-            let mut slept = 0u64;
-            while slept < wait_ms && running.load(Ordering::SeqCst) {
-                let chunk = (wait_ms - slept).min(step_ms);
-                thread::sleep(Duration::from_millis(chunk));
-                slept = slept.saturating_add(chunk);
-            }
-            if !running.load(Ordering::SeqCst) {
-                break;
-            }
-            let (curr_files, curr_git) = snapshot_tree(&repo_root);
-            let changed = diff_snapshots(&prev_files, &curr_files);
-            if !changed.is_empty() || curr_git != prev_git {
-                prewarm_affected_gates(&state_arc, &changed);
-                let (post_files, post_git) = snapshot_tree(&repo_root);
-                prev_files = post_files;
-                prev_git = post_git;
-                wait_ms = poll_ms;
-            } else {
-                wait_ms = next_idle_wait_ms(wait_ms, poll_ms);
-            }
-        }
-    })
 }
 
 fn bind_listener(socket_path: &Path, pid_path: &Path) -> Result<UnixListener, DaemonError> {
@@ -1101,29 +1146,39 @@ fn run_accept_loop(
     state_arc: &Arc<Mutex<DaemonState>>,
     running: &Arc<AtomicBool>,
 ) {
-    let watcher = if config.watch && config.poll_ms > 0 {
-        Some(spawn_watcher(
-            config.repo_root.clone(),
-            config.poll_ms,
-            Arc::clone(state_arc),
-            Arc::clone(running),
-        ))
-    } else {
-        None
-    };
-
+    let started_at = Arc::new(lock_state(state_arc).started_at);
+    let debounce = DebounceState::new();
+    let watchers = spawn_watch_coordinator(
+        config.repo_root.clone(),
+        config.poll_ms,
+        config.debounce_ms,
+        config.watch,
+        Arc::clone(state_arc),
+        Arc::clone(&debounce),
+        Arc::clone(running),
+    );
+    let mut client_handles: Vec<JoinHandle<()>> = Vec::new();
     for stream in listener.incoming().flatten() {
+        client_handles.retain(|h| !h.is_finished());
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        handle_client(stream, state_arc, running);
-        if !running.load(Ordering::SeqCst) {
-            break;
-        }
+        let st = Arc::clone(state_arc);
+        let sa = Arc::clone(&started_at);
+        let deb = Arc::clone(&debounce);
+        let run = Arc::clone(running);
+        let sock = config.socket_path.clone();
+        client_handles.push(thread::spawn(move || {
+            handle_client(stream, &st, &sa, &deb, &run, &sock);
+        }));
     }
 
     running.store(false, Ordering::SeqCst);
-    if let Some(handle) = watcher {
+    debounce.cancel_and_wake();
+    for handle in client_handles {
+        let _ = handle.join();
+    }
+    for handle in watchers {
         let _ = handle.join();
     }
     let mut state = lock_state(state_arc);
@@ -1269,6 +1324,36 @@ pub fn query_workspace(socket_path: &Path, changed: &[String]) -> Result<JsonVal
     send_single_request(socket_path, &req)
 }
 
+#[must_use]
+pub fn send_edit_notify_to_socket(socket_path: &Path, paths: &[String]) -> Option<u64> {
+    let mut stream = UnixStream::connect(socket_path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = JsonValue::Object(vec![
+        (String::from("cmd"), JsonValue::Str(String::from("notify"))),
+        (
+            String::from("paths"),
+            JsonValue::Array(paths.iter().cloned().map(JsonValue::Str).collect()),
+        ),
+    ])
+    .to_json();
+    writeln!(stream, "{req}").ok()?;
+    stream.flush().ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    let resp = parse_json(line.trim()).ok()?;
+    resp.get("generation").and_then(JsonValue::as_u64)
+}
+
+#[must_use]
+pub fn send_edit_notify(repo_root: &Path, paths: &[String]) -> Option<u64> {
+    let sock = default_socket_path(repo_root);
+    if !sock.exists() {
+        return None;
+    }
+    send_edit_notify_to_socket(&sock, paths)
+}
+
 #[allow(clippy::missing_errors_doc)]
 pub fn check_via_daemon(
     socket_path: &Path,
@@ -1291,6 +1376,14 @@ pub fn check_via_daemon(
                     .map(JsonValue::Str)
                     .collect(),
             ),
+        ),
+        (
+            String::from("first"),
+            JsonValue::Array(request.first.iter().cloned().map(JsonValue::Str).collect()),
+        ),
+        (
+            String::from("serial"),
+            JsonValue::Array(request.serial.iter().cloned().map(JsonValue::Str).collect()),
         ),
         (String::from("stream"), JsonValue::Bool(request.stream)),
         (

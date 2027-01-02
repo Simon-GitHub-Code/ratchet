@@ -208,18 +208,71 @@ pub fn run_gates(
         .collect();
     selected.sort_by_key(|g| tier_rank(&g.tier));
     let first_set: BTreeSet<&str> = filter.first.iter().map(String::as_str).collect();
-    if !first_set.is_empty() || !filter.serial.is_empty() {
-        let serial_pos = |name: &str| {
-            filter
-                .serial
-                .iter()
-                .position(|s| s == name)
-                .unwrap_or(usize::MAX)
-        };
-        selected.sort_by_key(|g| {
-            let phase = u8::from(!first_set.contains(g.name.as_str()));
-            (phase, tier_rank(&g.tier), serial_pos(&g.name))
+    let serial_set: BTreeSet<&str> = filter.serial.iter().map(String::as_str).collect();
+    let schedule: Vec<crate::daemon::ScheduledSlot> = selected
+        .iter()
+        .enumerate()
+        .map(|(idx, gate)| {
+            crate::daemon::schedule_slot(
+                idx,
+                gate,
+                first_set.contains(gate.name.as_str()),
+                serial_set.contains(gate.name.as_str()),
+            )
+        })
+        .collect();
+    let mut outputs: BTreeMap<usize, CommandOutput> = BTreeMap::new();
+    if executor.supports_parallel() && selected.len() > 1 {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().min(4))
+            .max(1);
+        let out_lock = std::sync::Mutex::new(BTreeMap::new());
+        let _ = crate::daemon::run_phased_dag(&schedule, workers, filter.fail_fast, &|idx| {
+            let out = SystemExecutor.run_shell(&selected[idx].command, root);
+            let passed = out.exit_code == 0;
+            let mut guard = out_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(idx, out);
+            passed
         });
+        outputs = out_lock
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    } else {
+        let mut order: Vec<(u8, usize, usize)> = schedule
+            .iter()
+            .map(|s| {
+                let serial_pos = filter
+                    .serial
+                    .iter()
+                    .position(|n| n == &selected[s.idx].name)
+                    .unwrap_or(usize::MAX);
+                (s.phase, serial_pos, s.idx)
+            })
+            .collect();
+        order.sort_unstable();
+        let mut phase_failed = false;
+        let mut current_phase: Option<u8> = None;
+        for (phase, _, idx) in order {
+            if let Some(prev) = current_phase
+                && phase != prev
+                && phase_failed
+                && (prev <= 1 || filter.fail_fast)
+            {
+                break;
+            }
+            current_phase = Some(phase);
+            let out = executor.run_shell(&selected[idx].command, root);
+            let passed = out.exit_code == 0;
+            outputs.insert(idx, out);
+            if !passed {
+                phase_failed = true;
+                if filter.fail_fast {
+                    break;
+                }
+            }
+        }
     }
 
     let mut results = Vec::new();
@@ -227,19 +280,12 @@ pub fn run_gates(
     let mut tier_totals: BTreeMap<&str, u64> = BTreeMap::new();
     let mut total_ms = 0u64;
     let mut all_passed = true;
-    let mut first_failed = false;
 
-    for gate in selected {
-        if first_failed && !first_set.contains(gate.name.as_str()) {
-            break;
-        }
-        let out = executor.run_shell(&gate.command, root);
+    for (idx, out) in outputs {
+        let gate = selected[idx];
         let passed = out.exit_code == 0;
         if !passed {
             all_passed = false;
-            if first_set.contains(gate.name.as_str()) {
-                first_failed = true;
-            }
         }
         total_ms = total_ms.saturating_add(out.duration_ms);
         *tier_totals.entry(gate.tier.as_str()).or_insert(0) += out.duration_ms;
@@ -4946,6 +4992,31 @@ paths = ["src/**"]
         run_git(&["commit", "-q", "--no-gpg-sign", "-m", "chore: bad frag 2"]);
         assert!(super::load_base_bites_from_git(&git_repo).is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_gates_parallel_executes_tier0_and_aborts_tier1_on_failure() {
+        let dir = temp_dir("run-gates-barrier");
+        let t1_marker = dir.join("t1.ran");
+        let cfg = RatchetConfig::parse(&format!(
+            "[project]\nname = \"bar\"\nschema_version = 1\n[[gate]]\nname = \"t0-fail\"\ntier = \"0\"\ncommand = \"exit 1\"\n[[gate]]\nname = \"t0-ok\"\ntier = \"0\"\ncommand = \"echo ok\"\n[[gate]]\nname = \"t1\"\ntier = \"1\"\ncommand = \"echo ran > '{}'\"\n",
+            t1_marker.display()
+        ))
+        .unwrap_or_default();
+        assert_eq!(cfg.gates.len(), 3);
+        let report = run_gates(
+            &cfg,
+            &dir,
+            &CheckFilter {
+                tiers: vec![String::from("0"), String::from("1")],
+                ..CheckFilter::default()
+            },
+            &SystemExecutor,
+        );
+        assert!(!report.passed);
+        assert_eq!(report.results.len(), 2);
+        assert!(!t1_marker.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

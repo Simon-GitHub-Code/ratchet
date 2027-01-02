@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 pub type Entry = (&'static str, &'static str, &'static str);
 
-const CHECK_FLAGS: &str = "[--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--runner <bin>] [--report <p>] [--jobs <n>] [--first <g...>] [--serial <g...>] [--alone <g...>] [--wide <g...>] [--budget <s|loop>] [--partial] [--root <d>] [--fail-fast] [--verdict-shadow] [--daemon|--no-daemon] [--socket <p>] [--json] [-- <recipes...>]";
+const CHECK_FLAGS: &str = "[--tier <0|1|2>] [--gate <n>] [--gates <csv>] [--changed <csv>] [--runner <bin>] [--report <p>] [--jobs <n>] [--first <g...>] [--serial <g...>] [--alone <g...>] [--wide <g...>] [--budget <s|loop>] [--partial] [--root <d>] [--fail-fast] [--verdict-shadow] [--daemon|--no-daemon] [--socket <p>] [--json] [-- <recipes...>]";
 
 pub const ENTRIES: &[Entry] = &[
     (

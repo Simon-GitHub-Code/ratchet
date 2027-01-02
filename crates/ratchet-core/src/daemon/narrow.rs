@@ -2,9 +2,10 @@ use crate::runner::CommandOutput;
 use crate::workspace::{resolve_local_or_path_tool, resolve_node_tool_binary};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{CACHE_SAVE_SEQ, execute_program_streaming};
+use super::CACHE_SAVE_SEQ;
+use super::protocol::execute_program_streaming_cancelable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DirtyCommandPlan {
@@ -535,10 +536,311 @@ fn try_plan_dirty_gitleaks(
     })
 }
 
+fn cargo_package_name_for_file(cwd: &Path, rel_file: &str) -> Option<String> {
+    let mut cur = cwd.join(rel_file).parent().map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file()
+            && let Ok(raw) = fs::read_to_string(&manifest)
+            && let Ok(parsed) = crate::toml::parse_toml(&raw)
+            && let Some(name) = parsed
+                .get("package")
+                .and_then(crate::toml::TomlValue::as_table)
+                .and_then(|pkg| pkg.get("name"))
+                .and_then(crate::toml::TomlValue::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+        if dir == cwd {
+            break;
+        }
+        cur = dir
+            .parent()
+            .filter(|p| p.starts_with(cwd))
+            .map(Path::to_path_buf);
+    }
+    None
+}
+
+fn collect_rust_packages(cwd: &Path, existing: &[String]) -> Option<Vec<String>> {
+    let mut pkgs = Vec::new();
+    for rel in existing {
+        if Path::new(rel).extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let pkg = cargo_package_name_for_file(cwd, rel)?;
+        pkgs.push(pkg);
+    }
+    pkgs.sort();
+    pkgs.dedup();
+    (!pkgs.is_empty()).then_some(pkgs)
+}
+
+fn try_plan_dirty_cargo_workspace(
+    parts: &[&str],
+    cwd: &Path,
+    changed: &[String],
+    existing: &[String],
+    resolve_tool: &dyn Fn(&Path, &str) -> Option<PathBuf>,
+) -> Option<DirtyCommandPlan> {
+    let (sub_args, watch_names): (Vec<&str>, &[&str]) = match parts {
+        ["cargo", "clippy", rest @ ..] if rest.contains(&"--workspace") => (
+            parts[1..].to_vec(),
+            &["Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml"],
+        ),
+        ["cargo", "nextest", "run", rest @ ..] if rest.contains(&"--workspace") => {
+            (parts[1..].to_vec(), &["Cargo.toml", "Cargo.lock"])
+        }
+        _ => return None,
+    };
+    if any_watched_changed(changed, watch_names, &[]) {
+        return None;
+    }
+    let pkgs = collect_rust_packages(cwd, existing)?;
+    let bin = resolve_tool(cwd, "cargo")?;
+    let mut args = Vec::new();
+    for tok in sub_args {
+        if tok == "--workspace" {
+            for pkg in &pkgs {
+                args.push(String::from("-p"));
+                args.push(pkg.clone());
+            }
+        } else {
+            args.push(tok.to_owned());
+        }
+    }
+    Some(DirtyCommandPlan::Direct {
+        bin,
+        args,
+        narrowed: true,
+    })
+}
+
+fn try_plan_dirty_python(
+    parts: &[&str],
+    cwd: &Path,
+    changed: &[String],
+    existing: &[String],
+    resolve_tool: &dyn Fn(&Path, &str) -> Option<PathBuf>,
+) -> Option<DirtyCommandPlan> {
+    let (prefix_uv, tool_parts) = match parts {
+        ["uv", "run", rest @ ..] => (true, rest),
+        _ => (false, parts),
+    };
+    let py_files: Vec<String> = existing
+        .iter()
+        .filter(|p| Path::new(p).extension().is_some_and(|e| e == "py"))
+        .cloned()
+        .collect();
+    if py_files.is_empty() {
+        return None;
+    }
+    let (tool, mut args) = match tool_parts {
+        ["ruff", sub @ ("check" | "format"), rest @ ..] => {
+            if any_watched_changed(changed, &["pyproject.toml", "ruff.toml", ".ruff.toml"], &[]) {
+                return None;
+            }
+            if rest.iter().any(|t| !t.starts_with('-')) {
+                return None;
+            }
+            let mut a = vec![String::from(*sub)];
+            a.extend(rest.iter().map(|s| (*s).to_owned()));
+            a.push(String::from("--"));
+            a.extend(py_files.iter().map(|f| safe_cli_rel_path(f)));
+            ("ruff", a)
+        }
+        ["pytest", rest @ ..] => {
+            if any_watched_changed(
+                changed,
+                &["pyproject.toml", "pytest.ini", "conftest.py"],
+                &[],
+            ) {
+                return None;
+            }
+            let all_tests = py_files.iter().all(|p| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with("test_") || name.ends_with("_test.py"))
+            });
+            if !all_tests || rest.iter().any(|t| !t.starts_with('-')) {
+                return None;
+            }
+            let mut a: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
+            a.push(String::from("--"));
+            a.extend(py_files.iter().map(|f| safe_cli_rel_path(f)));
+            ("pytest", a)
+        }
+        _ => return None,
+    };
+    let bin = if prefix_uv {
+        let uv_bin = resolve_tool(cwd, "uv")?;
+        let mut wrapped = vec![String::from("run"), String::from(tool)];
+        wrapped.append(&mut args);
+        args = wrapped;
+        uv_bin
+    } else {
+        resolve_tool(cwd, tool)?
+    };
+    Some(DirtyCommandPlan::Direct {
+        bin,
+        args,
+        narrowed: true,
+    })
+}
+
+fn try_plan_dirty_js_and_go(
+    parts: &[&str],
+    cwd: &Path,
+    changed: &[String],
+    existing: &[String],
+    resolve_tool: &dyn Fn(&Path, &str) -> Option<PathBuf>,
+) -> Option<DirtyCommandPlan> {
+    let norm_parts: &[&str] = match parts {
+        ["pnpm", "exec", rest @ ..] | ["pnpm", "-s" | "--silent", "exec", rest @ ..] => rest,
+        _ => parts,
+    };
+    match norm_parts {
+        ["vitest", "run", rest @ ..] => {
+            if any_watched_changed(
+                changed,
+                &[
+                    "package.json",
+                    "tsconfig.json",
+                    "vitest.config.ts",
+                    "vitest.config.js",
+                    "vitest.config.mts",
+                ],
+                &[],
+            ) {
+                return None;
+            }
+            let js_files: Vec<String> = existing
+                .iter()
+                .filter(|p| {
+                    Path::new(p)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| matches!(e, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"))
+                })
+                .cloned()
+                .collect();
+            if js_files.is_empty() {
+                return None;
+            }
+            let bin = resolve_tool(cwd, "vitest")?;
+            let mut args = vec![String::from("related"), String::from("--run")];
+            args.extend(rest.iter().map(|s| (*s).to_owned()));
+            args.extend(js_files.iter().map(|f| safe_cli_rel_path(f)));
+            Some(DirtyCommandPlan::Direct {
+                bin,
+                args,
+                narrowed: true,
+            })
+        }
+        ["tsc", "--noEmit"] => {
+            if any_watched_changed(changed, &["package.json", "tsconfig.json"], &[]) {
+                return None;
+            }
+            let ts_files: Vec<&String> = existing
+                .iter()
+                .filter(|p| {
+                    Path::new(p)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| matches!(e, "ts" | "tsx"))
+                })
+                .collect();
+            if ts_files.is_empty() {
+                return None;
+            }
+            let mut found_cfg: Option<PathBuf> = None;
+            let mut rel_cfg = String::new();
+            for f in &ts_files {
+                let mut cur = cwd.join(f).parent().map(Path::to_path_buf);
+                let mut cfg = None;
+                while let Some(dir) = cur {
+                    let cand = dir.join("tsconfig.json");
+                    if cand.is_file() && dir != cwd {
+                        cfg = Some(cand);
+                        break;
+                    }
+                    if dir == cwd {
+                        break;
+                    }
+                    cur = dir
+                        .parent()
+                        .filter(|p| p.starts_with(cwd))
+                        .map(Path::to_path_buf);
+                }
+                let cand = cfg?;
+                if let Some(ref prev) = found_cfg
+                    && prev != &cand
+                {
+                    return None;
+                }
+                rel_cfg = cand
+                    .strip_prefix(cwd)
+                    .unwrap_or(&cand)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                found_cfg = Some(cand);
+            }
+            let bin = resolve_tool(cwd, "tsc")?;
+            Some(DirtyCommandPlan::Direct {
+                bin,
+                args: vec![String::from("-p"), rel_cfg, String::from("--noEmit")],
+                narrowed: true,
+            })
+        }
+        ["go", "test", "./..."] => {
+            if any_watched_changed(changed, &["go.mod", "go.sum"], &[]) {
+                return None;
+            }
+            let mut dirs = Vec::new();
+            for rel in existing {
+                if Path::new(rel).extension().is_none_or(|e| e != "go") {
+                    continue;
+                }
+                let pkg = Path::new(rel)
+                    .parent()
+                    .and_then(Path::to_str)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| String::from("."), |d| format!("./{d}"));
+                if !dirs.contains(&pkg) {
+                    dirs.push(pkg);
+                }
+            }
+            if dirs.is_empty() {
+                return None;
+            }
+            let bin = resolve_tool(cwd, "go")?;
+            let mut args = vec![String::from("test")];
+            args.extend(dirs);
+            Some(DirtyCommandPlan::Direct {
+                bin,
+                args,
+                narrowed: true,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn plan_dirty_command(
     command: &str,
     cwd: &Path,
     changed: &[String],
+) -> DirtyCommandPlan {
+    plan_dirty_command_with(command, cwd, changed, &resolve_local_or_path_tool)
+}
+
+fn plan_dirty_command_with(
+    command: &str,
+    cwd: &Path,
+    changed: &[String],
+    resolve_tool: &dyn Fn(&Path, &str) -> Option<PathBuf>,
 ) -> DirtyCommandPlan {
     if has_shell_metachars(command) {
         return DirtyCommandPlan::Full;
@@ -549,6 +851,11 @@ pub(super) fn plan_dirty_command(
         && let Some(plan) = try_plan_dirty_rustfmt(&parts, cwd, changed, &existing)
             .or_else(|| try_plan_dirty_biome(&parts, cwd, changed, &existing))
             .or_else(|| try_plan_dirty_gitleaks(&parts, cwd, changed, &existing))
+            .or_else(|| {
+                try_plan_dirty_cargo_workspace(&parts, cwd, changed, &existing, resolve_tool)
+            })
+            .or_else(|| try_plan_dirty_python(&parts, cwd, changed, &existing, resolve_tool))
+            .or_else(|| try_plan_dirty_js_and_go(&parts, cwd, changed, &existing, resolve_tool))
     {
         return plan;
     }
@@ -568,11 +875,21 @@ pub(super) fn execute_planned_gate_streaming(
     cwd: &Path,
     on_chunk: &mut dyn FnMut(&str, &str),
 ) -> CommandOutput {
+    execute_planned_gate_streaming_cancelable(plan, command, cwd, None, on_chunk).0
+}
+
+pub(super) fn execute_planned_gate_streaming_cancelable(
+    plan: DirtyCommandPlan,
+    command: &str,
+    cwd: &Path,
+    cancel_gen: Option<(&AtomicU64, u64)>,
+    on_chunk: &mut dyn FnMut(&str, &str),
+) -> (CommandOutput, bool) {
     match plan {
         DirtyCommandPlan::Direct { bin, args, .. } => {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let prog = bin.to_string_lossy();
-            execute_program_streaming(&prog, &arg_refs, cwd, on_chunk)
+            execute_program_streaming_cancelable(&prog, &arg_refs, cwd, cancel_gen, on_chunk)
         }
         DirtyCommandPlan::StagedGitleaks {
             bin,
@@ -588,11 +905,15 @@ pub(super) fn execute_planned_gate_streaming(
             prefix_args.push(staged_str);
             let arg_refs: Vec<&str> = prefix_args.iter().map(String::as_str).collect();
             let prog = bin.to_string_lossy();
-            execute_program_streaming(&prog, &arg_refs, cwd, on_chunk)
+            execute_program_streaming_cancelable(&prog, &arg_refs, cwd, cancel_gen, on_chunk)
         }
-        DirtyCommandPlan::Full => {
-            execute_program_streaming("bash", &["-euo", "pipefail", "-c", command], cwd, on_chunk)
-        }
+        DirtyCommandPlan::Full => execute_program_streaming_cancelable(
+            "bash",
+            &["-euo", "pipefail", "-c", command],
+            cwd,
+            cancel_gen,
+            on_chunk,
+        ),
     }
 }
 
@@ -612,4 +933,91 @@ pub fn execute_gate_streaming(
     on_chunk: &mut dyn FnMut(&str, &str),
 ) -> CommandOutput {
     execute_gate_streaming_with_changed(command, cwd, &[], on_chunk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_narrowing_covers_rust_python_js_and_go_with_guards() {
+        let dir = std::env::temp_dir().join(format!("ratchet-narrow-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for rel in [
+            "crates/a/Cargo.toml",
+            "crates/a/src/lib.rs",
+            "orphan/x.rs",
+            "py/test_ok.py",
+            "py/app.py",
+            "web/tsconfig.json",
+            "web/app.ts",
+            "web/sub/deep.ts",
+            "orphan/lonely.ts",
+            "web2/tsconfig.json",
+            "web2/other.ts",
+            "go/pkg/a.go",
+            "go/pkg/b.go",
+            "root.go",
+        ] {
+            let full = dir.join(rel);
+            let _ = full.parent().map(fs::create_dir_all);
+            let content = if rel.ends_with("Cargo.toml") {
+                "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n"
+            } else {
+                "x\n"
+            };
+            let _ = fs::write(full, content);
+        }
+        let fake = |_cwd: &Path, name: &str| Some(PathBuf::from(format!("/fake/{name}")));
+        let is_narrow = |cmd: &str, chg: &[&str]| -> bool {
+            let list: Vec<String> = chg.iter().map(|s| (*s).to_owned()).collect();
+            plan_dirty_command_with(cmd, &dir, &list, &fake).is_narrowed()
+        };
+
+        assert!(is_narrow(
+            "cargo clippy --workspace",
+            &["crates/a/src/lib.rs"]
+        ));
+        assert!(!is_narrow(
+            "cargo clippy --workspace",
+            &["crates/a/src/lib.rs", "Cargo.toml"]
+        ));
+        assert!(!is_narrow("cargo clippy --workspace", &["orphan/x.rs"]));
+        assert!(!is_narrow("cargo clippy --workspace", &["py/app.py"]));
+        assert!(is_narrow(
+            "cargo nextest run --workspace",
+            &["crates/a/src/lib.rs"]
+        ));
+
+        assert!(is_narrow("ruff check", &["py/app.py"]));
+        assert!(is_narrow("uv run ruff format --check", &["py/app.py"]));
+        assert!(!is_narrow("ruff check", &["py/app.py", "pyproject.toml"]));
+        assert!(!is_narrow("ruff check src/", &["py/app.py"]));
+        assert!(!is_narrow("ruff check", &["go/pkg/a.go"]));
+
+        assert!(is_narrow("pytest", &["py/test_ok.py"]));
+        assert!(is_narrow("uv run pytest -q", &["py/test_ok.py"]));
+        assert!(!is_narrow("pytest", &["py/app.py"]));
+        assert!(!is_narrow("pytest", &["py/test_ok.py", "conftest.py"]));
+
+        assert!(is_narrow("vitest run --reporter=verbose", &["web/app.ts"]));
+        assert!(!is_narrow("vitest run", &["web/app.ts", "package.json"]));
+        assert!(!is_narrow("vitest run", &["py/app.py"]));
+
+        assert!(is_narrow("tsc --noEmit", &["web/app.ts"]));
+        assert!(is_narrow("tsc --noEmit", &["web/sub/deep.ts"]));
+        assert!(!is_narrow("tsc --noEmit", &["orphan/lonely.ts"]));
+        assert!(!is_narrow("tsc --noEmit", &["web/app.ts", "web2/other.ts"]));
+        assert!(!is_narrow("tsc --noEmit", &["web/app.ts", "tsconfig.json"]));
+        assert!(!is_narrow("tsc --noEmit", &["py/app.py"]));
+
+        assert!(is_narrow(
+            "go test ./...",
+            &["go/pkg/a.go", "go/pkg/b.go", "root.go"]
+        ));
+        assert!(!is_narrow("go test ./...", &["go/pkg/a.go", "go.mod"]));
+        assert!(!is_narrow("go test ./...", &["py/app.py"]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

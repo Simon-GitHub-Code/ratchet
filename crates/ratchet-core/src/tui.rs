@@ -813,6 +813,7 @@ command = "exit 1"
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: crate::daemon::DEFAULT_DEBOUNCE_MS,
             watch: false,
         };
         let handle = start_daemon_background(cfg)?;

@@ -620,7 +620,35 @@ pub fn handle_post_tool(payload: &JsonValue, cwd: &Path) {
     handle_post_tool_with(payload, cwd, now_secs(), &run_cmd);
 }
 
+fn extract_edited_path(payload: &JsonValue, cwd: &Path) -> Option<String> {
+    let tool_name = payload
+        .get("tool_name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if !matches!(tool_name, "Edit" | "Write" | "MultiEdit" | "edit" | "write") {
+        return None;
+    }
+    let input = payload.get("tool_input")?;
+    let raw = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .or_else(|| input.get("target_file"))
+        .and_then(JsonValue::as_str)?;
+    let path = Path::new(raw);
+    let rel = path
+        .strip_prefix(cwd)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let norm = rel.trim_start_matches("./").to_owned();
+    (!norm.is_empty() && !norm.starts_with('/')).then_some(norm)
+}
+
 fn handle_post_tool_with(payload: &JsonValue, cwd: &Path, now: u64, runner: &CmdRunner) {
+    if let Some(edited) = extract_edited_path(payload, cwd) {
+        let _ = ratchet_core::daemon::send_edit_notify(cwd, &[edited]);
+        return;
+    }
     let Some((command, cmd_cwd)) = extract_post_command(payload, cwd) else {
         return;
     };
@@ -1668,6 +1696,79 @@ mod tests {
             None
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_tool_edit_notifies_daemon_and_noops_without_socket() {
+        let base = temp_dir("post-edit-notify");
+        let repo = base.join("repo");
+        let _ = fs::create_dir_all(&repo);
+        let edit_payload = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("Edit")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("file_path"),
+                    JsonValue::Str(repo.join("src/lib.rs").to_string_lossy().into_owned()),
+                )]),
+            ),
+        ]);
+        assert_eq!(
+            super::extract_edited_path(&edit_payload, &repo),
+            Some(String::from("src/lib.rs"))
+        );
+        let alt_path = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("Write")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("path"),
+                    JsonValue::Str(String::from("src/b.rs")),
+                )]),
+            ),
+        ]);
+        assert_eq!(
+            super::extract_edited_path(&alt_path, &repo),
+            Some(String::from("src/b.rs"))
+        );
+        let target_file = JsonValue::Object(vec![
+            (
+                String::from("tool_name"),
+                JsonValue::Str(String::from("MultiEdit")),
+            ),
+            (
+                String::from("tool_input"),
+                JsonValue::Object(vec![(
+                    String::from("target_file"),
+                    JsonValue::Str(String::from("src/c.rs")),
+                )]),
+            ),
+        ]);
+        assert_eq!(
+            super::extract_edited_path(&target_file, &repo),
+            Some(String::from("src/c.rs"))
+        );
+        handle_post_tool_with(&edit_payload, &repo, 1, &|_, _, _| None);
+
+        let sock = repo.join(".ratchet/ratchetd.sock");
+        let handle =
+            ratchet_core::daemon::start_daemon_background(ratchet_core::daemon::DaemonConfig {
+                repo_root: repo.clone(),
+                socket_path: sock,
+                poll_ms: 0,
+                debounce_ms: 500,
+                watch: false,
+            });
+        assert!(handle.is_ok());
+        handle_post_tool_with(&edit_payload, &repo, 1, &|_, _, _| None);
+        let _ = handle.map(ratchet_core::daemon::DaemonHandle::stop);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -8,9 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use ratchet_core::daemon::{
-    DAEMON_AUTO_ENV, DEFAULT_POLL_MS, DaemonCheckRequest, DaemonConfig, DaemonError,
-    check_via_daemon, default_socket_path, pid_path_for_socket, ping, query_status,
-    query_workspace, run_daemon_foreground, send_invalidate, send_shutdown,
+    DAEMON_AUTO_ENV, DEFAULT_DEBOUNCE_MS, DEFAULT_POLL_MS, DaemonCheckReport, DaemonCheckRequest,
+    DaemonConfig, DaemonError, check_via_daemon, default_socket_path, pid_path_for_socket, ping,
+    query_status, query_workspace, run_daemon_foreground, send_invalidate, send_shutdown,
 };
 use ratchet_core::tui::{TuiOptions, run_tui_loop};
 use ratchet_core::workspace::{WorkspaceGraph, list_workspace_files};
@@ -123,6 +123,36 @@ fn spawn_detached_daemon(
 }
 
 #[must_use]
+pub fn collect_dirty_changed_paths(root: &Path) -> Vec<String> {
+    if !root.join(".git").exists() {
+        return Vec::new();
+    }
+    let Some(out) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain=v1", "-uall"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+    else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.len() >= 4)
+        .map(|line| {
+            let rest = &line[3..];
+            let path = rest.split_once(" -> ").map_or(rest, |(_, new)| new).trim();
+            path.trim_matches('"').trim_start_matches("./").to_owned()
+        })
+        .filter(|norm| !norm.is_empty())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+#[must_use]
 pub fn try_check_via_daemon(
     cwd: &Path,
     req: &DaemonCheckRequest,
@@ -130,7 +160,7 @@ pub fn try_check_via_daemon(
     socket_override: Option<&Path>,
     auto_start: bool,
     stdout: &mut dyn Write,
-) -> Option<ExitCode> {
+) -> Option<(ExitCode, DaemonCheckReport)> {
     try_check_via_daemon_with(
         cwd,
         req,
@@ -152,36 +182,38 @@ fn try_check_via_daemon_with(
     auto_start: bool,
     stdout: &mut dyn Write,
     spawner: DaemonSpawner<'_>,
-) -> Option<ExitCode> {
+) -> Option<(ExitCode, DaemonCheckReport)> {
     let sock = socket_override.map_or_else(|| default_socket_path(cwd), Path::to_path_buf);
-    if ping(&sock).is_err() {
-        if !auto_start {
+    let mut on_chunk = |gate_name: &str, kind: &str, line: &str| {
+        let _ = writeln!(stdout, "[{gate_name}:{kind}] {line}");
+        let _ = stdout.flush();
+    };
+    let report = if let Ok(rep) = check_via_daemon(&sock, req, &mut on_chunk) {
+        rep
+    } else {
+        if !auto_start || ping(&sock).is_ok() {
             return None;
         }
         if spawner(cwd, &sock, DEFAULT_POLL_MS, true).is_err() {
             return None;
         }
-    }
-    let Ok(report) = check_via_daemon(&sock, req, &mut |gate_name, kind, line| {
-        let _ = writeln!(stdout, "[{gate_name}:{kind}] {line}");
-        let _ = stdout.flush();
-    }) else {
-        return None;
+        check_via_daemon(&sock, req, &mut on_chunk).ok()?
     };
     let out_status = if json_mode {
         write_line(stdout, &report.to_json())
     } else {
         write_text(stdout, &report.format_text())
     };
-    if out_status != ExitCode::Ok {
-        Some(ExitCode::Error)
+    let code = if out_status != ExitCode::Ok {
+        ExitCode::Error
     } else if !report.contradictions.is_empty() {
-        Some(ExitCode::Usage)
+        ExitCode::Usage
     } else if !report.passed {
-        Some(ExitCode::Error)
+        ExitCode::Error
     } else {
-        Some(ExitCode::Ok)
-    }
+        ExitCode::Ok
+    };
+    Some((code, report))
 }
 
 fn parse_csv_list(raw: &str) -> Vec<String> {
@@ -267,6 +299,7 @@ fn run_daemon_start_with(
             repo_root: repo,
             socket_path,
             poll_ms,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch,
         };
         match run_daemon_foreground(&cfg) {
@@ -840,7 +873,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use ratchet_core::ExitCode;
-    use ratchet_core::daemon::{DaemonConfig, DaemonError, start_daemon_background};
+    use ratchet_core::daemon::{
+        DEFAULT_DEBOUNCE_MS, DaemonConfig, DaemonError, start_daemon_background,
+    };
 
     use super::{
         DaemonCheckRequest, build_spawn_command, run_daemon_start_with, try_check_via_daemon_with,
@@ -866,6 +901,7 @@ mod tests {
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         let mut sleeper = Command::new("sleep")
@@ -888,6 +924,7 @@ mod tests {
                     repo_root: repo.to_path_buf(),
                     socket_path: sock_p.to_path_buf(),
                     poll_ms: 0,
+                    debounce_ms: DEFAULT_DEBOUNCE_MS,
                     watch: false,
                 })?;
                 handles.borrow_mut().push(h);
@@ -920,7 +957,7 @@ mod tests {
             &mut chk_out,
             &ok_spawner,
         );
-        assert_eq!(auto_code, Some(ExitCode::Ok));
+        assert_eq!(auto_code.map(|(c, _)| c), Some(ExitCode::Ok));
         for h in handles.borrow_mut().drain(..) {
             h.stop();
         }
@@ -942,6 +979,7 @@ mod tests {
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         chk_out.clear();
@@ -958,7 +996,7 @@ mod tests {
             &mut chk_out,
             &ok_spawner,
         );
-        assert_eq!(warm, Some(ExitCode::Ok));
+        assert_eq!(warm.map(|(c, _)| c), Some(ExitCode::Ok));
         fs::write(&ext_flag, "boom\n")?;
         chk_out.clear();
         let contradict = try_check_via_daemon_with(
@@ -975,7 +1013,7 @@ mod tests {
             &mut chk_out,
             &ok_spawner,
         );
-        assert_eq!(contradict, Some(ExitCode::Usage));
+        assert_eq!(contradict.map(|(c, _)| c), Some(ExitCode::Usage));
         assert!(String::from_utf8_lossy(&chk_out).contains("CONTRADICTION:"));
         chk_out.clear();
         let plain_fail = try_check_via_daemon_with(
@@ -991,7 +1029,7 @@ mod tests {
             &mut chk_out,
             &ok_spawner,
         );
-        assert_eq!(plain_fail, Some(ExitCode::Error));
+        assert_eq!(plain_fail.map(|(c, _)| c), Some(ExitCode::Error));
         shadow_handle.stop();
         let _ = fs::remove_dir_all(&flag_dir);
 
@@ -1030,12 +1068,13 @@ mod tests {
             &mut fallback_out,
             &failing_spawner,
         );
-        assert_eq!(fallback_code, None);
+        assert!(fallback_code.is_none());
 
         let no_cfg_handle = start_daemon_background(DaemonConfig {
             repo_root: dir.clone(),
             socket_path: sock.clone(),
             poll_ms: 0,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
             watch: false,
         })?;
         let err_code = try_check_via_daemon_with(
@@ -1051,7 +1090,7 @@ mod tests {
             &mut fallback_out,
             &failing_spawner,
         );
-        assert_eq!(err_code, None);
+        assert!(err_code.is_none());
         no_cfg_handle.stop();
 
         #[cfg(unix)]
@@ -1270,5 +1309,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn collect_dirty_changed_paths_handles_non_git_clean_and_dirty_repos() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("ratchet-dcli-dirty-{}-{nanos}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        assert_eq!(
+            super::collect_dirty_changed_paths(&dir),
+            Vec::<String>::new()
+        );
+        let bad_git = dir.join("bad-git");
+        let _ = fs::create_dir_all(&bad_git);
+        let _ = fs::write(bad_git.join(".git"), "not a gitdir\n");
+        assert_eq!(
+            super::collect_dirty_changed_paths(&bad_git),
+            Vec::<String>::new()
+        );
+
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status();
+            assert!(st.is_ok_and(|s| s.success()));
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        let _ = fs::write(dir.join("a.txt"), "1\n");
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+        assert_eq!(
+            super::collect_dirty_changed_paths(&dir),
+            Vec::<String>::new()
+        );
+
+        let _ = fs::write(dir.join("a.txt"), "2\n");
+        let _ = fs::write(dir.join("u.txt"), "new\n");
+        let dirty = super::collect_dirty_changed_paths(&dir);
+        assert_eq!(dirty, vec![String::from("a.txt"), String::from("u.txt")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
