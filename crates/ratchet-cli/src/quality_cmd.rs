@@ -1028,6 +1028,104 @@ fn run_eval_falsify_cmd(
     )
 }
 
+fn run_cov_rust_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "cov-rust");
+    let (mut root_arg, mut json) = (None, false);
+    let mut opts = ratchet_core::quality_ops::cov_rust::CovRustOptions::default();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--json-report" => cur
+                .val("--json-report")
+                .map(|v| opts.json_reports.push(PathBuf::from(v))),
+            "--lcov" => cur
+                .val("--lcov")
+                .map(|v| opts.lcov_reports.push(PathBuf::from(v))),
+            "--io-try-branch-mode" => {
+                opts.io_try_branch_mode = true;
+                Ok(())
+            }
+            "--io-crate" => cur
+                .val("--io-crate")
+                .map(|v| opts.io_crates.push(v.to_owned())),
+            "--min-line" => cur
+                .parse_val::<f64>("--min-line")
+                .map(|v| opts.min_line = v),
+            "--min-branch" => cur
+                .parse_val::<f64>("--min-branch")
+                .map(|v| opts.min_branch = v),
+            "--changed" => cur
+                .val("--changed")
+                .map(|v| opts.changed_files.push(v.to_owned())),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep =
+        ratchet_core::quality_ops::cov_rust::evaluate_cov_rust(&resolve_root(cwd, root_arg), &opts);
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
+fn run_mutants_catalog_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "mutants-catalog");
+    let (mut root_arg, mut catalog, mut build_cmd, mut json) =
+        (None, PathBuf::from("quality/mutants.tsv"), None, false);
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--catalog" => cur.val("--catalog").map(|v| catalog = PathBuf::from(v)),
+            "--build-cmd" => cur.val("--build-cmd").map(|v| build_cmd = Some(v)),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    let rep = ratchet_core::quality_ops::semantic_mutants::run_mutants_catalog(
+        &resolve_root(cwd, root_arg),
+        &catalog,
+        build_cmd,
+        &ratchet_core::runner::SystemExecutor,
+    );
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
 pub fn run_quality_command(
     args: &[&str],
     cwd: &Path,
@@ -1044,6 +1142,8 @@ pub fn run_quality_command(
         ["hotspot-complexity", rest @ ..] => run_hotspot_complexity_cmd(rest, cwd, stdout, stderr),
         ["diff-clones", rest @ ..] => run_diff_clones_cmd(rest, cwd, stdout, stderr),
         ["diff-coverage", rest @ ..] => run_diff_coverage_cmd(rest, cwd, stdout, stderr),
+        ["cov-rust", rest @ ..] => run_cov_rust_cmd(rest, cwd, stdout, stderr),
+        ["mutants-catalog", rest @ ..] => run_mutants_catalog_cmd(rest, cwd, stdout, stderr),
         ["mutate-hunks", rest @ ..] => run_mutate_hunks_cmd(rest, cwd, stdout, stderr),
         ["reachability", rest @ ..] => run_reachability_cmd(rest, cwd, stdout, stderr),
         ["rust-encapsulation", rest @ ..] => run_rust_encapsulation_cmd(rest, cwd, stdout, stderr),
@@ -3223,6 +3323,85 @@ mod tests {
         );
         assert_eq!(
             invoke(&cwd, &["quality", "eval-falsify", "--bogus"], "").0,
+            ExitCode::Usage
+        );
+
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn cli_cov_rust_and_mutants_catalog_cover_flags_and_errors() {
+        let cwd = temp_dir("cov-mut-cli");
+        let root_s = cwd.to_string_lossy().into_owned();
+        let _ = fs::create_dir_all(cwd.join("crates/io/src"));
+        let _ = fs::write(
+            cwd.join("crates/io/src/lib.rs"),
+            "fn f() { let _ = g()?; }\n",
+        );
+        let _ = fs::write(
+            cwd.join("t.lcov"),
+            "SF:crates/io/src/lib.rs\nDA:1,1\nBRDA:1,0,0,1\nBRDA:1,0,1,0\nend_of_record\n",
+        );
+        let _ = fs::write(
+            cwd.join("t.json"),
+            r#"{"data":[{"files":[{"filename":"crates/io/src/lib.rs","segments":[[1,1,1,true,true,false]],"branches":[[1,0,1,1,1,0]]}]}]}"#,
+        );
+        let (c_ok, out_ok, _) = invoke(
+            &cwd,
+            &[
+                "quality",
+                "cov-rust",
+                "--root",
+                &root_s,
+                "--json-report",
+                "t.json",
+                "--lcov",
+                "t.lcov",
+                "--io-try-branch-mode",
+                "--io-crate",
+                "io",
+                "--min-line",
+                "100",
+                "--min-branch",
+                "100",
+                "--changed",
+                "crates/io/src/lib.rs",
+                "--json",
+            ],
+            "",
+        );
+        assert_eq!(c_ok, ExitCode::Ok, "{out_ok}");
+        assert!(out_ok.contains("\"ok\":true"));
+        assert_eq!(
+            invoke(&cwd, &["quality", "cov-rust", "--bad"], "").0,
+            ExitCode::Usage
+        );
+
+        let _ = fs::write(cwd.join("a.rs"), "pub fn f() -> i32 { 1 }\n");
+        let _ = fs::create_dir_all(cwd.join("quality"));
+        let _ = fs::write(
+            cwd.join("quality/mutants.tsv"),
+            "id\tfile\told\tnew\ttest_cmd\nm1\ta.rs\t1\t2\tfalse\n",
+        );
+        let (mc_ok, mc_out, _) = invoke(
+            &cwd,
+            &[
+                "quality",
+                "mutants-catalog",
+                "--root",
+                &root_s,
+                "--catalog",
+                "quality/mutants.tsv",
+                "--build-cmd",
+                "true",
+                "--json",
+            ],
+            "",
+        );
+        assert_eq!(mc_ok, ExitCode::Ok, "{mc_out}");
+        assert!(mc_out.contains("\"KILLED\""));
+        assert_eq!(
+            invoke(&cwd, &["quality", "mutants-catalog", "--bad"], "").0,
             ExitCode::Usage
         );
 

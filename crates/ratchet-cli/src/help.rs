@@ -363,6 +363,16 @@ pub const ENTRIES: &[Entry] = &[
         "Enforce hunk-scoped diff coverage against LLVM/LCOV/Cobertura reports",
     ),
     (
+        "quality cov-rust",
+        "[--root <d>] [--json-report <p>...] [--lcov <p>...] [--io-try-branch-mode] [--io-crate <n>...] [--min-line <f>] [--min-branch <f>] [--changed <p>...] [--json]",
+        "Merge LLVM-cov JSON and LCOV reports with optional Try::branch discounting and affected-test batching",
+    ),
+    (
+        "quality mutants-catalog",
+        "[--root <d>] [--catalog <tsv>] [--build-cmd <cmd>] [--json]",
+        "Verify curated semantic mutants from quality/mutants.tsv (KILLED, SURVIVED, STALE, UNCOMPILABLE)",
+    ),
+    (
         "quality mutate-hunks",
         "[--root <d>] [--base <r>] [--include-paired-tests] [--glob <g>...] [--exclude <g>...] [--shard <k/n>] [--min-per-shard <n>] [--out-diff <p>] [--out-ranges <p>] [--outcomes <p>] [--mutants-bin <bin>] [--json] [items...]",
         "Plan or execute hunk-scoped mutation testing with 3-stage escalation",

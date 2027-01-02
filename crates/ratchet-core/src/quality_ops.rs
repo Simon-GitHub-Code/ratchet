@@ -4,6 +4,8 @@ pub mod amplification_eval;
 pub mod antitautology_ext;
 #[path = "quality_ops/boundary_checks.rs"]
 pub mod boundary_checks;
+#[path = "quality_ops/cov_rust.rs"]
+pub mod cov_rust;
 #[path = "quality_ops/diff_cov.rs"]
 pub mod diff_cov;
 mod git_util;
@@ -20,6 +22,8 @@ mod probes;
 mod proc_util;
 #[path = "quality_ops/rustdoc_checks.rs"]
 pub mod rustdoc_checks;
+#[path = "quality_ops/semantic_mutants.rs"]
+pub mod semantic_mutants;
 mod tautology;
 mod xml;
 
