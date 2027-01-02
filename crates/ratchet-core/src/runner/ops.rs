@@ -234,7 +234,7 @@ pub(super) fn bite_mutated_paths(fault: &BiteFault) -> Vec<&str> {
         }
         BiteFault::JsonPointer(edits) => edits.iter().map(|(p, _, _)| p.as_str()).collect(),
         BiteFault::Remove(paths) => paths.iter().map(String::as_str).collect(),
-        BiteFault::Patch(_) => Vec::new(),
+        BiteFault::Patch(_) | BiteFault::Fixture(_) => Vec::new(),
     }
 }
 

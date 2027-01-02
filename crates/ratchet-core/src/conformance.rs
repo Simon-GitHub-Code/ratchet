@@ -442,6 +442,8 @@ pub fn is_hex40(s: &str) -> bool {
 struct BiteEntry {
     gate: String,
     name: String,
+    mode: String,
+    fixture: Option<String>,
     expect: Vec<String>,
     proof: Option<String>,
     patch_path: Option<String>,
@@ -514,6 +516,27 @@ fn parse_bites_toml(text: &str) -> ParsedBites {
             .and_then(TomlValue::as_str)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let mode = match table.get("mode").and_then(TomlValue::as_str) {
+            None | Some("live") => String::from("live"),
+            Some("fixture") => String::from("fixture"),
+            Some(other) => {
+                out.problems.push(format!(
+                    "bite '{name}' has invalid mode '{other}' (expected 'live' or 'fixture')"
+                ));
+                continue;
+            }
+        };
+        let fixture = table
+            .get("fixture")
+            .and_then(TomlValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+        if mode == "fixture" && fixture.is_none() {
+            out.problems.push(format!(
+                "bite '{name}' with mode = 'fixture' requires a non-empty 'fixture' path"
+            ));
+            continue;
+        }
         let mut replaces = Vec::new();
         if let Some(rep) = table.get("replace") {
             collect_replaces(rep, &mut replaces);
@@ -521,6 +544,8 @@ fn parse_bites_toml(text: &str) -> ParsedBites {
         out.entries.push(BiteEntry {
             gate,
             name,
+            mode,
+            fixture,
             expect,
             proof,
             patch_path,
@@ -2739,5 +2764,71 @@ jobs:
         for p in [d_only, d_main, d_combo, d_empty, d_bad, d_utf8] {
             let _ = fs::remove_dir_all(&p);
         }
+    }
+
+    #[test]
+    fn conformance_accepts_fixture_and_live_bites_and_rejects_invalid_mode() {
+        let cfg = "[project]\nname = \"fx\"\nschema_version = 1\n[[gate]]\nname = \"lint\"\ntier = \"0\"\ncommand = \"true\"\n[[gate]]\nname = \"test\"\ntier = \"1\"\ncommand = \"true\"\n";
+        let d_ok = temp_dir("fx-ok");
+        write(&d_ok, "ratchet.toml", cfg);
+        write(&d_ok, "src/a.rs", "fn main() {}\n");
+        write(&d_ok, "quality/bites.d/fx/bad.txt", "BAD\n");
+        write(
+            &d_ok,
+            "quality/bites.d/01-mix.toml",
+            "[[bite]]\ngate = \"lint\"\nname = \"fix\"\nmode = \"fixture\"\nfixture = \"quality/bites.d/fx\"\nexpect = [\"BAD_DIAG\"]\n\n[[bite]]\ngate = \"test\"\nname = \"live\"\nmode = \"live\"\nreplace = { path = \"src/a.rs\", old = \"main\", new = \"bad\" }\nexpect = [\"TEST_DIAG\"]\n",
+        );
+        let rep_ok = run_conformance(&d_ok);
+        assert!(
+            !rep_ok.findings.iter().any(|f| f.rule == "bites"),
+            "{:?}",
+            rep_ok.findings
+        );
+
+        let d_bad = temp_dir("fx-bad");
+        write(&d_bad, "ratchet.toml", cfg);
+        write(
+            &d_bad,
+            "quality/bites.d/01-bad.toml",
+            "[[bite]]\ngate = \"lint\"\nname = \"bad-mode\"\nmode = \"weird\"\nexpect = [\"BAD_DIAG\"]\n\n[[bite]]\ngate = \"test\"\nname = \"no-fix\"\nmode = \"fixture\"\nexpect = [\"TEST_DIAG\"]\n",
+        );
+        let rep_bad = run_conformance(&d_bad);
+        assert!(
+            rep_bad
+                .findings
+                .iter()
+                .any(|f| f.rule == "bites" && f.problem.contains("invalid mode")),
+            "{:?}",
+            rep_bad.findings
+        );
+        assert!(
+            rep_bad
+                .findings
+                .iter()
+                .any(|f| f.rule == "bites" && f.problem.contains("requires a non-empty 'fixture'")),
+            "{:?}",
+            rep_bad.findings
+        );
+
+        let d_miss = temp_dir("fx-miss");
+        write(&d_miss, "ratchet.toml", cfg);
+        write(
+            &d_miss,
+            "quality/bites.d/01-miss.toml",
+            "[[bite]]\ngate = \"lint\"\nname = \"miss\"\nmode = \"fixture\"\nfixture = \"quality/bites.d/nope\"\nexpect = [\"BAD_DIAG\"]\n",
+        );
+        let rep_miss = run_conformance(&d_miss);
+        assert!(
+            rep_miss
+                .findings
+                .iter()
+                .any(|f| f.rule == "bites" && f.problem.contains("which is missing")),
+            "{:?}",
+            rep_miss.findings
+        );
+
+        let _ = fs::remove_dir_all(&d_ok);
+        let _ = fs::remove_dir_all(&d_bad);
+        let _ = fs::remove_dir_all(&d_miss);
     }
 }

@@ -12,15 +12,12 @@ use crate::json::JsonValue;
 use crate::telemetry::{emit_gate_run_telemetry, measure_child_cpu, read_children_cpu_seconds};
 
 mod bite;
+mod bite_cache;
 mod bite_sandbox;
 mod merge;
 mod ops;
 
-pub use bite::{
-    BiteFault, BiteOptions, BiteOutcome, BiteReport, BiteSpec, BitesConfig, check_bite_shards,
-    list_bites_files, load_bites, load_bites_config, merge_bite_timings, parse_bite_shard,
-    run_bites, run_bites_with_options, run_self_bites,
-};
+pub use bite::*;
 pub use merge::{
     MergeReadyOptions, MergeReadyReport, evaluate_merge_ready, evaluate_merge_ready_with_options,
     load_config_or_manifest,
@@ -4170,6 +4167,8 @@ paths = ["src/**"]
         let bite = super::BiteSpec {
             gate: String::from("lint"),
             name: String::from("miss-tail"),
+            mode: super::BiteMode::Live,
+            fixture: None,
             expect: vec![String::from("EXPECTED_TOKEN")],
             forbid: Vec::new(),
             args: Vec::new(),

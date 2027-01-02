@@ -285,6 +285,16 @@ fn validate_bite_entries(
                 ),
             ));
         }
+        if bite.mode == "fixture"
+            && let Some(fix) = &bite.fixture
+            && !root.join(fix).exists()
+        {
+            findings.push(ConformanceFinding::new(
+                "bites",
+                BITES_REL,
+                format!("bite '{}' uses fixture {fix}, which is missing", bite.name),
+            ));
+        }
         if let Some(patch) = &bite.patch_path
             && !root.join(patch).is_file()
         {
