@@ -1599,6 +1599,49 @@ fn run_formal_command(
     }
 }
 
+fn run_pack_triggers(args: &[&str], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
+    let mut json_mode = false;
+    let mut pack_id = None;
+    for &arg in args {
+        if arg == "--json" {
+            json_mode = true;
+        } else if !arg.starts_with("--") && pack_id.is_none() {
+            pack_id = Some(arg);
+        } else {
+            let _ = writeln!(stderr, "ratchet pack triggers: unexpected argument '{arg}'");
+            return ExitCode::Usage;
+        }
+    }
+    let Some(id) = pack_id else {
+        let _ = writeln!(stderr, "ratchet pack triggers: <pack-id> is required");
+        return ExitCode::Usage;
+    };
+    let triggers = ratchet_core::packs::verification_class_triggers(id);
+    if json_mode {
+        let rows: Vec<JsonValue> = triggers
+            .iter()
+            .map(|t| {
+                JsonValue::Object(vec![
+                    (
+                        String::from("application_type"),
+                        JsonValue::Str(t.application_type.clone()),
+                    ),
+                    (
+                        String::from("gates"),
+                        JsonValue::Array(t.gates.iter().cloned().map(JsonValue::Str).collect()),
+                    ),
+                ])
+            })
+            .collect();
+        let _ = writeln!(stdout, "{}", JsonValue::Array(rows).to_json());
+    } else {
+        for t in &triggers {
+            let _ = writeln!(stdout, "{}: {}", t.application_type, t.gates.join(", "));
+        }
+    }
+    ExitCode::Ok
+}
+
 fn run_pack_command(
     args: &[&str],
     cwd: &Path,
@@ -1610,10 +1653,11 @@ fn run_pack_command(
         ["verify", rest @ ..] => run_pack_verify(rest, cwd, stdout, stderr),
         ["detect", rest @ ..] => run_pack_detect(rest, cwd, stdout, stderr),
         ["sign", rest @ ..] => run_pack_sign(rest, cwd, stdout, stderr),
+        ["triggers", rest @ ..] => run_pack_triggers(rest, stdout, stderr),
         [] => {
             let _ = writeln!(
                 stderr,
-                "ratchet pack: missing subcommand (list|verify|detect|sign)"
+                "ratchet pack: missing subcommand (list|verify|detect|sign|triggers)"
             );
             ExitCode::Usage
         }

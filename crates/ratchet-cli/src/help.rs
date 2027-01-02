@@ -264,7 +264,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "pack",
-        "<list|verify|detect|sign> [args...]",
+        "<list|verify|detect|sign|triggers> [args...]",
         "Manage and verify Signed Stack Packs",
     ),
     (
@@ -286,6 +286,11 @@ pub const ENTRIES: &[Entry] = &[
         "pack sign",
         "<pack-dir> --key <p> [--key-id <id>] [--registry <d>]",
         "Sign a pack and update the registry",
+    ),
+    (
+        "pack triggers",
+        "<pack-id> [--json]",
+        "List the built-in high-assurance verification triggers for a stack pack",
     ),
     (
         "formal",
@@ -371,6 +376,11 @@ pub const ENTRIES: &[Entry] = &[
         "quality mutants-catalog",
         "[--root <d>] [--catalog <tsv>] [--build-cmd <cmd>] [--json]",
         "Verify curated semantic mutants from quality/mutants.tsv (KILLED, SURVIVED, STALE, UNCOMPILABLE)",
+    ),
+    (
+        "quality ts-mutants",
+        "[--root <d>] --file <p>... [--no-filter-cosmetic] [--json]",
+        "Plan and execute hunk-scoped JS/TS semantic boundary mutants via vitest --related",
     ),
     (
         "quality mutate-hunks",
@@ -689,7 +699,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     (
         "daemon",
-        "<start|stop|status|workspace|invalidate|install-service> [args...]",
+        "<start|stop|status|workspace|invalidate|install-service|pool-check> [args...]",
         "Manage the local ratchetd gate daemon",
     ),
     (
@@ -717,6 +727,11 @@ pub const ENTRIES: &[Entry] = &[
         "daemon install-service",
         "[--unit-dir <d>] [--bin <p>] [--repo <d>] [--print-only] [--no-systemctl]",
         "Install the systemd user unit for ratchetd",
+    ),
+    (
+        "daemon pool-check",
+        "--program <bin> [--arg <a>...] [--max-warm <n>] [--json]",
+        "Verify warm service pool acquire, reuse, and clean child reaping",
     ),
     (
         "cache",

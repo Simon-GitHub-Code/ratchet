@@ -1126,6 +1126,64 @@ fn run_mutants_catalog_cmd(
     )
 }
 
+fn run_ts_mutants_cmd(
+    args: &[&str],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut cur = ArgCursor::new(args, "ts-mutants");
+    let (mut root_arg, mut filter_cosmetic, mut json) = (None, true, false);
+    let mut files = Vec::new();
+    while let Some(arg) = cur.next() {
+        let res: Result<(), String> = match arg {
+            "--root" => cur.val("--root").map(|v| root_arg = Some(v)),
+            "--file" => cur.val("--file").map(|v| files.push(v.to_owned())),
+            "--no-filter-cosmetic" => {
+                filter_cosmetic = false;
+                Ok(())
+            }
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            other => Err(cur.unexpected(other)),
+        };
+        if let Err(msg) = res {
+            return usage_err(stderr, &msg);
+        }
+    }
+    if files.is_empty() {
+        return usage_err(
+            stderr,
+            "ratchet quality ts-mutants: pass at least one --file <p>",
+        );
+    }
+    let root = resolve_root(cwd, root_arg);
+    let mut loaded = Vec::with_capacity(files.len());
+    for rel in files {
+        match std::fs::read_to_string(root.join(&rel)) {
+            Ok(src) => loaded.push((rel, src)),
+            Err(err) => return usage_err(stderr, &format!("{rel}: {err}")),
+        }
+    }
+    let rep = ratchet_core::quality_ops::semantic_mutants::run_ts_hunk_mutants(
+        &root,
+        &loaded,
+        filter_cosmetic,
+        &ratchet_core::runner::SystemExecutor,
+    );
+    emit_result(
+        rep.ok,
+        &rep.format_text(),
+        &rep.to_json(),
+        json,
+        false,
+        stdout,
+        stderr,
+    )
+}
+
 pub fn run_quality_command(
     args: &[&str],
     cwd: &Path,
@@ -1144,6 +1202,7 @@ pub fn run_quality_command(
         ["diff-coverage", rest @ ..] => run_diff_coverage_cmd(rest, cwd, stdout, stderr),
         ["cov-rust", rest @ ..] => run_cov_rust_cmd(rest, cwd, stdout, stderr),
         ["mutants-catalog", rest @ ..] => run_mutants_catalog_cmd(rest, cwd, stdout, stderr),
+        ["ts-mutants", rest @ ..] => run_ts_mutants_cmd(rest, cwd, stdout, stderr),
         ["mutate-hunks", rest @ ..] => run_mutate_hunks_cmd(rest, cwd, stdout, stderr),
         ["reachability", rest @ ..] => run_reachability_cmd(rest, cwd, stdout, stderr),
         ["rust-encapsulation", rest @ ..] => run_rust_encapsulation_cmd(rest, cwd, stdout, stderr),
@@ -3402,6 +3461,49 @@ mod tests {
         assert!(mc_out.contains("\"KILLED\""));
         assert_eq!(
             invoke(&cwd, &["quality", "mutants-catalog", "--bad"], "").0,
+            ExitCode::Usage
+        );
+
+        let _ = fs::create_dir_all(cwd.join("web"));
+        let _ = fs::write(cwd.join("web/a.ts"), "export const label = 'ok';\n");
+        let (ts_ok, ts_out, _) = invoke(
+            &cwd,
+            &[
+                "quality",
+                "ts-mutants",
+                "--root",
+                &root_s,
+                "--file",
+                "web/a.ts",
+                "--no-filter-cosmetic",
+                "--json",
+            ],
+            "",
+        );
+        assert_eq!(ts_ok, ExitCode::Ok, "{ts_out}");
+        assert!(ts_out.contains("\"ok\":true"));
+        assert_eq!(
+            invoke(&cwd, &["quality", "ts-mutants"], "").0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(&cwd, &["quality", "ts-mutants", "--bad"], "").0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke(
+                &cwd,
+                &[
+                    "quality",
+                    "ts-mutants",
+                    "--root",
+                    &root_s,
+                    "--file",
+                    "no.ts"
+                ],
+                ""
+            )
+            .0,
             ExitCode::Usage
         );
 

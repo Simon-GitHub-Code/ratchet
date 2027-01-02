@@ -1058,6 +1058,20 @@ State 2: <Bump line 10>
         }));
 
         let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            format!(
+                "## Formal verification\n- Model: `formal/**`\n- Mirrors: <placeholder>\n- Mirror-Hashes: `crates/app/src/lib.rs={h_app}`, `crates/kernel/src/verified.rs={h_kern}`\n"
+            ),
+        );
+        let placeholder_rep = run_formal_audit(&dir, &AuditOptions::default(), &clean_git);
+        assert!(
+            placeholder_rep
+                .findings
+                .iter()
+                .any(|f| f.check == "binding-mirrors")
+        );
+
+        let _ = fs::write(
             dir.join(MODEL_BITES_PATH),
             "[[model_bite]]\nmodel = \"mutex\"\nname = \"drop guard\"\nexpect_violation = \"InvBound\"\nreplace = { old = \"x = 0 /\\\\ x' = 1\", new = \"x' = 2\" }\n",
         );

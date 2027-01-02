@@ -2157,6 +2157,21 @@ mod tests {
         assert_eq!(c, ExitCode::Ok);
         assert!(out.contains("verified demo@1.0.0"));
 
+        let (c, out, _) = invoke_dir(&["pack", "triggers", "rust-cargo"], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("crate-disjoint") && out.contains("eval-falsify"));
+        let (c, out, _) = invoke_dir(&["pack", "triggers", "python-uv", "--json"], &dir, &sys);
+        assert_eq!(c, ExitCode::Ok);
+        assert!(out.contains("\"hazards\""));
+        assert_eq!(
+            invoke_dir(&["pack", "triggers"], &dir, &sys).0,
+            ExitCode::Usage
+        );
+        assert_eq!(
+            invoke_dir(&["pack", "triggers", "rust-cargo", "--bad"], &dir, &sys).0,
+            ExitCode::Usage
+        );
+
         let repo = dir.join("repo");
         let _ = fs::create_dir_all(&repo);
         let repo_s = repo.to_string_lossy().into_owned();

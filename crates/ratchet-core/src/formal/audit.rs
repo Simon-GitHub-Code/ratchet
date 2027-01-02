@@ -111,8 +111,17 @@ pub(super) fn parse_backticked_items(line: &str) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
 pub(super) fn parse_binding_formal_meta(
     root: &Path,
+    findings: &mut Vec<AuditFinding>,
+) -> (BTreeSet<String>, Option<String>) {
+    parse_binding_formal_meta_opts(root, true, findings)
+}
+
+pub(super) fn parse_binding_formal_meta_opts(
+    root: &Path,
+    require_synced: bool,
     findings: &mut Vec<AuditFinding>,
 ) -> (BTreeSet<String>, Option<String>) {
     let binding_path = root.join("docs/process/binding.md");
@@ -211,7 +220,11 @@ pub(super) fn parse_binding_formal_meta(
             String::from("docs/process/binding.md missing '- Mirrors:' under Formal verification"),
         );
     }
-    let synced = parse_synced_sha(synced_line, findings);
+    let synced = if require_synced {
+        parse_synced_sha(synced_line, findings)
+    } else {
+        None
+    };
     (mirrors, synced)
 }
 
@@ -1439,17 +1452,8 @@ pub fn run_formal_audit(
     let binding_mirror_hashes = fs::read_to_string(root.join("docs/process/binding.md"))
         .map(|t| super::mirror_hash::parse_binding_mirror_hashes(&t))
         .unwrap_or_default();
-    let (binding_mirrors, synced_sha) = if binding_mirror_hashes.is_empty() {
-        parse_binding_formal_meta(root, &mut findings)
-    } else {
-        (
-            binding_mirror_hashes
-                .iter()
-                .map(|(p, _, _)| p.clone())
-                .collect(),
-            None,
-        )
-    };
+    let (binding_mirrors, synced_sha) =
+        parse_binding_formal_meta_opts(root, binding_mirror_hashes.is_empty(), &mut findings);
 
     for model in &manifest.models {
         match model.backend {

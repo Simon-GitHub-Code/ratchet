@@ -2009,6 +2009,49 @@ fn run_r32_self_bites(sandbox: &Path, outcomes: &mut Vec<BiteOutcome>) {
         passed: fa_bit,
         detail: String::from(["did not bite", "bites"][usize::from(fa_bit)]),
     });
+
+    run_diff_ratchet_self_bite(sandbox, outcomes);
+}
+
+fn run_diff_ratchet_self_bite(sandbox: &Path, outcomes: &mut Vec<BiteOutcome>) {
+    let dr_dir = sandbox.join("diff-ratchet");
+    let _ = fs::create_dir_all(&dr_dir);
+    let _ = fs::write(
+        dr_dir.join("base.json"),
+        "[{\"rule\":\"r1\",\"file\":\"src/a.rs\",\"definition\":\"fn_a\",\"line\":1}]\n",
+    );
+    let _ = fs::write(
+        dr_dir.join("head_mask.json"),
+        "[{\"rule\":\"r1\",\"file\":\"src/b.rs\",\"definition\":\"fn_b\",\"line\":1}]\n",
+    );
+    let _ = fs::write(
+        dr_dir.join("head_shift.json"),
+        "[{\"rule\":\"r1\",\"file\":\"src/a.rs\",\"definition\":\"fn_a\",\"line\":42}]\n",
+    );
+    let mask_rep = crate::gates::run_diff_ratchet(
+        &dr_dir,
+        &crate::gates::DiffRatchetOptions {
+            base_json: Some(PathBuf::from("base.json")),
+            head_json: Some(PathBuf::from("head_mask.json")),
+            ..crate::gates::DiffRatchetOptions::default()
+        },
+    );
+    let shift_rep = crate::gates::run_diff_ratchet(
+        &dr_dir,
+        &crate::gates::DiffRatchetOptions {
+            base_json: Some(PathBuf::from("base.json")),
+            head_json: Some(PathBuf::from("head_shift.json")),
+            ..crate::gates::DiffRatchetOptions::default()
+        },
+    );
+    let dr_bit = mask_rep.exit_code == 1 && shift_rep.exit_code == 0;
+    outcomes.push(BiteOutcome {
+        gate: String::from("diff-ratchet"),
+        name: String::from("cross-file credit masking vs line shift"),
+        fault_kind: String::from("self"),
+        passed: dr_bit,
+        detail: String::from(["did not bite", "bites"][usize::from(dr_bit)]),
+    });
 }
 
 pub(super) fn format_bite_output_tail(combined: &str) -> String {

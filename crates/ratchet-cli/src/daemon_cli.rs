@@ -761,16 +761,110 @@ pub fn run_daemon_command(
         ["workspace", rest @ ..] => run_daemon_workspace(rest, cwd, stdout, stderr),
         ["invalidate", rest @ ..] => run_daemon_invalidate(rest, cwd, stdout, stderr),
         ["install-service", rest @ ..] => run_daemon_install_service(rest, cwd, stdout, stderr),
+        ["pool-check", rest @ ..] => run_daemon_pool_check(rest, stdout, stderr),
         [] => {
             let _ = writeln!(
                 stderr,
-                "ratchet daemon: missing subcommand (start|stop|status|workspace|invalidate|install-service)"
+                "ratchet daemon: missing subcommand (start|stop|status|workspace|invalidate|install-service|pool-check)"
             );
             ExitCode::Usage
         }
         [other, ..] => {
             let _ = writeln!(stderr, "ratchet daemon: unknown subcommand '{other}'");
             ExitCode::Usage
+        }
+    }
+}
+
+fn run_daemon_pool_check(
+    args: &[&str],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let mut program = String::new();
+    let mut cmd_args = Vec::new();
+    let mut max_warm = 1_usize;
+    let mut json_mode = false;
+    let mut i = 0_usize;
+    while i < args.len() {
+        match args[i] {
+            "--program" if i + 1 < args.len() => {
+                args[i + 1].clone_into(&mut program);
+                i += 2;
+            }
+            "--arg" if i + 1 < args.len() => {
+                cmd_args.push(args[i + 1].to_owned());
+                i += 2;
+            }
+            "--max-warm" if i + 1 < args.len() => match args[i + 1].parse::<usize>() {
+                Ok(n) if n > 0 => {
+                    max_warm = n;
+                    i += 2;
+                }
+                _ => {
+                    let _ = writeln!(
+                        stderr,
+                        "ratchet daemon pool-check: --max-warm must be positive"
+                    );
+                    return ExitCode::Usage;
+                }
+            },
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => {
+                let _ = writeln!(stderr, "ratchet daemon pool-check: unexpected '{other}'");
+                return ExitCode::Usage;
+            }
+        }
+    }
+    if program.is_empty() {
+        let _ = writeln!(stderr, "ratchet daemon pool-check: --program is required");
+        return ExitCode::Usage;
+    }
+    let pool =
+        ratchet_core::daemon::WarmServicePool::new(ratchet_core::daemon::ServicePoolConfig {
+            program,
+            args: cmd_args,
+            max_warm,
+        });
+    let res = pool
+        .acquire()
+        .map(drop)
+        .and_then(|()| pool.acquire().map(drop));
+    let stats = pool.stats();
+    pool.shutdown();
+    match res {
+        Ok(()) => {
+            let ok = stats.reused >= 1;
+            let body = if json_mode {
+                ratchet_core::JsonValue::Object(vec![
+                    (String::from("ok"), ratchet_core::JsonValue::Bool(ok)),
+                    (
+                        String::from("spawned"),
+                        ratchet_core::JsonValue::U64(stats.spawned),
+                    ),
+                    (
+                        String::from("reused"),
+                        ratchet_core::JsonValue::U64(stats.reused),
+                    ),
+                ])
+                .to_json()
+            } else {
+                format!(
+                    "pool-check: {} (spawned={}, reused={})",
+                    if ok { "ok" } else { "fail" },
+                    stats.spawned,
+                    stats.reused
+                )
+            };
+            let _ = writeln!(stdout, "{body}");
+            if ok { ExitCode::Ok } else { ExitCode::Error }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "ratchet daemon pool-check: {err}");
+            ExitCode::Error
         }
     }
 }
@@ -1385,5 +1479,78 @@ mod tests {
         let dirty = super::collect_dirty_changed_paths(&dir);
         assert_eq!(dirty, vec![String::from("a.txt"), String::from("u.txt")]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_pool_check_verifies_reuse_and_errors() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let dir = Path::new(".");
+        assert_eq!(
+            super::run_daemon_command(
+                &[
+                    "pool-check",
+                    "--program",
+                    "/bin/sh",
+                    "--arg",
+                    "-c",
+                    "--arg",
+                    "sleep 5",
+                    "--max-warm",
+                    "1",
+                    "--json",
+                ],
+                dir,
+                &mut out,
+                &mut err,
+            ),
+            ExitCode::Ok
+        );
+        assert!(String::from_utf8_lossy(&out).contains("\"reused\":1"));
+        out.clear();
+        assert_eq!(
+            super::run_daemon_command(
+                &[
+                    "pool-check",
+                    "--program",
+                    "/bin/sh",
+                    "--arg",
+                    "-c",
+                    "--arg",
+                    "sleep 5",
+                ],
+                dir,
+                &mut out,
+                &mut err,
+            ),
+            ExitCode::Ok
+        );
+        assert!(String::from_utf8_lossy(&out).contains("pool-check: ok"));
+        assert_eq!(
+            super::run_daemon_command(&["pool-check"], dir, &mut out, &mut err),
+            ExitCode::Usage
+        );
+        assert_eq!(
+            super::run_daemon_command(&["pool-check", "--bad"], dir, &mut out, &mut err),
+            ExitCode::Usage
+        );
+        assert_eq!(
+            super::run_daemon_command(
+                &["pool-check", "--program", "x", "--max-warm", "0"],
+                dir,
+                &mut out,
+                &mut err,
+            ),
+            ExitCode::Usage
+        );
+        assert_eq!(
+            super::run_daemon_command(
+                &["pool-check", "--program", "__no_such_pool_cli_bin__"],
+                dir,
+                &mut out,
+                &mut err,
+            ),
+            ExitCode::Error
+        );
     }
 }
