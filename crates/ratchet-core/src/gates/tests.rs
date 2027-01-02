@@ -68,7 +68,7 @@ fn commit_all(dir: &Path, msg: &str) {
 
 #[test]
 fn common_helpers_cover_dates_globs_json_and_branches() {
-    assert_eq!(BUILTIN_GATES.len(), 15);
+    assert_eq!(BUILTIN_GATES.len(), 16);
     let d = SimpleDate::parse_iso("2024-02-29");
     assert_eq!(
         d,
