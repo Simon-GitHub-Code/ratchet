@@ -1075,6 +1075,18 @@ State 2: <Bump line 10>
             dir.join(MODEL_BITES_PATH),
             "[[model_bite]]\nmodel = \"mutex\"\nname = \"drop guard\"\nexpect_violation = \"InvBound\"\nreplace = { old = \"x = 0 /\\\\ x' = 1\", new = \"x' = 2\" }\n",
         );
+        let lean_with_code_bite = run_formal_audit(&dir, &AuditOptions::default(), &clean_git);
+        assert!(
+            !lean_with_code_bite
+                .findings
+                .iter()
+                .any(|f| f.check == "model-bites" && f.message.contains("kernels"))
+        );
+
+        let manifest_without_code_bites = fs::read_to_string(dir.join(MANIFEST_PATH))
+            .unwrap_or_default()
+            .replace("code_bites = [\"lean kernel departs\"]", "code_bites = []");
+        let _ = fs::write(dir.join(MANIFEST_PATH), manifest_without_code_bites);
         let lean_no_bite = run_formal_audit(&dir, &AuditOptions::default(), &clean_git);
         assert!(
             lean_no_bite
@@ -2752,14 +2764,25 @@ State 2: <Bump line 10>
         let escapes = super::lean::scan_lean_audit_escapes(
             "T.lean",
             "theorem a : 1 = 1 := rfl\n\
-theorem b : 1 = 1 := by rfl\n\
+private lemma b : 1 = 1 := by rfl\n\
 theorem c : 1 = 1 := of_decide_eq_true (by decide)\n\
+have hq : 1 = 1 := rfl\n\
 theorem d : 1 = 1 := other_thm\n\
 theorem e : Nat := 1\n\
 theorem sig_only : Nat\n",
         );
-        assert!(escapes.iter().any(|(_, m)| m.contains("'rfl'")));
-        assert!(escapes.iter().any(|(_, m)| m.contains("of_decide_eq_true")));
+        assert!(
+            escapes
+                .iter()
+                .any(|(_, m)| m.contains("T.lean:1:") && m.contains("'rfl'"))
+        );
+        assert!(
+            escapes
+                .iter()
+                .any(|(_, m)| m.contains("T.lean:2:") && m.contains("'rfl'"))
+        );
+        assert!(!escapes.iter().any(|(_, m)| m.contains("of_decide_eq_true")));
+        assert!(!escapes.iter().any(|(_, m)| m.contains("T.lean:4:")));
         assert!(
             escapes
                 .iter()

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.1
+
+Patch release fixing Lean audit false positives and canonical config-digest conformance found while upgrading Morpheus to `1.2.0`.
+
+- **Allow `of_decide_eq_true` in Lean proofs (`crates/ratchet-core/src/formal/lean.rs`).** Stops flagging the standard kernel-checked theorem `of_decide_eq_true` alongside `sorry`, `admit`, and `native_decide`.
+- **Scope Lean `:= rfl` checks to theorem declarations (`crates/ratchet-core/src/formal/lean.rs`).** Allows local `have` bindings using `:= rfl` inside multi-step proofs while still rejecting tautological `theorem` and `lemma` declarations (including `private`, `protected`, `noncomputable`, `local`, and `scoped` modifiers).
+- **Accept `code_bites` for Lean model witnesses (`crates/ratchet-core/src/formal/audit.rs`).** Stops requiring duplicate `formal/model-bites.toml` entries when a Lean or Aeneas manifest entry already declares `code_bites`.
+- **Accept `quality/config-digests.toml` in conformance (`crates/ratchet-core/src/conformance/templates.rs`).** Stops requiring an empty `quality/snapshots/` directory when canonical config digests are committed in `quality/config-digests.toml`.
+
 ## 1.2.0
 
 Minor release shipping the R32 architecture, caching, daemon, guard, CI, mutation, formal/DST, and diff-ratchet upgrades alongside the polish hardening pass.

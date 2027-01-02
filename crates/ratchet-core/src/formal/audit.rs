@@ -690,7 +690,7 @@ fn audit_lean_model(
             ),
         );
     }
-    if matching_bites_for_model(model, model_bites).is_empty() {
+    if model.code_bites.is_empty() && matching_bites_for_model(model, model_bites).is_empty() {
         push_audit(
             findings,
             "model-bites",
