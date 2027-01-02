@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.2.0
+
+Minor release shipping the R32 architecture, caching, daemon, guard, CI, mutation, formal/DST, and diff-ratchet upgrades alongside the polish hardening pass.
+
+Upgrade from `1.1.2` using the README's Upgrading section (or run `/ratchet:upgrade`). These changes reach the project:
+
+- **Mega-module decomposition and dogfooding (`#692`, PRs `#705` and `#706`).** Adds root `ratchet.toml`, scrubs deleted Python and downstream env references, deduplicates CI workflows, decomposes mega/high-LCOM4 modules across `crates/ratchet-{core,guards,cli}`, and tightens repo-wide complexity ceilings.
+- **Unified content-addressed verdict cache (`#694`, PR `#707`).** Unifies `ratchetd` and `gate_cache` on the external `VerdictStore`, adds `--verdict-shadow` contradiction checking, `ratchet cache prune`, and isolates `RATCHET_CACHE_DIR` for tests.
+- **Concurrent `ratchetd` daemon (`#693`, PR `#708`).** Adds DAG tier-barrier scheduling, resource-lock serialization, OS file watching, cancelable prewarming, and expanded narrowing while removing an extra ping roundtrip on warm hits.
+- **Semantic guards, `restack`, and inline waivers (`#695`, PR `#709`).** Adds monotonic semantic diffs, AST read-only shell sinks, `ratchet restack`, wired `shadow_mode`, inline `ratchet:waive` tags with a 30-day expiry ceiling, and hook fast-path improvements.
+- **Context budgets, `ratchet explain`, and DAG failure cards (`#696`, PR `#710`).** Adds `quality/docs-budget.tsv` checks, `ratchet explain`, DAG-collapsed failure cards, and risk-tiered pipeline lanes.
+- **Single-source `ratchet.toml` and `ratchet migrate` (`#697`, `#691`, PR `#711`).** Unifies config readers on `ratchet.toml`, adds `ratchet render --check`, canonical config AST digests, and idempotent `ratchet migrate`.
+- **Dynamic CI planning and `schedule-gate` (`#698`, PR `#712`).** Adds `ratchet ci plan`, blobless scope gating, `schedule-gate` SHA deduplication, and unmapped test-ceiling enforcement.
+- **Hermetic fixture bites and bite verdict caching (`#699`, PR `#713`).** Adds `mode = "fixture"` bites under `quality/bites.d/`, content-addressed bite verdict caching, `--only-changed --base`, and `--verdict-shadow` exit 2 on contradiction.
+- **Anti-vacuity, formal honesty audits, and macro-aware reachability (`#700`, PR `#714`).** Adds sleep/silent-catch/discarded-verdict anti-vacuity checks, Lean `rfl` / one-sided Kani / panic-only fuzz audits, serde and macro-aware reachability, and test-isolated `hotspot-complexity`.
+- **Try::branch-aware `cov-rust` and semantic mutation catalog (`#701`, PR `#715`).** Adds `ratchet quality cov-rust` (LLVM-cov JSON + LCOV merging, opt-in `io_try_branch_mode`, affected-test `nextest`/`vitest` batching) and `ratchet quality mutants-catalog` with risk-stratified boundary operators and cosmetic/equivalent filtering.
+- **Epistemic proof lattice, AST mirror hashes, post-`COMMIT` drops, DST sweeps, `WarmServicePool`, and pack trigger catalog (`#702`, PR `#716`).** Requires `model_bites` for Lean/Aeneas models, adds token-normalized `- Mirror-Hashes:` drift checking, `FaultMode::PostCommitDrop`, edge-cut/clock-travel/concurrency sweeps, zero-`unsafe` `WarmServicePool`, and the 9-class Rust / 4-class language-agnostic trigger catalog in `crates/ratchet-core/src/packs.rs`. Signed manifests under `packs/` remain unchanged until re-signed with the first-party Ed25519 release key.
+- **Move-aware `ratchet gate diff-ratchet` (`#703`, PR `#717`).** Adds the 16th built-in gate comparing HEAD analyzer findings on BASE and HEAD in detached scratch worktrees or JSON files, preserving credit across line shifts, git renames, 1-to-N subfolder splits, and unambiguous intra-crate moves while rejecting cross-file credit masking, plus `PostCommitDrop` arming-order and `Content-Length` HTTP reader fixes.
+- **Polish hardening, 12th self-bite, and CLI wiring (PR `#719`).** Adds checked `Content-Length` math, HTTP `413 Payload Too Large` cap at 8192 bytes, rolling chunk-boundary trigger scanning in `pipe_tcp`, preserves `- Mirrors:` validation when `- Mirror-Hashes:` is present, adds the `diff-ratchet` self-bite (12/12), and wires `ratchet quality ts-mutants`, `ratchet daemon pool-check`, and `ratchet pack triggers`.
+
 ## 1.1.2
 
 Patch release failing closed on unreadable `quality/bites.d` directories and non-UTF-8/unreadable fragments in `ratchet conformance`, reporting the exact fragment path in conformance findings, rejecting `--limit 0` in `ratchet bite`, and aligning `--limit` documentation.
