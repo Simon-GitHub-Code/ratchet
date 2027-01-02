@@ -574,6 +574,7 @@ pub enum FaultMode {
     Drop,
     Delay,
     CloseAfterBytes,
+    PostCommitDrop,
 }
 
 impl FaultMode {
@@ -585,6 +586,7 @@ impl FaultMode {
             Self::Drop => "drop",
             Self::Delay => "delay",
             Self::CloseAfterBytes => "close_after_bytes",
+            Self::PostCommitDrop => "post_commit_drop",
         }
     }
 
@@ -596,6 +598,7 @@ impl FaultMode {
             "drop" => Some(Self::Drop),
             "delay" => Some(Self::Delay),
             "close_after_bytes" => Some(Self::CloseAfterBytes),
+            "post_commit_drop" => Some(Self::PostCommitDrop),
             _ => None,
         }
     }
@@ -606,6 +609,7 @@ pub struct FaultProxyConfig {
     pub mode: FaultMode,
     pub delay_ms: u64,
     pub max_bytes: usize,
+    pub trigger_pattern: String,
 }
 
 impl Default for FaultProxyConfig {
@@ -614,6 +618,7 @@ impl Default for FaultProxyConfig {
             mode: FaultMode::Pass,
             delay_ms: 0,
             max_bytes: 0,
+            trigger_pattern: String::from("COMMIT"),
         }
     }
 }
@@ -669,7 +674,7 @@ impl FaultProxyState {
             .unwrap_or("pass");
         let Some(mode) = FaultMode::parse(mode_str) else {
             return Err(String::from(
-                "mode must be one of ['close_after_bytes', 'delay', 'drop', 'pass', 'reset']",
+                "mode must be one of ['close_after_bytes', 'delay', 'drop', 'pass', 'post_commit_drop', 'reset']",
             ));
         };
         let delay_ms = match val.get("delay_ms") {
@@ -685,10 +690,17 @@ impl FaultProxyState {
             })?)
             .unwrap_or(usize::MAX),
         };
+        let trigger_pattern = val
+            .get("pattern")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("COMMIT")
+            .to_owned();
         self.config = FaultProxyConfig {
             mode,
             delay_ms,
             max_bytes,
+            trigger_pattern,
         };
         Ok(self.snapshot_json())
     }
@@ -714,12 +726,17 @@ fn lock_proxy(state: &Mutex<FaultProxyState>) -> std::sync::MutexGuard<'_, Fault
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 fn pipe_tcp(
     mut src: TcpStream,
     mut dst: TcpStream,
     state: &Arc<Mutex<FaultProxyState>>,
     cfg: &FaultProxyConfig,
     enforce_limit: bool,
+    armed: &Arc<AtomicBool>,
 ) {
     let mut buf = [0u8; 4096];
     let mut sent = 0usize;
@@ -729,6 +746,13 @@ fn pipe_tcp(
         }
         if cfg.mode == FaultMode::Delay && cfg.delay_ms > 0 {
             thread::sleep(Duration::from_millis(cfg.delay_ms));
+        }
+        if !enforce_limit && cfg.mode == FaultMode::PostCommitDrop && armed.load(Ordering::Acquire)
+        {
+            lock_proxy(state).dropped += 1;
+            let _ = src.shutdown(Shutdown::Both);
+            let _ = dst.shutdown(Shutdown::Both);
+            return;
         }
         if enforce_limit && cfg.mode == FaultMode::CloseAfterBytes {
             let take = n.min(cfg.max_bytes.saturating_sub(sent));
@@ -746,6 +770,12 @@ fn pipe_tcp(
         } else {
             let _ = dst.write_all(&buf[..n]);
             lock_proxy(state).forwarded_bytes += n as u64;
+            if enforce_limit
+                && cfg.mode == FaultMode::PostCommitDrop
+                && contains_subslice(&buf[..n], cfg.trigger_pattern.as_bytes())
+            {
+                armed.store(true, Ordering::Release);
+            }
         }
     }
     let _ = dst.shutdown(Shutdown::Write);
@@ -781,8 +811,12 @@ fn handle_tunnel_client(client: TcpStream, upstream: &str, state: &Arc<Mutex<Fau
         client.try_clone().map(|cli_w| {
             let st_down = Arc::clone(state);
             let cfg_down = cfg.clone();
-            let down = thread::spawn(move || pipe_tcp(up_r, cli_w, &st_down, &cfg_down, false));
-            pipe_tcp(client, up, state, &cfg, true);
+            let armed = Arc::new(AtomicBool::new(false));
+            let armed_down = Arc::clone(&armed);
+            let down = thread::spawn(move || {
+                pipe_tcp(up_r, cli_w, &st_down, &cfg_down, false, &armed_down);
+            });
+            pipe_tcp(client, up, state, &cfg, true, &armed);
             let _ = down.join();
         })
     });
@@ -1308,5 +1342,92 @@ except OSError:
             Path::new("."),
         );
         assert_eq!(dead_code, Ok(0));
+    }
+
+    #[test]
+    fn fault_proxy_post_commit_drop_catches_non_idempotent_retry() {
+        let mut st = FaultProxyState::default();
+        assert!(
+            st.update_from_json("{\"mode\":\"post_commit_drop\",\"pattern\":\"COMMIT\"}")
+                .is_ok()
+        );
+        assert_eq!(FaultMode::PostCommitDrop.as_str(), "post_commit_drop");
+
+        assert!(TcpListener::bind("127.0.0.1:0").is_ok_and(|listener| {
+            let up_addr = listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            let stop_up = Arc::new(AtomicBool::new(false));
+            let stop_up_t = Arc::clone(&stop_up);
+            let non_idem_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ni_t = Arc::clone(&non_idem_commits);
+            let idem_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let id_t = Arc::clone(&idem_commits);
+            let _ = listener.set_nonblocking(true);
+            let up_handle = thread::spawn(move || {
+                let mut seen_keys = std::collections::BTreeSet::new();
+                while !stop_up_t.load(Ordering::Relaxed) {
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let _ = s.set_nonblocking(false);
+                        let mut b = [0u8; 128];
+                        let n = s.read(&mut b).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&b[..n]);
+                        if req.starts_with("COMMIT:NONIDEM") {
+                            ni_t.fetch_add(1, Ordering::SeqCst);
+                            let _ = s.write_all(b"CommandComplete\n");
+                        } else if let Some(key) = req.strip_prefix("COMMIT:IDEM:") {
+                            if seen_keys.insert(key.trim().to_owned()) {
+                                id_t.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let _ = s.write_all(b"CommandComplete\n");
+                        } else {
+                            let _ = s.write_all(b"PONG\n");
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+            let script = r#"
+import json, os, socket, urllib.request
+ctrl = os.environ["RATCHET_FAULT_PROXY_CONTROL"]
+host = os.environ["RATCHET_FAULT_PROXY_HOST"]
+port = int(os.environ["RATCHET_FAULT_PROXY_PORT"])
+def set_mode(mode):
+    req = urllib.request.Request(ctrl + "/mode", data=json.dumps({"mode": mode}).encode(), method="POST")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        assert r.status == 200
+def send_commit(payload):
+    with socket.create_connection((host, port), timeout=10) as s:
+        s.sendall(payload.encode())
+        return s.recv(64)
+set_mode("post_commit_drop")
+assert b"PONG" in send_commit("PING")
+assert send_commit("COMMIT:NONIDEM") == b""
+set_mode("pass")
+assert b"CommandComplete" in send_commit("COMMIT:NONIDEM")
+set_mode("post_commit_drop")
+assert send_commit("COMMIT:IDEM:k1") == b""
+set_mode("pass")
+assert b"CommandComplete" in send_commit("COMMIT:IDEM:k1")
+"#;
+            let code = run_fault_proxy(
+                &up_addr,
+                "127.0.0.1:0",
+                "127.0.0.1:0",
+                &[
+                    String::from("python3"),
+                    String::from("-c"),
+                    String::from(script),
+                ],
+                Path::new("."),
+            );
+            stop_up.store(true, Ordering::Relaxed);
+            let _ = up_handle.join();
+            code == Ok(0)
+                && non_idem_commits.load(Ordering::SeqCst) == 2
+                && idem_commits.load(Ordering::SeqCst) == 1
+        }));
     }
 }

@@ -8,6 +8,7 @@ mod cache;
 mod narrow;
 mod protocol;
 mod scheduler;
+mod service_pool;
 mod watch;
 
 use cache::{CacheDiskLock, daemon_command_cache_key};
@@ -21,6 +22,8 @@ pub use protocol::{
 };
 #[allow(clippy::wildcard_imports)]
 pub use scheduler::*;
+#[allow(clippy::wildcard_imports)]
+pub use service_pool::*;
 #[allow(clippy::wildcard_imports)]
 pub use watch::*;
 

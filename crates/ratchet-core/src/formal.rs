@@ -4,6 +4,7 @@ mod audit;
 mod kani_bfs;
 mod lean;
 mod manifest;
+mod mirror_hash;
 mod tla;
 mod verdict;
 
@@ -15,6 +16,8 @@ pub use kani_bfs::*;
 pub use lean::*;
 #[allow(clippy::wildcard_imports)]
 pub use manifest::*;
+#[allow(clippy::wildcard_imports)]
+pub use mirror_hash::*;
 #[allow(clippy::wildcard_imports)]
 pub use tla::*;
 #[allow(clippy::wildcard_imports)]
@@ -121,9 +124,9 @@ mod tests {
 
     use super::{
         AuditOptions, CheckOptions, DEFAULT_FORMAL_SEED, ExprValue, FormalBackend, FormalError,
-        MANIFEST_PATH, MODEL_BITES_PATH, ProofVerdict, UnknownReason, eval_expr, init_formal,
-        load_manifest, parse_manifest, parse_model_bites, parse_tla_spec, parse_toml_spec,
-        parse_trace_input, render_mermaid_statechart, render_regression_stub,
+        MANIFEST_PATH, MODEL_BITES_PATH, ProofVerdict, UnknownReason, compute_mirror_ast_hash,
+        eval_expr, init_formal, load_manifest, parse_manifest, parse_model_bites, parse_tla_spec,
+        parse_toml_spec, parse_trace_input, render_mermaid_statechart, render_regression_stub,
         resolve_formal_cache_path, run_bfs_model_check, run_bfs_model_check_with_bounds,
         run_formal_audit, run_formal_check, scan_proof_text, strip_lean_comments,
         write_first_trace,
@@ -882,7 +885,8 @@ State 2: <Bump line 10>
         );
         let _ = fs::write(
             dir.join(MODEL_BITES_PATH),
-            "[[model_bite]]\nmodel = \"mutex\"\nname = \"drop guard\"\nexpect_violation = \"InvBound\"\nreplace = { old = \"x = 0 /\\\\ x' = 1\", new = \"x' = 2\" }\n",
+            "[[model_bite]]\nmodel = \"mutex\"\nname = \"drop guard\"\nexpect_violation = \"InvBound\"\nreplace = { old = \"x = 0 /\\\\ x' = 1\", new = \"x' = 2\" }\n\n\
+             [[model_bite]]\nmodel = \"kernels\"\nname = \"drop induction\"\nexpect_violation = \"add_ok\"\nreplace = { old = \"n + 0 = n\", new = \"n + 1 = n\" }\n",
         );
         let _ = fs::write(
             dir.join("quality/bites.toml"),
@@ -994,6 +998,76 @@ State 2: <Bump line 10>
             &clean_git,
         );
         assert!(!sym_only.passed);
+
+        let bounded = ProofVerdict::Bounded {
+            states: 10,
+            depth: 3,
+            reason: String::from("depth limit"),
+        };
+        let sampled = ProofVerdict::Sampled {
+            accepted: 5,
+            rejected: 0,
+            masked_bits: 2,
+        };
+        assert_ne!(bounded.status_str(), "proved");
+        assert_ne!(sampled.status_str(), "proved");
+        assert!(!bounded.is_admissible(false));
+        assert!(!sampled.is_admissible(false));
+
+        let app_v1 = fs::read_to_string(dir.join("crates/app/src/lib.rs")).unwrap_or_default();
+        let kern_v1 =
+            fs::read_to_string(dir.join("crates/kernel/src/verified.rs")).unwrap_or_default();
+        let h_app = compute_mirror_ast_hash(&app_v1, None);
+        let h_kern = compute_mirror_ast_hash(&kern_v1, None);
+        let _ = fs::write(
+            dir.join("docs/process/binding.md"),
+            format!(
+                "## Formal verification\n- Model: `formal/**`\n- Mirrors: `crates/app/src/lib.rs`, `crates/kernel/src/verified.rs`\n- Mirror-Hashes: `crates/app/src/lib.rs={h_app}`, `crates/kernel/src/verified.rs={h_kern}`\n"
+            ),
+        );
+        let _ = fs::remove_file(dir.join("formal/Orphan.tla"));
+        let _ = fs::remove_file(dir.join("symbolic/src/bad.rs"));
+        let _ = fs::write(
+            dir.join("crates/kernel/src/verified.rs"),
+            "pub fn checked_add(a: i64, b: i64) -> Option<i64> { a.checked_add(b) }\n",
+        );
+        let _ = fs::write(
+            dir.join("crates/app/src/lib.rs"),
+            format!("// harmless comment\n{app_v1}\n"),
+        );
+        let _ = fs::write(
+            dir.join("crates/kernel/src/verified.rs"),
+            format!("{kern_v1}\n/* whitespace */\n"),
+        );
+        let ast_ok = run_formal_audit(&dir, &AuditOptions::default(), &drifted_git);
+        assert!(
+            ast_ok
+                .findings
+                .iter()
+                .all(|f| f.check != "mirror-ast-hash" && f.check != "synced-drift"),
+            "findings: {:?}",
+            ast_ok.findings
+        );
+        let _ = fs::write(
+            dir.join("crates/app/src/lib.rs"),
+            format!("{app_v1}\npub fn drifted_change() -> i32 {{ 42 }}\n"),
+        );
+        let ast_bad = run_formal_audit(&dir, &AuditOptions::default(), &clean_git);
+        assert!(ast_bad.findings.iter().any(|f| {
+            f.check == "mirror-ast-hash" && f.reason == UnknownReason::DriftedMirrors
+        }));
+
+        let _ = fs::write(
+            dir.join(MODEL_BITES_PATH),
+            "[[model_bite]]\nmodel = \"mutex\"\nname = \"drop guard\"\nexpect_violation = \"InvBound\"\nreplace = { old = \"x = 0 /\\\\ x' = 1\", new = \"x' = 2\" }\n",
+        );
+        let lean_no_bite = run_formal_audit(&dir, &AuditOptions::default(), &clean_git);
+        assert!(
+            lean_no_bite
+                .findings
+                .iter()
+                .any(|f| f.check == "model-bites" && f.message.contains("kernels"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
