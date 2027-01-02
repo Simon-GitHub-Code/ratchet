@@ -1,5 +1,5 @@
 use crate::json::JsonValue;
-use crate::workspace::resolve_git_common_dir;
+use crate::verdict_cache::workspace_subdir;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -20,8 +20,6 @@ pub use protocol::{
 pub const DAEMON_SOCK_ENV: &str = "RATCHET_DAEMON_SOCK";
 pub const DAEMON_AUTO_ENV: &str = "RATCHET_DAEMON";
 pub const DEFAULT_SOCKET_REL: &str = ".ratchet/ratchetd.sock";
-pub const DEFAULT_CACHE_REL: &str = ".ratchet/ratchet-daemon-cache.json";
-pub const COMMON_CACHE_FILENAME: &str = "ratchet-daemon-cache.json";
 pub const DEFAULT_POLL_MS: u64 = 500;
 pub(super) const MAX_HISTORY_ENTRIES: usize = 256;
 pub(super) static CACHE_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -83,10 +81,7 @@ pub fn pid_path_for_socket(socket_path: &Path) -> PathBuf {
 
 #[must_use]
 pub fn cache_path_for_repo(repo_root: &Path) -> PathBuf {
-    resolve_git_common_dir(repo_root).map_or_else(
-        || repo_root.join(DEFAULT_CACHE_REL),
-        |common| common.join(COMMON_CACHE_FILENAME),
-    )
+    workspace_subdir(repo_root, "daemon-state.json")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +160,7 @@ pub struct DaemonCheckReport {
     pub cache_misses: u64,
     pub results: Vec<DaemonGateResult>,
     pub ceiling_warnings: Vec<String>,
+    pub contradictions: Vec<String>,
 }
 
 impl DaemonCheckReport {
@@ -202,6 +198,16 @@ impl DaemonCheckReport {
                         .collect(),
                 ),
             ),
+            (
+                String::from("contradictions"),
+                JsonValue::Array(
+                    self.contradictions
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -226,6 +232,15 @@ impl DaemonCheckReport {
                     .collect()
             })
             .unwrap_or_default();
+        let contradictions = val
+            .get("contradictions")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(Self {
             passed: val.get("passed")?.as_bool()?,
             total_ms: val.get("total_ms")?.as_u64()?,
@@ -233,6 +248,7 @@ impl DaemonCheckReport {
             cache_misses: val.get("cache_misses")?.as_u64()?,
             results,
             ceiling_warnings: warnings,
+            contradictions,
         })
     }
 
@@ -253,6 +269,9 @@ impl DaemonCheckReport {
         }
         for warn in &self.ceiling_warnings {
             let _ = writeln!(out, "WARN: {warn}");
+        }
+        for contradiction in &self.contradictions {
+            let _ = writeln!(out, "{contradiction}");
         }
         let verdict = if self.passed { "ok" } else { "failed" };
         let _ = writeln!(
@@ -409,6 +428,7 @@ pub struct DaemonCheckRequest {
     pub changed: Vec<String>,
     pub stream: bool,
     pub fail_fast: bool,
+    pub verdict_shadow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -718,8 +738,9 @@ command = "echo deep"
         };
         let rep = check_via_daemon(&sock, &req, &mut noop_chunk)?;
         assert!(!rep.passed);
-        assert_eq!(rep.cache_hits, 1);
-        assert_eq!(rep.ceiling_warnings.len(), 1);
+        assert_eq!(rep.cache_hits, 0);
+        assert_eq!(rep.cache_misses, 1);
+        assert_eq!(rep.ceiling_warnings.len(), 2);
         assert!(rep.format_text().contains("WARN:"));
         assert!(rep.format_text().contains("oops"));
 
@@ -979,7 +1000,7 @@ command = "echo ran > '{}'"
         assert!(!ff_res.passed);
         assert_eq!(ff_res.results.len(), 1);
         assert_eq!(ff_res.results[0].name, "t0-fail");
-        assert!(ff_res.results[0].cache_hit);
+        assert!(!ff_res.results[0].cache_hit);
 
         let pass_req = DaemonCheckRequest {
             gates: vec![String::from("t0-pass")],
@@ -1852,7 +1873,8 @@ command = "echo ran > '{}'"
             .status()?;
         assert!(init_status.success());
         let cache_path = cache_path_for_repo(&dir);
-        assert!(cache_path.ends_with(".git/ratchet-daemon-cache.json"));
+        assert!(cache_path.ends_with("daemon-state.json"));
+        assert!(!cache_path.starts_with(&dir));
 
         let sock = dir.join(".ratchet/shutdown.sock");
         let handle = start_daemon_background(DaemonConfig {
@@ -1967,6 +1989,94 @@ command = "echo ran > '{}'"
         });
         assert!(cache.lookup("lint", "fp", &k_v2).is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_verdict_shadow_detects_poisoned_verdict_and_revokes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_repo("verdict-shadow");
+        let flag_dir = temp_repo("verdict-shadow-flag");
+        let ext_flag = flag_dir.join("fail.flag");
+        let gate_cmd = format!(
+            "if [ -f '{}' ]; then exit 1; else echo ok; fi",
+            ext_flag.display()
+        );
+        write_file(
+            &dir,
+            "ratchet.toml",
+            &format!(
+                "[project]\nname = \"shadow\"\nschema_version = 1\n\n[[gate]]\nname = \"shadow-g\"\ntier = \"0\"\ncommand = \"{gate_cmd}\"\n"
+            ),
+        );
+        let sock = dir.join(".ratchet/shadow.sock");
+        let handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+
+        let warm = check_via_daemon(
+            &sock,
+            &DaemonCheckRequest {
+                gate: Some(String::from("shadow-g")),
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(
+            warm.as_ref()
+                .is_ok_and(|r| r.passed && r.contradictions.is_empty())
+        );
+
+        let agree = check_via_daemon(
+            &sock,
+            &DaemonCheckRequest {
+                gate: Some(String::from("shadow-g")),
+                verdict_shadow: true,
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(
+            agree.as_ref().is_ok_and(|r| {
+                r.passed && r.contradictions.is_empty() && r.results[0].cache_hit
+            })
+        );
+
+        fs::write(&ext_flag, "poison\n")?;
+        let bad = check_via_daemon(
+            &sock,
+            &DaemonCheckRequest {
+                gate: Some(String::from("shadow-g")),
+                verdict_shadow: true,
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(bad.as_ref().is_ok_and(|r| {
+            !r.passed
+                && r.contradictions.len() == 1
+                && r.contradictions[0].contains("CONTRADICTION:")
+                && r.format_text().contains("CONTRADICTION:")
+        }));
+
+        let recheck = check_via_daemon(
+            &sock,
+            &DaemonCheckRequest {
+                gate: Some(String::from("shadow-g")),
+                ..DaemonCheckRequest::default()
+            },
+            &mut noop_chunk,
+        );
+        assert!(recheck.as_ref().is_ok_and(|r| {
+            !r.passed && r.contradictions.is_empty() && !r.results[0].cache_hit
+        }));
+
+        handle.stop();
+        let _ = fs::remove_dir_all(&flag_dir);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

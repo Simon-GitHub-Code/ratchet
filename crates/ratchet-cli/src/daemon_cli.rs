@@ -123,13 +123,9 @@ fn spawn_detached_daemon(
 }
 
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn try_check_via_daemon(
     cwd: &Path,
-    tiers: &[String],
-    gate: Option<&str>,
-    gates: &[String],
-    fail_fast: bool,
+    req: &DaemonCheckRequest,
     json_mode: bool,
     socket_override: Option<&Path>,
     auto_start: bool,
@@ -137,10 +133,7 @@ pub fn try_check_via_daemon(
 ) -> Option<ExitCode> {
     try_check_via_daemon_with(
         cwd,
-        tiers,
-        gate,
-        gates,
-        fail_fast,
+        req,
         json_mode,
         socket_override,
         auto_start,
@@ -151,13 +144,9 @@ pub fn try_check_via_daemon(
 
 type DaemonSpawner<'a> = &'a dyn Fn(&Path, &Path, u64, bool) -> Result<(), DaemonError>;
 
-#[allow(clippy::too_many_arguments)]
 fn try_check_via_daemon_with(
     cwd: &Path,
-    tiers: &[String],
-    gate: Option<&str>,
-    gates: &[String],
-    fail_fast: bool,
+    req: &DaemonCheckRequest,
     json_mode: bool,
     socket_override: Option<&Path>,
     auto_start: bool,
@@ -173,15 +162,7 @@ fn try_check_via_daemon_with(
             return None;
         }
     }
-    let req = DaemonCheckRequest {
-        tiers: tiers.to_vec(),
-        gate: gate.map(str::to_owned),
-        gates: gates.to_vec(),
-        changed: Vec::new(),
-        stream: !json_mode,
-        fail_fast,
-    };
-    let Ok(report) = check_via_daemon(&sock, &req, &mut |gate_name, kind, line| {
+    let Ok(report) = check_via_daemon(&sock, req, &mut |gate_name, kind, line| {
         let _ = writeln!(stdout, "[{gate_name}:{kind}] {line}");
         let _ = stdout.flush();
     }) else {
@@ -192,7 +173,11 @@ fn try_check_via_daemon_with(
     } else {
         write_text(stdout, &report.format_text())
     };
-    if out_status != ExitCode::Ok || !report.passed {
+    if out_status != ExitCode::Ok {
+        Some(ExitCode::Error)
+    } else if !report.contradictions.is_empty() {
+        Some(ExitCode::Usage)
+    } else if !report.passed {
         Some(ExitCode::Error)
     } else {
         Some(ExitCode::Ok)
@@ -858,7 +843,7 @@ mod tests {
     use ratchet_core::daemon::{DaemonConfig, DaemonError, start_daemon_background};
 
     use super::{
-        build_spawn_command, run_daemon_start_with, try_check_via_daemon_with,
+        DaemonCheckRequest, build_spawn_command, run_daemon_start_with, try_check_via_daemon_with,
         wait_for_daemon_ready,
     };
 
@@ -924,10 +909,11 @@ mod tests {
         let mut chk_out = Vec::new();
         let auto_code = try_check_via_daemon_with(
             &dir,
-            &[String::from("0")],
-            None,
-            &[],
-            false,
+            &DaemonCheckRequest {
+                tiers: vec![String::from("0")],
+                stream: false,
+                ..DaemonCheckRequest::default()
+            },
             true,
             Some(&sock),
             true,
@@ -938,6 +924,76 @@ mod tests {
         for h in handles.borrow_mut().drain(..) {
             h.stop();
         }
+
+        let flag_dir = std::env::temp_dir().join(format!(
+            "ratchet-dcli-shadow-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&flag_dir)?;
+        let ext_flag = flag_dir.join("fail.flag");
+        let _ = fs::write(
+            dir.join("ratchet.toml"),
+            format!(
+                "[project]\nname = \"u\"\nschema_version = 1\n[[gate]]\nname = \"sg\"\ntier = \"0\"\ncommand = \"if [ -f '{}' ]; then exit 1; else echo ok; fi\"\n",
+                ext_flag.display()
+            ),
+        );
+        let shadow_handle = start_daemon_background(DaemonConfig {
+            repo_root: dir.clone(),
+            socket_path: sock.clone(),
+            poll_ms: 0,
+            watch: false,
+        })?;
+        chk_out.clear();
+        let warm = try_check_via_daemon_with(
+            &dir,
+            &DaemonCheckRequest {
+                gate: Some(String::from("sg")),
+                stream: false,
+                ..DaemonCheckRequest::default()
+            },
+            true,
+            Some(&sock),
+            false,
+            &mut chk_out,
+            &ok_spawner,
+        );
+        assert_eq!(warm, Some(ExitCode::Ok));
+        fs::write(&ext_flag, "boom\n")?;
+        chk_out.clear();
+        let contradict = try_check_via_daemon_with(
+            &dir,
+            &DaemonCheckRequest {
+                gate: Some(String::from("sg")),
+                stream: false,
+                verdict_shadow: true,
+                ..DaemonCheckRequest::default()
+            },
+            true,
+            Some(&sock),
+            false,
+            &mut chk_out,
+            &ok_spawner,
+        );
+        assert_eq!(contradict, Some(ExitCode::Usage));
+        assert!(String::from_utf8_lossy(&chk_out).contains("CONTRADICTION:"));
+        chk_out.clear();
+        let plain_fail = try_check_via_daemon_with(
+            &dir,
+            &DaemonCheckRequest {
+                gate: Some(String::from("sg")),
+                stream: false,
+                ..DaemonCheckRequest::default()
+            },
+            true,
+            Some(&sock),
+            false,
+            &mut chk_out,
+            &ok_spawner,
+        );
+        assert_eq!(plain_fail, Some(ExitCode::Error));
+        shadow_handle.stop();
+        let _ = fs::remove_dir_all(&flag_dir);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -961,10 +1017,13 @@ mod tests {
         let mut fallback_out = Vec::new();
         let fallback_code = try_check_via_daemon_with(
             &dir,
-            &[String::from("0")],
-            None,
-            &[String::from("g")],
-            true,
+            &DaemonCheckRequest {
+                tiers: vec![String::from("0")],
+                gates: vec![String::from("g")],
+                fail_fast: true,
+                stream: false,
+                ..DaemonCheckRequest::default()
+            },
             true,
             Some(&sock),
             true,
@@ -981,10 +1040,11 @@ mod tests {
         })?;
         let err_code = try_check_via_daemon_with(
             &dir,
-            &[String::from("0")],
-            None,
-            &[],
-            false,
+            &DaemonCheckRequest {
+                tiers: vec![String::from("0")],
+                stream: false,
+                ..DaemonCheckRequest::default()
+            },
             true,
             Some(&sock),
             false,
@@ -996,7 +1056,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let bin_dir = dir.join("fake-bin");
             fs::create_dir_all(&bin_dir)?;
             let probe_out = dir.join("pgid-probe.txt");
@@ -1005,8 +1064,16 @@ mod tests {
                 "#!/bin/sh\necho \"$$:$(ps -o pgid= -p $$ | tr -d ' '):$PATH\" > '{}'\n",
                 probe_out.display()
             );
-            fs::write(&fake_ratchetd, script)?;
-            fs::set_permissions(&fake_ratchetd, fs::Permissions::from_mode(0o755))?;
+            let created = Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                    "--",
+                    &script,
+                ])
+                .arg(&fake_ratchetd)
+                .status()?;
+            assert!(created.success());
             let fake_exe = bin_dir.join("ratchet");
             let mut cmd = build_spawn_command(&fake_exe, &dir, &sock, 500, true);
             let mut child = cmd.spawn()?;

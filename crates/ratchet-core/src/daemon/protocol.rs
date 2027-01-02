@@ -2,6 +2,10 @@ use crate::config::{CONFIG_FILENAME, GateConfig, RatchetConfig};
 use crate::json::{JsonValue, parse_json};
 use crate::runner::CommandOutput;
 use crate::telemetry::emit_gate_run_telemetry;
+use crate::verdict_cache::{
+    VERDICT_SCHEMA_VERSION, VerdictKeyInput, VerdictRecord, VerdictStore,
+    check_shadow_contradiction, compute_verdict_key, now_epoch_secs,
+};
 use crate::workspace::{
     FileFingerprintCache, WorkspaceGraph, git_state_fingerprint, is_git_state_gate,
     list_workspace_files, list_workspace_files_with_meta,
@@ -32,6 +36,8 @@ pub(super) struct DaemonState {
     graph: WorkspaceGraph,
     file_cache: FileFingerprintCache,
     pub(super) disk_cache: DaemonCacheDisk,
+    verdict_store: VerdictStore,
+    verdict_keys: BTreeMap<String, String>,
     last_cache_sig: Option<FileSig>,
 }
 
@@ -49,6 +55,8 @@ impl DaemonState {
             graph,
             file_cache: FileFingerprintCache::new(),
             disk_cache,
+            verdict_store: VerdictStore::default_store(),
+            verdict_keys: BTreeMap::new(),
             last_cache_sig,
         }
     }
@@ -328,12 +336,26 @@ fn compute_ceiling_warning(
     (over, warn)
 }
 
+fn daemon_verdict_key(gate: &GateConfig, input_fp: &str, cmd_hash: &str) -> String {
+    compute_verdict_key(&VerdictKeyInput {
+        gate_id: &gate.name,
+        command: std::slice::from_ref(&gate.command),
+        tool_digests: &[],
+        env_vars: &[],
+        input_cone: &[
+            (String::from("workspace"), input_fp.to_owned()),
+            (String::from("command"), cmd_hash.to_owned()),
+        ],
+    })
+}
+
 struct PlannedDaemonSlot {
     idx: usize,
     gate: GateConfig,
     input_fp: String,
     cmd_hash: String,
-    cached: Option<CachedGateEntry>,
+    verdict_key: String,
+    cached: Option<VerdictRecord>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,20 +422,40 @@ fn run_uncached_daemon_gates(
                     let (over_ceiling, warn) =
                         compute_ceiling_warning(cfg, &item.gate, out.duration_ms);
                     if !narrowed {
-                        let entry = CachedGateEntry {
-                            gate_name: item.gate.name.clone(),
-                            tier: item.gate.tier.clone(),
-                            command: item.gate.command.clone(),
-                            command_hash: item.cmd_hash.clone(),
-                            input_fingerprint: item.input_fp.clone(),
-                            passed,
-                            exit_code: out.exit_code,
-                            duration_ms: out.duration_ms,
-                            stdout: out.stdout.clone(),
-                            stderr: out.stderr.clone(),
-                        };
                         let mut s = lock_state(state_arc);
-                        s.disk_cache.record_entry(entry);
+                        s.verdict_keys
+                            .insert(item.gate.name.clone(), item.verdict_key.clone());
+                        if passed {
+                            let vrec = VerdictRecord {
+                                schema_version: VERDICT_SCHEMA_VERSION,
+                                key: item.verdict_key.clone(),
+                                gate_id: item.gate.name.clone(),
+                                command: item.gate.command.clone(),
+                                passed: true,
+                                exit_code: 0,
+                                duration_ms: out.duration_ms,
+                                stdout: out.stdout.clone(),
+                                stderr: out.stderr.clone(),
+                                recorded_at_secs: now_epoch_secs(),
+                            };
+                            let _ = s.verdict_store.record_pass(&vrec);
+                            let entry = CachedGateEntry {
+                                gate_name: item.gate.name.clone(),
+                                tier: item.gate.tier.clone(),
+                                command: item.gate.command.clone(),
+                                command_hash: item.cmd_hash.clone(),
+                                input_fingerprint: item.input_fp.clone(),
+                                passed: true,
+                                exit_code: 0,
+                                duration_ms: out.duration_ms,
+                                stdout: out.stdout.clone(),
+                                stderr: out.stderr.clone(),
+                            };
+                            s.disk_cache.record_entry(entry);
+                        } else {
+                            let _ = s.verdict_store.revoke(&item.verdict_key);
+                            s.disk_cache.remove_gate(&item.gate.name);
+                        }
                         s.persist_disk_cache();
                     }
                     let res = DaemonGateResult {
@@ -438,6 +480,41 @@ fn run_uncached_daemon_gates(
     out_lock.into_inner().unwrap_or_default()
 }
 
+fn run_shadow_daemon_hit(
+    slot: PlannedDaemonSlot,
+    cached: &VerdictRecord,
+    repo_root: &Path,
+    cfg: &RatchetConfig,
+    changed: &[String],
+    state_arc: &Arc<Mutex<DaemonState>>,
+) -> (DaemonGateResult, Option<String>, Option<String>) {
+    let plan = plan_dirty_command(&slot.gate.command, repo_root, changed);
+    let out = execute_planned_gate_streaming(plan, &slot.gate.command, repo_root, &mut noop_stream);
+    let outcome = {
+        let mut s = lock_state(state_arc);
+        let check = check_shadow_contradiction(&s.verdict_store, cached, out.exit_code);
+        if check.contradiction {
+            s.disk_cache.remove_gate(&slot.gate.name);
+            s.persist_disk_cache();
+        }
+        check
+    };
+    let (over_ceiling, warn) = compute_ceiling_warning(cfg, &slot.gate, out.duration_ms);
+    let res = DaemonGateResult {
+        name: slot.gate.name,
+        tier: slot.gate.tier,
+        command: slot.gate.command,
+        passed: !outcome.contradiction && out.exit_code == 0,
+        exit_code: out.exit_code,
+        duration_ms: out.duration_ms,
+        over_ceiling,
+        cache_hit: !outcome.contradiction,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    };
+    (res, warn, outcome.report)
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream: &mut UnixStream) {
     let tiers_raw = extract_string_array(req.get("tiers"));
@@ -460,6 +537,10 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
+    let verdict_shadow = req
+        .get("verdict_shadow")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
 
     let (repo_root, cfg, slots): (PathBuf, RatchetConfig, Vec<PlannedDaemonSlot>) = {
         let mut state = lock_state(state_arc);
@@ -500,12 +581,17 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
             );
             let cmd_hash =
                 daemon_command_cache_key(&repo_root, &gate.command, &mut state.file_cache);
-            let cached = state.disk_cache.lookup(&gate.name, &input_fp, &cmd_hash);
+            let verdict_key = daemon_verdict_key(&gate, &input_fp, &cmd_hash);
+            let cached = state.verdict_store.get(&verdict_key);
+            state
+                .verdict_keys
+                .insert(gate.name.clone(), verdict_key.clone());
             plan.push(PlannedDaemonSlot {
                 idx,
                 gate,
                 input_fp,
                 cmd_hash,
+                verdict_key,
                 cached,
             });
         }
@@ -513,34 +599,36 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
     };
 
     let check_start = Instant::now();
-    let cutoff = if fail_fast {
-        slots
-            .iter()
-            .position(|s| s.cached.as_ref().is_some_and(|c| !c.passed))
-            .map_or(slots.len(), |p| p + 1)
-    } else {
-        slots.len()
-    };
-
     let mut ordered_results: BTreeMap<usize, (DaemonGateResult, Option<String>)> = BTreeMap::new();
+    let mut contradictions = Vec::new();
     let mut misses = Vec::new();
-    for slot in slots.into_iter().take(cutoff) {
-        if let Some(cached) = slot.cached {
-            let (over_ceiling, warn) =
-                compute_ceiling_warning(&cfg, &slot.gate, cached.duration_ms);
-            let res = DaemonGateResult {
-                name: slot.gate.name,
-                tier: slot.gate.tier,
-                command: slot.gate.command,
-                passed: cached.passed,
-                exit_code: cached.exit_code,
-                duration_ms: 0,
-                over_ceiling,
-                cache_hit: true,
-                stdout: cached.stdout,
-                stderr: cached.stderr,
-            };
-            ordered_results.insert(slot.idx, (res, warn));
+    for slot in slots {
+        if let Some(cached) = slot.cached.clone() {
+            if verdict_shadow {
+                let idx = slot.idx;
+                let (res, warn, contradiction) =
+                    run_shadow_daemon_hit(slot, &cached, &repo_root, &cfg, &changed, state_arc);
+                if let Some(msg) = contradiction {
+                    contradictions.push(msg);
+                }
+                ordered_results.insert(idx, (res, warn));
+            } else {
+                let (over_ceiling, warn) =
+                    compute_ceiling_warning(&cfg, &slot.gate, cached.duration_ms);
+                let res = DaemonGateResult {
+                    name: slot.gate.name,
+                    tier: slot.gate.tier,
+                    command: slot.gate.command,
+                    passed: cached.passed,
+                    exit_code: cached.exit_code,
+                    duration_ms: 0,
+                    over_ceiling,
+                    cache_hit: true,
+                    stdout: cached.stdout,
+                    stderr: cached.stderr,
+                };
+                ordered_results.insert(slot.idx, (res, warn));
+            }
         } else {
             misses.push(slot);
         }
@@ -636,12 +724,13 @@ fn handle_check_cmd(req: &JsonValue, state_arc: &Arc<Mutex<DaemonState>>, stream
     }
 
     let report = DaemonCheckReport {
-        passed: all_passed,
+        passed: all_passed && contradictions.is_empty(),
         total_ms: u64::try_from(check_start.elapsed().as_millis()).unwrap_or(u64::MAX),
         cache_hits: hits,
         cache_misses: misses_count,
         results,
         ceiling_warnings,
+        contradictions,
     };
     write_json_line(stream, &report.to_json());
 }
@@ -658,13 +747,22 @@ fn handle_invalidate_cmd(
     let mut removed = Vec::new();
     if all || paths.is_empty() {
         removed = state.disk_cache.clear_all();
+        let keys: Vec<String> = state.verdict_keys.values().cloned().collect();
+        state.verdict_keys.clear();
+        for key in keys {
+            let _ = state.verdict_store.revoke(&key);
+        }
     } else {
         let _ = state.refresh_workspace();
         let affected = RatchetConfig::load(&state.repo_root.join(CONFIG_FILENAME))
             .map(|cfg| state.graph.affected_gates(&cfg, &paths))
             .unwrap_or_default();
         for gate_name in affected {
-            if state.disk_cache.remove_gate(&gate_name) {
+            let revoked_verdict = state
+                .verdict_keys
+                .remove(&gate_name)
+                .is_some_and(|key| state.verdict_store.revoke(&key));
+            if state.disk_cache.remove_gate(&gate_name) || revoked_verdict {
                 removed.push(gate_name);
             }
         }
@@ -902,6 +1000,7 @@ pub(super) fn prewarm_affected_gates(
                         out.duration_ms,
                         false,
                     );
+                    let vkey = daemon_verdict_key(gate, input_fp, cmd_hash);
                     let entry = CachedGateEntry {
                         gate_name: gate.name.clone(),
                         tier: gate.tier.clone(),
@@ -911,10 +1010,28 @@ pub(super) fn prewarm_affected_gates(
                         passed,
                         exit_code: out.exit_code,
                         duration_ms: out.duration_ms,
-                        stdout: out.stdout,
-                        stderr: out.stderr,
+                        stdout: out.stdout.clone(),
+                        stderr: out.stderr.clone(),
                     };
                     let mut s = lock_state(state_arc);
+                    s.verdict_keys.insert(gate.name.clone(), vkey.clone());
+                    if passed {
+                        let vrec = VerdictRecord {
+                            schema_version: VERDICT_SCHEMA_VERSION,
+                            key: vkey,
+                            gate_id: gate.name.clone(),
+                            command: gate.command.clone(),
+                            passed: true,
+                            exit_code: 0,
+                            duration_ms: out.duration_ms,
+                            stdout: out.stdout,
+                            stderr: out.stderr,
+                            recorded_at_secs: now_epoch_secs(),
+                        };
+                        let _ = s.verdict_store.record_pass(&vrec);
+                    } else {
+                        let _ = s.verdict_store.revoke(&vkey);
+                    }
                     s.disk_cache.record_entry(entry);
                     s.disk_cache.prewarmed = s.disk_cache.prewarmed.saturating_add(1);
                     s.persist_disk_cache();
@@ -1179,6 +1296,10 @@ pub fn check_via_daemon(
         (
             String::from("fail_fast"),
             JsonValue::Bool(request.fail_fast),
+        ),
+        (
+            String::from("verdict_shadow"),
+            JsonValue::Bool(request.verdict_shadow),
         ),
     ];
     if let Some(ref gate) = request.gate {

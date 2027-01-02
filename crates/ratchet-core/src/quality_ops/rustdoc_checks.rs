@@ -12,7 +12,6 @@ use crate::json::{JsonValue, parse_json};
 use crate::toml::{TomlValue, parse_toml};
 use crate::workspace::{
     Ecosystem, WorkspaceGraph, list_workspace_files, normalize_rel_path, push_framed,
-    resolve_git_common_dir,
 };
 
 use super::THRESHOLDS_REL;
@@ -421,20 +420,14 @@ fn discover_cargo_targets(root: &Path, graph: &WorkspaceGraph) -> Vec<CrateTarge
 }
 
 fn rustdoc_cache_dir(root: &Path) -> PathBuf {
-    resolve_git_common_dir(root).map_or_else(
-        || root.join(".ratchet/rustdoc-cache"),
-        |common| common.join("ratchet-rustdoc-cache"),
-    )
+    crate::verdict_cache::workspace_subdir(root, "rustdoc-cache")
 }
 
 fn resolve_target_dir(root: &Path, env_target_dir: Option<&str>) -> PathBuf {
     if let Some(dir) = env_target_dir.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(dir).join("ratchet-rustdoc");
     }
-    resolve_git_common_dir(root).map_or_else(
-        || root.join("target/ratchet-rustdoc"),
-        |common| common.join("ratchet-rustdoc-target"),
-    )
+    crate::verdict_cache::workspace_subdir(root, "rustdoc-target")
 }
 
 fn rustc_version_stamp() -> String {
@@ -2088,8 +2081,9 @@ mod tests {
             "[quality.rust_encapsulation]\ncrates = [\"dom\"]\nvalidated_structs = [\"SafeVal\"]\ncheck_facades = true\n[quality.reachability]\ncrates = [\"dom\"]\nentry_crates = [\"app\"]\nfacades = []\nallow = []\n",
         );
 
-        assert!(rustdoc_cache_dir(&dir).ends_with("ratchet-rustdoc-cache"));
-        assert!(resolve_target_dir(&dir, None).ends_with("ratchet-rustdoc-target"));
+        assert!(rustdoc_cache_dir(&dir).ends_with("rustdoc-cache"));
+        assert!(resolve_target_dir(&dir, None).ends_with("rustdoc-target"));
+        assert!(!resolve_target_dir(&dir, None).starts_with(&dir));
 
         let encap_cold = evaluate_rust_encapsulation(
             &dir,
@@ -2182,7 +2176,7 @@ mod tests {
             "fn main() { let _ = solo_pkg::solo_fn(); }\n",
         );
         assert!(rustdoc_cache_dir(&solo).ends_with("rustdoc-cache"));
-        assert!(resolve_target_dir(&solo, None).ends_with("ratchet-rustdoc"));
+        assert!(resolve_target_dir(&solo, None).ends_with("rustdoc-target"));
         let solo_reach = evaluate_reachability(
             &solo,
             &ReachabilityOptions {

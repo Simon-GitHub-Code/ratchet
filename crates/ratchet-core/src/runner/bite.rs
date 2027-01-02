@@ -1621,6 +1621,46 @@ pub fn run_self_bites() -> BiteReport {
         detail: String::from(if flags_bit { "bites" } else { "did not bite" }),
     });
 
+    let shadow_cache = sandbox.join("verdict-cache");
+    let shadow_store = crate::verdict_cache::VerdictStore::with_max_bytes(shadow_cache, None);
+    let shadow_key =
+        crate::verdict_cache::compute_verdict_key(&crate::verdict_cache::VerdictKeyInput {
+            gate_id: "self-bite",
+            command: &[String::from("false")],
+            tool_digests: &[],
+            env_vars: &[],
+            input_cone: &[(String::from("src/a.py"), String::from("poison"))],
+        });
+    let poisoned = crate::verdict_cache::VerdictRecord {
+        schema_version: crate::verdict_cache::VERDICT_SCHEMA_VERSION,
+        key: shadow_key.clone(),
+        gate_id: String::from("self-bite"),
+        command: String::from("false"),
+        passed: true,
+        exit_code: 0,
+        duration_ms: 1,
+        stdout: String::new(),
+        stderr: String::new(),
+        recorded_at_secs: 0,
+    };
+    let recorded = shadow_store.record_pass(&poisoned);
+    let shadow_check =
+        crate::verdict_cache::check_shadow_contradiction(&shadow_store, &poisoned, 1);
+    let shadow_bit = recorded
+        && shadow_check.contradiction
+        && shadow_check
+            .report
+            .as_deref()
+            .is_some_and(|r| r.contains("CONTRADICTION:"))
+        && shadow_store.get(&shadow_key).is_none();
+    outcomes.push(BiteOutcome {
+        gate: String::from("verdict-shadow"),
+        name: String::from("poisoned cache verdict"),
+        fault_kind: String::from("self"),
+        passed: shadow_bit,
+        detail: String::from(if shadow_bit { "bites" } else { "did not bite" }),
+    });
+
     let _ = fs::remove_dir_all(&sandbox);
     let passed = outcomes.iter().all(|o| o.passed);
     BiteReport { passed, outcomes }
