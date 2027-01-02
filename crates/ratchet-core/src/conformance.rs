@@ -2340,6 +2340,23 @@ jobs:
             "[[survivor]]\nreason = \"short\"\n",
         );
         let rep3 = run_conformance(&dir);
+        assert!(
+            rep3.findings
+                .iter()
+                .any(|f| f.path == "quality/snapshots" && f.problem == "missing")
+        );
+        write(
+            &dir,
+            "quality/config-digests.toml",
+            "version = 1\n\n[digests]\n",
+        );
+        let rep3_digests = run_conformance(&dir);
+        assert!(
+            !rep3_digests
+                .findings
+                .iter()
+                .any(|f| f.path == "quality/snapshots")
+        );
         for needle in [
             "Composition root:' is still unfilled",
             "Suppressions table still has",

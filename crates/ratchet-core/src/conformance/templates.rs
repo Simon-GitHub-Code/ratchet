@@ -468,7 +468,10 @@ pub(super) fn check_thresholds_and_register(
             "missing",
         ));
     }
-    if is_full_binding && !root.join("quality/snapshots").is_dir() {
+    if is_full_binding
+        && !root.join("quality/snapshots").is_dir()
+        && !root.join(crate::gates::CONFIG_DIGESTS_PATH).is_file()
+    {
         findings.push(ConformanceFinding::new(
             "quality",
             "quality/snapshots",

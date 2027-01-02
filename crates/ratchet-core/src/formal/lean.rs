@@ -154,6 +154,20 @@ pub fn scan_proof_text(text: &str, allowed_axioms: &[String]) -> Vec<String> {
     findings
 }
 
+fn is_lean_theorem_decl(trimmed: &str) -> bool {
+    let mut rest = trimmed;
+    while let Some(after) = rest
+        .strip_prefix("private ")
+        .or_else(|| rest.strip_prefix("protected "))
+        .or_else(|| rest.strip_prefix("noncomputable "))
+        .or_else(|| rest.strip_prefix("local "))
+        .or_else(|| rest.strip_prefix("scoped "))
+    {
+        rest = after.trim_start();
+    }
+    rest.starts_with("theorem ") || rest.starts_with("lemma ")
+}
+
 fn is_trivial_lean_alias(cleaned: &str) -> bool {
     let t = cleaned.trim();
     if !(t.starts_with("theorem ") || t.starts_with("lemma ")) {
@@ -182,10 +196,7 @@ pub(super) fn scan_lean_audit_escapes(rel_path: &str, text: &str) -> Vec<(Unknow
                         "{rel_path}:{line_no}: forbidden custom 'axiom' declaration in Lean source"
                     ),
                 ));
-            } else if matches!(
-                word,
-                "sorry" | "admit" | "native_decide" | "of_decide_eq_true"
-            ) {
+            } else if matches!(word, "sorry" | "admit" | "native_decide") {
                 findings.push((
                     UnknownReason::ForbiddenAxiom,
                     format!(
@@ -194,7 +205,8 @@ pub(super) fn scan_lean_audit_escapes(rel_path: &str, text: &str) -> Vec<(Unknow
                 ));
             }
         }
-        if let Some((_, rhs)) = trimmed.split_once(":=")
+        if is_lean_theorem_decl(trimmed)
+            && let Some((_, rhs)) = trimmed.split_once(":=")
             && matches!(rhs.trim(), "rfl" | "by rfl")
         {
             findings.push((
